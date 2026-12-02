@@ -18,12 +18,22 @@ public record AgentPresencePayload(
     Guid HostId,
     string State, // "Connected" | "Disconnected" | "Heartbeat"
     string PodId,
-    DateTimeOffset Timestamp
+    DateTimeOffset Timestamp,
+    string? BootId = null,
+    string? SessionId = null,
+    List<string>? Capabilities = null
 );
 
 public record AgentCommandPayload(
     Guid TargetHostId,
     AgentCommandEnvelope Command,
+    string OriginPodId
+);
+
+public record AgentRpcResponsePayload(
+    string RequestId,
+    Guid HostId,
+    AgentDetachedCommandResponse Response,
     string OriginPodId
 );
 
@@ -44,5 +54,9 @@ public record JobStatusPayload(
 public record RemoteAgentSession(
     Guid HostId,
     string PodId,
-    DateTimeOffset LastSeenAt
+    DateTimeOffset LastSeenAt,
+    DateTimeOffset? ConnectedAt = null,
+    string? BootId = null,
+    string? SessionId = null,
+    List<string>? Capabilities = null
 );

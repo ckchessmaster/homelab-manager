@@ -19,16 +19,31 @@ public class AgentSession
     public AgentHardwareSummary? LatestHardware { get; set; }
     public DateTimeOffset? LastHeartbeatAt { get; set; }
     public string? KernelVersion { get; set; }
+    public string? BootId { get; set; }
+    public string? SessionId { get; set; }
+    public IReadOnlyList<string>? Capabilities { get; set; }
     public string? InboundHost { get; init; }
     public string? InboundScheme { get; init; }
 }
+
+public record AgentRebootSnapshot(
+    bool IsOnline,
+    string? BootId,
+    string? SessionId,
+    string? KernelVersion,
+    DateTimeOffset? ConnectedAt,
+    DateTimeOffset? LastDisconnectedAt,
+    IReadOnlyList<string> Capabilities);
 
 public class AgentConnectionManager
 {
     private readonly ConcurrentDictionary<Guid, AgentSession> _sessions = new();
     private readonly ConcurrentDictionary<Guid, RemoteAgentSession> _remoteSessions = new();
+    private readonly ConcurrentDictionary<Guid, DateTimeOffset> _lastDisconnectedAt = new();
+    private readonly ConcurrentDictionary<Guid, string> _lastKnownBootId = new();
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<AgentSession>> _reconnectWaiters = new();
-    private readonly ConcurrentDictionary<Guid, TaskCompletionSource<string>> _rebootCommencingWaiters = new();
+    private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<TaskCompletionSource<bool>, byte>> _presenceSignals = new();
+    private readonly ConcurrentDictionary<Guid, TaskCompletionSource<bool>> _rebootCommencingWaiters = new();
     private readonly IAgentMessageBus? _messageBus;
     private readonly ILogger<AgentConnectionManager> _logger;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
@@ -90,7 +105,7 @@ public class AgentConnectionManager
         // Notify other pods of local registration
         if (_messageBus != null)
         {
-            _ = _messageBus.PublishPresenceAsync(hostId, "Connected");
+            _ = _messageBus.PublishPresenceAsync(hostId, "Connected", session.BootId, session.SessionId, session.Capabilities);
         }
 
         // Resolve any waiters awaiting reconnection for this host
@@ -98,6 +113,8 @@ public class AgentConnectionManager
         {
             waiter.TrySetResult(session);
         }
+
+        SignalPresenceChange(hostId);
 
         return session;
     }
@@ -113,17 +130,20 @@ public class AgentConnectionManager
         };
 
         _sessions[hostId] = session;
+        _remoteSessions.TryRemove(hostId, out _);
         _logger.LogInformation("Registered simulated agent session for host {HostId} (Node: {NodeId})", hostId, nodeId);
 
         if (_messageBus != null)
         {
-            _ = _messageBus.PublishPresenceAsync(hostId, "Connected");
+            _ = _messageBus.PublishPresenceAsync(hostId, "Connected", session.BootId, session.SessionId, session.Capabilities);
         }
 
         if (_reconnectWaiters.TryRemove(hostId, out var waiter))
         {
             waiter.TrySetResult(session);
         }
+
+        SignalPresenceChange(hostId);
 
         return session;
     }
@@ -140,12 +160,15 @@ public class AgentConnectionManager
 
             if (((ICollection<KeyValuePair<Guid, AgentSession>>)_sessions).Remove(new KeyValuePair<Guid, AgentSession>(hostId, currentSession)))
             {
+                _lastDisconnectedAt[hostId] = DateTimeOffset.UtcNow;
                 _logger.LogInformation("Unregistered agent session for host {HostId}", hostId);
 
                 if (_messageBus != null)
                 {
                     _ = _messageBus.PublishPresenceAsync(hostId, "Disconnected");
                 }
+
+                SignalPresenceChange(hostId);
 
                 return true;
             }
@@ -195,6 +218,9 @@ public class AgentConnectionManager
     {
         if (_sessions.TryGetValue(hostId, out var session))
         {
+            var previousBootId = session.BootId
+                ?? (_lastKnownBootId.TryGetValue(hostId, out var knownBoot) ? knownBoot : null);
+
             session.LatestMetrics = heartbeat.Metrics;
             session.LastHeartbeatAt = DateTimeOffset.UtcNow;
             if (heartbeat.Hardware != null)
@@ -205,11 +231,35 @@ public class AgentConnectionManager
             {
                 session.KernelVersion = heartbeat.KernelVersion;
             }
+            if (!string.IsNullOrWhiteSpace(heartbeat.BootId))
+            {
+                session.BootId = heartbeat.BootId;
+                _lastKnownBootId[hostId] = heartbeat.BootId;
+            }
+            if (!string.IsNullOrWhiteSpace(heartbeat.SessionId))
+            {
+                session.SessionId = heartbeat.SessionId;
+            }
+            if (heartbeat.Capabilities != null)
+            {
+                session.Capabilities = heartbeat.Capabilities.ToList();
+            }
 
             if (_messageBus != null)
             {
-                _ = _messageBus.PublishPresenceAsync(hostId, "Heartbeat");
+                _ = _messageBus.PublishPresenceAsync(hostId, "Heartbeat", session.BootId, session.SessionId, session.Capabilities);
             }
+
+            var bootIdChanged = !string.IsNullOrWhiteSpace(previousBootId)
+                && !string.IsNullOrWhiteSpace(heartbeat.BootId)
+                && !string.Equals(previousBootId, heartbeat.BootId, StringComparison.Ordinal);
+
+            if (bootIdChanged && _reconnectWaiters.TryRemove(hostId, out var waiter))
+            {
+                waiter.TrySetResult(session);
+            }
+
+            SignalPresenceChange(hostId);
         }
     }
 
@@ -222,10 +272,141 @@ public class AgentConnectionManager
                 _remoteSessions.AddOrUpdate(
                     hostId,
                     _ => new RemoteAgentSession(hostId, "remote", lastSeenAt),
-                    (_, existing) => lastSeenAt > existing.LastSeenAt ? new RemoteAgentSession(hostId, existing.PodId, lastSeenAt) : existing
+                    (_, existing) => lastSeenAt > existing.LastSeenAt
+                        ? existing with { LastSeenAt = lastSeenAt }
+                        : existing
                 );
             }
         }
+    }
+
+    public AgentRebootSnapshot GetRebootSnapshot(Guid hostId)
+    {
+        DateTimeOffset? lastDisconnectedAt = _lastDisconnectedAt.TryGetValue(hostId, out var disc) ? disc : null;
+
+        if (_sessions.TryGetValue(hostId, out var local))
+        {
+            var online = local.IsSimulated || (local.Socket != null && local.Socket.State == WebSocketState.Open);
+            return new AgentRebootSnapshot(
+                online,
+                local.BootId,
+                local.SessionId,
+                local.KernelVersion,
+                local.ConnectedAt,
+                lastDisconnectedAt,
+                local.Capabilities ?? Array.Empty<string>());
+        }
+
+        if (_remoteSessions.TryGetValue(hostId, out var remote))
+        {
+            var online = DateTimeOffset.UtcNow - remote.LastSeenAt < TimeSpan.FromSeconds(45);
+            return new AgentRebootSnapshot(
+                online,
+                remote.BootId,
+                remote.SessionId,
+                null,
+                remote.ConnectedAt,
+                lastDisconnectedAt,
+                (IReadOnlyList<string>?)remote.Capabilities ?? Array.Empty<string>());
+        }
+
+        return new AgentRebootSnapshot(
+            false,
+            null,
+            null,
+            null,
+            null,
+            lastDisconnectedAt,
+            Array.Empty<string>());
+    }
+
+    public bool HasCapability(Guid hostId, string capability)
+    {
+        if (string.IsNullOrWhiteSpace(capability))
+        {
+            return false;
+        }
+
+        IReadOnlyList<string>? caps = null;
+        if (_sessions.TryGetValue(hostId, out var local))
+        {
+            caps = local.Capabilities;
+        }
+        else if (_remoteSessions.TryGetValue(hostId, out var remote))
+        {
+            caps = remote.Capabilities;
+        }
+
+        return caps != null && caps.Any(c => string.Equals(c, capability, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public string? GetBootId(Guid hostId)
+    {
+        if (_sessions.TryGetValue(hostId, out var local))
+        {
+            return local.BootId;
+        }
+        if (_remoteSessions.TryGetValue(hostId, out var remote))
+        {
+            return remote.BootId;
+        }
+        return null;
+    }
+
+    public string? GetSessionId(Guid hostId)
+    {
+        if (_sessions.TryGetValue(hostId, out var local))
+        {
+            return local.SessionId;
+        }
+        if (_remoteSessions.TryGetValue(hostId, out var remote))
+        {
+            return remote.SessionId;
+        }
+        return null;
+    }
+
+    public bool IsReconnectedSince(
+        Guid hostId,
+        string? preRebootBootId,
+        string? preRebootSessionId,
+        DateTimeOffset? rebootDispatchedAt)
+    {
+        var snapshot = GetRebootSnapshot(hostId);
+        if (!snapshot.IsOnline)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(preRebootBootId))
+        {
+            // When pre-reboot BootId is known, require a confirmed differing BootId to prove OS restart
+            return !string.IsNullOrWhiteSpace(snapshot.BootId)
+                && !string.Equals(preRebootBootId, snapshot.BootId, StringComparison.Ordinal);
+        }
+
+        if (!string.IsNullOrWhiteSpace(preRebootSessionId)
+            && !string.IsNullOrWhiteSpace(snapshot.SessionId)
+            && !string.Equals(preRebootSessionId, snapshot.SessionId, StringComparison.Ordinal))
+        {
+            if (!rebootDispatchedAt.HasValue || !snapshot.ConnectedAt.HasValue || snapshot.ConnectedAt.Value > rebootDispatchedAt.Value)
+            {
+                return true;
+            }
+        }
+
+        if (rebootDispatchedAt.HasValue)
+        {
+            if (snapshot.ConnectedAt.HasValue && snapshot.ConnectedAt.Value > rebootDispatchedAt.Value)
+            {
+                if (!snapshot.LastDisconnectedAt.HasValue || snapshot.ConnectedAt.Value >= snapshot.LastDisconnectedAt.Value)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     public string? GetKernelVersion(Guid hostId)
@@ -322,24 +503,70 @@ public class AgentConnectionManager
     {
         if (payload.State is "Connected" or "Heartbeat")
         {
-            if (!_sessions.ContainsKey(payload.HostId))
+            _remoteSessions.TryGetValue(payload.HostId, out var existingRemote);
+            var previousBootId = existingRemote?.BootId
+                ?? (_lastKnownBootId.TryGetValue(payload.HostId, out var knownBoot) ? knownBoot : null);
+
+            var bootIdChanged = !string.IsNullOrWhiteSpace(previousBootId)
+                && !string.IsNullOrWhiteSpace(payload.BootId)
+                && !string.Equals(previousBootId, payload.BootId, StringComparison.Ordinal);
+
+            if (!string.IsNullOrWhiteSpace(payload.BootId))
             {
-                _remoteSessions[payload.HostId] = new RemoteAgentSession(payload.HostId, payload.PodId, payload.Timestamp);
+                _lastKnownBootId[payload.HostId] = payload.BootId;
             }
 
-            if (_reconnectWaiters.TryRemove(payload.HostId, out var waiter))
+            RemoteAgentSession? updatedRemote = existingRemote;
+            if (!_sessions.ContainsKey(payload.HostId))
+            {
+                var isConnectedEvent = string.Equals(payload.State, "Connected", StringComparison.Ordinal);
+                var connectedAt = isConnectedEvent
+                    ? payload.Timestamp
+                    : existingRemote?.ConnectedAt;
+                var bootId = !string.IsNullOrWhiteSpace(payload.BootId)
+                    ? payload.BootId
+                    : (isConnectedEvent ? null : existingRemote?.BootId);
+                var sessionId = !string.IsNullOrWhiteSpace(payload.SessionId)
+                    ? payload.SessionId
+                    : (isConnectedEvent ? null : existingRemote?.SessionId);
+                var capabilities = payload.Capabilities != null
+                    ? new List<string>(payload.Capabilities)
+                    : (isConnectedEvent ? null : existingRemote?.Capabilities);
+
+                updatedRemote = new RemoteAgentSession(
+                    payload.HostId,
+                    payload.PodId,
+                    payload.Timestamp,
+                    connectedAt,
+                    bootId,
+                    sessionId,
+                    capabilities);
+                _remoteSessions[payload.HostId] = updatedRemote;
+            }
+
+            // Never resolve reconnect waiters on routine Heartbeat unless a confirmed BootId change occurred
+            if ((string.Equals(payload.State, "Connected", StringComparison.Ordinal) || bootIdChanged)
+                && _reconnectWaiters.TryRemove(payload.HostId, out var waiter))
             {
                 waiter.TrySetResult(new AgentSession
                 {
                     HostId = payload.HostId,
                     NodeId = payload.PodId,
-                    IsSimulated = true
+                    IsSimulated = false,
+                    ConnectedAt = updatedRemote?.ConnectedAt ?? payload.Timestamp,
+                    BootId = updatedRemote?.BootId ?? payload.BootId,
+                    SessionId = updatedRemote?.SessionId ?? payload.SessionId,
+                    Capabilities = updatedRemote?.Capabilities ?? payload.Capabilities
                 });
             }
+
+            SignalPresenceChange(payload.HostId);
         }
         else if (payload.State == "Disconnected")
         {
             _remoteSessions.TryRemove(payload.HostId, out _);
+            _lastDisconnectedAt[payload.HostId] = payload.Timestamp;
+            SignalPresenceChange(payload.HostId);
         }
         else if (payload.State.StartsWith("RebootCommencing", StringComparison.OrdinalIgnoreCase))
         {
@@ -382,7 +609,7 @@ public class AgentConnectionManager
             {
                 tcs.TrySetException(new TimeoutException($"Agent for host {hostId} did not reconnect within {timeout.TotalSeconds} seconds."));
             }
-            _reconnectWaiters.TryRemove(hostId, out _);
+            _reconnectWaiters.TryRemove(new KeyValuePair<Guid, TaskCompletionSource<AgentSession>>(hostId, tcs));
         });
 
         try
@@ -391,7 +618,116 @@ public class AgentConnectionManager
         }
         finally
         {
-            _reconnectWaiters.TryRemove(hostId, out _);
+            _reconnectWaiters.TryRemove(new KeyValuePair<Guid, TaskCompletionSource<AgentSession>>(hostId, tcs));
+        }
+    }
+
+    public async Task<AgentSession> WaitForReconnectAsync(
+        Guid hostId,
+        TimeSpan timeout,
+        string? preRebootBootId,
+        string? preRebootSessionId,
+        DateTimeOffset? rebootDispatchedAt,
+        CancellationToken ct = default)
+    {
+        if (_sessions.TryGetValue(hostId, out var existingSession) && existingSession.IsSimulated)
+        {
+            return existingSession;
+        }
+
+        if (string.IsNullOrWhiteSpace(preRebootBootId)
+            && string.IsNullOrWhiteSpace(preRebootSessionId)
+            && !rebootDispatchedAt.HasValue)
+        {
+            return await WaitForReconnectAsync(hostId, timeout, ct);
+        }
+
+        var deadline = DateTimeOffset.UtcNow + timeout;
+
+        while (true)
+        {
+            if (IsReconnectedSince(hostId, preRebootBootId, preRebootSessionId, rebootDispatchedAt))
+            {
+                return BuildSessionSnapshot(hostId);
+            }
+
+            var remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+            {
+                throw new TimeoutException($"Agent for host {hostId} did not reconnect within {timeout.TotalSeconds} seconds.");
+            }
+
+            var signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var waiters = _presenceSignals.GetOrAdd(hostId, _ => new ConcurrentDictionary<TaskCompletionSource<bool>, byte>());
+            waiters[signal] = 0;
+
+            try
+            {
+                if (IsReconnectedSince(hostId, preRebootBootId, preRebootSessionId, rebootDispatchedAt))
+                {
+                    return BuildSessionSnapshot(hostId);
+                }
+
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                linkedCts.CancelAfter(remaining);
+
+                using var registration = linkedCts.Token.Register(() =>
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        signal.TrySetCanceled(ct);
+                    }
+                    else
+                    {
+                        signal.TrySetResult(false);
+                    }
+                });
+
+                await signal.Task;
+            }
+            finally
+            {
+                waiters.TryRemove(signal, out _);
+            }
+        }
+    }
+
+    private AgentSession BuildSessionSnapshot(Guid hostId)
+    {
+        if (_sessions.TryGetValue(hostId, out var local))
+        {
+            return local;
+        }
+
+        if (_remoteSessions.TryGetValue(hostId, out var remote))
+        {
+            return new AgentSession
+            {
+                HostId = hostId,
+                NodeId = remote.PodId,
+                IsSimulated = false,
+                ConnectedAt = remote.ConnectedAt ?? remote.LastSeenAt,
+                BootId = remote.BootId,
+                SessionId = remote.SessionId,
+                Capabilities = remote.Capabilities
+            };
+        }
+
+        return new AgentSession
+        {
+            HostId = hostId,
+            IsSimulated = false
+        };
+    }
+
+    private void SignalPresenceChange(Guid hostId)
+    {
+        if (_presenceSignals.TryGetValue(hostId, out var waiters))
+        {
+            foreach (var signal in waiters.Keys)
+            {
+                signal.TrySetResult(true);
+            }
         }
     }
 
@@ -400,7 +736,7 @@ public class AgentConnectionManager
         _logger.LogInformation("Agent acknowledged reboot commencing for host {HostId} (Job: {JobId})", hostId, jobId);
         if (_rebootCommencingWaiters.TryRemove(hostId, out var waiter))
         {
-            waiter.TrySetResult(jobId ?? string.Empty);
+            waiter.TrySetResult(true);
         }
         OnRebootCommencing?.Invoke(hostId, jobId);
 
@@ -412,25 +748,24 @@ public class AgentConnectionManager
 
     public async Task<bool> WaitForRebootCommencingAsync(Guid hostId, TimeSpan timeout, CancellationToken ct = default)
     {
-        var tcs = _rebootCommencingWaiters.GetOrAdd(hostId, _ => new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously));
+        var tcs = _rebootCommencingWaiters.GetOrAdd(hostId, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously));
 
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         linkedCts.CancelAfter(timeout);
 
         using var registration = linkedCts.Token.Register(() =>
         {
-            tcs.TrySetResult(string.Empty);
-            _rebootCommencingWaiters.TryRemove(hostId, out _);
+            tcs.TrySetResult(false);
+            _rebootCommencingWaiters.TryRemove(new KeyValuePair<Guid, TaskCompletionSource<bool>>(hostId, tcs));
         });
 
         try
         {
-            var result = await tcs.Task;
-            return !string.IsNullOrEmpty(result) || tcs.Task.IsCompletedSuccessfully;
+            return await tcs.Task;
         }
         finally
         {
-            _rebootCommencingWaiters.TryRemove(hostId, out _);
+            _rebootCommencingWaiters.TryRemove(new KeyValuePair<Guid, TaskCompletionSource<bool>>(hostId, tcs));
         }
     }
 }

@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -28,7 +30,7 @@ import (
 )
 
 var (
-	Version = "1.10.2"
+	Version = "1.11.0"
 )
 
 type HeartbeatPayload struct {
@@ -37,6 +39,9 @@ type HeartbeatPayload struct {
 	Hostname       string                           `json:"hostname"`
 	AgentVersion   string                           `json:"agentVersion"`
 	KernelVersion  string                           `json:"kernelVersion"`
+	BootID         string                           `json:"bootId,omitempty"`
+	SessionID      string                           `json:"sessionId,omitempty"`
+	Capabilities   []string                         `json:"capabilities,omitempty"`
 	PendingReboot  bool                             `json:"pendingReboot"`
 	PackageManager string                           `json:"packageManager"`
 	Metrics        *metrics.Metrics                 `json:"metrics"`
@@ -46,10 +51,27 @@ type HeartbeatPayload struct {
 }
 
 type CommandEnvelope struct {
-	Type    string   `json:"type"`
-	JobID   string   `json:"jobId"`
-	Command string   `json:"command"`
-	Args    []string `json:"args"`
+	Type      string   `json:"type"`
+	JobID     string   `json:"jobId"`
+	RequestID string   `json:"requestId,omitempty"`
+	Command   string   `json:"command"`
+	Args      []string `json:"args"`
+	LogOffset int64    `json:"logOffset,omitempty"`
+	MaxBytes  int      `json:"maxBytes,omitempty"`
+}
+
+type DetachedCommandResponse struct {
+	Type           string   `json:"type"`
+	NodeID         string   `json:"nodeId"`
+	RequestID      string   `json:"requestId"`
+	JobID          string   `json:"jobId"`
+	Accepted       bool     `json:"accepted"`
+	AlreadyStarted bool     `json:"alreadyStarted"`
+	State          string   `json:"state"`
+	ExitCode       *int     `json:"exitCode,omitempty"`
+	NextLogOffset  int64    `json:"nextLogOffset"`
+	Lines          []string `json:"lines,omitempty"`
+	Error          string   `json:"error,omitempty"`
 }
 
 type UpdateEnvelope struct {
@@ -135,6 +157,7 @@ func main() {
 	hwInspector := hardware.DetectInspector()
 	licenseInspector := licensing.DetectInspector()
 	procRunner := runner.NewProcessRunner()
+	detachedRunner := runner.NewDetachedRunner()
 
 	// Test mode: output vitals to stdout and exit
 	if cfg.TestMetrics {
@@ -142,10 +165,14 @@ func main() {
 		return
 	}
 
+	if err := detachedRunner.CleanupOldJobs(24 * time.Hour); err != nil {
+		log.Printf("[Agent] Initial detached job cleanup warning: %v", err)
+	}
+
 	if service.IsWindowsService() {
 		log.Printf("[Agent %s] Running as Windows Service", Version)
 		err := service.RunAsService("ControlPlaneAgent", func(ctx context.Context) error {
-			return runAgentLoop(ctx, cfg, collector, pkgInspector, hwInspector, licenseInspector, procRunner)
+			return runAgentLoop(ctx, cfg, collector, pkgInspector, hwInspector, licenseInspector, procRunner, detachedRunner)
 		})
 		if err != nil {
 			log.Fatalf("Windows service error: %v", err)
@@ -165,7 +192,7 @@ func main() {
 		cancel()
 	}()
 
-	if err := runAgentLoop(ctx, cfg, collector, pkgInspector, hwInspector, licenseInspector, procRunner); err != nil {
+	if err := runAgentLoop(ctx, cfg, collector, pkgInspector, hwInspector, licenseInspector, procRunner, detachedRunner); err != nil {
 		log.Printf("[Agent] Agent loop terminated: %v", err)
 	}
 }
@@ -178,6 +205,7 @@ func runAgentLoop(
 	hwInspector hardware.Inspector,
 	licenseInspector licensing.Inspector,
 	procRunner *runner.ProcessRunner,
+	detachedRunner *runner.DetachedRunner,
 ) error {
 	hostname, _ := os.Hostname()
 	log.Printf("[Agent %s] Starting ControlPlane agent for node '%s' (ID: %s)", Version, hostname, cfg.NodeID)
@@ -267,6 +295,22 @@ func runAgentLoop(
 		}
 	}()
 
+	// Periodic detached job cleanup every 6 hours
+	go func() {
+		cleanupTicker := time.NewTicker(6 * time.Hour)
+		defer cleanupTicker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-cleanupTicker.C:
+				if err := detachedRunner.CleanupOldJobs(24 * time.Hour); err != nil {
+					log.Printf("[Agent] Periodic detached job cleanup warning: %v", err)
+				}
+			}
+		}
+	}()
+
 	// Outbound persistent connection loop
 	backoff := 1 * time.Second
 	maxBackoff := 15 * time.Second
@@ -288,7 +332,7 @@ func runAgentLoop(
 		}
 
 		sessionStart := time.Now()
-		err := runAgentSession(ctx, targetHubURL, cfg, hostname, collector, pkgCache, hwCache, licenseCache, hwInspector, licenseInspector, procRunner, func() {
+		err := runAgentSession(ctx, targetHubURL, cfg, hostname, collector, pkgCache, hwCache, licenseCache, hwInspector, licenseInspector, procRunner, detachedRunner, func() {
 			// Successfully connected & registered
 			backoff = 1 * time.Second
 			consecutiveFailures = 0
@@ -344,8 +388,10 @@ func runAgentSession(
 	hwInspector hardware.Inspector,
 	licenseInspector licensing.Inspector,
 	procRunner *runner.ProcessRunner,
+	detachedRunner *runner.DetachedRunner,
 	onConnected func(),
 ) error {
+	sessionID := generateSessionID()
 	u, err := url.Parse(targetHubURL)
 	if err != nil {
 		return fmt.Errorf("invalid hub url '%s': %w", targetHubURL, err)
@@ -408,7 +454,7 @@ func runAgentSession(
 	})
 
 	// Send initial heartbeat immediately upon connection
-	sendHeartbeat(cfg, hostname, collector, pkgCache, hwCache, licenseCache, writeJSON)
+	sendHeartbeat(cfg, hostname, sessionID, collector, pkgCache, hwCache, licenseCache, writeJSON)
 
 	// Periodic heartbeat timer
 	ticker := time.NewTicker(cfg.HeartbeatInterval)
@@ -427,7 +473,7 @@ func runAgentSession(
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := sendHeartbeat(cfg, hostname, collector, pkgCache, hwCache, licenseCache, writeJSON); err != nil {
+				if err := sendHeartbeat(cfg, hostname, sessionID, collector, pkgCache, hwCache, licenseCache, writeJSON); err != nil {
 					log.Printf("[Agent] Heartbeat transmission failed: %v", err)
 					errChan <- err
 					return
@@ -501,7 +547,7 @@ func runAgentSession(
 					defer cancel()
 					if s, err := hwInspector.Inspect(inspectCtx); err == nil {
 						hwCache.Set(s)
-						_ = sendHeartbeat(cfg, hostname, collector, pkgCache, hwCache, licenseCache, writeJSON)
+						_ = sendHeartbeat(cfg, hostname, sessionID, collector, pkgCache, hwCache, licenseCache, writeJSON)
 					}
 				}()
 			} else if base.Type == "CMD_LICENSE_SCAN" {
@@ -511,7 +557,7 @@ func runAgentSession(
 					defer cancel()
 					if s, err := licenseInspector.Inspect(inspectCtx); err == nil && s != nil {
 						licenseCache.Set(s)
-						_ = sendHeartbeat(cfg, hostname, collector, pkgCache, hwCache, licenseCache, writeJSON)
+						_ = sendHeartbeat(cfg, hostname, sessionID, collector, pkgCache, hwCache, licenseCache, writeJSON)
 					}
 				}()
 			} else if base.Type == "EXECUTE_COMMAND" {
@@ -525,6 +571,47 @@ func runAgentSession(
 								NodeID: cfg.NodeID,
 								Frame:  f,
 							})
+						})
+					}(cmd)
+				}
+			} else if base.Type == "START_DETACHED_COMMAND" {
+				var cmd CommandEnvelope
+				if err := json.Unmarshal(message, &cmd); err == nil {
+					go func(envelope CommandEnvelope) {
+						log.Printf("[Agent] Starting detached command for Job %s (req=%s): %s %v", envelope.JobID, envelope.RequestID, envelope.Command, envelope.Args)
+						res := detachedRunner.Start(envelope.JobID, envelope.Command, envelope.Args)
+						_ = writeJSON(DetachedCommandResponse{
+							Type:           "DETACHED_COMMAND_RESPONSE",
+							NodeID:         cfg.NodeID,
+							RequestID:      envelope.RequestID,
+							JobID:          envelope.JobID,
+							Accepted:       res.Accepted,
+							AlreadyStarted: res.AlreadyStarted,
+							State:          res.State,
+							ExitCode:       res.ExitCode,
+							NextLogOffset:  res.NextLogOffset,
+							Lines:          res.Lines,
+							Error:          res.Error,
+						})
+					}(cmd)
+				}
+			} else if base.Type == "POLL_DETACHED_COMMAND" {
+				var cmd CommandEnvelope
+				if err := json.Unmarshal(message, &cmd); err == nil {
+					go func(envelope CommandEnvelope) {
+						res := detachedRunner.Poll(envelope.JobID, envelope.LogOffset, envelope.MaxBytes)
+						_ = writeJSON(DetachedCommandResponse{
+							Type:           "DETACHED_COMMAND_RESPONSE",
+							NodeID:         cfg.NodeID,
+							RequestID:      envelope.RequestID,
+							JobID:          envelope.JobID,
+							Accepted:       res.Accepted,
+							AlreadyStarted: res.AlreadyStarted,
+							State:          res.State,
+							ExitCode:       res.ExitCode,
+							NextLogOffset:  res.NextLogOffset,
+							Lines:          res.Lines,
+							Error:          res.Error,
 						})
 					}(cmd)
 				}
@@ -544,9 +631,18 @@ func runAgentSession(
 	}
 }
 
+func generateSessionID() string {
+	var b [16]byte
+	if _, err := cryptorand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%016x", time.Now().UnixNano())
+}
+
 func sendHeartbeat(
 	cfg *config.Config,
 	hostname string,
+	sessionID string,
 	collector metrics.Collector,
 	pkgCache *PackageCache,
 	hwCache *HardwareCache,
@@ -569,6 +665,9 @@ func sendHeartbeat(
 		Hostname:       hostname,
 		AgentVersion:   cfg.Version,
 		KernelVersion:  collector.KernelVersion(),
+		BootID:         collector.BootID(),
+		SessionID:      sessionID,
+		Capabilities:   []string{"detached_commands", "boot_id"},
 		PendingReboot:  collector.IsRebootRequired(),
 		PackageManager: pkgManager,
 		Metrics:        m,
@@ -598,6 +697,7 @@ func runTestMetrics(collector metrics.Collector, pkgInspector packages.Inspector
 
 	output := map[string]interface{}{
 		"kernelVersion":  collector.KernelVersion(),
+		"bootId":         collector.BootID(),
 		"pendingReboot":  collector.IsRebootRequired(),
 		"metrics":        m,
 		"packageSummary": pkg,

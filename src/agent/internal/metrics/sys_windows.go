@@ -13,10 +13,23 @@ import (
 )
 
 var (
-	modkernel32               = windows.NewLazySystemDLL("kernel32.dll")
-	procGetSystemTimes        = modkernel32.NewProc("GetSystemTimes")
-	procGlobalMemoryStatusEx  = modkernel32.NewProc("GlobalMemoryStatusEx")
+	modkernel32                  = windows.NewLazySystemDLL("kernel32.dll")
+	procGetSystemTimes           = modkernel32.NewProc("GetSystemTimes")
+	procGlobalMemoryStatusEx     = modkernel32.NewProc("GlobalMemoryStatusEx")
+	procGetTickCount64           = modkernel32.NewProc("GetTickCount64")
+	modntdll                     = windows.NewLazySystemDLL("ntdll.dll")
+	procNtQuerySystemInformation = modntdll.NewProc("NtQuerySystemInformation")
 )
+
+type systemTimeOfDayInformation struct {
+	BootTime      int64
+	CurrentTime   int64
+	TimeZoneBias  int64
+	TimeZoneId    uint32
+	Reserved      uint32
+	BootTimeBias  uint64
+	SleepTimeBias uint64
+}
 
 type memoryStatusEx struct {
 	cbSize                  uint32
@@ -202,4 +215,22 @@ func (c *windowsCollector) KernelVersion() string {
 		return productName
 	}
 	return "windows"
+}
+
+func (c *windowsCollector) BootID() string {
+	const systemTimeOfDayInformationClass = 3
+	var info systemTimeOfDayInformation
+	var returnLen uint32
+	status, _, _ := procNtQuerySystemInformation.Call(
+		uintptr(systemTimeOfDayInformationClass),
+		uintptr(unsafe.Pointer(&info)),
+		unsafe.Sizeof(info),
+		uintptr(unsafe.Pointer(&returnLen)),
+	)
+	if status == 0 && info.BootTime > 0 {
+		return fmt.Sprintf("win-boot-%d", info.BootTime)
+	}
+
+	tickMs, _, _ := procGetTickCount64.Call()
+	return fmt.Sprintf("win-boot-%d", (time.Now().Unix()-int64(uint64(tickMs)/1000))/60)
 }

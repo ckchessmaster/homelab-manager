@@ -23,6 +23,7 @@ spec:
       labels:
         {{- include "controlplane.api.selectorLabels" . | nindent 8 }}
     spec:
+      terminationGracePeriodSeconds: {{ .Values.api.terminationGracePeriodSeconds | default 45 }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -45,6 +46,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             {{- if and .Values.temporal.auth .Values.temporal.auth.enabled .Values.temporal.auth.secretRef .Values.temporal.auth.secretRef.name }}
             - name: Temporal__Auth__ClientSecret
               valueFrom:
@@ -106,6 +111,10 @@ spec:
             {{- toYaml .Values.api.livenessProbe | nindent 12 }}
           readinessProbe:
             {{- toYaml .Values.api.readinessProbe | nindent 12 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
           resources:
             {{- toYaml .Values.api.resources | nindent 12 }}
       {{- with .Values.api.nodeSelector }}

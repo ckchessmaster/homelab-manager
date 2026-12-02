@@ -64,6 +64,10 @@ public static class TemporalServiceCollectionExtensions
                 ?? string.Empty;
         }
 
+        options.Auth.ClientId = (options.Auth.ClientId ?? string.Empty).Trim();
+        options.Auth.ClientSecret = (options.Auth.ClientSecret ?? string.Empty).Trim();
+        options.Auth.TokenUrl = (options.Auth.TokenUrl ?? string.Empty).Trim();
+
         services.Configure<TemporalOptions>(opts =>
         {
             configuration.GetSection(TemporalOptions.SectionName).Bind(opts);
@@ -79,6 +83,10 @@ public static class TemporalServiceCollectionExtensions
             {
                 opts.Auth.TokenUrl = options.Auth.TokenUrl;
             }
+
+            opts.Auth.ClientId = (opts.Auth.ClientId ?? string.Empty).Trim();
+            opts.Auth.ClientSecret = (opts.Auth.ClientSecret ?? string.Empty).Trim();
+            opts.Auth.TokenUrl = (opts.Auth.TokenUrl ?? string.Empty).Trim();
         });
 
         var targetHost = options.Endpoint;
@@ -133,7 +141,7 @@ public static class TemporalServiceCollectionExtensions
             .AddScopedActivities<Activities.UpdateJobActivities>()
             .AddScopedActivities<Activities.WindowsLicenseActivities>();
 
-        services.AddHealthChecks().AddCheck<TemporalHealthCheck>("temporal", tags: ["ready"]);
+        services.AddHealthChecks().AddCheck<TemporalHealthCheck>("temporal", tags: ["dependencies"]);
 
         return services;
     }

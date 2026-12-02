@@ -9,6 +9,9 @@ public class AgentHeartbeatMessage
     public string? KernelVersion { get; set; }
     public bool PendingReboot { get; set; }
     public string? PackageManager { get; set; }
+    public string? BootId { get; set; }
+    public string? SessionId { get; set; }
+    public List<string>? Capabilities { get; set; }
     public AgentMetrics? Metrics { get; set; }
     public AgentPackageSummary? PackageSummary { get; set; }
     public AgentHardwareSummary? Hardware { get; set; }

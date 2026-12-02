@@ -15,7 +15,10 @@ public class AgentCommandExecutor : IAgentCommandExecutor, IDisposable
         public StringBuilder StandardError { get; } = new();
     }
 
+    private static readonly TimeSpan DefaultDetachedRpcTimeout = TimeSpan.FromSeconds(20);
     private readonly ConcurrentDictionary<Guid, CommandExecutionState> _activeCommands = new();
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<AgentDetachedCommandResponse>> _pendingRpcs = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<Guid, List<string>> _simulatedDetachedOutputs = new();
     private readonly AgentConnectionManager _connectionManager;
     private readonly ILogger<AgentCommandExecutor> _logger;
     private readonly IServiceProvider? _serviceProvider;
@@ -35,6 +38,7 @@ public class AgentCommandExecutor : IAgentCommandExecutor, IDisposable
         if (_messageBus != null)
         {
             _messageBus.OnJobLogReceived += HandleRemoteJobLogAsync;
+            _messageBus.OnRpcResponseReceived += HandleRemoteRpcResponseAsync;
         }
     }
 
@@ -55,11 +59,22 @@ public class AgentCommandExecutor : IAgentCommandExecutor, IDisposable
         return Task.CompletedTask;
     }
 
+    private Task HandleRemoteRpcResponseAsync(AgentRpcResponsePayload payload)
+    {
+        if (!string.IsNullOrWhiteSpace(payload.RequestId) &&
+            _pendingRpcs.TryRemove(payload.RequestId, out var tcs))
+        {
+            tcs.TrySetResult(payload.Response);
+        }
+        return Task.CompletedTask;
+    }
+
     public void Dispose()
     {
         if (_messageBus != null)
         {
             _messageBus.OnJobLogReceived -= HandleRemoteJobLogAsync;
+            _messageBus.OnRpcResponseReceived -= HandleRemoteRpcResponseAsync;
         }
     }
 
@@ -129,6 +144,182 @@ public class AgentCommandExecutor : IAgentCommandExecutor, IDisposable
         finally
         {
             _activeCommands.TryRemove(jobId, out _);
+        }
+    }
+
+    public async Task<AgentDetachedCommandResponse> StartDetachedCommandAsync(
+        Guid hostId,
+        Guid jobId,
+        string command,
+        string[] args,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        var requestId = Guid.NewGuid().ToString("N");
+        var session = _connectionManager.GetSession(hostId);
+        if (session != null && session.IsSimulated)
+        {
+            var cmdLine = $"{command} {string.Join(" ", args)}".Trim();
+            var alreadyStarted = !_simulatedDetachedOutputs.TryAdd(jobId, GetSimulatedLines(cmdLine));
+            return new AgentDetachedCommandResponse
+            {
+                Type = "DETACHED_COMMAND_RESPONSE",
+                NodeId = session.NodeId,
+                RequestId = requestId,
+                JobId = jobId,
+                Accepted = true,
+                AlreadyStarted = alreadyStarted,
+                State = "completed",
+                ExitCode = 0,
+                NextLogOffset = 0
+            };
+        }
+
+        if (!_connectionManager.IsOnline(hostId))
+        {
+            return new AgentDetachedCommandResponse
+            {
+                RequestId = requestId,
+                JobId = jobId,
+                Accepted = false,
+                Error = "Target host agent is offline."
+            };
+        }
+
+        var envelope = new AgentCommandEnvelope
+        {
+            Type = "START_DETACHED_COMMAND",
+            JobId = jobId,
+            RequestId = requestId,
+            Command = command,
+            Args = args
+        };
+
+        return await SendDetachedRpcAsync(hostId, jobId, requestId, envelope, timeout, cancellationToken);
+    }
+
+    public async Task<AgentDetachedCommandResponse> PollDetachedCommandAsync(
+        Guid hostId,
+        Guid jobId,
+        long logOffset,
+        int maxBytes = 4096,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        var requestId = Guid.NewGuid().ToString("N");
+        var session = _connectionManager.GetSession(hostId);
+        if (session != null && session.IsSimulated)
+        {
+            var lines = _simulatedDetachedOutputs.TryGetValue(jobId, out var stored)
+                ? stored
+                : new List<string> { "[SUCCESS] Simulated detached execution finished." };
+
+            var totalBytes = lines.Sum(l => (long)Encoding.UTF8.GetByteCount(l) + 1);
+            var emittedLines = logOffset == 0 ? new List<string>(lines) : new List<string>();
+            return new AgentDetachedCommandResponse
+            {
+                Type = "DETACHED_COMMAND_RESPONSE",
+                NodeId = session.NodeId,
+                RequestId = requestId,
+                JobId = jobId,
+                Accepted = true,
+                State = "completed",
+                ExitCode = 0,
+                NextLogOffset = Math.Max(logOffset, totalBytes),
+                Lines = emittedLines
+            };
+        }
+
+        if (!_connectionManager.IsOnline(hostId))
+        {
+            return new AgentDetachedCommandResponse
+            {
+                RequestId = requestId,
+                JobId = jobId,
+                Accepted = false,
+                Error = "Target host agent is offline."
+            };
+        }
+
+        var effectiveMaxBytes = maxBytes > 0 ? maxBytes : 4096;
+        var envelope = new AgentCommandEnvelope
+        {
+            Type = "POLL_DETACHED_COMMAND",
+            JobId = jobId,
+            RequestId = requestId,
+            LogOffset = logOffset,
+            MaxBytes = effectiveMaxBytes
+        };
+
+        return await SendDetachedRpcAsync(hostId, jobId, requestId, envelope, timeout, cancellationToken);
+    }
+
+    public void NotifyDetachedResponse(Guid hostId, AgentDetachedCommandResponse response)
+    {
+        if (string.IsNullOrWhiteSpace(response.RequestId))
+        {
+            return;
+        }
+
+        if (_pendingRpcs.TryRemove(response.RequestId, out var tcs))
+        {
+            tcs.TrySetResult(response);
+            return;
+        }
+
+        if (_messageBus != null)
+        {
+            _ = _messageBus.PublishRpcResponseAsync(hostId, response);
+        }
+    }
+
+    private async Task<AgentDetachedCommandResponse> SendDetachedRpcAsync(
+        Guid hostId,
+        Guid jobId,
+        string requestId,
+        AgentCommandEnvelope envelope,
+        TimeSpan? timeout,
+        CancellationToken cancellationToken)
+    {
+        var tcs = new TaskCompletionSource<AgentDetachedCommandResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingRpcs[requestId] = tcs;
+
+        try
+        {
+            var dispatched = await _connectionManager.SendCommandAsync(hostId, envelope, cancellationToken);
+            if (!dispatched)
+            {
+                return new AgentDetachedCommandResponse
+                {
+                    RequestId = requestId,
+                    JobId = jobId,
+                    Accepted = false,
+                    Error = "Failed to dispatch detached command envelope to agent."
+                };
+            }
+
+            var effectiveTimeout = timeout ?? DefaultDetachedRpcTimeout;
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            linkedCts.CancelAfter(effectiveTimeout);
+
+            using var registration = linkedCts.Token.Register(() =>
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    tcs.TrySetCanceled(cancellationToken);
+                }
+                else
+                {
+                    tcs.TrySetException(new TimeoutException(
+                        $"Detached command RPC '{envelope.Type}' (request {requestId}) for host {hostId} job {jobId} timed out after {effectiveTimeout.TotalSeconds:F1}s."));
+                }
+            });
+
+            return await tcs.Task;
+        }
+        finally
+        {
+            _pendingRpcs.TryRemove(requestId, out _);
         }
     }
 

@@ -11,6 +11,22 @@ public interface IKubernetesAdapter
         => Task.FromResult(true);
     Task<K8sDrainResult> DrainNodeAsync(string nodeName, TimeSpan timeout, bool ignoreDaemonSets = true, bool deleteEmptyDirData = true, CancellationToken ct = default, Func<string, Task>? onProgress = null);
     Task<K8sNodeStatus?> GetNodeStatusAsync(string nodeName, CancellationToken ct = default);
+
+    async Task<K8sNodeLookupResult> LookupNodeStatusAsync(string nodeName, CancellationToken ct = default)
+    {
+        var status = await GetNodeStatusAsync(nodeName, ct);
+        return new K8sNodeLookupResult(status != null, status);
+    }
+
+    Task<List<K8sNodeTopologyInfo>> InspectClusterTopologyAsync(CancellationToken ct = default)
+        => Task.FromResult(new List<K8sNodeTopologyInfo>());
+
+    Task<K8sWorkloadsReadyCheckResult> CheckCriticalWorkloadsReadyAsync(
+        IReadOnlyList<K8sCriticalWorkloadRef> workloads,
+        string excludedNodeName,
+        CancellationToken ct = default)
+        => Task.FromResult(new K8sWorkloadsReadyCheckResult(true, new List<string>(), new List<string>()));
+
     Task<List<K8sDiscoveredNodeDto>> ListNodesAsync(CancellationToken ct = default);
 
     // Cluster test connection & Workload operations

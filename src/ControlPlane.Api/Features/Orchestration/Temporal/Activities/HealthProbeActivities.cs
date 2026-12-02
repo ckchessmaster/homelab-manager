@@ -48,6 +48,13 @@ public class HealthProbeActivities : IHealthProbeActivities
 
             if (!cmdResult.Success)
             {
+                if (IsTransientAgentConnectivityError(cmdResult))
+                {
+                    var transientMsg = $"Transient agent connectivity issue during health probe: {cmdResult.ErrorMessage}";
+                    await _logEmitter.EmitLogAsync(input.JobId, "system", $"[HEALTH] {transientMsg}");
+                    throw new InvalidOperationException(transientMsg);
+                }
+
                 var errorDetail = cmdResult.ErrorMessage ?? "Detected one or more failed systemd units.";
                 if (input.FailOnFailedServices)
                 {
@@ -112,6 +119,18 @@ public class HealthProbeActivities : IHealthProbeActivities
         var completionMsg = "All post-flight health verifications passed.";
         await _logEmitter.EmitLogAsync(input.JobId, "system", $"[HEALTH] {completionMsg}");
         return new HealthProbeResult(true, completionMsg, probeDetails);
+    }
+
+    private static bool IsTransientAgentConnectivityError(AgentCommandResult result)
+    {
+        if (result.ExitCode != -1 || string.IsNullOrWhiteSpace(result.ErrorMessage))
+        {
+            return false;
+        }
+
+        return result.ErrorMessage.Contains("offline", StringComparison.OrdinalIgnoreCase)
+            || result.ErrorMessage.Contains("Failed to dispatch", StringComparison.OrdinalIgnoreCase)
+            || result.ErrorMessage.Contains("canceled", StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task ProbeTcpAsync(string tcpUrl, TimeSpan timeout)

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using ControlPlane.Api.Features.Agents.Models;
 using ControlPlane.Api.Storage;
 using Microsoft.EntityFrameworkCore;
@@ -6,18 +7,24 @@ namespace ControlPlane.Api.Features.Agents;
 
 public class AgentHeartbeatHandler
 {
+    private static readonly ConcurrentDictionary<(Guid HostId, string ReportedHostname), DateTimeOffset> LastMismatchWarning = new();
+    private static readonly TimeSpan DefaultMismatchWarningInterval = TimeSpan.FromHours(1);
+
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly AgentConnectionManager _connectionManager;
     private readonly ILogger<AgentHeartbeatHandler> _logger;
+    private readonly TimeSpan _mismatchWarningInterval;
 
     public AgentHeartbeatHandler(
         IServiceScopeFactory scopeFactory,
         AgentConnectionManager connectionManager,
-        ILogger<AgentHeartbeatHandler> logger)
+        ILogger<AgentHeartbeatHandler> logger,
+        TimeSpan? mismatchWarningInterval = null)
     {
         _scopeFactory = scopeFactory;
         _connectionManager = connectionManager;
         _logger = logger;
+        _mismatchWarningInterval = mismatchWarningInterval ?? DefaultMismatchWarningInterval;
     }
 
     public async Task HandleHeartbeatAsync(Guid hostId, AgentHeartbeatMessage message, CancellationToken cancellationToken = default)
@@ -47,9 +54,22 @@ public class AgentHeartbeatHandler
         if (!string.IsNullOrWhiteSpace(message.Hostname)
             && !string.Equals(host.Hostname, message.Hostname, StringComparison.OrdinalIgnoreCase))
         {
-            _logger.LogWarning(
-                "Agent hostname mismatch for host {HostId}: DB expects '{DbHostname}' but agent reported '{AgentHostname}'",
-                host.Id, host.Hostname, message.Hostname);
+            if (ShouldEmitMismatchWarning(host.Id, message.Hostname, DateTimeOffset.UtcNow, _mismatchWarningInterval))
+            {
+                _logger.LogWarning(
+                    "Agent hostname mismatch for host {HostId}: DB expects '{DbHostname}' but agent reported '{AgentHostname}' (subsequent mismatches throttled to Debug for {ThrottleInterval})",
+                    host.Id, host.Hostname, message.Hostname, _mismatchWarningInterval);
+            }
+            else
+            {
+                _logger.LogDebug(
+                    "Agent hostname mismatch for host {HostId}: DB expects '{DbHostname}' but agent reported '{AgentHostname}'",
+                    host.Id, host.Hostname, message.Hostname);
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(message.Hostname))
+        {
+            ClearMismatchWarningsForHost(host.Id);
         }
 
         // Auto-refine OsFamily if host was set to generic debian but agent reports Ubuntu kernel
@@ -92,5 +112,48 @@ public class AgentHeartbeatHandler
             host.Agent.PendingReboot,
             host.Agent.UpgradablePackagesCount
         );
+    }
+
+    internal static bool ShouldEmitMismatchWarning(
+        Guid hostId,
+        string reportedHostname,
+        DateTimeOffset now,
+        TimeSpan throttleInterval)
+    {
+        var key = (hostId, reportedHostname.Trim().ToLowerInvariant());
+
+        while (true)
+        {
+            if (!LastMismatchWarning.TryGetValue(key, out var lastLogged))
+            {
+                if (LastMismatchWarning.TryAdd(key, now))
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (now - lastLogged < throttleInterval)
+            {
+                return false;
+            }
+
+            if (LastMismatchWarning.TryUpdate(key, now, lastLogged))
+            {
+                return true;
+            }
+        }
+    }
+
+    private static void ClearMismatchWarningsForHost(Guid hostId)
+    {
+        foreach (var key in LastMismatchWarning.Keys)
+        {
+            if (key.HostId == hostId)
+            {
+                LastMismatchWarning.TryRemove(key, out _);
+            }
+        }
     }
 }

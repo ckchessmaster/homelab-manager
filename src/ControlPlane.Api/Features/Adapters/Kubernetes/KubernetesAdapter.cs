@@ -66,6 +66,24 @@ public class KubernetesAdapter : IKubernetesAdapter
         _logger = logger;
     }
 
+    public static readonly string[] DefaultCriticalWorkloadPatterns =
+    {
+        "ingress-nginx",
+        "temporal",
+        "redis",
+        "controlplane-api",
+        "controlplane-postgres",
+        "cnpg",
+        "postgres",
+        "coredns"
+    };
+
+    private static readonly HashSet<string> CriticalNamespaces = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "temporal",
+        "ingress-nginx"
+    };
+
     public async Task<bool> CordonNodeAsync(string nodeName, CancellationToken ct = default)
     {
         _logger.LogInformation("Cordoning Kubernetes node '{Node}' (setting unschedulable = true)...", nodeName);
@@ -76,10 +94,15 @@ public class KubernetesAdapter : IKubernetesAdapter
             _logger.LogInformation("Node '{Node}' cordoned successfully.", nodeName);
             return true;
         }
+        catch (HttpOperationException ex) when (ex.Response.StatusCode == HttpStatusCode.NotFound)
+        {
+            _logger.LogWarning("Cannot cordon node '{Node}': node not found (404).", nodeName);
+            return false;
+        }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to cordon node '{Node}'", nodeName);
-            return false;
+            _logger.LogError(ex, "Failed to cordon node '{Node}' due to Kubernetes API error.", nodeName);
+            throw;
         }
     }
 
@@ -125,10 +148,18 @@ public class KubernetesAdapter : IKubernetesAdapter
                 cancellationToken: ct);
 
             var allPods = podsResponse.Items ?? new List<V1Pod>();
-            var evictablePods = allPods.Where(pod => IsEvictable(pod, ignoreDaemonSets)).ToList();
+            var evictablePods = allPods.Where(pod => IsEvictable(pod, ignoreDaemonSets, includeControlPlaneApi: true)).ToList();
 
-            _logger.LogInformation("Node '{Node}' has {TotalPods} total pods, {EvictableCount} evictable.",
-                nodeName, allPods.Count, evictablePods.Count);
+            var evictedCriticalWorkloads = evictablePods
+                .Select(pod => ClassifyCriticalWorkload(pod))
+                .Where(w => w != null)
+                .Select(w => w!)
+                .GroupBy(w => (w.Namespace.ToLowerInvariant(), w.Kind.ToLowerInvariant(), w.Name.ToLowerInvariant()))
+                .Select(g => g.First())
+                .ToList();
+
+            _logger.LogInformation("Node '{Node}' has {TotalPods} total pods, {EvictableCount} evictable ({CriticalCount} critical workload(s)).",
+                nodeName, allPods.Count, evictablePods.Count, evictedCriticalWorkloads.Count);
 
             if (evictablePods.Count == 0)
             {
@@ -136,77 +167,132 @@ public class KubernetesAdapter : IKubernetesAdapter
                 {
                     await onProgress($"[K8S] No evictable workloads found on node '{nodeName}'.");
                 }
-                return new K8sDrainResult(nodeName, true, 0, 0, null);
+                return new K8sDrainResult(nodeName, true, 0, 0, null, evictedCriticalWorkloads);
             }
 
-            var podNames = string.Join(", ", evictablePods.Select(p => $"{p.Metadata?.NamespaceProperty}/{p.Metadata?.Name}"));
-            if (onProgress != null)
-            {
-                await onProgress($"[K8S] Evicting {evictablePods.Count} workload(s): {podNames}");
-            }
+            var regularPods = evictablePods.Where(p => !IsControlPlaneApiPod(p)).ToList();
+            var controlPlanePods = evictablePods.Where(IsControlPlaneApiPod).ToList();
 
             var evictedCount = 0;
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(timeout);
 
-            // 3. Issue eviction requests concurrently
-            var evictionTasks = evictablePods.Select(async pod =>
+            // 3. Phase 1: Evict regular (non-ControlPlane API) pods concurrently and wait for termination
+            if (regularPods.Count > 0)
             {
-                var podName = pod.Metadata?.Name ?? "unknown";
-                var podNamespace = pod.Metadata?.NamespaceProperty ?? "default";
-                return await EvictPodWithRetryAsync(podName, podNamespace, cts.Token, onProgress);
-            });
-
-            var results = await Task.WhenAll(evictionTasks);
-            evictedCount = results.Count(r => r);
-
-            // 4. Poll until evictable pods have terminated
-            var remainingPods = new List<V1Pod>();
-            while (!cts.Token.IsCancellationRequested)
-            {
-                try
+                var regularPodNames = string.Join(", ", regularPods.Select(p => $"{p.Metadata?.NamespaceProperty}/{p.Metadata?.Name}"));
+                if (onProgress != null)
                 {
-                    var remainingPodsResp = await _client.CoreV1.ListPodForAllNamespacesAsync(
-                        fieldSelector: $"spec.nodeName={nodeName}",
-                        cancellationToken: cts.Token);
-
-                    remainingPods = (remainingPodsResp.Items ?? new List<V1Pod>())
-                        .Where(p => IsEvictable(p, ignoreDaemonSets))
-                        .ToList();
-
-                    if (remainingPods.Count == 0)
-                    {
-                        _logger.LogInformation("All evictable pods cleanly terminated on node '{Node}'.", nodeName);
-                        return new K8sDrainResult(nodeName, true, evictedCount, 0, null);
-                    }
-
-                    _logger.LogDebug("Waiting for {Remaining} pods to terminate on node '{Node}'...", remainingPods.Count, nodeName);
-                    await Task.Delay(2000, cts.Token);
+                    await onProgress($"[K8S] Evicting {regularPods.Count} workload(s): {regularPodNames}");
                 }
-                catch (OperationCanceledException)
+
+                var regularEvictionTasks = regularPods.Select(async pod =>
                 {
-                    break;
+                    var podName = pod.Metadata?.Name ?? "unknown";
+                    var podNamespace = pod.Metadata?.NamespaceProperty ?? "default";
+                    return await EvictPodWithRetryAsync(podName, podNamespace, cts.Token, ct, onProgress);
+                });
+
+                var regularResults = await Task.WhenAll(regularEvictionTasks);
+                evictedCount += regularResults.Count(r => r);
+
+                var remainingRegularPods = await WaitForPodsTerminationAsync(
+                    nodeName,
+                    ignoreDaemonSets,
+                    includeControlPlaneApi: false,
+                    cts.Token,
+                    ct);
+
+                if (remainingRegularPods.Count > 0)
+                {
+                    var remainingSummary = string.Join(", ", remainingRegularPods.Select(p => $"{p.Metadata?.NamespaceProperty}/{p.Metadata?.Name}"));
+                    var timeoutMsg = $"Drain timed out waiting for {remainingRegularPods.Count} pod(s) to terminate after {timeout.TotalSeconds}s (Pods: {remainingSummary})";
+                    _logger.LogWarning("{TimeoutMsg}", timeoutMsg);
+
+                    return new K8sDrainResult(
+                        nodeName,
+                        false,
+                        evictedCount,
+                        remainingRegularPods.Count + controlPlanePods.Count,
+                        timeoutMsg,
+                        evictedCriticalWorkloads
+                    );
                 }
             }
 
-            var remainingSummary = remainingPods.Count > 0
-                ? string.Join(", ", remainingPods.Select(p => $"{p.Metadata?.NamespaceProperty}/{p.Metadata?.Name}"))
-                : $"{evictablePods.Count - evictedCount} pod(s)";
+            // 4. Phase 2: Evict ControlPlane API pods LAST (non-self first, then self pod last)
+            if (controlPlanePods.Count > 0)
+            {
+                var selfPodName = Environment.GetEnvironmentVariable("POD_NAME")
+                                  ?? Environment.GetEnvironmentVariable("HOSTNAME");
 
-            var timeoutMsg = $"Drain timed out waiting for {remainingPods.Count} pod(s) to terminate after {timeout.TotalSeconds}s (Pods: {remainingSummary})";
-            _logger.LogWarning("{TimeoutMsg}", timeoutMsg);
+                var orderedControlPlanePods = controlPlanePods
+                    .OrderBy(p => !string.IsNullOrWhiteSpace(selfPodName) &&
+                                  string.Equals(p.Metadata?.Name, selfPodName, StringComparison.OrdinalIgnoreCase)
+                        ? 1
+                        : 0)
+                    .ToList();
 
-            return new K8sDrainResult(
-                nodeName,
-                false,
-                evictedCount,
-                remainingPods.Count,
-                timeoutMsg
-            );
+                foreach (var pod in orderedControlPlanePods)
+                {
+                    var podName = pod.Metadata?.Name ?? "unknown";
+                    var podNamespace = pod.Metadata?.NamespaceProperty ?? "default";
+                    var handoffMsg = $"[K8S] Evicting ControlPlane API pod '{podNamespace}/{podName}' last for clean handoff to surviving replica...";
+                    _logger.LogInformation("Evicting ControlPlane API pod '{Namespace}/{Pod}' last for clean handoff to surviving replica...", podNamespace, podName);
+                    if (onProgress != null)
+                    {
+                        await onProgress(handoffMsg);
+                    }
+
+                    var evicted = await EvictPodWithRetryAsync(podName, podNamespace, cts.Token, ct, onProgress);
+                    if (evicted)
+                    {
+                        evictedCount++;
+                    }
+                }
+
+                var remainingPods = await WaitForPodsTerminationAsync(
+                    nodeName,
+                    ignoreDaemonSets,
+                    includeControlPlaneApi: true,
+                    cts.Token,
+                    ct);
+
+                if (remainingPods.Count > 0)
+                {
+                    var remainingSummary = string.Join(", ", remainingPods.Select(p => $"{p.Metadata?.NamespaceProperty}/{p.Metadata?.Name}"));
+                    var timeoutMsg = $"Drain timed out waiting for {remainingPods.Count} pod(s) to terminate after {timeout.TotalSeconds}s (Pods: {remainingSummary})";
+                    _logger.LogWarning("{TimeoutMsg}", timeoutMsg);
+
+                    return new K8sDrainResult(
+                        nodeName,
+                        false,
+                        evictedCount,
+                        remainingPods.Count,
+                        timeoutMsg,
+                        evictedCriticalWorkloads
+                    );
+                }
+            }
+
+            _logger.LogInformation("All evictable pods cleanly terminated on node '{Node}'.", nodeName);
+            return new K8sDrainResult(nodeName, true, evictedCount, 0, null, evictedCriticalWorkloads);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            return new K8sDrainResult(nodeName, false, 0, 0, "Drain was cancelled by operator.");
+            throw;
+        }
+        catch (HttpRequestException)
+        {
+            throw;
+        }
+        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (HttpOperationException ex) when ((int)ex.Response.StatusCode >= 500)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -221,12 +307,52 @@ public class KubernetesAdapter : IKubernetesAdapter
         }
     }
 
-    public async Task<K8sNodeStatus?> GetNodeStatusAsync(string nodeName, CancellationToken ct = default)
+    private async Task<List<V1Pod>> WaitForPodsTerminationAsync(
+        string nodeName,
+        bool ignoreDaemonSets,
+        bool includeControlPlaneApi,
+        CancellationToken drainTimeoutToken,
+        CancellationToken outerCt)
+    {
+        var remainingPods = new List<V1Pod>();
+        while (!drainTimeoutToken.IsCancellationRequested)
+        {
+            try
+            {
+                var remainingPodsResp = await _client.CoreV1.ListPodForAllNamespacesAsync(
+                    fieldSelector: $"spec.nodeName={nodeName}",
+                    cancellationToken: drainTimeoutToken);
+
+                remainingPods = (remainingPodsResp.Items ?? new List<V1Pod>())
+                    .Where(p => IsEvictable(p, ignoreDaemonSets, includeControlPlaneApi))
+                    .ToList();
+
+                if (remainingPods.Count == 0)
+                {
+                    return remainingPods;
+                }
+
+                _logger.LogDebug("Waiting for {Remaining} pods to terminate on node '{Node}'...", remainingPods.Count, nodeName);
+                await Task.Delay(2000, drainTimeoutToken);
+            }
+            catch (OperationCanceledException) when (drainTimeoutToken.IsCancellationRequested && !outerCt.IsCancellationRequested)
+            {
+                break;
+            }
+        }
+
+        return remainingPods;
+    }
+
+    public async Task<K8sNodeLookupResult> LookupNodeStatusAsync(string nodeName, CancellationToken ct = default)
     {
         try
         {
             var node = await _client.CoreV1.ReadNodeAsync(nodeName, cancellationToken: ct);
-            if (node == null) return null;
+            if (node == null)
+            {
+                return new K8sNodeLookupResult(false, null);
+            }
 
             var isReady = node.Status?.Conditions?.Any(c => c.Type == "Ready" && c.Status == "True") ?? false;
             var unschedulable = node.Spec?.Unschedulable ?? false;
@@ -247,13 +373,285 @@ public class KubernetesAdapter : IKubernetesAdapter
                 _logger.LogDebug(ex, "Could not list pods for node '{Node}' status query", nodeName);
             }
 
-            return new K8sNodeStatus(nodeName, isReady, unschedulable, internalIp, podCount);
+            return new K8sNodeLookupResult(true, new K8sNodeStatus(nodeName, isReady, unschedulable, internalIp, podCount));
+        }
+        catch (HttpOperationException ex) when (ex.Response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return new K8sNodeLookupResult(false, null);
+        }
+    }
+
+    public async Task<K8sNodeStatus?> GetNodeStatusAsync(string nodeName, CancellationToken ct = default)
+    {
+        try
+        {
+            var lookup = await LookupNodeStatusAsync(nodeName, ct);
+            return lookup.Status;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to get node status for '{Node}'", nodeName);
             return null;
         }
+    }
+
+    public async Task<List<K8sNodeTopologyInfo>> InspectClusterTopologyAsync(CancellationToken ct = default)
+    {
+        var nodesResp = await _client.CoreV1.ListNodeAsync(cancellationToken: ct);
+        var podsResp = await _client.CoreV1.ListPodForAllNamespacesAsync(cancellationToken: ct);
+
+        var podsByNode = (podsResp.Items ?? new List<V1Pod>())
+            .Where(p => !string.IsNullOrWhiteSpace(p.Spec?.NodeName))
+            .GroupBy(p => p.Spec!.NodeName!, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+
+        var result = new List<K8sNodeTopologyInfo>();
+
+        foreach (var node in nodesResp.Items ?? new List<V1Node>())
+        {
+            var nodeName = node.Metadata?.Name;
+            if (string.IsNullOrWhiteSpace(nodeName))
+            {
+                continue;
+            }
+
+            var labels = node.Metadata?.Labels;
+            var hasControlPlaneLabel = labels != null &&
+                (labels.ContainsKey("node-role.kubernetes.io/control-plane") ||
+                 labels.ContainsKey("node-role.kubernetes.io/master") ||
+                 labels.ContainsKey("node-role.kubernetes.io/etcd"));
+
+            podsByNode.TryGetValue(nodeName, out var nodePods);
+            nodePods ??= new List<V1Pod>();
+
+            var hasControlPlaneStaticPod = nodePods.Any(p =>
+            {
+                var pName = p.Metadata?.Name ?? string.Empty;
+                var isStaticOrKubeSystem = (p.Metadata?.Annotations?.ContainsKey("kubernetes.io/config.mirror") == true) ||
+                                           string.Equals(p.Metadata?.NamespaceProperty, "kube-system", StringComparison.OrdinalIgnoreCase);
+                return isStaticOrKubeSystem &&
+                       (pName.StartsWith("etcd-", StringComparison.OrdinalIgnoreCase) ||
+                        pName.StartsWith("kube-apiserver-", StringComparison.OrdinalIgnoreCase));
+            });
+
+            var isControlPlane = hasControlPlaneLabel || hasControlPlaneStaticPod;
+
+            var isReady = node.Status?.Conditions?.Any(c =>
+                string.Equals(c.Type, "Ready", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(c.Status, "True", StringComparison.OrdinalIgnoreCase)) ?? false;
+
+            var unschedulable = node.Spec?.Unschedulable ?? false;
+
+            var criticalWorkloads = nodePods
+                .Where(p => IsEvictable(p, ignoreDaemonSets: true, includeControlPlaneApi: true))
+                .Select(p => ClassifyCriticalWorkload(p))
+                .Where(w => w != null)
+                .Select(w => w!)
+                .GroupBy(w => (w.Namespace.ToLowerInvariant(), w.Kind.ToLowerInvariant(), w.Name.ToLowerInvariant()))
+                .Select(g => g.First())
+                .ToList();
+
+            result.Add(new K8sNodeTopologyInfo(
+                NodeName: nodeName,
+                IsControlPlane: isControlPlane,
+                IsReady: isReady,
+                Unschedulable: unschedulable,
+                CriticalWorkloads: criticalWorkloads
+            ));
+        }
+
+        return result;
+    }
+
+    public async Task<K8sWorkloadsReadyCheckResult> CheckCriticalWorkloadsReadyAsync(
+        IReadOnlyList<K8sCriticalWorkloadRef> workloads,
+        string excludedNodeName,
+        CancellationToken ct = default)
+    {
+        var ready = new List<string>();
+        var pending = new List<string>();
+
+        if (workloads == null || workloads.Count == 0)
+        {
+            return new K8sWorkloadsReadyCheckResult(true, ready, pending);
+        }
+
+        var distinctWorkloads = workloads
+            .GroupBy(w => (w.Namespace.ToLowerInvariant(), w.Kind.ToLowerInvariant(), w.Name.ToLowerInvariant()))
+            .Select(g => g.First())
+            .ToList();
+
+        var podsResp = await _client.CoreV1.ListPodForAllNamespacesAsync(cancellationToken: ct);
+        var allPods = podsResp.Items ?? new List<V1Pod>();
+
+        foreach (var workload in distinctWorkloads)
+        {
+            var label = $"{workload.Namespace}/{workload.Kind}/{workload.Name}";
+            var nsPods = allPods
+                .Where(p => string.Equals(p.Metadata?.NamespaceProperty ?? "default", workload.Namespace, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            if (string.Equals(workload.Kind, "Deployment", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var dep = await _client.AppsV1.ReadNamespacedDeploymentAsync(workload.Name, workload.Namespace, cancellationToken: ct);
+                    var desired = dep.Spec?.Replicas ?? 1;
+                    if (desired == 0)
+                    {
+                        ready.Add(label);
+                        continue;
+                    }
+
+                    var readyReplicas = dep.Status?.ReadyReplicas ?? 0;
+                    var hasReadyPodOffNode = nsPods.Any(p =>
+                        IsReadyPodOffNode(p, excludedNodeName) &&
+                        MatchesController(p, "Deployment", workload.Name, dep.Spec?.Selector?.MatchLabels));
+
+                    if (readyReplicas >= 1 && hasReadyPodOffNode)
+                    {
+                        ready.Add(label);
+                    }
+                    else
+                    {
+                        pending.Add(label);
+                    }
+                }
+                catch (HttpOperationException ex) when (ex.Response.StatusCode == HttpStatusCode.NotFound)
+                {
+                    ready.Add(label);
+                }
+            }
+            else if (string.Equals(workload.Kind, "StatefulSet", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var sts = await _client.AppsV1.ReadNamespacedStatefulSetAsync(workload.Name, workload.Namespace, cancellationToken: ct);
+                    var desired = sts.Spec?.Replicas ?? 1;
+                    if (desired == 0)
+                    {
+                        ready.Add(label);
+                        continue;
+                    }
+
+                    var readyReplicas = sts.Status?.ReadyReplicas ?? 0;
+                    var hasReadyPodOffNode = nsPods.Any(p =>
+                        IsReadyPodOffNode(p, excludedNodeName) &&
+                        MatchesController(p, "StatefulSet", workload.Name, sts.Spec?.Selector?.MatchLabels));
+
+                    if (readyReplicas >= 1 && hasReadyPodOffNode)
+                    {
+                        ready.Add(label);
+                    }
+                    else
+                    {
+                        pending.Add(label);
+                    }
+                }
+                catch (HttpOperationException ex) when (ex.Response.StatusCode == HttpStatusCode.NotFound)
+                {
+                    ready.Add(label);
+                }
+            }
+            else
+            {
+                var hasReadyPodOffNode = nsPods.Any(p =>
+                    IsReadyPodOffNode(p, excludedNodeName) &&
+                    MatchesStandaloneWorkload(p, workload));
+
+                if (hasReadyPodOffNode)
+                {
+                    ready.Add(label);
+                }
+                else
+                {
+                    pending.Add(label);
+                }
+            }
+        }
+
+        return new K8sWorkloadsReadyCheckResult(pending.Count == 0, ready, pending);
+    }
+
+    private static bool IsReadyPodOffNode(V1Pod pod, string excludedNodeName)
+    {
+        if (pod.Metadata?.DeletionTimestamp != null)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(pod.Spec?.NodeName) ||
+            string.Equals(pod.Spec.NodeName, excludedNodeName, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!string.Equals(pod.Status?.Phase, "Running", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return pod.Status?.Conditions?.Any(c =>
+            string.Equals(c.Type, "Ready", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(c.Status, "True", StringComparison.OrdinalIgnoreCase)) ?? false;
+    }
+
+    private static bool MatchesController(V1Pod pod, string kind, string controllerName, IDictionary<string, string>? selectorLabels)
+    {
+        var podName = pod.Metadata?.Name ?? string.Empty;
+        var (resolvedKind, resolvedName) = ResolveOwnerController(pod, podName);
+        if (string.Equals(resolvedKind, kind, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(resolvedName, controllerName, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (selectorLabels != null && selectorLabels.Count > 0 && pod.Metadata?.Labels != null)
+        {
+            if (selectorLabels.All(kv =>
+                pod.Metadata.Labels.TryGetValue(kv.Key, out var val) &&
+                string.Equals(val, kv.Value, StringComparison.Ordinal)))
+            {
+                return true;
+            }
+        }
+
+        return podName.StartsWith(controllerName + "-", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool MatchesStandaloneWorkload(V1Pod pod, K8sCriticalWorkloadRef workload)
+    {
+        var podName = pod.Metadata?.Name ?? string.Empty;
+        if (string.Equals(podName, workload.Name, StringComparison.OrdinalIgnoreCase) ||
+            podName.StartsWith(workload.Name + "-", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (pod.Metadata?.OwnerReferences?.Any(o =>
+                string.Equals(o.Name, workload.Name, StringComparison.OrdinalIgnoreCase)) == true)
+        {
+            return true;
+        }
+
+        if (pod.Metadata?.Labels != null)
+        {
+            if ((pod.Metadata.Labels.TryGetValue("app.kubernetes.io/name", out var k8sName) &&
+                 string.Equals(k8sName, workload.Name, StringComparison.OrdinalIgnoreCase)) ||
+                (pod.Metadata.Labels.TryGetValue("app", out var app) &&
+                 string.Equals(app, workload.Name, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        var lastDash = workload.Name.LastIndexOf('-');
+        if (lastDash > 0 && podName.StartsWith(workload.Name[..lastDash] + "-", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     public async Task<bool> WaitForNodeReadyAsync(string nodeName, TimeSpan timeout, CancellationToken ct = default)
@@ -284,7 +682,115 @@ public class KubernetesAdapter : IKubernetesAdapter
         return false;
     }
 
-    public static bool IsEvictable(V1Pod pod, bool ignoreDaemonSets)
+    public static bool IsControlPlaneApiPod(V1Pod pod)
+    {
+        if (pod.Metadata?.Labels != null)
+        {
+            var isControlPlane = pod.Metadata.Labels.TryGetValue("app.kubernetes.io/part-of", out var partOf) &&
+                                 string.Equals(partOf, "controlplane", StringComparison.OrdinalIgnoreCase);
+            var isApi = pod.Metadata.Labels.TryGetValue("app.kubernetes.io/component", out var comp) &&
+                        string.Equals(comp, "api", StringComparison.OrdinalIgnoreCase);
+
+            if (isControlPlane && isApi)
+            {
+                return true;
+            }
+
+            if (pod.Metadata.Labels.TryGetValue("app", out var app) &&
+                (string.Equals(app, "controlplane-api", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(app, "controlplane", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            if (pod.Metadata.Labels.TryGetValue("app.kubernetes.io/name", out var k8sName) &&
+                string.Equals(k8sName, "controlplane-api", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        if (pod.Metadata?.Name != null &&
+            (pod.Metadata.Name.StartsWith("controlplane-api-", StringComparison.OrdinalIgnoreCase) ||
+             pod.Metadata.Name.StartsWith("controlplane-backend-", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    public static K8sCriticalWorkloadRef? ClassifyCriticalWorkload(V1Pod pod, IEnumerable<string>? customPatterns = null)
+    {
+        var podName = pod.Metadata?.Name ?? string.Empty;
+        var ns = pod.Metadata?.NamespaceProperty ?? "default";
+        if (string.IsNullOrWhiteSpace(podName))
+        {
+            return null;
+        }
+
+        var patterns = customPatterns != null
+            ? DefaultCriticalWorkloadPatterns.Concat(customPatterns.Where(p => !string.IsNullOrWhiteSpace(p))).ToArray()
+            : DefaultCriticalWorkloadPatterns;
+
+        bool MatchesPattern(string? value) =>
+            !string.IsNullOrWhiteSpace(value) &&
+            patterns.Any(p => value.Contains(p, StringComparison.OrdinalIgnoreCase));
+
+        var isCritical = IsControlPlaneApiPod(pod) ||
+                         CriticalNamespaces.Contains(ns) ||
+                         MatchesPattern(podName);
+
+        if (!isCritical && pod.Metadata?.Labels != null)
+        {
+            string[] labelKeys = ["app.kubernetes.io/name", "app.kubernetes.io/component", "app"];
+            foreach (var key in labelKeys)
+            {
+                if (pod.Metadata.Labels.TryGetValue(key, out var val) && MatchesPattern(val))
+                {
+                    isCritical = true;
+                    break;
+                }
+            }
+        }
+
+        if (!isCritical)
+        {
+            return null;
+        }
+
+        var (kind, ownerName) = ResolveOwnerController(pod, podName);
+        return new K8sCriticalWorkloadRef(ns, kind, ownerName, podName);
+    }
+
+    private static (string Kind, string Name) ResolveOwnerController(V1Pod pod, string podName)
+    {
+        var owner = pod.Metadata?.OwnerReferences?.FirstOrDefault(o => o.Controller == true)
+                    ?? pod.Metadata?.OwnerReferences?.FirstOrDefault();
+
+        if (owner != null && !string.IsNullOrWhiteSpace(owner.Kind) && !string.IsNullOrWhiteSpace(owner.Name))
+        {
+            if (string.Equals(owner.Kind, "ReplicaSet", StringComparison.OrdinalIgnoreCase))
+            {
+                var lastDash = owner.Name.LastIndexOf('-');
+                if (lastDash > 0 && lastDash < owner.Name.Length - 1)
+                {
+                    return ("Deployment", owner.Name[..lastDash]);
+                }
+
+                return ("ReplicaSet", owner.Name);
+            }
+
+            if (string.Equals(owner.Kind, "StatefulSet", StringComparison.OrdinalIgnoreCase))
+            {
+                return ("StatefulSet", owner.Name);
+            }
+        }
+
+        return ("Pod", podName);
+    }
+
+    public static bool IsEvictable(V1Pod pod, bool ignoreDaemonSets, bool includeControlPlaneApi = true)
     {
         // Ignore static / mirror pods (kubelet created)
         if (pod.Metadata?.Annotations != null && pod.Metadata.Annotations.ContainsKey("kubernetes.io/config.mirror"))
@@ -319,37 +825,7 @@ public class KubernetesAdapter : IKubernetesAdapter
             }
         }
 
-        // Ignore ControlPlane orchestrator pods (must remain alive during node drain to execute
-        // package upgrades and reboot handshakes; surviving replicas on other nodes handle post-reboot uncordon).
-        if (pod.Metadata?.Labels != null)
-        {
-            var isControlPlane = pod.Metadata.Labels.TryGetValue("app.kubernetes.io/part-of", out var partOf) &&
-                                 string.Equals(partOf, "controlplane", StringComparison.OrdinalIgnoreCase);
-            var isApi = pod.Metadata.Labels.TryGetValue("app.kubernetes.io/component", out var comp) &&
-                        string.Equals(comp, "api", StringComparison.OrdinalIgnoreCase);
-
-            if (isControlPlane && isApi)
-            {
-                return false;
-            }
-
-            if (pod.Metadata.Labels.TryGetValue("app", out var app) &&
-                (string.Equals(app, "controlplane-api", StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(app, "controlplane", StringComparison.OrdinalIgnoreCase)))
-            {
-                return false;
-            }
-
-            if (pod.Metadata.Labels.TryGetValue("app.kubernetes.io/name", out var k8sName) &&
-                string.Equals(k8sName, "controlplane-api", StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-        }
-
-        if (pod.Metadata?.Name != null &&
-            (pod.Metadata.Name.StartsWith("controlplane-api-", StringComparison.OrdinalIgnoreCase) ||
-             pod.Metadata.Name.StartsWith("controlplane-backend-", StringComparison.OrdinalIgnoreCase)))
+        if (!includeControlPlaneApi && IsControlPlaneApiPod(pod))
         {
             return false;
         }
@@ -367,6 +843,7 @@ public class KubernetesAdapter : IKubernetesAdapter
         string podName,
         string podNamespace,
         CancellationToken ct,
+        CancellationToken outerCt,
         Func<string, Task>? onProgress = null)
     {
         var eviction = new V1Eviction
@@ -427,6 +904,14 @@ public class KubernetesAdapter : IKubernetesAdapter
                     {
                         return true;
                     }
+                    catch (OperationCanceledException) when (outerCt.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (HttpRequestException)
+                    {
+                        throw;
+                    }
                     catch (Exception deleteEx)
                     {
                         _logger.LogError(deleteEx, "Failed to gracefully delete pod '{Namespace}/{Pod}'", podNamespace, podName);
@@ -440,6 +925,10 @@ public class KubernetesAdapter : IKubernetesAdapter
                 }
                 catch (OperationCanceledException)
                 {
+                    if (outerCt.IsCancellationRequested)
+                    {
+                        throw;
+                    }
                     return false;
                 }
                 backoffMs = Math.Min(backoffMs * 2, maxBackoffMs);
@@ -451,7 +940,19 @@ public class KubernetesAdapter : IKubernetesAdapter
             }
             catch (OperationCanceledException)
             {
+                if (outerCt.IsCancellationRequested || !ct.IsCancellationRequested)
+                {
+                    throw;
+                }
                 return false;
+            }
+            catch (HttpRequestException)
+            {
+                throw;
+            }
+            catch (HttpOperationException ex) when ((int)ex.Response.StatusCode >= 500)
+            {
+                throw;
             }
             catch (Exception ex)
             {

@@ -2,6 +2,7 @@ using ControlPlane.Api.Features.Orchestration.Temporal.Activities;
 using ControlPlane.Api.Features.Orchestration.Temporal.Activities.Models;
 using ControlPlane.Api.Features.Orchestration.Temporal.Workflows.Models;
 using Microsoft.Extensions.Logging;
+using Temporalio.Common;
 using Temporalio.Exceptions;
 using Temporalio.Workflows;
 
@@ -55,33 +56,141 @@ public class HostUpgradeWorkflow : IHostUpgradeWorkflow
     [WorkflowRun]
     public async Task<HostUpgradeWorkflowResult> RunAsync(HostUpgradeWorkflowInput input)
     {
-        var defaultOptions = new ActivityOptions { StartToCloseTimeout = TimeSpan.FromMinutes(2) };
-        var preflightOptions = new ActivityOptions { StartToCloseTimeout = TimeSpan.FromMinutes(2) };
+        var defaultOptions = new ActivityOptions
+        {
+            StartToCloseTimeout = TimeSpan.FromMinutes(1),
+            RetryPolicy = new RetryPolicy
+            {
+                InitialInterval = TimeSpan.FromSeconds(3),
+                BackoffCoefficient = 2f,
+                MaximumInterval = TimeSpan.FromSeconds(30),
+                MaximumAttempts = 10
+            }
+        };
+        var preflightOptions = new ActivityOptions
+        {
+            StartToCloseTimeout = TimeSpan.FromMinutes(2),
+            RetryPolicy = new RetryPolicy
+            {
+                InitialInterval = TimeSpan.FromSeconds(5),
+                BackoffCoefficient = 2f,
+                MaximumInterval = TimeSpan.FromSeconds(30),
+                MaximumAttempts = 5
+            }
+        };
         var snapshotOptions = new ActivityOptions
         {
             StartToCloseTimeout = TimeSpan.FromMinutes(10),
-            RetryPolicy = new() { MaximumAttempts = 1 }
+            RetryPolicy = new RetryPolicy
+            {
+                InitialInterval = TimeSpan.FromSeconds(10),
+                BackoffCoefficient = 2f,
+                MaximumInterval = TimeSpan.FromSeconds(30),
+                MaximumAttempts = 3
+            }
         };
-        var k8sOptions = new ActivityOptions { StartToCloseTimeout = TimeSpan.FromMinutes(5) };
-        var drainOptions = new ActivityOptions
+        var k8sOptions = new ActivityOptions
+        {
+            StartToCloseTimeout = TimeSpan.FromMinutes(2),
+            RetryPolicy = new RetryPolicy
+            {
+                InitialInterval = TimeSpan.FromSeconds(5),
+                BackoffCoefficient = 2f,
+                MaximumInterval = TimeSpan.FromSeconds(30),
+                MaximumAttempts = 6
+            }
+        };
+        var k8sReadyOptions = new ActivityOptions
         {
             StartToCloseTimeout = TimeSpan.FromMinutes(5),
-            RetryPolicy = new() { MaximumAttempts = 1 }
+            HeartbeatTimeout = TimeSpan.FromMinutes(1),
+            RetryPolicy = new RetryPolicy
+            {
+                InitialInterval = TimeSpan.FromSeconds(10),
+                BackoffCoefficient = 2f,
+                MaximumInterval = TimeSpan.FromSeconds(30),
+                MaximumAttempts = 3
+            }
         };
-        var upgradeOptions = new ActivityOptions
+        var drainOptions = new ActivityOptions
+        {
+            StartToCloseTimeout = TimeSpan.FromMinutes(4),
+            RetryPolicy = new RetryPolicy
+            {
+                InitialInterval = TimeSpan.FromSeconds(10),
+                BackoffCoefficient = 2f,
+                MaximumInterval = TimeSpan.FromSeconds(30),
+                MaximumAttempts = 3
+            }
+        };
+        var startUpgradeOptions = new ActivityOptions
+        {
+            StartToCloseTimeout = TimeSpan.FromMinutes(1),
+            RetryPolicy = new RetryPolicy
+            {
+                InitialInterval = TimeSpan.FromSeconds(5),
+                BackoffCoefficient = 2f,
+                MaximumInterval = TimeSpan.FromSeconds(30),
+                MaximumAttempts = 6
+            }
+        };
+        var pollUpgradeOptions = new ActivityOptions
+        {
+            StartToCloseTimeout = TimeSpan.FromSeconds(45),
+            RetryPolicy = new RetryPolicy
+            {
+                InitialInterval = TimeSpan.FromSeconds(5),
+                BackoffCoefficient = 2f,
+                MaximumInterval = TimeSpan.FromSeconds(30),
+                MaximumAttempts = 10
+            }
+        };
+        var legacyUpgradeOptions = new ActivityOptions
         {
             StartToCloseTimeout = TimeSpan.FromMinutes(30),
             HeartbeatTimeout = TimeSpan.FromMinutes(2),
-            RetryPolicy = new() { MaximumAttempts = 1 }
+            RetryPolicy = new RetryPolicy { MaximumAttempts = 1 }
         };
-        var rebootOptions = new ActivityOptions { StartToCloseTimeout = TimeSpan.FromMinutes(2) };
-        var reconnectOptions = new ActivityOptions
+        var rebootOptions = new ActivityOptions
         {
-            StartToCloseTimeout = TimeSpan.FromMinutes(10),
-            HeartbeatTimeout = TimeSpan.FromMinutes(2),
-            RetryPolicy = new() { MaximumAttempts = 1 }
+            StartToCloseTimeout = TimeSpan.FromMinutes(1),
+            RetryPolicy = new RetryPolicy
+            {
+                InitialInterval = TimeSpan.FromSeconds(5),
+                BackoffCoefficient = 2f,
+                MaximumInterval = TimeSpan.FromSeconds(20),
+                MaximumAttempts = 4
+            }
         };
-        var healthOptions = new ActivityOptions { StartToCloseTimeout = TimeSpan.FromMinutes(5) };
+        var checkReconnectOptions = new ActivityOptions
+        {
+            StartToCloseTimeout = TimeSpan.FromSeconds(30),
+            RetryPolicy = new RetryPolicy
+            {
+                InitialInterval = TimeSpan.FromSeconds(5),
+                BackoffCoefficient = 2f,
+                MaximumInterval = TimeSpan.FromSeconds(30),
+                MaximumAttempts = 10
+            }
+        };
+        var healthOptions = new ActivityOptions
+        {
+            StartToCloseTimeout = TimeSpan.FromMinutes(2),
+            RetryPolicy = new RetryPolicy
+            {
+                InitialInterval = TimeSpan.FromSeconds(10),
+                BackoffCoefficient = 1.5f,
+                MaximumInterval = TimeSpan.FromSeconds(30),
+                MaximumAttempts = 4
+            }
+        };
+        var compensationRetryPolicy = new RetryPolicy
+        {
+            InitialInterval = TimeSpan.FromSeconds(10),
+            BackoffCoefficient = 2f,
+            MaximumInterval = TimeSpan.FromSeconds(30),
+            MaximumAttempts = 5
+        };
 
         var compensations = new List<Func<Task>>();
         bool isK8sCordoned = false;
@@ -173,7 +282,11 @@ public class HostUpgradeWorkflow : IHostUpgradeWorkflow
                 {
                     await Workflow.ExecuteActivityAsync(
                         (IProxmoxActivities a) => a.RollbackSnapshotAsync(new ProxmoxRollbackInput(input.JobId, input.HostId, snapResult.SnapshotName, input.TargetType)),
-                        new ActivityOptions { StartToCloseTimeout = TimeSpan.FromMinutes(10) }
+                        new ActivityOptions
+                        {
+                            StartToCloseTimeout = TimeSpan.FromMinutes(10),
+                            RetryPolicy = compensationRetryPolicy
+                        }
                     );
                 });
             }
@@ -207,7 +320,11 @@ public class HostUpgradeWorkflow : IHostUpgradeWorkflow
                     {
                         await Workflow.ExecuteActivityAsync(
                             (IKubernetesActivities a) => a.UncordonNodeAsync(new KubernetesNodeInput(input.JobId, input.HostId, _state.K8sNodeName)),
-                            new ActivityOptions { StartToCloseTimeout = TimeSpan.FromMinutes(5) }
+                            new ActivityOptions
+                            {
+                                StartToCloseTimeout = TimeSpan.FromMinutes(2),
+                                RetryPolicy = compensationRetryPolicy
+                            }
                         );
                     }
                 });
@@ -229,24 +346,163 @@ public class HostUpgradeWorkflow : IHostUpgradeWorkflow
                     throw new ApplicationFailureException(drainResult.Message, nonRetryable: true);
                 }
                 _state.CompletedSteps.Add(_state.ActiveStep);
+
+                // Step 6b: Bounded Post-Drain Critical Workload Readiness Gate (warn_and_proceed)
+                if (drainResult.EvictedCriticalWorkloads is { Count: > 0 })
+                {
+                    EnsureNotCancelled();
+
+                    _state.ActiveStep = "Await Evicted Critical Workloads Ready";
+                    await Workflow.ExecuteActivityAsync(
+                        (IUpdateJobActivities a) => a.UpdateJobStatusAsync(new UpdateJobStatusInput(input.JobId, "Running", _state.ActiveStep)),
+                        defaultOptions
+                    );
+
+                    var gateSeconds = Math.Clamp(input.PostDrainReadyTimeoutSeconds, 10, 120);
+                    var gateDeadline = Workflow.UtcNow.AddSeconds(gateSeconds);
+                    var allReady = false;
+                    List<string> pendingWorkloads = new();
+
+                    while (true)
+                    {
+                        EnsureNotCancelled();
+
+                        try
+                        {
+                            var check = await Workflow.ExecuteActivityAsync(
+                                (IKubernetesActivities a) => a.CheckCriticalWorkloadsReadyAsync(
+                                    new KubernetesCheckWorkloadsReadyInput(
+                                        input.JobId,
+                                        cordonResult.NodeName!,
+                                        drainResult.EvictedCriticalWorkloads)),
+                                k8sOptions
+                            );
+
+                            if (check.AllReady)
+                            {
+                                allReady = true;
+                                break;
+                            }
+
+                            pendingWorkloads = check.PendingWorkloads;
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            Workflow.Logger.LogWarning(
+                                ex,
+                                "Critical workload readiness check failed for node '{NodeName}'; proceeding per warn_and_proceed policy.",
+                                cordonResult.NodeName);
+                            break;
+                        }
+
+                        if (Workflow.UtcNow >= gateDeadline)
+                        {
+                            break;
+                        }
+
+                        var remaining = gateDeadline - Workflow.UtcNow;
+                        var delay = remaining < TimeSpan.FromSeconds(5) ? remaining : TimeSpan.FromSeconds(5);
+                        if (delay > TimeSpan.Zero)
+                        {
+                            await Workflow.DelayAsync(delay);
+                        }
+                    }
+
+                    if (!allReady)
+                    {
+                        var pendingSummary = pendingWorkloads.Count > 0 ? string.Join(", ", pendingWorkloads) : "unknown";
+                        Workflow.Logger.LogWarning(
+                            "Post-drain critical workload readiness gate timed out after {GateSeconds}s (pending: {Pending}); proceeding with upgrade per warn_and_proceed policy.",
+                            gateSeconds,
+                            pendingSummary);
+                        await Workflow.ExecuteActivityAsync(
+                            (IUpdateJobActivities a) => a.UpdateJobStatusAsync(
+                                new UpdateJobStatusInput(
+                                    input.JobId,
+                                    "Running",
+                                    $"Warning: Proceeding after {gateSeconds}s gate (pending: {pendingSummary})")),
+                            defaultOptions
+                        );
+                    }
+
+                    _state.CompletedSteps.Add("Await Evicted Critical Workloads Ready");
+                }
             }
             _state.CompletedSteps.Add("Kubernetes Node Cordon");
 
             EnsureNotCancelled();
 
-            // Step 7: Package Upgrade Execution
+            // Step 7: Package Upgrade Execution (Detached with legacy fallback)
             _state.ActiveStep = "Package Upgrade Execution";
             await Workflow.ExecuteActivityAsync(
                 (IUpdateJobActivities a) => a.UpdateJobStatusAsync(new UpdateJobStatusInput(input.JobId, "Running", _state.ActiveStep)),
                 defaultOptions
             );
-            var upgradeResult = await Workflow.ExecuteActivityAsync(
-                (IAgentActivities a) => a.UpgradePackagesAsync(new AgentUpgradeInput(input.JobId, input.HostId, input.Hostname, input.OsFamily)),
-                upgradeOptions
+
+            var startResult = await Workflow.ExecuteActivityAsync(
+                (IAgentActivities a) => a.StartPackageUpgradeAsync(new AgentUpgradeInput(input.JobId, input.HostId, input.Hostname, input.OsFamily)),
+                startUpgradeOptions
             );
-            if (!upgradeResult.Success)
+
+            if (!startResult.DetachedSupported)
             {
-                throw new ApplicationFailureException(upgradeResult.Message, nonRetryable: true);
+                var upgradeResult = await Workflow.ExecuteActivityAsync(
+                    (IAgentActivities a) => a.UpgradePackagesAsync(new AgentUpgradeInput(input.JobId, input.HostId, input.Hostname, input.OsFamily)),
+                    legacyUpgradeOptions
+                );
+                if (!upgradeResult.Success)
+                {
+                    throw new ApplicationFailureException(upgradeResult.Message, nonRetryable: true);
+                }
+            }
+            else if (string.Equals(startResult.State, "failed", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ApplicationFailureException(startResult.Message, nonRetryable: true);
+            }
+            else if (!string.Equals(startResult.State, "completed", StringComparison.OrdinalIgnoreCase))
+            {
+                var upgradeStart = Workflow.UtcNow;
+                var upgradeDeadline = upgradeStart.AddMinutes(35);
+                long logOffset = 0;
+
+                while (true)
+                {
+                    var elapsed = Workflow.UtcNow - upgradeStart;
+                    var delay = elapsed < TimeSpan.FromMinutes(1)
+                        ? TimeSpan.FromSeconds(5)
+                        : (elapsed < TimeSpan.FromMinutes(5)
+                            ? TimeSpan.FromSeconds(10)
+                            : TimeSpan.FromSeconds(15));
+
+                    await Workflow.DelayAsync(delay);
+                    EnsureNotCancelled();
+
+                    var poll = await Workflow.ExecuteActivityAsync(
+                        (IAgentActivities a) => a.PollPackageUpgradeStatusAsync(
+                            new AgentPollUpgradeInput(input.JobId, input.HostId, input.Hostname, logOffset)),
+                        pollUpgradeOptions
+                    );
+
+                    logOffset = poll.NextLogOffset;
+
+                    if (string.Equals(poll.State, "completed", StringComparison.OrdinalIgnoreCase))
+                    {
+                        break;
+                    }
+
+                    if (string.Equals(poll.State, "failed", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(poll.State, "not_found", StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new ApplicationFailureException(
+                            poll.Message ?? $"Detached package upgrade ended with state '{poll.State}'.",
+                            nonRetryable: true);
+                    }
+
+                    if (Workflow.UtcNow >= upgradeDeadline)
+                    {
+                        throw new ApplicationFailureException("Package upgrade timed out after 35 minutes.", nonRetryable: true);
+                    }
+                }
             }
             _state.CompletedSteps.Add(_state.ActiveStep);
 
@@ -289,7 +545,7 @@ public class HostUpgradeWorkflow : IHostUpgradeWorkflow
                 throw new ApplicationFailureException(rebootResult.Message, nonRetryable: true);
             }
 
-            // Step 10: Await Reconnection (if reboot performed)
+            // Step 10: Await Reconnection (if reboot performed) via durable poll loop
             if (rebootResult.Skipped)
             {
                 _state.SkippedSteps.Add("Deterministic Host Reboot");
@@ -306,13 +562,48 @@ public class HostUpgradeWorkflow : IHostUpgradeWorkflow
                     (IUpdateJobActivities a) => a.UpdateJobStatusAsync(new UpdateJobStatusInput(input.JobId, "AwaitingReconnect", _state.ActiveStep)),
                     defaultOptions
                 );
-                var reconnectResult = await Workflow.ExecuteActivityAsync(
-                    (IAgentActivities a) => a.AwaitReconnectionAsync(new AgentReconnectInput(input.JobId, input.HostId, input.Hostname, false, rebootResult.PreRebootKernel)),
-                    reconnectOptions
-                );
-                if (!reconnectResult.Success)
+
+                var reconnectStart = Workflow.UtcNow;
+                var reconnectDeadline = reconnectStart.AddSeconds(300);
+                var disconnectObserved = false;
+
+                while (true)
                 {
-                    throw new ApplicationFailureException(reconnectResult.Message, nonRetryable: true);
+                    var elapsed = Workflow.UtcNow - reconnectStart;
+                    var delay = elapsed < TimeSpan.FromMinutes(1)
+                        ? TimeSpan.FromSeconds(5)
+                        : TimeSpan.FromSeconds(10);
+
+                    await Workflow.DelayAsync(delay);
+                    EnsureNotCancelled();
+
+                    var check = await Workflow.ExecuteActivityAsync(
+                        (IAgentActivities a) => a.CheckAgentReconnectedAsync(
+                            new AgentCheckReconnectedInput(
+                                input.JobId,
+                                input.HostId,
+                                input.Hostname,
+                                rebootResult.PreRebootKernel,
+                                rebootResult.PreRebootBootId,
+                                rebootResult.PreRebootSessionId,
+                                rebootResult.RebootDispatchedAt,
+                                disconnectObserved)),
+                        checkReconnectOptions
+                    );
+
+                    disconnectObserved = check.DisconnectObserved;
+
+                    if (check.Reconnected)
+                    {
+                        break;
+                    }
+
+                    if (Workflow.UtcNow >= reconnectDeadline)
+                    {
+                        throw new ApplicationFailureException(
+                            $"Reboot timeout: Host '{input.Hostname}' failed to reconnect within 300 seconds.",
+                            nonRetryable: true);
+                    }
                 }
                 _state.CompletedSteps.Add(_state.ActiveStep);
             }
@@ -347,7 +638,7 @@ public class HostUpgradeWorkflow : IHostUpgradeWorkflow
                 );
                 var readyResult = await Workflow.ExecuteActivityAsync(
                     (IKubernetesActivities a) => a.AwaitNodeReadyAsync(new KubernetesNodeInput(input.JobId, input.HostId, _state.K8sNodeName)),
-                    k8sOptions
+                    k8sReadyOptions
                 );
                 if (!readyResult.Success)
                 {
@@ -418,7 +709,12 @@ public class HostUpgradeWorkflow : IHostUpgradeWorkflow
             {
                 await Workflow.ExecuteActivityAsync(
                     (IUpdateJobActivities a) => a.RecordJobCompletionAsync(new RecordJobCompletionInput(input.JobId, finalStatus, failureMsg)),
-                    new ActivityOptions { StartToCloseTimeout = TimeSpan.FromMinutes(2), CancellationType = ActivityCancellationType.Abandon }
+                    new ActivityOptions
+                    {
+                        StartToCloseTimeout = TimeSpan.FromMinutes(1),
+                        CancellationType = ActivityCancellationType.Abandon,
+                        RetryPolicy = defaultOptions.RetryPolicy
+                    }
                 );
             }
             catch (Exception recordEx)

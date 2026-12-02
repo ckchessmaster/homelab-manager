@@ -44,7 +44,15 @@ public class ProxmoxTaskPoller
                         throw new InvalidOperationException(errorMsg);
                     }
 
-                    _logger.LogDebug("Proxmox task {Upid} completed successfully (exitstatus: {ExitStatus})", upid, status.ExitStatus ?? "OK");
+                    if (status.HasWarnings)
+                    {
+                        _logger.LogWarning("Proxmox task {Upid} on node {Node} completed with warnings (exitstatus: {ExitStatus})", upid, node, status.ExitStatus);
+                    }
+                    else
+                    {
+                        _logger.LogDebug("Proxmox task {Upid} completed successfully (exitstatus: {ExitStatus})", upid, status.ExitStatus ?? "OK");
+                    }
+
                     return status;
                 }
 

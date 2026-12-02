@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using ControlPlane.Api.Features.Agents.Models;
 using Microsoft.Extensions.Hosting;
@@ -8,6 +9,7 @@ namespace ControlPlane.Api.Features.Agents.Messaging;
 
 public class PostgresAgentMessageBus : IAgentMessageBus, IHostedService
 {
+    public const int MaxPgNotifyEnvelopeBytes = 7500;
     private readonly string _connectionString;
     private readonly ILogger<PostgresAgentMessageBus> _logger;
     private readonly NpgsqlDataSource _dataSource;
@@ -19,6 +21,7 @@ public class PostgresAgentMessageBus : IAgentMessageBus, IHostedService
 
     public event Func<AgentPresencePayload, Task>? OnPresenceReceived;
     public event Func<AgentCommandPayload, Task>? OnCommandReceived;
+    public event Func<AgentRpcResponsePayload, Task>? OnRpcResponseReceived;
     public event Func<JobLogPayload, Task>? OnJobLogReceived;
     public event Func<JobStatusPayload, Task>? OnJobStatusReceived;
 
@@ -39,9 +42,25 @@ public class PostgresAgentMessageBus : IAgentMessageBus, IHostedService
         _dataSource = dataSourceBuilder.Build();
     }
 
-    public async Task PublishPresenceAsync(Guid hostId, string state, CancellationToken ct = default)
+    public Task PublishPresenceAsync(Guid hostId, string state, CancellationToken ct = default)
+        => PublishPresenceAsync(hostId, state, null, null, null, ct);
+
+    public async Task PublishPresenceAsync(
+        Guid hostId,
+        string state,
+        string? bootId,
+        string? sessionId,
+        IReadOnlyList<string>? capabilities,
+        CancellationToken ct = default)
     {
-        var payload = new AgentPresencePayload(hostId, state, PodId, DateTimeOffset.UtcNow);
+        var payload = new AgentPresencePayload(
+            hostId,
+            state,
+            PodId,
+            DateTimeOffset.UtcNow,
+            bootId,
+            sessionId,
+            capabilities != null ? new List<string>(capabilities) : null);
         var envelope = new InterPodEnvelope("Presence", PodId, JsonSerializer.Serialize(payload, _jsonOptions), DateTimeOffset.UtcNow);
         await SendNotifyAsync(envelope, ct);
     }
@@ -51,6 +70,94 @@ public class PostgresAgentMessageBus : IAgentMessageBus, IHostedService
         var payload = new AgentCommandPayload(targetHostId, command, PodId);
         var envelope = new InterPodEnvelope("Command", PodId, JsonSerializer.Serialize(payload, _jsonOptions), DateTimeOffset.UtcNow);
         await SendNotifyAsync(envelope, ct);
+    }
+
+    public async Task PublishRpcResponseAsync(Guid hostId, AgentDetachedCommandResponse response, CancellationToken ct = default)
+    {
+        var envelope = BuildBoundedRpcResponseEnvelope(hostId, response, PodId, _jsonOptions, MaxPgNotifyEnvelopeBytes);
+        await SendNotifyAsync(envelope, ct);
+    }
+
+    public static InterPodEnvelope BuildBoundedRpcResponseEnvelope(
+        Guid hostId,
+        AgentDetachedCommandResponse response,
+        string podId,
+        JsonSerializerOptions jsonOptions,
+        int maxEnvelopeUtf8Bytes = MaxPgNotifyEnvelopeBytes)
+    {
+        InterPodEnvelope CreateEnvelope(AgentDetachedCommandResponse candidate)
+        {
+            var payload = new AgentRpcResponsePayload(candidate.RequestId, hostId, candidate, podId);
+            return new InterPodEnvelope("RpcResponse", podId, JsonSerializer.Serialize(payload, jsonOptions), DateTimeOffset.UtcNow);
+        }
+
+        var envelope = CreateEnvelope(response);
+        if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(envelope, jsonOptions)) <= maxEnvelopeUtf8Bytes)
+        {
+            return envelope;
+        }
+
+        const string truncationSuffix = "... [truncated for bus]";
+        var bounded = new AgentDetachedCommandResponse
+        {
+            Type = response.Type,
+            NodeId = response.NodeId,
+            RequestId = response.RequestId,
+            JobId = response.JobId,
+            Accepted = response.Accepted,
+            AlreadyStarted = response.AlreadyStarted,
+            State = response.State,
+            ExitCode = response.ExitCode,
+            NextLogOffset = response.NextLogOffset,
+            Error = response.Error != null && response.Error.Length > 512
+                ? response.Error[..512] + truncationSuffix
+                : response.Error,
+            Lines = response.Lines != null ? new List<string>(response.Lines) : null
+        };
+
+        if (bounded.Lines != null && bounded.Lines.Count > 0)
+        {
+            // First cap individual oversized lines so one huge line doesn't blow the 8KB pg_notify limit
+            for (var i = 0; i < bounded.Lines.Count; i++)
+            {
+                if (bounded.Lines[i].Length > 1024)
+                {
+                    bounded.Lines[i] = bounded.Lines[i][..1024] + truncationSuffix;
+                }
+            }
+
+            envelope = CreateEnvelope(bounded);
+            while (bounded.Lines.Count > 0 &&
+                   Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(envelope, jsonOptions)) > maxEnvelopeUtf8Bytes)
+            {
+                if (bounded.Lines.Count == 1)
+                {
+                    var line = bounded.Lines[0];
+                    if (line.Length > 128)
+                    {
+                        bounded.Lines[0] = line[..(line.Length / 2)] + truncationSuffix;
+                    }
+                    else
+                    {
+                        bounded.Lines.Clear();
+                    }
+                }
+                else
+                {
+                    // Drop trailing lines until the serialized outer envelope fits safely under pg_notify's 8000-byte limit
+                    var removeCount = Math.Max(1, bounded.Lines.Count / 4);
+                    bounded.Lines.RemoveRange(bounded.Lines.Count - removeCount, removeCount);
+                }
+
+                envelope = CreateEnvelope(bounded);
+            }
+        }
+        else
+        {
+            envelope = CreateEnvelope(bounded);
+        }
+
+        return envelope;
     }
 
     public async Task PublishJobLogAsync(Guid jobId, long sequenceId, string streamType, string logLine, DateTimeOffset timestamp, CancellationToken ct = default)
@@ -180,35 +287,52 @@ public class PostgresAgentMessageBus : IAgentMessageBus, IHostedService
         {
             case "Presence":
                 var presence = JsonSerializer.Deserialize<AgentPresencePayload>(envelope.PayloadJson, _jsonOptions);
-                if (presence != null && OnPresenceReceived != null)
+                if (presence != null)
                 {
-                    await OnPresenceReceived.Invoke(presence);
+                    await InvokeAllAsync(OnPresenceReceived, presence);
                 }
                 break;
 
             case "Command":
                 var cmd = JsonSerializer.Deserialize<AgentCommandPayload>(envelope.PayloadJson, _jsonOptions);
-                if (cmd != null && OnCommandReceived != null)
+                if (cmd != null)
                 {
-                    await OnCommandReceived.Invoke(cmd);
+                    await InvokeAllAsync(OnCommandReceived, cmd);
+                }
+                break;
+
+            case "RpcResponse":
+                var rpc = JsonSerializer.Deserialize<AgentRpcResponsePayload>(envelope.PayloadJson, _jsonOptions);
+                if (rpc != null)
+                {
+                    await InvokeAllAsync(OnRpcResponseReceived, rpc);
                 }
                 break;
 
             case "JobLog":
                 var log = JsonSerializer.Deserialize<JobLogPayload>(envelope.PayloadJson, _jsonOptions);
-                if (log != null && OnJobLogReceived != null)
+                if (log != null)
                 {
-                    await OnJobLogReceived.Invoke(log);
+                    await InvokeAllAsync(OnJobLogReceived, log);
                 }
                 break;
 
             case "JobStatus":
                 var status = JsonSerializer.Deserialize<JobStatusPayload>(envelope.PayloadJson, _jsonOptions);
-                if (status != null && OnJobStatusReceived != null)
+                if (status != null)
                 {
-                    await OnJobStatusReceived.Invoke(status);
+                    await InvokeAllAsync(OnJobStatusReceived, status);
                 }
                 break;
+        }
+    }
+
+    private static async Task InvokeAllAsync<T>(Func<T, Task>? handler, T payload)
+    {
+        if (handler == null) return;
+        foreach (var d in handler.GetInvocationList().Cast<Func<T, Task>>())
+        {
+            await d(payload);
         }
     }
 }

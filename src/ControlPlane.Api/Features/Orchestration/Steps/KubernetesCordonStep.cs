@@ -42,11 +42,26 @@ public class KubernetesCordonStep : IJobStep
             return JobStepResult.Succeeded("Skipped: No Kubernetes node name found.");
         }
 
-        // Check if node exists in cluster
-        var status = await adapter.GetNodeStatusAsync(nodeName, ct);
-        if (status == null)
+        // Check if node exists in cluster (only skip on explicit 404 NotFound; fail on timeouts/errors)
+        K8sNodeLookupResult lookup;
+        try
         {
-            await context.EmitLogAsync("system", $"[K8S] Node '{nodeName}' does not exist in Kubernetes cluster; skipping cordon step.", ct);
+            lookup = await adapter.LookupNodeStatusAsync(nodeName, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            var errorMsg = $"Failed to query Kubernetes node '{nodeName}': {ex.Message}";
+            await context.EmitLogAsync("system", $"[K8S] Error: {errorMsg}", ct);
+            return JobStepResult.Failed(errorMsg);
+        }
+
+        if (!lookup.Exists)
+        {
+            await context.EmitLogAsync("system", $"[K8S] Node '{nodeName}' does not exist in Kubernetes cluster (404); skipping cordon step.", ct);
             return JobStepResult.Succeeded($"Skipped: Node '{nodeName}' not registered in Kubernetes.");
         }
 
@@ -54,7 +69,21 @@ public class KubernetesCordonStep : IJobStep
         context.State["IsKubernetesNode"] = true;
 
         await context.EmitLogAsync("system", $"[K8S] Cordoning Kubernetes node '{nodeName}'...", ct);
-        var cordoned = await adapter.CordonNodeAsync(nodeName, ct);
+        bool cordoned;
+        try
+        {
+            cordoned = await adapter.CordonNodeAsync(nodeName, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            var errorMsg = $"Failed to cordon Kubernetes node '{nodeName}': {ex.Message}";
+            await context.EmitLogAsync("system", $"[K8S] Error: {errorMsg}", ct);
+            return JobStepResult.Failed(errorMsg);
+        }
 
         if (!cordoned)
         {

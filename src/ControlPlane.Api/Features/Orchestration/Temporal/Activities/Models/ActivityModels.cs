@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using ControlPlane.Api.Features.Adapters.Kubernetes;
 
 namespace ControlPlane.Api.Features.Orchestration.Temporal.Activities.Models;
 
@@ -19,17 +20,46 @@ public record ProxmoxRollbackResult(bool Success, string Message);
 public record KubernetesNodeInput(Guid JobId, Guid HostId, string? NodeName = null);
 public record KubernetesCordonResult(bool Success, bool Cordoned, string? NodeName, string Message);
 public record KubernetesDrainInput(Guid JobId, Guid HostId, string NodeName, int TimeoutSeconds = 180, bool IgnoreDaemonSets = true);
-public record KubernetesDrainResult(bool Success, bool Drained, int EvictedPodCount, string Message);
+public record KubernetesDrainResult(bool Success, bool Drained, int EvictedPodCount, string Message, List<K8sCriticalWorkloadRef>? EvictedCriticalWorkloads = null);
 public record KubernetesNodeReadyResult(bool Success, bool IsReady, string Message);
 public record KubernetesUncordonResult(bool Success, string? NodeName, string Message);
+public record KubernetesTopologyResult(bool Available, List<K8sNodeTopologyInfo> Nodes);
+public record KubernetesCheckWorkloadsReadyInput(Guid JobId, string ExcludedNodeName, List<K8sCriticalWorkloadRef> Workloads);
+public record KubernetesCheckWorkloadsReadyResult(bool AllReady, List<string> ReadyWorkloads, List<string> PendingWorkloads);
 
 // Agent Models
 public record AgentUpgradeInput(Guid JobId, Guid HostId, string Hostname, string? OsFamily = null);
 public record AgentUpgradeResult(bool Success, int ExitCode, string Message);
+public record AgentStartUpgradeResult(bool Success, bool DetachedSupported, bool AlreadyStarted, string State, int? ExitCode, string Message);
+public record AgentPollUpgradeInput(Guid JobId, Guid HostId, string Hostname, long LogOffset = 0, int MaxBytes = 4096);
+public record AgentPollUpgradeResult(string State, int? ExitCode, long NextLogOffset, bool AgentOffline, string? Message);
 public record AgentRebootInput(Guid JobId, Guid HostId, string Hostname, bool AlwaysReboot = false, int HandshakeTimeoutSeconds = 5, string? OsFamily = null);
-public record AgentRebootResult(bool Success, bool Skipped, string? PreRebootKernel, string Message);
+public record AgentRebootResult(
+    bool Success,
+    bool Skipped,
+    string? PreRebootKernel,
+    string Message,
+    string? PreRebootBootId = null,
+    string? PreRebootSessionId = null,
+    DateTimeOffset? RebootDispatchedAt = null);
 public record AgentReconnectInput(Guid JobId, Guid HostId, string Hostname, bool RebootSkipped = false, string? PreRebootKernel = null, int TimeoutSeconds = 300);
 public record AgentReconnectResult(bool Success, string? KernelVersion, string Message);
+public record AgentCheckReconnectedInput(
+    Guid JobId,
+    Guid HostId,
+    string Hostname,
+    string? PreRebootKernel = null,
+    string? PreRebootBootId = null,
+    string? PreRebootSessionId = null,
+    DateTimeOffset? RebootDispatchedAt = null,
+    bool DisconnectObserved = false);
+public record AgentCheckReconnectedResult(
+    bool Reconnected,
+    bool DisconnectObserved,
+    bool AgentOnline,
+    string? KernelVersion,
+    string? CurrentBootId,
+    string? Message);
 
 // Health Probe Models
 public record HealthProbeInput(

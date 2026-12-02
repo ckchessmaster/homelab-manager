@@ -12,6 +12,7 @@ type Collector interface {
 	Collect() (*Metrics, error)
 	IsRebootRequired() bool
 	KernelVersion() string
+	BootID() string
 }
 
 func NewCollector() Collector {

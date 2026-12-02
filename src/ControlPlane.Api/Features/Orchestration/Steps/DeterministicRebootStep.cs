@@ -76,13 +76,24 @@ public class DeterministicRebootStep : IJobStep
             return JobStepResult.Failed(offlineMsg);
         }
 
-        // Cache pre-reboot kernel version for progression comparison
-        var preRebootKernel = context.ConnectionManager.GetKernelVersion(context.HostId);
+        // Capture pre-reboot identity snapshot for deterministic post-reboot verification
+        var snapshot = context.ConnectionManager.GetRebootSnapshot(context.HostId);
+        var preRebootKernel = snapshot.KernelVersion ?? context.ConnectionManager.GetKernelVersion(context.HostId);
         if (!string.IsNullOrWhiteSpace(preRebootKernel))
         {
             context.State["PreRebootKernel"] = preRebootKernel;
             await context.EmitLogAsync("system", $"[REBOOT] Pre-reboot kernel recorded: {preRebootKernel}", ct);
         }
+        if (!string.IsNullOrWhiteSpace(snapshot.BootId))
+        {
+            context.State["PreRebootBootId"] = snapshot.BootId;
+            await context.EmitLogAsync("system", $"[REBOOT] Pre-reboot BootId recorded: {snapshot.BootId}", ct);
+        }
+        if (!string.IsNullOrWhiteSpace(snapshot.SessionId))
+        {
+            context.State["PreRebootSessionId"] = snapshot.SessionId;
+        }
+        context.State["RebootDispatchedAt"] = DateTimeOffset.UtcNow;
 
         var rebootEnvelope = new AgentCommandEnvelope
         {

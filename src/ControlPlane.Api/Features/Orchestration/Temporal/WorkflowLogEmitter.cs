@@ -21,6 +21,7 @@ public interface IWorkflowLogEmitter
 public class WorkflowLogEmitter : IWorkflowLogEmitter
 {
     private readonly ConcurrentDictionary<Guid, long> _sequenceCounters = new();
+    private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _jobSequenceLocks = new();
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IHubContext<JobLogHub, IJobClient> _hubContext;
     private readonly IAgentMessageBus? _messageBus;
@@ -38,15 +39,40 @@ public class WorkflowLogEmitter : IWorkflowLogEmitter
         _messageBus = messageBus;
     }
 
+    private async Task<long> GetNextSequenceIdAsync(Guid jobId, ControlPlaneDbContext db, CancellationToken ct)
+    {
+        var jobLock = _jobSequenceLocks.GetOrAdd(jobId, _ => new SemaphoreSlim(1, 1));
+        await jobLock.WaitAsync(ct);
+        try
+        {
+            if (!_sequenceCounters.TryGetValue(jobId, out var current))
+            {
+                var maxSeq = await db.StepLogs
+                    .Where(l => l.JobId == jobId)
+                    .MaxAsync(l => (long?)l.SequenceId, ct);
+                current = maxSeq ?? 0;
+            }
+
+            var next = current + 1;
+            _sequenceCounters[jobId] = next;
+            return next;
+        }
+        finally
+        {
+            jobLock.Release();
+        }
+    }
+
     public async Task EmitLogAsync(Guid jobId, string streamType, string logLine, CancellationToken ct = default)
     {
-        var seq = _sequenceCounters.AddOrUpdate(jobId, 1, (_, current) => current + 1);
         var timestamp = DateTimeOffset.UtcNow;
 
         try
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+
+            var seq = await GetNextSequenceIdAsync(jobId, db, ct);
 
             var jobExists = await db.UpdateJobs.AnyAsync(j => j.Id == jobId, ct);
             if (jobExists)

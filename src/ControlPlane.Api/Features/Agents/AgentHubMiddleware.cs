@@ -19,6 +19,7 @@ public class AgentHubMiddleware
     private readonly IOptionsMonitor<ApiKeyAuthenticationOptions> _apiKeyOptions;
     private readonly ILogger<AgentHubMiddleware> _logger;
     private readonly IStepLogConsumer? _logConsumer;
+    private readonly IAgentCommandExecutor? _commandExecutor;
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -29,7 +30,8 @@ public class AgentHubMiddleware
         IServiceScopeFactory scopeFactory,
         IOptionsMonitor<ApiKeyAuthenticationOptions> apiKeyOptions,
         ILogger<AgentHubMiddleware> logger,
-        IStepLogConsumer? logConsumer = null)
+        IStepLogConsumer? logConsumer = null,
+        IAgentCommandExecutor? commandExecutor = null)
     {
         _next = next;
         _connectionManager = connectionManager;
@@ -38,6 +40,7 @@ public class AgentHubMiddleware
         _apiKeyOptions = apiKeyOptions;
         _logger = logger;
         _logConsumer = logConsumer;
+        _commandExecutor = commandExecutor;
     }
 
     public async Task InvokeAsync(HttpContext context)
@@ -288,6 +291,14 @@ public class AgentHubMiddleware
                 if (frameEnvelope != null && frameEnvelope.Frame != null)
                 {
                     await _logConsumer.ConsumeFrameAsync(hostId, frameEnvelope.Frame, ct);
+                }
+            }
+            else if (string.Equals(type, "DETACHED_COMMAND_RESPONSE", StringComparison.OrdinalIgnoreCase) && _commandExecutor != null)
+            {
+                var response = JsonSerializer.Deserialize<AgentDetachedCommandResponse>(rawJson, JsonOptions);
+                if (response != null)
+                {
+                    _commandExecutor.NotifyDetachedResponse(hostId, response);
                 }
             }
             else if (string.Equals(type, "REBOOT_COMMENCING", StringComparison.OrdinalIgnoreCase))

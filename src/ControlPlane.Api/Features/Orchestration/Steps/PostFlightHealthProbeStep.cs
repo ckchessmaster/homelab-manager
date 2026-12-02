@@ -1,4 +1,5 @@
 using System.Net.Sockets;
+using ControlPlane.Api.Features.Agents;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace ControlPlane.Api.Features.Orchestration;
@@ -40,13 +41,36 @@ public class PostFlightHealthProbeStep : IJobStep
             var checkScript = "units=$(systemctl --failed --no-legend 2>/dev/null | awk '{print $1}'); " +
                               "if [ -n \"$units\" ]; then echo \"Failed units: $units\"; exit 1; fi; exit 0";
 
-            var cmdResult = await context.CommandExecutor.ExecuteCommandAsync(
-                context.HostId,
-                context.JobId,
-                "sh",
-                new[] { "-c", checkScript },
-                ct
-            );
+            AgentCommandResult cmdResult = new(false, -1, "Health probe not executed.");
+            const int maxAttempts = 3;
+            for (var attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                cmdResult = await context.CommandExecutor.ExecuteCommandAsync(
+                    context.HostId,
+                    context.JobId,
+                    "sh",
+                    new[] { "-c", checkScript },
+                    ct
+                );
+
+                var isTransientOffline = !cmdResult.Success
+                    && cmdResult.ExitCode == -1
+                    && !string.IsNullOrWhiteSpace(cmdResult.ErrorMessage)
+                    && (cmdResult.ErrorMessage.Contains("offline", StringComparison.OrdinalIgnoreCase)
+                        || cmdResult.ErrorMessage.Contains("Failed to dispatch", StringComparison.OrdinalIgnoreCase)
+                        || cmdResult.ErrorMessage.Contains("canceled", StringComparison.OrdinalIgnoreCase));
+
+                if (!isTransientOffline || attempt == maxAttempts)
+                {
+                    break;
+                }
+
+                await context.EmitLogAsync(
+                    "system",
+                    $"[HEALTH] Agent transiently unreachable during post-flight probe (attempt {attempt}/{maxAttempts}): {cmdResult.ErrorMessage}. Retrying in 5s...",
+                    ct);
+                await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            }
 
             if (!cmdResult.Success)
             {

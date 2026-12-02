@@ -4,10 +4,14 @@ using ControlPlane.Api.Features.Adapters.Kubernetes;
 using ControlPlane.Api.Features.Agents;
 using ControlPlane.Api.Features.Agents.Models;
 using ControlPlane.Api.Features.Orchestration;
+using ControlPlane.Api.Features.Orchestration.Temporal;
+using ControlPlane.Api.Features.Orchestration.Temporal.Activities;
+using ControlPlane.Api.Features.Orchestration.Temporal.Activities.Models;
 using ControlPlane.Api.Hubs;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using k8s;
+using k8s.Autorest;
 using k8s.Models;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.DependencyInjection;
@@ -1313,7 +1317,7 @@ status:
     }
 
     [Fact]
-    public void IsEvictable_ExemptsControlPlaneApiPods()
+    public void IsEvictable_EvictsControlPlaneApiPodsByDefault_AndIgnoresSystemDaemons()
     {
         // 1. ControlPlane API pod with standard Helm labels
         var cpPod = new V1Pod
@@ -1330,7 +1334,9 @@ status:
             },
             Status = new V1PodStatus { Phase = "Running" }
         };
-        Assert.False(KubernetesAdapter.IsEvictable(cpPod, ignoreDaemonSets: true));
+        Assert.True(KubernetesAdapter.IsControlPlaneApiPod(cpPod));
+        Assert.True(KubernetesAdapter.IsEvictable(cpPod, ignoreDaemonSets: true));
+        Assert.False(KubernetesAdapter.IsEvictable(cpPod, ignoreDaemonSets: true, includeControlPlaneApi: false));
 
         // 2. ControlPlane API pod with app name prefix
         var namedCpPod = new V1Pod
@@ -1342,7 +1348,9 @@ status:
             },
             Status = new V1PodStatus { Phase = "Running" }
         };
-        Assert.False(KubernetesAdapter.IsEvictable(namedCpPod, ignoreDaemonSets: true));
+        Assert.True(KubernetesAdapter.IsControlPlaneApiPod(namedCpPod));
+        Assert.True(KubernetesAdapter.IsEvictable(namedCpPod, ignoreDaemonSets: true));
+        Assert.False(KubernetesAdapter.IsEvictable(namedCpPod, ignoreDaemonSets: true, includeControlPlaneApi: false));
 
         // 3. Regular application pod should be evictable
         var appPod = new V1Pod
@@ -1358,9 +1366,10 @@ status:
             },
             Status = new V1PodStatus { Phase = "Running" }
         };
+        Assert.False(KubernetesAdapter.IsControlPlaneApiPod(appPod));
         Assert.True(KubernetesAdapter.IsEvictable(appPod, ignoreDaemonSets: true));
 
-        // 4. DaemonSet pod should be ignored when ignoreDaemonSets = true
+        // 4. DaemonSet, mirror, Longhorn instance-manager, and Rook OSD pods remain non-evictable
         var dsPod = new V1Pod
         {
             Metadata = new V1ObjectMeta
@@ -1374,6 +1383,472 @@ status:
             Status = new V1PodStatus { Phase = "Running" }
         };
         Assert.False(KubernetesAdapter.IsEvictable(dsPod, ignoreDaemonSets: true));
+
+        var mirrorPod = new V1Pod
+        {
+            Metadata = new V1ObjectMeta
+            {
+                Name = "kube-apiserver-cp-01",
+                NamespaceProperty = "kube-system",
+                Annotations = new Dictionary<string, string> { ["kubernetes.io/config.mirror"] = "abc" }
+            },
+            Status = new V1PodStatus { Phase = "Running" }
+        };
+        Assert.False(KubernetesAdapter.IsEvictable(mirrorPod, ignoreDaemonSets: true));
+
+        var longhornPod = new V1Pod
+        {
+            Metadata = new V1ObjectMeta
+            {
+                Name = "instance-manager-abc123",
+                NamespaceProperty = "longhorn-system"
+            },
+            Status = new V1PodStatus { Phase = "Running" }
+        };
+        Assert.False(KubernetesAdapter.IsEvictable(longhornPod, ignoreDaemonSets: true));
+
+        var rookOsdPod = new V1Pod
+        {
+            Metadata = new V1ObjectMeta
+            {
+                Name = "rook-ceph-osd-0-abc",
+                NamespaceProperty = "rook-ceph"
+            },
+            Status = new V1PodStatus { Phase = "Running" }
+        };
+        Assert.False(KubernetesAdapter.IsEvictable(rookOsdPod, ignoreDaemonSets: true));
+    }
+
+    private class StubWorkflowLogEmitter : IWorkflowLogEmitter
+    {
+        public List<string> Logs { get; } = new();
+
+        public Task EmitLogAsync(Guid jobId, string streamType, string logLine, CancellationToken ct = default)
+        {
+            Logs.Add(logLine);
+            return Task.CompletedTask;
+        }
+
+        public Task UpdateJobStatusAsync(Guid jobId, string status, string? activeStep, string? failureReason = null, CancellationToken ct = default)
+            => Task.CompletedTask;
+
+        public Task SetSnapshotIdentifierAsync(Guid jobId, string? snapshotIdentifier, CancellationToken ct = default)
+            => Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task LookupNodeStatusAsync_ReturnsNotFoundOnlyOn404_AndThrowsOnTransientErrors()
+    {
+        // 404 NotFound -> Exists = false
+        var (client404, _) = CreateMockK8s(_ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        {
+            Content = new StringContent("{\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"NotFound\",\"code\":404}", Encoding.UTF8, "application/json")
+        });
+        var adapter404 = new KubernetesAdapter(client404, NullLogger<KubernetesAdapter>.Instance);
+        var lookup404 = await adapter404.LookupNodeStatusAsync("missing-node");
+        Assert.False(lookup404.Exists);
+        Assert.Null(lookup404.Status);
+
+        // Timeout (TaskCanceledException) -> propagates
+        var (clientTimeout, _) = CreateMockK8s(_ => throw new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout"));
+        var adapterTimeout = new KubernetesAdapter(clientTimeout, NullLogger<KubernetesAdapter>.Instance);
+        await Assert.ThrowsAsync<TaskCanceledException>(() => adapterTimeout.LookupNodeStatusAsync("k8s-worker-01"));
+
+        // Network error (HttpRequestException) -> propagates
+        var (clientNetErr, _) = CreateMockK8s(_ => throw new HttpRequestException("Connection refused"));
+        var adapterNetErr = new KubernetesAdapter(clientNetErr, NullLogger<KubernetesAdapter>.Instance);
+        await Assert.ThrowsAsync<HttpRequestException>(() => adapterNetErr.LookupNodeStatusAsync("k8s-worker-01"));
+
+        // HTTP 500 -> propagates HttpOperationException
+        var (client500, _) = CreateMockK8s(_ => new HttpResponseMessage(HttpStatusCode.InternalServerError)
+        {
+            Content = new StringContent("{\"message\":\"apiserver overloaded\"}", Encoding.UTF8, "application/json")
+        });
+        var adapter500 = new KubernetesAdapter(client500, NullLogger<KubernetesAdapter>.Instance);
+        await Assert.ThrowsAsync<HttpOperationException>(() => adapter500.LookupNodeStatusAsync("k8s-worker-01"));
+    }
+
+    [Fact]
+    public async Task KubernetesActivities_CordonNodeAsync_SkipsOn404_AndThrowsOnApiTimeout()
+    {
+        var services = new ServiceCollection();
+        var scopeFactory = services.BuildServiceProvider().GetRequiredService<IServiceScopeFactory>();
+        var logEmitter = new StubWorkflowLogEmitter();
+
+        // 404 NotFound -> Skipped cleanly
+        var (client404, _) = CreateMockK8s(_ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        {
+            Content = new StringContent("{\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"NotFound\",\"code\":404}", Encoding.UTF8, "application/json")
+        });
+        var adapter404 = new KubernetesAdapter(client404, NullLogger<KubernetesAdapter>.Instance);
+        var activities404 = new KubernetesActivities(scopeFactory, logEmitter, NullLogger<KubernetesActivities>.Instance, adapter404);
+
+        var skipResult = await activities404.CordonNodeAsync(new KubernetesNodeInput(Guid.NewGuid(), Guid.NewGuid(), "non-k8s-host"));
+        Assert.True(skipResult.Success);
+        Assert.False(skipResult.Cordoned);
+        Assert.Contains("Skipped", skipResult.Message);
+
+        // API timeout -> MUST throw so Temporal retries instead of rebooting an uncordonable node!
+        var (clientTimeout, _) = CreateMockK8s(_ => throw new TaskCanceledException("HttpClient.Timeout elapsed"));
+        var adapterTimeout = new KubernetesAdapter(clientTimeout, NullLogger<KubernetesAdapter>.Instance);
+        var activitiesTimeout = new KubernetesActivities(scopeFactory, logEmitter, NullLogger<KubernetesActivities>.Instance, adapterTimeout);
+
+        await Assert.ThrowsAsync<TaskCanceledException>(() =>
+            activitiesTimeout.CordonNodeAsync(new KubernetesNodeInput(Guid.NewGuid(), Guid.NewGuid(), "k8s-worker-01")));
+    }
+
+    [Fact]
+    public void ClassifyCriticalWorkload_DetectsCriticalInfraPods_AndDerivesOwners()
+    {
+        var ingressPod = new V1Pod
+        {
+            Metadata = new V1ObjectMeta
+            {
+                Name = "ingress-nginx-controller-748596b9c-abcde",
+                NamespaceProperty = "ingress-nginx",
+                OwnerReferences = new List<V1OwnerReference>
+                {
+                    new() { Kind = "ReplicaSet", Name = "ingress-nginx-controller-748596b9c", Controller = true }
+                }
+            }
+        };
+        var ingressRef = KubernetesAdapter.ClassifyCriticalWorkload(ingressPod);
+        Assert.NotNull(ingressRef);
+        Assert.Equal("ingress-nginx", ingressRef.Namespace);
+        Assert.Equal("Deployment", ingressRef.Kind);
+        Assert.Equal("ingress-nginx-controller", ingressRef.Name);
+
+        var temporalPod = new V1Pod
+        {
+            Metadata = new V1ObjectMeta
+            {
+                Name = "temporal-frontend-6f89b7c4d-xyz12",
+                NamespaceProperty = "temporal",
+                OwnerReferences = new List<V1OwnerReference>
+                {
+                    new() { Kind = "ReplicaSet", Name = "temporal-frontend-6f89b7c4d", Controller = true }
+                }
+            }
+        };
+        var temporalRef = KubernetesAdapter.ClassifyCriticalWorkload(temporalPod);
+        Assert.NotNull(temporalRef);
+        Assert.Equal("temporal", temporalRef.Namespace);
+        Assert.Equal("Deployment", temporalRef.Kind);
+        Assert.Equal("temporal-frontend", temporalRef.Name);
+
+        var redisPod = new V1Pod
+        {
+            Metadata = new V1ObjectMeta
+            {
+                Name = "redis-ephemeral-cache-0",
+                NamespaceProperty = "controlplane",
+                OwnerReferences = new List<V1OwnerReference>
+                {
+                    new() { Kind = "StatefulSet", Name = "redis-ephemeral-cache", Controller = true }
+                }
+            }
+        };
+        var redisRef = KubernetesAdapter.ClassifyCriticalWorkload(redisPod);
+        Assert.NotNull(redisRef);
+        Assert.Equal("StatefulSet", redisRef.Kind);
+        Assert.Equal("redis-ephemeral-cache", redisRef.Name);
+
+        var cpApiPod = new V1Pod
+        {
+            Metadata = new V1ObjectMeta
+            {
+                Name = "controlplane-api-74fbd65b6-xyz",
+                NamespaceProperty = "controlplane",
+                Labels = new Dictionary<string, string>
+                {
+                    ["app.kubernetes.io/part-of"] = "controlplane",
+                    ["app.kubernetes.io/component"] = "api"
+                },
+                OwnerReferences = new List<V1OwnerReference>
+                {
+                    new() { Kind = "ReplicaSet", Name = "controlplane-api-74fbd65b6", Controller = true }
+                }
+            }
+        };
+        var cpRef = KubernetesAdapter.ClassifyCriticalWorkload(cpApiPod);
+        Assert.NotNull(cpRef);
+        Assert.Equal("Deployment", cpRef.Kind);
+        Assert.Equal("controlplane-api", cpRef.Name);
+
+        var normalPod = new V1Pod
+        {
+            Metadata = new V1ObjectMeta
+            {
+                Name = "my-blog-6d7b9c-12345",
+                NamespaceProperty = "default",
+                Labels = new Dictionary<string, string> { ["app"] = "my-blog" }
+            }
+        };
+        Assert.Null(KubernetesAdapter.ClassifyCriticalWorkload(normalPod));
+    }
+
+    [Fact]
+    public async Task DrainNodeAsync_EvictsRegularPodsBeforeControlPlaneApiPods_AndTracksCriticalWorkloads()
+    {
+        var initialPodListJson = """
+        {
+            "items": [
+                {
+                    "metadata": {
+                        "name": "ingress-nginx-controller-748596-abcde",
+                        "namespace": "ingress-nginx",
+                        "ownerReferences": [
+                            { "kind": "ReplicaSet", "name": "ingress-nginx-controller-748596", "controller": true }
+                        ]
+                    },
+                    "spec": { "nodeName": "k8s-worker-01" },
+                    "status": { "phase": "Running" }
+                },
+                {
+                    "metadata": {
+                        "name": "controlplane-api-74fbd65b6-xyz",
+                        "namespace": "controlplane",
+                        "labels": {
+                            "app.kubernetes.io/part-of": "controlplane",
+                            "app.kubernetes.io/component": "api"
+                        },
+                        "ownerReferences": [
+                            { "kind": "ReplicaSet", "name": "controlplane-api-74fbd65b6", "controller": true }
+                        ]
+                    },
+                    "spec": { "nodeName": "k8s-worker-01" },
+                    "status": { "phase": "Running" }
+                }
+            ]
+        }
+        """;
+
+        var onlyCpPodRemainingJson = """
+        {
+            "items": [
+                {
+                    "metadata": {
+                        "name": "controlplane-api-74fbd65b6-xyz",
+                        "namespace": "controlplane",
+                        "labels": {
+                            "app.kubernetes.io/part-of": "controlplane",
+                            "app.kubernetes.io/component": "api"
+                        }
+                    },
+                    "spec": { "nodeName": "k8s-worker-01" },
+                    "status": { "phase": "Running" }
+                }
+            ]
+        }
+        """;
+
+        var emptyPodListJson = """{ "items": [] }""";
+        var evictedOrder = new List<string>();
+        var listCallCount = 0;
+
+        var (client, _) = CreateMockK8s(req =>
+        {
+            var uri = req.RequestUri!.ToString();
+
+            if (req.Method.Method == "PATCH")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (req.Method == HttpMethod.Get && uri.Contains("/api/v1/pods"))
+            {
+                listCallCount++;
+                // Call 1: initial list (both pods)
+                // Call 2: Phase 1 poll (ingress gone, only CP API pod remains -> Phase 1 completes!)
+                // Call 3+: Phase 2 poll (all gone -> Phase 2 completes!)
+                var body = listCallCount == 1
+                    ? initialPodListJson
+                    : listCallCount == 2
+                        ? onlyCpPodRemainingJson
+                        : emptyPodListJson;
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(body, Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (req.Method == HttpMethod.Post && uri.Contains("/eviction"))
+            {
+                evictedOrder.Add(uri);
+                return new HttpResponseMessage(HttpStatusCode.Created)
+                {
+                    Content = new StringContent("{}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var progressMessages = new List<string>();
+        var adapter = new KubernetesAdapter(client, NullLogger<KubernetesAdapter>.Instance);
+        var result = await adapter.DrainNodeAsync(
+            "k8s-worker-01",
+            TimeSpan.FromSeconds(5),
+            onProgress: msg => { progressMessages.Add(msg); return Task.CompletedTask; });
+
+        Assert.True(result.Success);
+        Assert.Equal(2, result.EvictedPodCount);
+        Assert.Equal(2, evictedOrder.Count);
+        Assert.Contains("ingress-nginx-controller-748596-abcde", evictedOrder[0]);
+        Assert.Contains("controlplane-api-74fbd65b6-xyz", evictedOrder[1]);
+        Assert.Contains(progressMessages, m => m.Contains("Evicting ControlPlane API pod 'controlplane/controlplane-api-74fbd65b6-xyz' last"));
+
+        Assert.NotNull(result.EvictedCriticalWorkloads);
+        Assert.Equal(2, result.EvictedCriticalWorkloads.Count);
+        Assert.Contains(result.EvictedCriticalWorkloads, w => w.Kind == "Deployment" && w.Name == "ingress-nginx-controller");
+        Assert.Contains(result.EvictedCriticalWorkloads, w => w.Kind == "Deployment" && w.Name == "controlplane-api");
+    }
+
+    [Fact]
+    public async Task InspectClusterTopologyAsync_DetectsControlPlaneAndCriticalWorkloads()
+    {
+        var nodesJson = """
+        {
+            "items": [
+                {
+                    "metadata": {
+                        "name": "k8s-cp-01",
+                        "labels": { "node-role.kubernetes.io/control-plane": "" }
+                    },
+                    "status": { "conditions": [{ "type": "Ready", "status": "True" }] }
+                },
+                {
+                    "metadata": {
+                        "name": "k8s-worker-01",
+                        "labels": {}
+                    },
+                    "spec": { "unschedulable": true },
+                    "status": { "conditions": [{ "type": "Ready", "status": "True" }] }
+                }
+            ]
+        }
+        """;
+
+        var podsJson = """
+        {
+            "items": [
+                {
+                    "metadata": {
+                        "name": "etcd-k8s-cp-01",
+                        "namespace": "kube-system",
+                        "annotations": { "kubernetes.io/config.mirror": "abc" }
+                    },
+                    "spec": { "nodeName": "k8s-cp-01" },
+                    "status": { "phase": "Running" }
+                },
+                {
+                    "metadata": {
+                        "name": "temporal-frontend-6f89b7c4d-xyz12",
+                        "namespace": "temporal",
+                        "ownerReferences": [{ "kind": "ReplicaSet", "name": "temporal-frontend-6f89b7c4d", "controller": true }]
+                    },
+                    "spec": { "nodeName": "k8s-worker-01" },
+                    "status": { "phase": "Running" }
+                }
+            ]
+        }
+        """;
+
+        var (client, _) = CreateMockK8s(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/api/v1/nodes"))
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(nodesJson, Encoding.UTF8, "application/json") };
+            if (path.EndsWith("/api/v1/pods"))
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(podsJson, Encoding.UTF8, "application/json") };
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var adapter = new KubernetesAdapter(client, NullLogger<KubernetesAdapter>.Instance);
+        var topology = await adapter.InspectClusterTopologyAsync();
+
+        Assert.Equal(2, topology.Count);
+        var cp = Assert.Single(topology, n => n.NodeName == "k8s-cp-01");
+        Assert.True(cp.IsControlPlane);
+        Assert.True(cp.IsReady);
+        Assert.Empty(cp.CriticalWorkloads);
+
+        var worker = Assert.Single(topology, n => n.NodeName == "k8s-worker-01");
+        Assert.False(worker.IsControlPlane);
+        Assert.True(worker.Unschedulable);
+        var critical = Assert.Single(worker.CriticalWorkloads);
+        Assert.Equal("Deployment", critical.Kind);
+        Assert.Equal("temporal-frontend", critical.Name);
+    }
+
+    [Fact]
+    public async Task CheckCriticalWorkloadsReadyAsync_RequiresReadyPodOffDrainedNode()
+    {
+        var podNodeName = "k8s-worker-01"; // Initially still on drained node
+
+        var (client, _) = CreateMockK8s(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.Contains("/apis/apps/v1/namespaces/ingress-nginx/deployments/ingress-nginx-controller"))
+            {
+                var depJson = """
+                {
+                    "metadata": { "name": "ingress-nginx-controller", "namespace": "ingress-nginx" },
+                    "spec": { "replicas": 1, "selector": { "matchLabels": { "app.kubernetes.io/name": "ingress-nginx" } } },
+                    "status": { "readyReplicas": 1 }
+                }
+                """;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(depJson, Encoding.UTF8, "application/json") };
+            }
+
+            if (path.EndsWith("/api/v1/pods"))
+            {
+                var podsJson = $$"""
+                {
+                    "items": [
+                        {
+                            "metadata": {
+                                "name": "ingress-nginx-controller-748596-new",
+                                "namespace": "ingress-nginx",
+                                "labels": { "app.kubernetes.io/name": "ingress-nginx" },
+                                "ownerReferences": [{ "kind": "ReplicaSet", "name": "ingress-nginx-controller-748596", "controller": true }]
+                            },
+                            "spec": { "nodeName": "{{podNodeName}}" },
+                            "status": {
+                                "phase": "Running",
+                                "conditions": [{ "type": "Ready", "status": "True" }]
+                            }
+                        }
+                    ]
+                }
+                """;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(podsJson, Encoding.UTF8, "application/json") };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var adapter = new KubernetesAdapter(client, NullLogger<KubernetesAdapter>.Instance);
+        var workloads = new List<K8sCriticalWorkloadRef>
+        {
+            new("ingress-nginx", "Deployment", "ingress-nginx-controller", "ingress-nginx-controller-748596-old")
+        };
+
+        // 1. Only Ready pod is still on excluded node -> NOT ready
+        var check1 = await adapter.CheckCriticalWorkloadsReadyAsync(workloads, "k8s-worker-01");
+        Assert.False(check1.AllReady);
+        Assert.Single(check1.PendingWorkloads);
+
+        // 2. Ready pod scheduled on k8s-worker-02 -> Ready!
+        podNodeName = "k8s-worker-02";
+        var check2 = await adapter.CheckCriticalWorkloadsReadyAsync(workloads, "k8s-worker-01");
+        Assert.True(check2.AllReady);
+        Assert.Single(check2.ReadyWorkloads);
+        Assert.Empty(check2.PendingWorkloads);
     }
 
     [Fact]

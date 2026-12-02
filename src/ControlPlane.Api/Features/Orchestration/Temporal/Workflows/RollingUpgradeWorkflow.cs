@@ -1,4 +1,8 @@
+using ControlPlane.Api.Features.Adapters.Kubernetes;
+using ControlPlane.Api.Features.Orchestration.Temporal.Activities;
 using ControlPlane.Api.Features.Orchestration.Temporal.Workflows.Models;
+using Microsoft.Extensions.Logging;
+using Temporalio.Common;
 using Temporalio.Exceptions;
 using Temporalio.Workflows;
 
@@ -72,16 +76,27 @@ public class RollingUpgradeWorkflow : IRollingUpgradeWorkflow
         var maxParallelism = Math.Max(1, input.MaxParallelism);
         var activeOrchestratorNode = input.ActiveOrchestratorNode;
 
-        var sortedTargets = SortTargetsOrchestratorLast(input.TargetHosts, activeOrchestratorNode);
-        var targetQueue = new Queue<RollingHostTarget>(sortedTargets);
+        var remainingTargets = SortTargetsOrchestratorLast(input.TargetHosts, activeOrchestratorNode);
         bool firstHostProcessed = false;
 
-        while (targetQueue.Count > 0)
+        var topologyOptions = new ActivityOptions
+        {
+            StartToCloseTimeout = TimeSpan.FromSeconds(30),
+            RetryPolicy = new RetryPolicy
+            {
+                InitialInterval = TimeSpan.FromSeconds(3),
+                BackoffCoefficient = 2f,
+                MaximumInterval = TimeSpan.FromSeconds(15),
+                MaximumAttempts = 3
+            }
+        };
+
+        while (remainingTargets.Count > 0)
         {
             // Check cancellation
             if (_cancelled || Workflow.CancellationToken.IsCancellationRequested)
             {
-                MarkRemainingSkipped(targetQueue, "Workflow was cancelled by operator.");
+                MarkRemainingSkipped(remainingTargets, "Workflow was cancelled by operator.");
                 _state.Status = "Cancelled";
                 throw new OperationCanceledException(_cancelReason ?? "Rolling upgrade cancelled by operator.");
             }
@@ -101,11 +116,27 @@ public class RollingUpgradeWorkflow : IRollingUpgradeWorkflow
                 _state.IsPaused = false;
             }
 
-            // Dequeue a batch of up to maxParallelism hosts
-            var batch = new List<RollingHostTarget>();
-            while (batch.Count < maxParallelism && targetQueue.Count > 0)
+            // Inspect live cluster topology before each wave so migrated critical workloads are serialized
+            IReadOnlyList<K8sNodeTopologyInfo>? topology = null;
+            try
             {
-                batch.Add(targetQueue.Dequeue());
+                var topoResult = await Workflow.ExecuteActivityAsync(
+                    (IKubernetesActivities a) => a.InspectClusterTopologyAsync(),
+                    topologyOptions);
+                if (topoResult.Available)
+                {
+                    topology = topoResult.Nodes;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Workflow.Logger.LogWarning(ex, "Cluster topology inspection failed; falling back to orchestrator-last ordering.");
+            }
+
+            var batch = SelectNextBatch(remainingTargets, maxParallelism, topology, activeOrchestratorNode);
+            foreach (var selected in batch)
+            {
+                remainingTargets.Remove(selected);
             }
 
             // Execute batch child workflows in parallel
@@ -117,7 +148,7 @@ public class RollingUpgradeWorkflow : IRollingUpgradeWorkflow
             if (results.Any(r => !r.Success) && string.Equals(input.FailureStrategy, "StopOnFirstFailure", StringComparison.OrdinalIgnoreCase))
             {
                 var failedResult = results.First(r => !r.Success);
-                MarkRemainingSkipped(targetQueue, $"Rolling update halted after failure on '{failedResult.Hostname}'.");
+                MarkRemainingSkipped(remainingTargets, $"Rolling update halted after failure on '{failedResult.Hostname}'.");
                 _state.Status = "Failed";
                 _state.FailureReason = failedResult.ErrorMessage;
 
@@ -218,16 +249,103 @@ public class RollingUpgradeWorkflow : IRollingUpgradeWorkflow
         }
     }
 
-    private void MarkRemainingSkipped(Queue<RollingHostTarget> queue, string reason)
+    private void MarkRemainingSkipped(List<RollingHostTarget> remainingTargets, string reason)
     {
-        while (queue.Count > 0)
+        foreach (var remaining in remainingTargets)
         {
-            var remaining = queue.Dequeue();
             var progress = _state.HostProgresses[remaining.HostId.ToString()];
             progress.Status = "Skipped";
             progress.ErrorMessage = reason;
             progress.CompletedAt = Workflow.UtcNow;
         }
+        remainingTargets.Clear();
+    }
+
+    public static List<RollingHostTarget> SelectNextBatch(
+        IReadOnlyList<RollingHostTarget> remainingTargets,
+        int maxParallelism,
+        IReadOnlyList<K8sNodeTopologyInfo>? topology,
+        string? activeOrchestratorNode)
+    {
+        if (remainingTargets.Count == 0)
+        {
+            return new List<RollingHostTarget>();
+        }
+
+        Dictionary<string, K8sNodeTopologyInfo>? topoByName = null;
+        if (topology is { Count: > 0 })
+        {
+            topoByName = new Dictionary<string, K8sNodeTopologyInfo>(StringComparer.OrdinalIgnoreCase);
+            foreach (var node in topology)
+            {
+                if (!string.IsNullOrWhiteSpace(node.NodeName))
+                {
+                    topoByName[node.NodeName] = node;
+                }
+            }
+        }
+
+        var tier1Standard = new List<RollingHostTarget>();
+        var tier2ControlPlane = new List<RollingHostTarget>();
+        var tier3CriticalInfra = new List<RollingHostTarget>();
+        var tier4Orchestrator = new List<RollingHostTarget>();
+
+        foreach (var target in remainingTargets)
+        {
+            var isOrchestrator = !string.IsNullOrWhiteSpace(activeOrchestratorNode)
+                && (string.Equals(target.K8sNodeName, activeOrchestratorNode, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(target.Hostname, activeOrchestratorNode, StringComparison.OrdinalIgnoreCase));
+
+            if (isOrchestrator)
+            {
+                tier4Orchestrator.Add(target);
+                continue;
+            }
+
+            K8sNodeTopologyInfo? topoNode = null;
+            if (topoByName != null)
+            {
+                var lookupName = target.K8sNodeName ?? target.Hostname;
+                if (!topoByName.TryGetValue(lookupName, out topoNode)
+                    && !string.Equals(lookupName, target.Hostname, StringComparison.OrdinalIgnoreCase))
+                {
+                    topoByName.TryGetValue(target.Hostname, out topoNode);
+                }
+            }
+
+            var isCriticalInfra = topoNode != null && topoNode.CriticalWorkloads.Count > 0;
+            var isControlPlane = topoNode != null && topoNode.IsControlPlane;
+
+            if (isCriticalInfra)
+            {
+                tier3CriticalInfra.Add(target);
+            }
+            else if (isControlPlane)
+            {
+                tier2ControlPlane.Add(target);
+            }
+            else
+            {
+                tier1Standard.Add(target);
+            }
+        }
+
+        if (tier1Standard.Count > 0)
+        {
+            return tier1Standard.Take(Math.Max(1, maxParallelism)).ToList();
+        }
+
+        if (tier2ControlPlane.Count > 0)
+        {
+            return new List<RollingHostTarget> { tier2ControlPlane[0] };
+        }
+
+        if (tier3CriticalInfra.Count > 0)
+        {
+            return new List<RollingHostTarget> { tier3CriticalInfra[0] };
+        }
+
+        return new List<RollingHostTarget> { tier4Orchestrator[0] };
     }
 
     public static List<RollingHostTarget> SortTargetsOrchestratorLast(

@@ -234,6 +234,11 @@ app.MapHealthChecks("/healthz/live", new Microsoft.AspNetCore.Diagnostics.Health
     Predicate = r => r.Tags.Contains("live")
 }).AllowAnonymous();
 
+app.MapHealthChecks("/healthz/dependencies", new Microsoft.AspNetCore.Diagnostics.HealthChecks.HealthCheckOptions
+{
+    Predicate = r => r.Tags.Contains("dependencies")
+}).AllowAnonymous();
+
 app.MapGet("/api/storage/status", async (ControlPlaneDbContext db) =>
 {
     var provider = db.Database.ProviderName;

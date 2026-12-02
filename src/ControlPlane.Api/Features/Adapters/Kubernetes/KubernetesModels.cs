@@ -31,6 +31,32 @@ public record K8sNodeStatus(
     int PodCount
 );
 
+public record K8sNodeLookupResult(
+    bool Exists,
+    K8sNodeStatus? Status
+);
+
+public record K8sCriticalWorkloadRef(
+    string Namespace,
+    string Kind,
+    string Name,
+    string PodName
+);
+
+public record K8sNodeTopologyInfo(
+    string NodeName,
+    bool IsControlPlane,
+    bool IsReady,
+    bool Unschedulable,
+    List<K8sCriticalWorkloadRef> CriticalWorkloads
+);
+
+public record K8sWorkloadsReadyCheckResult(
+    bool AllReady,
+    List<string> ReadyWorkloads,
+    List<string> PendingWorkloads
+);
+
 public record K8sCordonRequest(
     string NodeName
 );
@@ -51,7 +77,8 @@ public record K8sDrainResult(
     bool Success,
     int EvictedPodCount,
     int RemainingPods,
-    string? ErrorMessage
+    string? ErrorMessage,
+    List<K8sCriticalWorkloadRef>? EvictedCriticalWorkloads = null
 );
 
 public record K8sDiscoveredNodeDto(

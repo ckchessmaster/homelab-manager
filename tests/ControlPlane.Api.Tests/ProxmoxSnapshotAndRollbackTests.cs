@@ -355,6 +355,58 @@ public class ProxmoxSnapshotAndRollbackTests
 
     [Fact]
     [Trait("Category", "ProxmoxIntegration")]
+    public void ProxmoxTaskStatus_EvaluatesOkWarningsAndErrorsCorrectly()
+    {
+        var okStatus = new ProxmoxTaskStatus("stopped", "OK");
+        Assert.True(okStatus.IsSuccess);
+        Assert.False(okStatus.HasWarnings);
+
+        var warningUpper = new ProxmoxTaskStatus("stopped", "WARNINGS: 1");
+        Assert.True(warningUpper.IsSuccess);
+        Assert.True(warningUpper.HasWarnings);
+
+        var warningLower = new ProxmoxTaskStatus("stopped", "warnings: 3");
+        Assert.True(warningLower.IsSuccess);
+        Assert.True(warningLower.HasWarnings);
+
+        var errorStatus = new ProxmoxTaskStatus("stopped", "TASK ERROR: start failed");
+        Assert.False(errorStatus.IsSuccess);
+        Assert.False(errorStatus.HasWarnings);
+    }
+
+    [Fact]
+    [Trait("Category", "ProxmoxIntegration")]
+    public async Task ProxmoxTaskPoller_PollUntilStopped_ReturnsOnWarnings_AndThrowsOnRealFailure()
+    {
+        var poller = new ProxmoxTaskPoller(NullLogger<ProxmoxTaskPoller>.Instance);
+
+        var warningResult = await poller.PollUntilStoppedAsync(
+            "pve-01",
+            "UPID:pve-01:qmstart-warn",
+            (node, upid, ct) => Task.FromResult(new ProxmoxTaskStatus("stopped", "WARNINGS: 1")),
+            TimeSpan.FromSeconds(2),
+            TimeSpan.FromMilliseconds(10)
+        );
+
+        Assert.True(warningResult.IsStopped);
+        Assert.True(warningResult.IsSuccess);
+        Assert.True(warningResult.HasWarnings);
+        Assert.Equal("WARNINGS: 1", warningResult.ExitStatus);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await poller.PollUntilStoppedAsync(
+                "pve-01",
+                "UPID:pve-01:qmstart-fail",
+                (node, upid, ct) => Task.FromResult(new ProxmoxTaskStatus("stopped", "TASK ERROR: start failed")),
+                TimeSpan.FromSeconds(2),
+                TimeSpan.FromMilliseconds(10)
+            );
+        });
+    }
+
+    [Fact]
+    [Trait("Category", "ProxmoxIntegration")]
     public async Task ProxmoxTaskPoller_PollUntilStopped_ThrowsOnTimeout()
     {
         var poller = new ProxmoxTaskPoller(NullLogger<ProxmoxTaskPoller>.Instance);

@@ -312,6 +312,8 @@ public class DeterministicRebootTests
         {
             Hostname = host.Hostname,
             KernelVersion = "6.1.0-20-amd64",
+            BootId = "boot-pre-111",
+            SessionId = "sess-pre-111",
             PendingReboot = true
         });
 
@@ -333,6 +335,9 @@ public class DeterministicRebootTests
         Assert.Equal(UpdateJobState.AwaitingReconnect, result.TargetState);
         Assert.Equal(UpdateJobState.AwaitingReconnect, job.Status);
         Assert.Equal("6.1.0-20-amd64", context.State["PreRebootKernel"]);
+        Assert.Equal("boot-pre-111", context.State["PreRebootBootId"]);
+        Assert.Equal("sess-pre-111", context.State["PreRebootSessionId"]);
+        Assert.IsType<DateTimeOffset>(context.State["RebootDispatchedAt"]);
 
         await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None);
     }
@@ -670,5 +675,76 @@ public class DeterministicRebootTests
         var updatedJob = await db.UpdateJobs.FirstOrDefaultAsync(j => j.Id == jobId);
         Assert.NotNull(updatedJob);
         Assert.Equal(UpdateJobState.RolledBack, updatedJob.Status);
+    }
+
+    [Fact]
+    [Trait("Category", "RebootIntegration")]
+    public async Task AwaitReconnectionStep_IgnoresStaleBootId_AndSucceedsOnChangedBootId()
+    {
+        using var factory = new RebootAppFactory();
+        var hostId = Guid.NewGuid();
+        var jobId = Guid.NewGuid();
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+        var hubContext = scope.ServiceProvider.GetRequiredService<IHubContext<JobLogHub, IJobClient>>();
+        var connMgr = scope.ServiceProvider.GetRequiredService<AgentConnectionManager>();
+        var scopeFactory = scope.ServiceProvider.GetRequiredService<IServiceScopeFactory>();
+
+        var host = new HostEntity
+        {
+            Id = hostId,
+            Hostname = "bootid-node",
+            IpAddress = "192.168.1.145",
+            OsFamily = "linux_debian",
+            TargetType = "baremetal"
+        };
+        var job = new UpdateJob { Id = jobId, TargetHostId = hostId, Status = UpdateJobState.AwaitingReconnect };
+        db.Hosts.Add(host);
+        db.UpdateJobs.Add(job);
+        await db.SaveChangesAsync();
+
+        // Connect with pre-reboot BootId already online
+        var wsClient = factory.Server.CreateWebSocketClient();
+        var ws = await wsClient.ConnectAsync(
+            new Uri(factory.Server.BaseAddress, $"/agent-hub?token=dev-secret-key-123&hostId={hostId}"),
+            CancellationToken.None);
+        for (var i = 0; i < 50 && !connMgr.IsOnline(hostId); i++) await Task.Delay(10);
+
+        connMgr.UpdateHeartbeat(hostId, new AgentHeartbeatMessage
+        {
+            Hostname = host.Hostname,
+            KernelVersion = "6.8.0-1",
+            BootId = "boot-old-1"
+        });
+
+        var context = new JobExecutionContext(job, host, scopeFactory, hubContext, new MockCommandExecutor(), connMgr, NullLogger.Instance);
+        context.State["PreRebootKernel"] = "6.8.0-1";
+        context.State["PreRebootBootId"] = "boot-old-1";
+        context.State["RebootDispatchedAt"] = DateTimeOffset.UtcNow;
+
+        // First: short timeout with stale BootId MUST fail
+        var staleStep = new AwaitReconnectionStep(TimeSpan.FromMilliseconds(150));
+        var staleResult = await staleStep.ExecuteAsync(context, CancellationToken.None);
+        Assert.False(staleResult.Success);
+
+        // Second: update BootId in background -> MUST succeed
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(80);
+            connMgr.UpdateHeartbeat(hostId, new AgentHeartbeatMessage
+            {
+                Hostname = host.Hostname,
+                KernelVersion = "6.8.0-2",
+                BootId = "boot-new-2"
+            });
+        });
+
+        var step = new AwaitReconnectionStep(TimeSpan.FromSeconds(5));
+        var result = await step.ExecuteAsync(context, CancellationToken.None);
+        Assert.True(result.Success);
+        Assert.Equal(UpdateJobState.Verifying, result.TargetState);
+
+        await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None);
     }
 }

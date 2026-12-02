@@ -26,3 +26,17 @@ func TestCollector_Collect(t *testing.T) {
 		t.Errorf("kernel version is empty")
 	}
 }
+
+func TestCollector_BootID(t *testing.T) {
+	collector := NewCollector()
+
+	first := collector.BootID()
+	if first == "" {
+		t.Fatalf("expected non-empty BootID")
+	}
+
+	second := collector.BootID()
+	if first != second {
+		t.Errorf("expected consistent BootID across consecutive calls: first=%q, second=%q", first, second)
+	}
+}

@@ -46,7 +46,10 @@ public record ProxmoxTaskStatus(
     public bool IsStopped => string.Equals(Status, "stopped", StringComparison.OrdinalIgnoreCase);
 
     [JsonIgnore]
-    public bool IsSuccess => IsStopped && (string.IsNullOrEmpty(ExitStatus) || string.Equals(ExitStatus, "OK", StringComparison.OrdinalIgnoreCase));
+    public bool HasWarnings => IsStopped && !string.IsNullOrWhiteSpace(ExitStatus) && ExitStatus.StartsWith("WARNINGS:", StringComparison.OrdinalIgnoreCase);
+
+    [JsonIgnore]
+    public bool IsSuccess => IsStopped && (string.IsNullOrEmpty(ExitStatus) || string.Equals(ExitStatus, "OK", StringComparison.OrdinalIgnoreCase) || HasWarnings);
 }
 
 /// <summary>

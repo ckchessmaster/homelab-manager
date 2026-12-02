@@ -1,3 +1,4 @@
+using ControlPlane.Api.Features.Adapters.Kubernetes;
 using ControlPlane.Api.Features.Orchestration.Temporal.Workflows;
 using ControlPlane.Api.Features.Orchestration.Temporal.Workflows.Models;
 using Xunit;
@@ -144,5 +145,140 @@ public class RollingUpgradeWorkflowTests
 
         Assert.Equal("node-1", sorted[0].Hostname);
         Assert.Equal("node-2", sorted[1].Hostname);
+    }
+
+    [Fact]
+    public void SelectNextBatch_RunsTier1WorkersInParallel_AndExcludesControlPlaneAndCriticalInfra()
+    {
+        var w1 = new RollingHostTarget(Guid.NewGuid(), "worker-1", "k8s", "ubuntu", "worker-1");
+        var w2 = new RollingHostTarget(Guid.NewGuid(), "worker-2", "k8s", "ubuntu", "worker-2");
+        var w3 = new RollingHostTarget(Guid.NewGuid(), "worker-3", "k8s", "ubuntu", "worker-3");
+        var cp1 = new RollingHostTarget(Guid.NewGuid(), "cp-1", "k8s", "ubuntu", "cp-1");
+        var infra1 = new RollingHostTarget(Guid.NewGuid(), "infra-1", "k8s", "ubuntu", "infra-1");
+        var orch = new RollingHostTarget(Guid.NewGuid(), "orch-1", "k8s", "ubuntu", "orch-1");
+
+        var remaining = new List<RollingHostTarget> { cp1, infra1, w1, orch, w2, w3 };
+        var topology = new List<K8sNodeTopologyInfo>
+        {
+            new("worker-1", IsControlPlane: false, IsReady: true, Unschedulable: false, new()),
+            new("worker-2", IsControlPlane: false, IsReady: true, Unschedulable: false, new()),
+            new("worker-3", IsControlPlane: false, IsReady: true, Unschedulable: false, new()),
+            new("cp-1", IsControlPlane: true, IsReady: true, Unschedulable: false, new()),
+            new("infra-1", IsControlPlane: false, IsReady: true, Unschedulable: false, new()
+            {
+                new K8sCriticalWorkloadRef("temporal", "Deployment", "temporal-frontend", "temporal-frontend-abc")
+            }),
+            new("orch-1", IsControlPlane: false, IsReady: true, Unschedulable: false, new())
+        };
+
+        var batch1 = RollingUpgradeWorkflow.SelectNextBatch(remaining, maxParallelism: 2, topology, "orch-1");
+        Assert.Equal(2, batch1.Count);
+        Assert.Equal("worker-1", batch1[0].Hostname);
+        Assert.Equal("worker-2", batch1[1].Hostname);
+
+        foreach (var item in batch1) remaining.Remove(item);
+
+        var batch2 = RollingUpgradeWorkflow.SelectNextBatch(remaining, maxParallelism: 2, topology, "orch-1");
+        Assert.Single(batch2);
+        Assert.Equal("worker-3", batch2[0].Hostname);
+    }
+
+    [Fact]
+    public void SelectNextBatch_SerializesControlPlaneEtcdNodes_EvenWhenMaxParallelismIsHigh()
+    {
+        var cp1 = new RollingHostTarget(Guid.NewGuid(), "cp-1", "k8s", "ubuntu", "cp-1");
+        var cp2 = new RollingHostTarget(Guid.NewGuid(), "cp-2", "k8s", "ubuntu", "cp-2");
+        var cp3 = new RollingHostTarget(Guid.NewGuid(), "cp-3", "k8s", "ubuntu", "cp-3");
+
+        var remaining = new List<RollingHostTarget> { cp1, cp2, cp3 };
+        var topology = new List<K8sNodeTopologyInfo>
+        {
+            new("cp-1", IsControlPlane: true, IsReady: true, Unschedulable: false, new()),
+            new("cp-2", IsControlPlane: true, IsReady: true, Unschedulable: false, new()),
+            new("cp-3", IsControlPlane: true, IsReady: true, Unschedulable: false, new())
+        };
+
+        var order = new List<string>();
+        while (remaining.Count > 0)
+        {
+            var batch = RollingUpgradeWorkflow.SelectNextBatch(remaining, maxParallelism: 3, topology, null);
+            Assert.Single(batch);
+            order.Add(batch[0].Hostname);
+            remaining.Remove(batch[0]);
+        }
+
+        Assert.Equal(new[] { "cp-1", "cp-2", "cp-3" }, order);
+    }
+
+    [Fact]
+    public void SelectNextBatch_SerializesCriticalInfraNodes_AndRunsActiveOrchestratorLast()
+    {
+        var infraIngress = new RollingHostTarget(Guid.NewGuid(), "node-ingress", "k8s", "ubuntu", "node-ingress");
+        var infraTemporal = new RollingHostTarget(Guid.NewGuid(), "node-temporal", "k8s", "ubuntu", "node-temporal");
+        var infraRedis = new RollingHostTarget(Guid.NewGuid(), "node-redis", "k8s", "ubuntu", "node-redis");
+        var infraApi = new RollingHostTarget(Guid.NewGuid(), "node-api", "k8s", "ubuntu", "node-api");
+        var orch = new RollingHostTarget(Guid.NewGuid(), "node-orch", "k8s", "ubuntu", "node-orch");
+
+        var remaining = new List<RollingHostTarget> { orch, infraIngress, infraTemporal, infraRedis, infraApi };
+        var topology = new List<K8sNodeTopologyInfo>
+        {
+            new("node-ingress", false, true, false, new() { new("ingress-nginx", "Deployment", "ingress-nginx-controller", "ingress-nginx-1") }),
+            new("node-temporal", false, true, false, new() { new("temporal", "Deployment", "temporal-server", "temporal-1") }),
+            new("node-redis", false, true, false, new() { new("controlplane", "StatefulSet", "redis-master", "redis-master-0") }),
+            new("node-api", false, true, false, new() { new("controlplane", "Deployment", "controlplane-api", "controlplane-api-1") }),
+            new("node-orch", false, true, false, new() { new("controlplane", "Deployment", "controlplane-api", "controlplane-api-2") })
+        };
+
+        var order = new List<string>();
+        while (remaining.Count > 0)
+        {
+            var batch = RollingUpgradeWorkflow.SelectNextBatch(remaining, maxParallelism: 4, topology, "node-orch");
+            Assert.Single(batch);
+            order.Add(batch[0].Hostname);
+            remaining.Remove(batch[0]);
+        }
+
+        Assert.Equal(new[] { "node-ingress", "node-temporal", "node-redis", "node-api", "node-orch" }, order);
+    }
+
+    [Fact]
+    public void SelectNextBatch_DynamicallyPromotesRemainingNodeToTier3_WhenCriticalWorkloadMigratesOntoIt()
+    {
+        var nodeA = new RollingHostTarget(Guid.NewGuid(), "node-a", "k8s", "ubuntu", "node-a");
+        var nodeB = new RollingHostTarget(Guid.NewGuid(), "node-b", "k8s", "ubuntu", "node-b");
+        var nodeC = new RollingHostTarget(Guid.NewGuid(), "node-c", "k8s", "ubuntu", "node-c");
+
+        var remaining = new List<RollingHostTarget> { nodeA, nodeB, nodeC };
+
+        // Wave 1 topology: node-a holds temporal (Tier 3), node-b and node-c are standard workers (Tier 1)
+        // Suppose node-a is already drained or let's simulate: node-a holds temporal, node-b & node-c are workers.
+        // First wave picks node-b & node-c if maxParallelism=2; instead test starting with node-a (temporal) and node-b, node-c both initially Tier 2 control-plane, OR
+        // test after wave 1 finishes node-a (temporal) and temporal reschedules onto node-b while node-c is still a worker:
+        var wave1Topology = new List<K8sNodeTopologyInfo>
+        {
+            new("node-a", false, true, false, new() { new("temporal", "Deployment", "temporal", "temporal-1") }),
+            new("node-b", false, true, false, new()),
+            new("node-c", false, true, false, new())
+        };
+
+        // Initially node-b and node-c are Tier 1, so with maxParallelism=1 node-b goes first;
+        // or test migration directly: node-a completed, now node-b and node-c remain, and temporal moved onto node-b!
+        remaining.Remove(nodeA);
+
+        var wave2Topology = new List<K8sNodeTopologyInfo>
+        {
+            new("node-b", false, true, false, new() { new("temporal", "Deployment", "temporal", "temporal-2") }),
+            new("node-c", false, true, false, new())
+        };
+
+        // Even with maxParallelism=2, node-b is now Tier 3 (critical infra), so ONLY node-c (Tier 1) runs first, then node-b runs alone!
+        var batch2 = RollingUpgradeWorkflow.SelectNextBatch(remaining, maxParallelism: 2, wave2Topology, null);
+        Assert.Single(batch2);
+        Assert.Equal("node-c", batch2[0].Hostname);
+        remaining.Remove(batch2[0]);
+
+        var batch3 = RollingUpgradeWorkflow.SelectNextBatch(remaining, maxParallelism: 2, wave2Topology, null);
+        Assert.Single(batch3);
+        Assert.Equal("node-b", batch3[0].Hostname);
     }
 }

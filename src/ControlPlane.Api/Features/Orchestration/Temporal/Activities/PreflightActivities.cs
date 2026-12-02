@@ -233,6 +233,11 @@ public class PreflightActivities : IPreflightActivities
 
             if (!winResult.Success)
             {
+                if (IsTransientAgentConnectivityError(winResult))
+                {
+                    throw new InvalidOperationException($"Transient agent connectivity issue during package lock check: {winResult.ErrorMessage}");
+                }
+
                 var msg = $"Windows installer lock detected on host '{input.Hostname}': active Windows Update or MSI installer process is currently running.";
                 await _logEmitter.EmitLogAsync(input.JobId, "system", $"[PREFLIGHT] Error: {msg}");
                 return new PreflightCheckResult(false, msg);
@@ -263,6 +268,11 @@ public class PreflightActivities : IPreflightActivities
 
         if (!result.Success)
         {
+            if (IsTransientAgentConnectivityError(result))
+            {
+                throw new InvalidOperationException($"Transient agent connectivity issue during package lock check: {result.ErrorMessage}");
+            }
+
             var msg = $"Package manager lock detected on host '{input.Hostname}': {result.ErrorMessage ?? "lock file is held by another process"}";
             await _logEmitter.EmitLogAsync(input.JobId, "system", $"[PREFLIGHT] Error: {msg}");
             return new PreflightCheckResult(false, msg);
@@ -271,5 +281,17 @@ public class PreflightActivities : IPreflightActivities
         var successMsg = "No active package manager locks detected.";
         await _logEmitter.EmitLogAsync(input.JobId, "system", $"[PREFLIGHT] {successMsg}");
         return new PreflightCheckResult(true, successMsg);
+    }
+
+    private static bool IsTransientAgentConnectivityError(AgentCommandResult result)
+    {
+        if (result.ExitCode != -1 || string.IsNullOrWhiteSpace(result.ErrorMessage))
+        {
+            return false;
+        }
+
+        return result.ErrorMessage.Contains("offline", StringComparison.OrdinalIgnoreCase)
+            || result.ErrorMessage.Contains("Failed to dispatch", StringComparison.OrdinalIgnoreCase)
+            || result.ErrorMessage.Contains("canceled", StringComparison.OrdinalIgnoreCase);
     }
 }

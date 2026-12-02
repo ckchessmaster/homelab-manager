@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## v1.11.0
+
+### Added
+* **Durable Detached Agent Command Execution (`START_DETACHED_COMMAND` / `POLL_DETACHED_COMMAND`)**:
+  * Compute node agents (`controlplane-agent`) now execute long-running package upgrades detached from the agent service lifecycle (`systemd-run` transient units with `setsid` fallback on Linux; detached process groups on Windows) with persisted job directories, incremental log-offset streaming, atomic `exit_code` files, idempotent re-start semantics, and 24-hour job directory retention cleanup.
+  * `HostUpgradeWorkflow` now splits `UpgradePackages` into idempotent `StartPackageUpgradeAsync` + adaptive workflow-level `PollPackageUpgradeStatusAsync` loops (with automatic legacy fallback for pre-1.11.0 agents), surviving WebSocket disconnects, `systemd`/`udev` restarts, and single-replica ingress/Temporal restarts without 30-minute orphaned hangs.
+* **Boot-ID Telemetry & Reconnection Verification**:
+  * Agents now report OS `bootId` (`/proc/sys/kernel/random/boot_id` on Linux, `NtQuerySystemInformation` boot time on Windows), per-connection `sessionId`, and `capabilities` (`["detached_commands", "boot_id"]`) in heartbeats.
+  * `HostUpgradeWorkflow` polls `CheckAgentReconnectedAsync` requiring a verified `bootId` change (or observed disconnect + fresh session for legacy agents), eliminating post-reboot false-positive races.
+* **Dynamic Topology-Aware Rolling Upgrade Serialization & Bounded Post-Drain Readiness Gate**:
+  * `RollingUpgradeWorkflow` inspects live Kubernetes node/pod topology before each wave (`InspectClusterTopologyAsync`) and enforces `MaxParallelism = 1` for control-plane/etcd nodes and nodes currently hosting critical infrastructure pods (`ingress-nginx`, `temporal`, `redis`, `controlplane-api`, `postgres`/`cnpg`, `coredns`), keeping the active orchestrator node last.
+  * Added a bounded post-drain readiness gate (default `90s`, max `120s`, `warn_and_proceed` on timeout) in `HostUpgradeWorkflow` to wait for evicted critical pods to reschedule Ready without ever hanging indefinitely.
+* **Inter-Pod RPC Response Bus & Dependency Health Endpoint**:
+  * Added `RpcResponse` routing on `IAgentMessageBus` / `PostgresAgentMessageBus` (bounded under PostgreSQL's 8,000-byte `pg_notify` limit) and exposed `/healthz/dependencies` for Temporal health observability.
+
+### Changed
+* **Temporal Activity & Compensation Retry Policies**: Configured bounded retry policies across all `HostUpgradeWorkflow` activities and Saga compensations (`UncordonNodeAsync`, `RollbackSnapshotAsync`), and added transient-offline retries to `RunHealthProbesAsync` and Standby `PostFlightHealthProbeStep`.
+* **Clean `controlplane-api` Self-Eviction**: `KubernetesAdapter.DrainNodeAsync` now evicts regular pods first and `controlplane-api` pods last (self pod strictly last), allowing Temporal retries on surviving replicas instead of rebooting nodes underneath running API pods. Added `POD_NAME`, `terminationGracePeriodSeconds: 45`, and a 5-second `preStop` hook to `charts/controlplane/templates/api-deployment.yaml`.
+* **Readiness Probe Decoupling**: Moved `TemporalHealthCheck` from the `ready` tag to `dependencies` so 30–60s single-replica Temporal restarts no longer pull `controlplane-api` out of Service endpoints and drop agent WebSockets.
+
+### Fixed
+* **`CordonNode` Timeout Misclassification**: Added strict `LookupNodeStatusAsync` that only skips cordoning on explicit HTTP `404 NotFound`; Kubernetes API timeouts, network errors, and 5xx responses now propagate for retry instead of rebooting nodes undrained.
+* **Reconnection & Reboot-Ack Races**: Fixed `AgentConnectionManager.HandleRemotePresenceAsync` resolving `_reconnectWaiters` on routine inter-pod `"Heartbeat"` events (and fabricating `IsSimulated = true` sessions), fixed `WaitForRebootCommencingAsync` returning `true` on timeout, and seeded `WorkflowLogEmitter` sequence counters from DB `MAX(SequenceId)` across pod failover.
+* **Proxmox `WARNINGS: <N>` Task Handling**: `ProxmoxTaskStatus.IsSuccess` and `ProxmoxTaskPoller` now treat `WARNINGS: <N>` exit statuses (such as post-rollback `qmstart`) as successful with a structured warning log instead of throwing `InvalidOperationException`.
+* **Temporal OAuth2 M2M Credentials & Hostname Mismatch Logging**: Trimmed whitespace/newlines from `Temporal__Auth__*` settings, added actionable empty-secret diagnostics and automatic `client_secret_basic` fallback on `400 invalid_client`, and throttled `AgentHeartbeatHandler` hostname mismatch warnings to once per hour per host.
+
+---
+
 ## v1.10.2
 
 ### Changed

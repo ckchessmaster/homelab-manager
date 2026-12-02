@@ -8,6 +8,24 @@ public class AgentCommandEnvelope
     public string[] Args { get; set; } = Array.Empty<string>();
     public string? DownloadUrl { get; set; }
     public string? TargetVersion { get; set; }
+    public string? RequestId { get; set; }
+    public long? LogOffset { get; set; }
+    public int? MaxBytes { get; set; }
+}
+
+public class AgentDetachedCommandResponse
+{
+    public string Type { get; set; } = "DETACHED_COMMAND_RESPONSE";
+    public string NodeId { get; set; } = string.Empty;
+    public string RequestId { get; set; } = string.Empty;
+    public Guid JobId { get; set; }
+    public bool Accepted { get; set; }
+    public bool AlreadyStarted { get; set; }
+    public string State { get; set; } = string.Empty; // "running" | "completed" | "failed" | "not_found"
+    public int? ExitCode { get; set; }
+    public long NextLogOffset { get; set; }
+    public List<string>? Lines { get; set; }
+    public string? Error { get; set; }
 }
 
 public class AgentFrameMessage

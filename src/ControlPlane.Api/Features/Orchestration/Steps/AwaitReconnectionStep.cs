@@ -31,7 +31,19 @@ public class AwaitReconnectionStep : IJobStep
 
         try
         {
-            var session = await context.ConnectionManager.WaitForReconnectAsync(context.HostId, _timeout, ct);
+            var preRebootBootId = context.State.TryGetValue("PreRebootBootId", out var bootVal) ? bootVal as string : null;
+            var preRebootSessionId = context.State.TryGetValue("PreRebootSessionId", out var sessVal) ? sessVal as string : null;
+            DateTimeOffset? rebootDispatchedAt = context.State.TryGetValue("RebootDispatchedAt", out var dispVal) && dispVal is DateTimeOffset dto
+                ? dto
+                : null;
+
+            var session = await context.ConnectionManager.WaitForReconnectAsync(
+                context.HostId,
+                _timeout,
+                preRebootBootId,
+                preRebootSessionId,
+                rebootDispatchedAt,
+                ct);
 
             // Allow initial heartbeat to populate running kernel details
             string? postRebootKernel = null;

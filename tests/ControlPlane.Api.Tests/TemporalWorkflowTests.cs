@@ -79,6 +79,8 @@ public class TemporalWorkflowTests : IDisposable
     private class TestCommandExecutor : IAgentCommandExecutor
     {
         public Func<string, string[], AgentCommandResult>? Handler { get; set; }
+        public Func<Guid, Guid, string, string[], AgentDetachedCommandResponse>? DetachedStartHandler { get; set; }
+        public Func<Guid, Guid, long, int, AgentDetachedCommandResponse>? DetachedPollHandler { get; set; }
 
         public Task<AgentCommandResult> ExecuteCommandAsync(
             Guid hostId,
@@ -95,6 +97,50 @@ public class TemporalWorkflowTests : IDisposable
         }
 
         public void NotifyFrame(Guid hostId, AgentFrameData frame) { }
+
+        public Task<AgentDetachedCommandResponse> StartDetachedCommandAsync(
+            Guid hostId,
+            Guid jobId,
+            string command,
+            string[] args,
+            TimeSpan? timeout = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (DetachedStartHandler != null)
+            {
+                return Task.FromResult(DetachedStartHandler(hostId, jobId, command, args));
+            }
+
+            return Task.FromResult(new AgentDetachedCommandResponse
+            {
+                JobId = jobId,
+                Accepted = true,
+                State = "running"
+            });
+        }
+
+        public Task<AgentDetachedCommandResponse> PollDetachedCommandAsync(
+            Guid hostId,
+            Guid jobId,
+            long logOffset,
+            int maxBytes = 4096,
+            TimeSpan? timeout = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (DetachedPollHandler != null)
+            {
+                return Task.FromResult(DetachedPollHandler(hostId, jobId, logOffset, maxBytes));
+            }
+
+            return Task.FromResult(new AgentDetachedCommandResponse
+            {
+                JobId = jobId,
+                Accepted = true,
+                State = "completed",
+                ExitCode = 0,
+                NextLogOffset = logOffset
+            });
+        }
     }
 
     private class TestProxmoxClient : IProxmoxClient
@@ -842,5 +888,245 @@ public class TemporalWorkflowTests : IDisposable
 
         var logCount = await db.StepLogs.CountAsync(l => l.JobId == nonexistentJobId);
         Assert.Equal(0, logCount);
+    }
+
+    [Fact]
+    public async Task AgentActivities_StartPackageUpgradeAsync_UsesDetached_FallsBackToLegacy_AndThrowsWhenOffline()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton(CreateDbContext());
+        var scopeFactory = services.BuildServiceProvider().GetRequiredService<IServiceScopeFactory>();
+
+        var connectionManager = new AgentConnectionManager(NullLogger<AgentConnectionManager>.Instance);
+        var hostId = Guid.NewGuid();
+        var jobId = Guid.NewGuid();
+        var detachedInvoked = false;
+
+        var cmdExec = new TestCommandExecutor
+        {
+            DetachedStartHandler = (hId, jId, cmd, args) =>
+            {
+                detachedInvoked = true;
+                return new AgentDetachedCommandResponse
+                {
+                    JobId = jId,
+                    Accepted = true,
+                    AlreadyStarted = false,
+                    State = "running"
+                };
+            }
+        };
+        var logEmitter = new TestWorkflowLogEmitter();
+        var activities = new AgentActivities(
+            connectionManager,
+            cmdExec,
+            scopeFactory,
+            logEmitter,
+            NullLogger<AgentActivities>.Instance);
+
+        // 1. Offline -> throws retryable InvalidOperationException
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            activities.StartPackageUpgradeAsync(new AgentUpgradeInput(jobId, hostId, "node-01", "ubuntu")));
+
+        // 2. Online without detached_commands capability -> legacy fallback
+        connectionManager.Register(hostId, "node-01", new TestWebSocket());
+        var legacyResult = await activities.StartPackageUpgradeAsync(new AgentUpgradeInput(jobId, hostId, "node-01", "ubuntu"));
+        Assert.True(legacyResult.Success);
+        Assert.False(legacyResult.DetachedSupported);
+        Assert.Equal("legacy", legacyResult.State);
+        Assert.False(detachedInvoked);
+
+        // 3. Online WITH detached_commands capability -> uses detached runner
+        connectionManager.UpdateHeartbeat(hostId, new AgentHeartbeatMessage
+        {
+            Hostname = "node-01",
+            Capabilities = new List<string> { "detached_commands" }
+        });
+
+        var detachedResult = await activities.StartPackageUpgradeAsync(new AgentUpgradeInput(jobId, hostId, "node-01", "ubuntu"));
+        Assert.True(detachedResult.Success);
+        Assert.True(detachedResult.DetachedSupported);
+        Assert.Equal("running", detachedResult.State);
+        Assert.True(detachedInvoked);
+    }
+
+    [Fact]
+    public async Task AgentActivities_PollPackageUpgradeStatusAsync_StreamsLogs_HandlesOffline_AndCompletesOrFails()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton(CreateDbContext());
+        var scopeFactory = services.BuildServiceProvider().GetRequiredService<IServiceScopeFactory>();
+
+        var connectionManager = new AgentConnectionManager(NullLogger<AgentConnectionManager>.Instance);
+        var hostId = Guid.NewGuid();
+        var jobId = Guid.NewGuid();
+        var logEmitter = new TestWorkflowLogEmitter();
+        var cmdExec = new TestCommandExecutor();
+        var activities = new AgentActivities(
+            connectionManager,
+            cmdExec,
+            scopeFactory,
+            logEmitter,
+            NullLogger<AgentActivities>.Instance);
+
+        // 1. Offline mid-upgrade -> non-fatal AgentOffline = true
+        var offlinePoll = await activities.PollPackageUpgradeStatusAsync(new AgentPollUpgradeInput(jobId, hostId, "node-01", LogOffset: 128));
+        Assert.Equal("offline", offlinePoll.State);
+        Assert.True(offlinePoll.AgentOffline);
+        Assert.Equal(128, offlinePoll.NextLogOffset);
+
+        // 2. Online running -> streams lines and advances offset
+        connectionManager.Register(hostId, "node-01", new TestWebSocket());
+        cmdExec.DetachedPollHandler = (_, jId, offset, _) => new AgentDetachedCommandResponse
+        {
+            JobId = jId,
+            Accepted = true,
+            State = "running",
+            NextLogOffset = offset + 42,
+            Lines = new List<string> { "Unpacking systemd...", "Setting up systemd..." }
+        };
+
+        var runningPoll = await activities.PollPackageUpgradeStatusAsync(new AgentPollUpgradeInput(jobId, hostId, "node-01", LogOffset: 128));
+        Assert.Equal("running", runningPoll.State);
+        Assert.False(runningPoll.AgentOffline);
+        Assert.Equal(170, runningPoll.NextLogOffset);
+        Assert.Contains(logEmitter.Logs, l => l.Stream == "stdout" && l.Line == "Unpacking systemd...");
+        Assert.Contains(logEmitter.Logs, l => l.Stream == "stdout" && l.Line == "Setting up systemd...");
+
+        // 3. Completed
+        cmdExec.DetachedPollHandler = (_, jId, offset, _) => new AgentDetachedCommandResponse
+        {
+            JobId = jId,
+            Accepted = true,
+            State = "completed",
+            ExitCode = 0,
+            NextLogOffset = offset + 10,
+            Lines = new List<string> { "Done." }
+        };
+        var completedPoll = await activities.PollPackageUpgradeStatusAsync(new AgentPollUpgradeInput(jobId, hostId, "node-01", LogOffset: 170));
+        Assert.Equal("completed", completedPoll.State);
+        Assert.Equal(0, completedPoll.ExitCode);
+        Assert.Equal(180, completedPoll.NextLogOffset);
+
+        // 4. Failed
+        cmdExec.DetachedPollHandler = (_, jId, offset, _) => new AgentDetachedCommandResponse
+        {
+            JobId = jId,
+            Accepted = true,
+            State = "failed",
+            ExitCode = 100,
+            NextLogOffset = offset,
+            Error = "dpkg returned error"
+        };
+        var failedPoll = await activities.PollPackageUpgradeStatusAsync(new AgentPollUpgradeInput(jobId, hostId, "node-01", LogOffset: 180));
+        Assert.Equal("failed", failedPoll.State);
+        Assert.Equal(100, failedPoll.ExitCode);
+        Assert.Contains("dpkg returned error", failedPoll.Message);
+    }
+
+    [Fact]
+    public async Task AgentActivities_CheckAgentReconnectedAsync_EnforcesBootIdChange_AndLegacyDisconnect()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton(CreateDbContext());
+        var scopeFactory = services.BuildServiceProvider().GetRequiredService<IServiceScopeFactory>();
+
+        var connectionManager = new AgentConnectionManager(NullLogger<AgentConnectionManager>.Instance);
+        var hostId = Guid.NewGuid();
+        var jobId = Guid.NewGuid();
+        var logEmitter = new TestWorkflowLogEmitter();
+        var activities = new AgentActivities(
+            connectionManager,
+            new TestCommandExecutor(),
+            scopeFactory,
+            logEmitter,
+            NullLogger<AgentActivities>.Instance);
+
+        // Register agent with pre-reboot BootId
+        connectionManager.Register(hostId, "node-01", new TestWebSocket());
+        connectionManager.UpdateHeartbeat(hostId, new AgentHeartbeatMessage
+        {
+            Hostname = "node-01",
+            BootId = "boot-aaa-111",
+            SessionId = "sess-1",
+            KernelVersion = "6.8.0-1"
+        });
+
+        // Same BootId -> MUST NOT report reconnected
+        var sameBoot = await activities.CheckAgentReconnectedAsync(new AgentCheckReconnectedInput(
+            jobId, hostId, "node-01", PreRebootKernel: "6.8.0-1", PreRebootBootId: "boot-aaa-111", PreRebootSessionId: "sess-1", RebootDispatchedAt: DateTimeOffset.UtcNow));
+        Assert.False(sameBoot.Reconnected);
+        Assert.True(sameBoot.AgentOnline);
+
+        // Different BootId -> MUST report reconnected
+        connectionManager.UpdateHeartbeat(hostId, new AgentHeartbeatMessage
+        {
+            Hostname = "node-01",
+            BootId = "boot-bbb-222",
+            SessionId = "sess-2",
+            KernelVersion = "6.8.0-2"
+        });
+        var newBoot = await activities.CheckAgentReconnectedAsync(new AgentCheckReconnectedInput(
+            jobId, hostId, "node-01", PreRebootKernel: "6.8.0-1", PreRebootBootId: "boot-aaa-111", PreRebootSessionId: "sess-1", RebootDispatchedAt: DateTimeOffset.UtcNow));
+        Assert.True(newBoot.Reconnected);
+        Assert.Equal("boot-bbb-222", newBoot.CurrentBootId);
+        Assert.Equal("6.8.0-2", newBoot.KernelVersion);
+
+        // Legacy agent (no BootId): must NOT report reconnected before disconnect is observed
+        var legacyHostId = Guid.NewGuid();
+        var ws1 = new TestWebSocket();
+        connectionManager.Register(legacyHostId, "legacy-01", ws1);
+        var dispatchedAt = DateTimeOffset.UtcNow;
+
+        var beforeDisconnect = await activities.CheckAgentReconnectedAsync(new AgentCheckReconnectedInput(
+            jobId, legacyHostId, "legacy-01", PreRebootKernel: "6.1.0", PreRebootBootId: null, PreRebootSessionId: "old-sess", RebootDispatchedAt: dispatchedAt, DisconnectObserved: false));
+        Assert.False(beforeDisconnect.Reconnected);
+        Assert.False(beforeDisconnect.DisconnectObserved);
+
+        // Disconnect observed -> offline
+        connectionManager.Unregister(legacyHostId, ws1);
+        var whileOffline = await activities.CheckAgentReconnectedAsync(new AgentCheckReconnectedInput(
+            jobId, legacyHostId, "legacy-01", PreRebootKernel: "6.1.0", PreRebootBootId: null, PreRebootSessionId: "old-sess", RebootDispatchedAt: dispatchedAt, DisconnectObserved: false));
+        Assert.False(whileOffline.Reconnected);
+        Assert.True(whileOffline.DisconnectObserved);
+
+        // Reconnect with fresh session after disconnect
+        await Task.Delay(15);
+        connectionManager.Register(legacyHostId, "legacy-01", new TestWebSocket());
+        connectionManager.UpdateHeartbeat(legacyHostId, new AgentHeartbeatMessage
+        {
+            Hostname = "legacy-01",
+            SessionId = "new-sess",
+            KernelVersion = "6.1.1"
+        });
+
+        var afterReconnect = await activities.CheckAgentReconnectedAsync(new AgentCheckReconnectedInput(
+            jobId, legacyHostId, "legacy-01", PreRebootKernel: "6.1.0", PreRebootBootId: null, PreRebootSessionId: "old-sess", RebootDispatchedAt: dispatchedAt, DisconnectObserved: whileOffline.DisconnectObserved));
+        Assert.True(afterReconnect.Reconnected);
+    }
+
+    [Fact]
+    public async Task HealthProbeActivities_ThrowsRetryableInvalidOperationException_WhenAgentTransientlyOffline()
+    {
+        var services = new ServiceCollection();
+        services.AddHttpClient();
+        var sp = services.BuildServiceProvider();
+        var httpClientFactory = sp.GetRequiredService<IHttpClientFactory>();
+
+        var cmdExec = new TestCommandExecutor
+        {
+            Handler = (_, _) => new AgentCommandResult(false, -1, "Target host agent is offline.")
+        };
+        var logEmitter = new TestWorkflowLogEmitter();
+        var activities = new HealthProbeActivities(
+            cmdExec,
+            httpClientFactory,
+            logEmitter,
+            NullLogger<HealthProbeActivities>.Instance);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            activities.RunHealthProbesAsync(new HealthProbeInput(Guid.NewGuid(), Guid.NewGuid(), "node-01", "ubuntu")));
+
+        Assert.Contains("Transient agent connectivity issue", ex.Message);
     }
 }

@@ -2,6 +2,13 @@
 
 package metrics
 
+import (
+	"fmt"
+	"time"
+)
+
+var otherProcessStartTime = time.Now().UnixNano()
+
 type genericCollector struct{}
 
 func newDefaultCollector() Collector {
@@ -26,4 +33,8 @@ func (c *genericCollector) IsRebootRequired() bool {
 
 func (c *genericCollector) KernelVersion() string {
 	return "non-linux"
+}
+
+func (c *genericCollector) BootID() string {
+	return fmt.Sprintf("proc-%d", otherProcessStartTime)
 }

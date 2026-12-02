@@ -5,6 +5,7 @@ package metrics
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
@@ -13,6 +14,8 @@ import (
 	"syscall"
 	"time"
 )
+
+var linuxProcessStartTime = time.Now().UnixNano()
 
 type linuxCollector struct {
 	mu          sync.Mutex
@@ -188,4 +191,31 @@ func (c *linuxCollector) KernelVersion() string {
 		return strings.TrimSpace(string(data))
 	}
 	return "unknown-linux"
+}
+
+func (c *linuxCollector) BootID() string {
+	return readLinuxBootID("/proc/sys/kernel/random/boot_id", "/proc/stat")
+}
+
+func readLinuxBootID(bootIDPath, procStatPath string) string {
+	if data, err := os.ReadFile(bootIDPath); err == nil {
+		if id := strings.TrimSpace(string(data)); id != "" {
+			return id
+		}
+	}
+
+	if data, err := os.ReadFile(procStatPath); err == nil {
+		scanner := bufio.NewScanner(bytes.NewReader(data))
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "btime ") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 && fields[1] != "" {
+					return "btime-" + fields[1]
+				}
+			}
+		}
+	}
+
+	return fmt.Sprintf("proc-%d", linuxProcessStartTime)
 }
