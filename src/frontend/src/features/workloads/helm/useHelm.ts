@@ -37,7 +37,13 @@ export function useHelmReleases(clusterId: string, namespaceName?: string) {
       return Array.isArray(data) ? data : []
     },
     enabled: Boolean(clusterId),
-    refetchInterval: 15000,
+    refetchInterval: (query) => {
+      const data = query.state.data
+      if (Array.isArray(data) && data.some((r) => !r.updateInfo)) {
+        return 3000
+      }
+      return 15000
+    },
   })
 }
 

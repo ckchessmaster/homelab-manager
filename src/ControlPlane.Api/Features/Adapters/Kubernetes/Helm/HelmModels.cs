@@ -122,3 +122,8 @@ public record HelmCatalogItemDto(
     string Icon,
     string? OfficialUrl = null
 );
+
+public record HelmRepositoryDto(
+    string Name,
+    string Url
+);

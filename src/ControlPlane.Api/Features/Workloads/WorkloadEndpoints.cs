@@ -807,17 +807,9 @@ public static class WorkloadEndpoints
             string clusterId,
             [FromBody] HelmCheckUpdatesRequestDto? req,
             IWorkloadService workloadService,
-            IHelmUpdateService helmUpdateService,
             CancellationToken ct) =>
         {
-            var releases = await workloadService.ListHelmReleasesAsync(clusterId, null, ct);
-            if (req?.ReleaseNames != null && req.ReleaseNames.Count > 0)
-            {
-                var filterSet = new HashSet<string>(req.ReleaseNames, StringComparer.OrdinalIgnoreCase);
-                releases = releases.Where(r => filterSet.Contains(r.Name)).ToList();
-            }
-
-            var results = await helmUpdateService.CheckReleasesAsync(releases, req?.Force ?? false, ct);
+            var results = await workloadService.CheckHelmUpdatesAsync(clusterId, req?.Force ?? false, req?.ReleaseNames, ct);
             return Results.Ok(results);
         })
         .RequireAuthorization(AuthConstants.RequireViewer)

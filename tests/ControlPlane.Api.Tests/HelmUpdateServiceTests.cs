@@ -404,4 +404,289 @@ public class HelmUpdateServiceTests
         Assert.Equal("1.2.3", result.LatestVersion);
         Assert.Equal("oci://ghcr.io/ckchessmaster/charts/controlplane", result.RepoUrl);
     }
+
+    [Fact]
+    public async Task CheckChartUpdateAsync_UsesTsQueryWeb_AndPrefersHighStarOfficialOverVerifiedMirror()
+    {
+        string? capturedSearchUri = null;
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+            if (uri.Contains("artifacthub.io/api/v1/packages/search"))
+            {
+                capturedSearchUri = uri;
+                var responseJson = JsonSerializer.Serialize(new
+                {
+                    packages = new object[]
+                    {
+                        new
+                        {
+                            name = "longhorn",
+                            version = "1.5.1",
+                            app_version = "v1.5.0",
+                            official = false,
+                            deprecated = false,
+                            stars = 1,
+                            production_organizations_count = 0,
+                            repository = new
+                            {
+                                name = "samipsolutions",
+                                url = "https://helm.samipsolutions.fi",
+                                verified_publisher = true
+                            }
+                        },
+                        new
+                        {
+                            name = "longhorn",
+                            version = "1.13.0",
+                            app_version = "v1.13.0",
+                            official = false,
+                            deprecated = false,
+                            stars = 227,
+                            production_organizations_count = 5,
+                            repository = new
+                            {
+                                name = "longhorn",
+                                url = "https://charts.longhorn.io",
+                                verified_publisher = false
+                            }
+                        }
+                    }
+                });
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(responseJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        var factory = new FakeHttpClientFactory(handler);
+        var service = new HelmUpdateService(factory, cache, NullLogger<HelmUpdateService>.Instance);
+
+        var result = await service.CheckChartUpdateAsync("longhorn", "1.10.0", "v1.10.0");
+
+        Assert.NotNull(capturedSearchUri);
+        Assert.Contains("ts_query_web=longhorn", capturedSearchUri);
+        Assert.DoesNotContain("&name=", capturedSearchUri);
+        Assert.True(result.IsOutdated);
+        Assert.Equal("1.13.0", result.LatestVersion);
+        Assert.Equal("https://charts.longhorn.io", result.RepoUrl);
+    }
+
+    [Fact]
+    public async Task CheckChartUpdateAsync_FallsBackToAvailableVersions_WhenTopArtifactHubVersionIsPreRelease()
+    {
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+            if (uri.Contains("artifacthub.io/api/v1/packages/search"))
+            {
+                var searchJson = JsonSerializer.Serialize(new
+                {
+                    packages = new[]
+                    {
+                        new
+                        {
+                            name = "cilium",
+                            version = "1.21.0-pre.4",
+                            app_version = "1.21.0-pre.4",
+                            official = true,
+                            deprecated = false,
+                            stars = 202,
+                            production_organizations_count = 7,
+                            repository = new
+                            {
+                                name = "cilium",
+                                url = "https://helm.cilium.io/",
+                                verified_publisher = true
+                            }
+                        }
+                    }
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(searchJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (uri.Contains("artifacthub.io/api/v1/packages/helm/cilium/cilium"))
+            {
+                var detailJson = JsonSerializer.Serialize(new
+                {
+                    available_versions = new[]
+                    {
+                        new { version = "1.21.0-pre.4" },
+                        new { version = "1.20.4" },
+                        new { version = "1.19.2" }
+                    }
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(detailJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        var factory = new FakeHttpClientFactory(handler);
+        var service = new HelmUpdateService(factory, cache, NullLogger<HelmUpdateService>.Instance);
+
+        var result = await service.CheckChartUpdateAsync("cilium", "1.19.0", "1.19.0");
+
+        Assert.True(result.IsOutdated);
+        Assert.Equal("1.20.4", result.LatestVersion);
+        Assert.Equal("minor", result.UpdateType);
+    }
+
+    [Fact]
+    public async Task CheckChartUpdateAsync_IndexYamlHandlesOver2000Lines_StopsAtNextChart_AndSelectsHighestStable()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("apiVersion: v1");
+        sb.AppendLine("entries:");
+        sb.AppendLine("  earlier-chart:");
+        for (int i = 0; i < 1200; i++)
+        {
+            sb.AppendLine($"    - version: 0.0.{i}");
+            sb.AppendLine($"      appVersion: 0.0.{i}");
+        }
+        // Target chart appears well past line 2,000 and lists versions oldest-first
+        sb.AppendLine("  target-chart:");
+        sb.AppendLine("    - appVersion: 1.0.0");
+        sb.AppendLine("      version: 1.0.0");
+        sb.AppendLine("    - appVersion: 1.2.5");
+        sb.AppendLine("      version: 1.2.5");
+        sb.AppendLine("    - appVersion: 2.0.0-rc.1");
+        sb.AppendLine("      version: 2.0.0-rc.1");
+        // Next chart under entries: must NOT bleed into target-chart
+        sb.AppendLine("  unrelated-next-chart:");
+        sb.AppendLine("    - version: 99.0.0");
+        sb.AppendLine("      appVersion: 99.0.0");
+
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+            if (uri.Contains("index.yaml"))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(sb.ToString(), Encoding.UTF8, "text/yaml")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"packages\":[]}", Encoding.UTF8, "application/json")
+            };
+        });
+
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        var factory = new FakeHttpClientFactory(handler);
+        var service = new HelmUpdateService(factory, cache, NullLogger<HelmUpdateService>.Instance);
+
+        var result = await service.CheckChartUpdateAsync("target-chart", "1.0.0", "1.0.0", "https://charts.homelab.local");
+
+        Assert.True(result.IsOutdated);
+        Assert.Equal("1.2.5", result.LatestVersion);
+        Assert.Equal("1.2.5", result.LatestAppVersion);
+        Assert.DoesNotContain("99.0.0", result.AvailableVersions!);
+    }
+
+    [Fact]
+    public async Task CheckChartUpdateAsync_OciNormalizesDockerIoAndSkipsPreReleaseTags()
+    {
+        string? requestedTagsUrl = null;
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+            if (uri.Contains("artifacthub.io"))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"packages\":[]}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (uri.Contains("registry-1.docker.io/v2/bitnamicharts/redis/tags/list"))
+            {
+                requestedTagsUrl = uri;
+                var tagsJson = JsonSerializer.Serialize(new
+                {
+                    name = "bitnamicharts/redis",
+                    tags = new[] { "19.0.0", "20.1.0", "21.0.0-beta.1" }
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(tagsJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        var factory = new FakeHttpClientFactory(handler);
+        var service = new HelmUpdateService(factory, cache, NullLogger<HelmUpdateService>.Instance);
+
+        var result = await service.CheckChartUpdateAsync("redis", "19.0.0", "7.2.0", "oci://docker.io/bitnamicharts/redis");
+
+        Assert.NotNull(requestedTagsUrl);
+        Assert.True(result.IsOutdated);
+        Assert.Equal("20.1.0", result.LatestVersion);
+    }
+
+    [Fact]
+    public async Task CheckReleasesAsync_UsesRepoHints_AndSeparatesSameChartAcrossDifferentRepos()
+    {
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+            if (uri.Contains("repo-a.local/index.yaml"))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("entries:\n  mychart:\n    - version: 1.5.0\n", Encoding.UTF8, "text/yaml")
+                };
+            }
+            if (uri.Contains("repo-b.local/index.yaml"))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("entries:\n  mychart:\n    - version: 1.2.0\n", Encoding.UTF8, "text/yaml")
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"packages\":[]}", Encoding.UTF8, "application/json")
+            };
+        });
+
+        var cache = new MemoryCache(new MemoryCacheOptions());
+        var factory = new FakeHttpClientFactory(handler);
+        var service = new HelmUpdateService(factory, cache, NullLogger<HelmUpdateService>.Instance);
+
+        var releases = new List<HelmReleaseSummaryDto>
+        {
+            new("rel-a", "ns-a", 1, DateTimeOffset.UtcNow, "deployed", "mychart-1.2.0", "mychart", "1.2.0", "1.0.0"),
+            new("rel-b", "ns-b", 1, DateTimeOffset.UtcNow, "deployed", "mychart-1.2.0", "mychart", "1.2.0", "1.0.0")
+        };
+        var hints = new Dictionary<string, string>
+        {
+            ["ns-a/rel-a"] = "https://repo-a.local",
+            ["ns-b/rel-b"] = "https://repo-b.local"
+        };
+
+        var results = await service.CheckReleasesAsync(releases, hints);
+
+        Assert.True(results["ns-a/rel-a"].IsOutdated);
+        Assert.Equal("1.5.0", results["ns-a/rel-a"].LatestVersion);
+        Assert.False(results["ns-b/rel-b"].IsOutdated);
+        Assert.Equal("1.2.0", results["ns-b/rel-b"].LatestVersion);
+    }
 }

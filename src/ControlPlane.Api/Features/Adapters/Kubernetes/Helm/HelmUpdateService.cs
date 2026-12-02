@@ -20,14 +20,15 @@ public class HelmUpdateService : IHelmUpdateService
 
     public const string HttpClientName = "HelmRegistryClient";
     private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(30);
-    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan NegativeCacheDuration = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(10);
 
     private static readonly Regex SemVerRegex = new(
         @"^v?(?<major>\d+)(?:\.(?<minor>\d+))?(?:\.(?<patch>\d+))?(?:\.(?<build>\d+))?(?<flavor>[-_].*)?$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex PreReleaseRegex = new(
-        @"(?:[-._](?:rc|beta|alpha|preview|dev|nightly|canary|next|test))",
+        @"(?:[-._](?:pre|preview|rc|beta|alpha|dev|nightly|canary|next|test|snapshot|edge)(?:$|[-._\d]))",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     public HelmUpdateService(
@@ -49,17 +50,32 @@ public class HelmUpdateService : IHelmUpdateService
 
         if (_latestResults.TryGetValue(key, out var cached))
         {
-            return cached;
+            if (IsCacheEntryValid(cached))
+            {
+                return cached;
+            }
+            _latestResults.TryRemove(key, out _);
         }
 
         var cacheKey = $"helm-upd:{key}";
         if (_cache.TryGetValue<HelmChartUpdateInfoDto>(cacheKey, out var memCached) && memCached != null)
         {
-            _latestResults[key] = memCached;
-            return memCached;
+            if (IsCacheEntryValid(memCached))
+            {
+                _latestResults[key] = memCached;
+                return memCached;
+            }
+            _cache.Remove(cacheKey);
         }
 
         return null;
+    }
+
+    private static bool IsCacheEntryValid(HelmChartUpdateInfoDto entry)
+    {
+        if (!entry.CheckedAt.HasValue) return true;
+        var ttl = string.IsNullOrWhiteSpace(entry.LatestVersion) ? NegativeCacheDuration : CacheDuration;
+        return (DateTimeOffset.UtcNow - entry.CheckedAt.Value) <= ttl;
     }
 
     public IReadOnlyDictionary<string, HelmChartUpdateInfoDto> GetAllCached()
@@ -97,33 +113,7 @@ public class HelmUpdateService : IHelmUpdateService
             var (hubVersion, _, _, repoName) = await QueryArtifactHubAsync(clean, effectiveRepo, ct);
             if (!string.IsNullOrWhiteSpace(repoName))
             {
-                var client = _httpClientFactory.CreateClient(HttpClientName);
-                client.Timeout = RequestTimeout;
-                var detailUrl = $"https://artifacthub.io/api/v1/packages/helm/{Uri.EscapeDataString(repoName)}/{Uri.EscapeDataString(clean)}";
-                using var detailReq = new HttpRequestMessage(HttpMethod.Get, detailUrl);
-                detailReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-                detailReq.Headers.UserAgent.ParseAdd("ControlPlane-HomelabManager/1.0");
-
-                using var detailResp = await client.SendAsync(detailReq, ct);
-                if (detailResp.IsSuccessStatusCode)
-                {
-                    var detailJson = await detailResp.Content.ReadAsStringAsync(ct);
-                    using var detailDoc = JsonDocument.Parse(detailJson);
-                    if (detailDoc.RootElement.TryGetProperty("available_versions", out var avProp) && avProp.ValueKind == JsonValueKind.Array)
-                    {
-                        foreach (var vObj in avProp.EnumerateArray())
-                        {
-                            if (vObj.TryGetProperty("version", out var vVal))
-                            {
-                                var verStr = vVal.GetString();
-                                if (!string.IsNullOrWhiteSpace(verStr))
-                                {
-                                    versions.Add(verStr.Trim());
-                                }
-                            }
-                        }
-                    }
-                }
+                versions.AddRange(await QueryArtifactHubPackageVersionsAsync(repoName, clean, ct));
             }
             if (versions.Count == 0 && !string.IsNullOrWhiteSpace(hubVersion))
             {
@@ -140,12 +130,12 @@ public class HelmUpdateService : IHelmUpdateService
         {
             if (effectiveRepo.StartsWith("oci://", StringComparison.OrdinalIgnoreCase))
             {
-                var (_, _, ociVersions) = await QueryOciTagsAsync(clean, effectiveRepo, ct);
+                var (_, _, ociVersions) = await QueryOciTagsAsync(clean, effectiveRepo, allowPreRelease: true, ct);
                 versions.AddRange(ociVersions);
             }
             else
             {
-                var (_, _, yamlVersions) = await QueryIndexYamlAsync(clean, effectiveRepo, ct);
+                var (_, _, yamlVersions) = await QueryIndexYamlAsync(clean, effectiveRepo, allowPreRelease: true, ct);
                 versions.AddRange(yamlVersions);
             }
         }
@@ -169,23 +159,42 @@ public class HelmUpdateService : IHelmUpdateService
         return sorted;
     }
 
+    public Task<Dictionary<string, HelmChartUpdateInfoDto>> CheckReleasesAsync(
+        IEnumerable<HelmReleaseSummaryDto> releases,
+        bool forceRefresh = false,
+        CancellationToken ct = default)
+        => CheckReleasesAsync(releases, null, forceRefresh, ct);
+
     public async Task<Dictionary<string, HelmChartUpdateInfoDto>> CheckReleasesAsync(
         IEnumerable<HelmReleaseSummaryDto> releases,
+        IReadOnlyDictionary<string, string>? repoHints,
         bool forceRefresh = false,
         CancellationToken ct = default)
     {
         var releaseList = releases.ToList();
         var results = new Dictionary<string, HelmChartUpdateInfoDto>(StringComparer.OrdinalIgnoreCase);
 
-        // Group by distinct ChartName + ChartVersion to avoid redundant upstream requests
+        static string? ResolveHint(HelmReleaseSummaryDto r, IReadOnlyDictionary<string, string>? hints)
+        {
+            if (hints == null || hints.Count == 0) return null;
+            var relKey = $"{r.Namespace}/{r.Name}";
+            if (hints.TryGetValue(relKey, out var relUrl) && !string.IsNullOrWhiteSpace(relUrl))
+                return relUrl;
+            if (!string.IsNullOrWhiteSpace(r.ChartName) && hints.TryGetValue(r.ChartName.Trim(), out var chartUrl) && !string.IsNullOrWhiteSpace(chartUrl))
+                return chartUrl;
+            return null;
+        }
+
+        // Group by distinct ChartName + ChartVersion + RepoUrl hint to avoid redundant upstream requests
         var distinctCharts = releaseList
             .Where(r => !string.IsNullOrWhiteSpace(r.ChartName) && !string.IsNullOrWhiteSpace(r.ChartVersion))
-            .GroupBy(r => (ChartName: r.ChartName.Trim(), Version: r.ChartVersion.Trim()),
-                     r => r,
-                     (key, group) => (key.ChartName, key.Version, Sample: group.First()))
+            .Select(r => (Release: r, ChartName: r.ChartName.Trim(), Version: r.ChartVersion.Trim(), RepoUrl: ResolveHint(r, repoHints)?.Trim() ?? ""))
+            .GroupBy(x => (x.ChartName, x.Version, x.RepoUrl),
+                     x => x.Release,
+                     (key, group) => (key.ChartName, key.Version, key.RepoUrl, Sample: group.First()))
             .ToList();
 
-        var chartUpdates = new ConcurrentDictionary<(string ChartName, string Version), HelmChartUpdateInfoDto>();
+        var chartUpdates = new ConcurrentDictionary<(string ChartName, string Version, string RepoUrl), HelmChartUpdateInfoDto>();
 
         var parallelOptions = new ParallelOptions
         {
@@ -201,11 +210,11 @@ public class HelmUpdateService : IHelmUpdateService
                     item.ChartName,
                     item.Version,
                     item.Sample.AppVersion,
-                    null,
+                    string.IsNullOrWhiteSpace(item.RepoUrl) ? null : item.RepoUrl,
                     forceRefresh,
                     token
                 );
-                chartUpdates[(item.ChartName, item.Version)] = update;
+                chartUpdates[(item.ChartName, item.Version, item.RepoUrl)] = update;
             }
             catch (Exception ex)
             {
@@ -216,7 +225,8 @@ public class HelmUpdateService : IHelmUpdateService
         foreach (var r in releaseList)
         {
             var relKey = $"{r.Namespace}/{r.Name}";
-            if (chartUpdates.TryGetValue((r.ChartName.Trim(), r.ChartVersion.Trim()), out var update))
+            var hint = ResolveHint(r, repoHints)?.Trim() ?? "";
+            if (chartUpdates.TryGetValue((r.ChartName.Trim(), r.ChartVersion.Trim(), hint), out var update))
             {
                 results[relKey] = update;
             }
@@ -254,7 +264,13 @@ public class HelmUpdateService : IHelmUpdateService
 
         if (!forceRefresh && GetCached(cleanChart, cleanVer) is { } existing)
         {
-            return existing;
+            // Re-check if caller supplied a repoUrl that wasn't used for the cached negative/different result
+            var hasNewRepoHint = !string.IsNullOrWhiteSpace(repoUrl) &&
+                !string.Equals(existing.RepoUrl?.TrimEnd('/'), repoUrl.Trim().TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
+            if (!hasNewRepoHint)
+            {
+                return existing;
+            }
         }
 
         try
@@ -272,8 +288,10 @@ public class HelmUpdateService : IHelmUpdateService
                 }
             }
 
+            bool isCurrentPreRelease = PreReleaseRegex.IsMatch(cleanVer);
+
             // Step 1: Query Artifact Hub
-            var (hubVersion, hubAppVersion, hubRepoUrl, _) = await QueryArtifactHubAsync(cleanChart, effectiveRepoUrl, ct);
+            var (hubVersion, hubAppVersion, hubRepoUrl, hubRepoName) = await QueryArtifactHubAsync(cleanChart, effectiveRepoUrl, ct);
 
             string? candidateVersion = hubVersion;
             string? candidateAppVersion = hubAppVersion;
@@ -281,33 +299,64 @@ public class HelmUpdateService : IHelmUpdateService
 
             var availableVersionsCacheKey = $"helm-versions:{cleanChart.ToLowerInvariant()}:{resolvedRepoUrl ?? ""}";
 
-            // Step 2: Fallback to direct index.yaml or OCI tags ONLY if Artifact Hub yielded nothing and repoUrl is known
-            if (string.IsNullOrWhiteSpace(candidateVersion) && !string.IsNullOrWhiteSpace(resolvedRepoUrl))
+            // Step 1b: If Artifact Hub's latest version is a pre-release while installed chart is stable,
+            // inspect available_versions from the package detail endpoint to find the latest stable release.
+            if (!string.IsNullOrWhiteSpace(candidateVersion) &&
+                !isCurrentPreRelease &&
+                PreReleaseRegex.IsMatch(candidateVersion) &&
+                !string.IsNullOrWhiteSpace(hubRepoName))
+            {
+                var hubVersions = await QueryArtifactHubPackageVersionsAsync(hubRepoName, cleanChart, ct);
+                if (hubVersions.Count > 0)
+                {
+                    var sortedHubVersions = SortVersionsDescending(hubVersions);
+                    _cache.Set(availableVersionsCacheKey, sortedHubVersions.Take(50).ToList(), CacheDuration);
+
+                    var bestStable = sortedHubVersions.FirstOrDefault(v => !PreReleaseRegex.IsMatch(v));
+                    if (!string.IsNullOrWhiteSpace(bestStable))
+                    {
+                        candidateVersion = bestStable;
+                        // AppVersion from search belonged to the pre-release; clear if version changed unless equal
+                        if (!string.Equals(bestStable, hubVersion, StringComparison.OrdinalIgnoreCase))
+                        {
+                            candidateAppVersion = null;
+                        }
+                    }
+                }
+            }
+
+            // Step 2: Fallback to direct index.yaml or OCI tags if Artifact Hub yielded nothing (or only a pre-release for an HTTP/OCI repo)
+            bool needsFallback = string.IsNullOrWhiteSpace(candidateVersion) ||
+                (!isCurrentPreRelease && PreReleaseRegex.IsMatch(candidateVersion) && !string.IsNullOrWhiteSpace(resolvedRepoUrl));
+
+            if (needsFallback && !string.IsNullOrWhiteSpace(resolvedRepoUrl))
             {
                 if (resolvedRepoUrl.StartsWith("oci://", StringComparison.OrdinalIgnoreCase))
                 {
-                    var (ociVersion, ociAppVersion, ociVersions) = await QueryOciTagsAsync(cleanChart, resolvedRepoUrl, ct);
-                    if (!string.IsNullOrWhiteSpace(ociVersion))
+                    var (ociVersion, ociAppVersion, ociVersions) = await QueryOciTagsAsync(cleanChart, resolvedRepoUrl, isCurrentPreRelease, ct);
+                    if (!string.IsNullOrWhiteSpace(ociVersion) &&
+                        (string.IsNullOrWhiteSpace(candidateVersion) || (!isCurrentPreRelease && !PreReleaseRegex.IsMatch(ociVersion))))
                     {
                         candidateVersion = ociVersion;
                         candidateAppVersion = ociAppVersion;
                     }
                     if (ociVersions.Count > 0)
                     {
-                        _cache.Set(availableVersionsCacheKey, ociVersions, CacheDuration);
+                        _cache.Set(availableVersionsCacheKey, ociVersions.Take(50).ToList(), CacheDuration);
                     }
                 }
                 else
                 {
-                    var (yamlVersion, yamlAppVersion, yamlVersions) = await QueryIndexYamlAsync(cleanChart, resolvedRepoUrl, ct);
-                    if (!string.IsNullOrWhiteSpace(yamlVersion))
+                    var (yamlVersion, yamlAppVersion, yamlVersions) = await QueryIndexYamlAsync(cleanChart, resolvedRepoUrl, isCurrentPreRelease, ct);
+                    if (!string.IsNullOrWhiteSpace(yamlVersion) &&
+                        (string.IsNullOrWhiteSpace(candidateVersion) || (!isCurrentPreRelease && !PreReleaseRegex.IsMatch(yamlVersion))))
                     {
                         candidateVersion = yamlVersion;
                         candidateAppVersion = yamlAppVersion;
                     }
                     if (yamlVersions.Count > 0)
                     {
-                        _cache.Set(availableVersionsCacheKey, yamlVersions, CacheDuration);
+                        _cache.Set(availableVersionsCacheKey, yamlVersions.Take(50).ToList(), CacheDuration);
                     }
                 }
             }
@@ -372,7 +421,6 @@ public class HelmUpdateService : IHelmUpdateService
             }
 
             // Don't flag as outdated if candidate is pre-release but current is stable
-            bool isCurrentPreRelease = PreReleaseRegex.IsMatch(cleanVer);
             bool isCandidatePreRelease = PreReleaseRegex.IsMatch(candidateVersion);
             if (!isCurrentPreRelease && isCandidatePreRelease)
             {
@@ -471,7 +519,7 @@ public class HelmUpdateService : IHelmUpdateService
             var client = _httpClientFactory.CreateClient(HttpClientName);
             client.Timeout = RequestTimeout;
 
-            var searchUrl = $"https://artifacthub.io/api/v1/packages/search?kind=0&name={Uri.EscapeDataString(chartName)}";
+            var searchUrl = $"https://artifacthub.io/api/v1/packages/search?kind=0&ts_query_web={Uri.EscapeDataString(chartName)}&limit=60&deprecated=false";
             using var request = new HttpRequestMessage(HttpMethod.Get, searchUrl);
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             request.Headers.UserAgent.ParseAdd("ControlPlane-HomelabManager/1.0");
@@ -496,12 +544,19 @@ public class HelmUpdateService : IHelmUpdateService
             foreach (var item in packagesProp.EnumerateArray())
             {
                 var name = item.TryGetProperty("name", out var n) ? n.GetString() : null;
-                if (!string.Equals(name, chartName, StringComparison.OrdinalIgnoreCase)) continue;
+                var normalizedName = item.TryGetProperty("normalized_name", out var nn) ? nn.GetString() : null;
+                if (!string.Equals(name, chartName, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(normalizedName, chartName, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
 
                 var version = item.TryGetProperty("version", out var v) ? v.GetString() : null;
                 var appVersion = item.TryGetProperty("app_version", out var av) ? av.GetString() : null;
                 var official = item.TryGetProperty("official", out var off) && off.GetBoolean();
+                var deprecated = item.TryGetProperty("deprecated", out var dep) && dep.GetBoolean();
                 var stars = item.TryGetProperty("stars", out var st) && st.TryGetInt32(out var s) ? s : 0;
+                var prodOrgCount = item.TryGetProperty("production_organizations_count", out var poc) && poc.TryGetInt32(out var pCount) ? pCount : 0;
 
                 string? repoUrl = null;
                 string? repoName = null;
@@ -517,36 +572,43 @@ public class HelmUpdateService : IHelmUpdateService
                 if (!string.IsNullOrWhiteSpace(version))
                 {
                     matchingPackages.Add(new ArtifactHubCandidate(
-                        Name: name!,
+                        Name: name ?? normalizedName!,
                         Version: version,
                         AppVersion: appVersion,
                         RepoUrl: repoUrl,
                         RepoName: repoName,
                         Official: official,
                         VerifiedPublisher: verifiedPublisher,
-                        Stars: stars
+                        Deprecated: deprecated,
+                        Stars: stars,
+                        ProductionOrganizationsCount: prodOrgCount
                     ));
                 }
             }
 
             if (matchingPackages.Count == 0) return (null, null, null, null);
 
+            var activePackages = matchingPackages.Where(p => !p.Deprecated).ToList();
+            var candidates = activePackages.Count > 0 ? activePackages : matchingPackages;
+
             ArtifactHubCandidate? chosen = null;
 
             // Prioritize package matching preferredRepoUrl if known
             if (!string.IsNullOrWhiteSpace(preferredRepoUrl))
             {
-                var cleanPref = preferredRepoUrl.TrimEnd('/').ToLowerInvariant();
-                chosen = matchingPackages.FirstOrDefault(p =>
+                var cleanPref = NormalizeRepoUrlForComparison(preferredRepoUrl);
+                chosen = candidates.FirstOrDefault(p =>
                     !string.IsNullOrWhiteSpace(p.RepoUrl) &&
-                    cleanPref.Contains(p.RepoUrl.TrimEnd('/').ToLowerInvariant()));
+                    (NormalizeRepoUrlForComparison(p.RepoUrl) == cleanPref ||
+                     cleanPref.Contains(NormalizeRepoUrlForComparison(p.RepoUrl), StringComparison.OrdinalIgnoreCase)));
             }
 
-            // Otherwise pick highest score: verified publisher > official > stars
-            chosen ??= matchingPackages
-                .OrderByDescending(p => p.VerifiedPublisher)
-                .ThenByDescending(p => p.Official)
+            // Otherwise pick highest authority: official > stars > production orgs > verified publisher
+            chosen ??= candidates
+                .OrderByDescending(p => p.Official)
                 .ThenByDescending(p => p.Stars)
+                .ThenByDescending(p => p.ProductionOrganizationsCount)
+                .ThenByDescending(p => p.VerifiedPublisher)
                 .First();
 
             return (chosen.Version, chosen.AppVersion, chosen.RepoUrl, chosen.RepoName);
@@ -558,9 +620,53 @@ public class HelmUpdateService : IHelmUpdateService
         }
     }
 
+    private async Task<List<string>> QueryArtifactHubPackageVersionsAsync(
+        string repoName,
+        string chartName,
+        CancellationToken ct)
+    {
+        var versions = new List<string>();
+        try
+        {
+            var client = _httpClientFactory.CreateClient(HttpClientName);
+            client.Timeout = RequestTimeout;
+            var detailUrl = $"https://artifacthub.io/api/v1/packages/helm/{Uri.EscapeDataString(repoName)}/{Uri.EscapeDataString(chartName)}";
+            using var detailReq = new HttpRequestMessage(HttpMethod.Get, detailUrl);
+            detailReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            detailReq.Headers.UserAgent.ParseAdd("ControlPlane-HomelabManager/1.0");
+
+            using var detailResp = await client.SendAsync(detailReq, ct);
+            if (!detailResp.IsSuccessStatusCode) return versions;
+
+            var detailJson = await detailResp.Content.ReadAsStringAsync(ct);
+            using var detailDoc = JsonDocument.Parse(detailJson);
+            if (detailDoc.RootElement.TryGetProperty("available_versions", out var avProp) && avProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var vObj in avProp.EnumerateArray())
+                {
+                    if (vObj.TryGetProperty("version", out var vVal))
+                    {
+                        var verStr = vVal.GetString();
+                        if (!string.IsNullOrWhiteSpace(verStr))
+                        {
+                            versions.Add(verStr.Trim());
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to get Artifact Hub package detail versions for {Repo}/{Chart}", repoName, chartName);
+        }
+
+        return versions;
+    }
+
     private async Task<(string? Version, string? AppVersion, List<string> Versions)> QueryIndexYamlAsync(
         string chartName,
         string repoUrl,
+        bool allowPreRelease,
         CancellationToken ct)
     {
         var versions = new List<string>();
@@ -587,63 +693,101 @@ public class HelmUpdateService : IHelmUpdateService
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!response.IsSuccessStatusCode) return (null, null, versions);
 
-            // Read up to 256KB to avoid huge index downloads
             using var stream = await response.Content.ReadAsStreamAsync(ct);
             using var reader = new StreamReader(stream);
 
             string? line;
             bool inChartBlock = false;
-            string? foundVersion = null;
-            string? foundAppVersion = null;
+            int? chartIndent = null;
             int linesRead = 0;
+            const int MaxIndexLines = 300_000;
+
+            var entriesList = new List<(string Version, string? AppVersion)>();
+            string? currentItemVersion = null;
+            string? currentItemAppVersion = null;
+
+            void FlushCurrentItem()
+            {
+                if (!string.IsNullOrWhiteSpace(currentItemVersion))
+                {
+                    entriesList.Add((currentItemVersion, currentItemAppVersion));
+                }
+                currentItemVersion = null;
+                currentItemAppVersion = null;
+            }
 
             var chartHeaderRegex = new Regex($@"^\s*{Regex.Escape(chartName)}:\s*$", RegexOptions.IgnoreCase);
-            var versionRegex = new Regex(@"^\s*-\s*version:\s*[""']?([^""'\s]+)[""']?", RegexOptions.IgnoreCase);
-            var subVersionRegex = new Regex(@"^\s*version:\s*[""']?([^""'\s]+)[""']?", RegexOptions.IgnoreCase);
-            var appVersionRegex = new Regex(@"^\s*appVersion:\s*[""']?([^""'\s]+)[""']?", RegexOptions.IgnoreCase);
-            var topLevelKeyRegex = new Regex(@"^[a-zA-Z0-9_\-]+:\s*");
+            var listItemStartRegex = new Regex(@"^\s*-\s+(.*)$");
+            var versionRegex = new Regex(@"^\s*(?:-\s*)?version:\s*[""']?([^""'\s]+)[""']?", RegexOptions.IgnoreCase);
+            var appVersionRegex = new Regex(@"^\s*(?:-\s*)?appVersion:\s*[""']?([^""'\s]+)[""']?", RegexOptions.IgnoreCase);
 
-            while ((line = await reader.ReadLineAsync(ct)) != null && linesRead++ < 2000)
+            while ((line = await reader.ReadLineAsync(ct)) != null && linesRead++ < MaxIndexLines)
             {
                 if (!inChartBlock)
                 {
                     if (chartHeaderRegex.IsMatch(line))
                     {
                         inChartBlock = true;
+                        chartIndent = line.Length - line.TrimStart().Length;
                     }
                 }
                 else
                 {
-                    // If we encounter another top-level or same-level unindented key, stop
-                    if (topLevelKeyRegex.IsMatch(line) && !line.StartsWith(" ") && !line.StartsWith("\t"))
+                    if (!string.IsNullOrWhiteSpace(line) && !line.TrimStart().StartsWith('#'))
                     {
-                        break;
+                        var indent = line.Length - line.TrimStart().Length;
+                        var trimmed = line.TrimStart();
+                        if (indent <= chartIndent && !trimmed.StartsWith('-'))
+                        {
+                            break;
+                        }
+                    }
+
+                    if (listItemStartRegex.IsMatch(line))
+                    {
+                        FlushCurrentItem();
                     }
 
                     var vm = versionRegex.Match(line);
-                    if (!vm.Success) vm = subVersionRegex.Match(line);
                     if (vm.Success)
                     {
-                        var v = vm.Groups[1].Value.Trim();
-                        if (foundVersion == null)
-                        {
-                            foundVersion = v;
-                        }
-                        versions.Add(v);
+                        currentItemVersion = vm.Groups[1].Value.Trim();
                     }
 
-                    if (foundAppVersion == null)
+                    var avm = appVersionRegex.Match(line);
+                    if (avm.Success)
                     {
-                        var avm = appVersionRegex.Match(line);
-                        if (avm.Success)
-                        {
-                            foundAppVersion = avm.Groups[1].Value.Trim();
-                        }
+                        currentItemAppVersion = avm.Groups[1].Value.Trim();
                     }
                 }
             }
 
-            return (foundVersion, foundAppVersion, versions);
+            FlushCurrentItem();
+
+            if (entriesList.Count == 0) return (null, null, versions);
+
+            var sortedEntries = entriesList
+                .GroupBy(e => e.Version, StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.First())
+                .OrderByDescending(e =>
+                {
+                    var m = SemVerRegex.Match(e.Version);
+                    return m.Success ? ParseSemVer(m) : (-1, -1, -1, -1);
+                })
+                .ToList();
+
+            versions = sortedEntries.Select(e => e.Version).ToList();
+
+            var chosen = allowPreRelease
+                ? sortedEntries.FirstOrDefault()
+                : sortedEntries.FirstOrDefault(e => !PreReleaseRegex.IsMatch(e.Version));
+
+            if (string.IsNullOrWhiteSpace(chosen.Version))
+            {
+                chosen = sortedEntries.FirstOrDefault();
+            }
+
+            return (chosen.Version, chosen.AppVersion, versions);
         }
         catch (Exception ex)
         {
@@ -655,6 +799,7 @@ public class HelmUpdateService : IHelmUpdateService
     private async Task<(string? Version, string? AppVersion, List<string> Versions)> QueryOciTagsAsync(
         string chartName,
         string ociUrl,
+        bool allowPreRelease,
         CancellationToken ct)
     {
         var versions = new List<string>();
@@ -675,24 +820,31 @@ public class HelmUpdateService : IHelmUpdateService
             var firstSlash = raw.IndexOf('/');
             if (firstSlash <= 0) return (null, null, versions);
 
-            var registry = raw.Substring(0, firstSlash);
+            var rawRegistry = raw.Substring(0, firstSlash);
+            var registry = rawRegistry.Equals("docker.io", StringComparison.OrdinalIgnoreCase) ||
+                           rawRegistry.Equals("index.docker.io", StringComparison.OrdinalIgnoreCase)
+                ? "registry-1.docker.io"
+                : rawRegistry;
             var repository = raw.Substring(firstSlash + 1);
 
             var client = _httpClientFactory.CreateClient(HttpClientName);
             client.Timeout = RequestTimeout;
 
-            var tagsUrl = $"https://{registry}/v2/{repository}/tags/list";
-            using var req = new HttpRequestMessage(HttpMethod.Get, tagsUrl);
-            req.Headers.UserAgent.ParseAdd("ControlPlane-HomelabManager/1.0");
+            var initialTagsUrl = $"https://{registry}/v2/{repository}/tags/list?n=1000";
+            string? bearerToken = null;
+            string? basicAuthHeader = null;
 
-            using var resp = await client.SendAsync(req, ct);
+            // Probe first page & negotiate auth if needed
+            using var probeReq = new HttpRequestMessage(HttpMethod.Get, initialTagsUrl);
+            probeReq.Headers.UserAgent.ParseAdd("ControlPlane-HomelabManager/1.0");
+            using var probeResp = await client.SendAsync(probeReq, ct);
 
-            string tagsJson;
-            if (resp.StatusCode == HttpStatusCode.Unauthorized)
+            string? firstPageJson = null;
+            string? nextPageUrl = null;
+
+            if (probeResp.StatusCode == HttpStatusCode.Unauthorized)
             {
-                var authHeader = resp.Headers.WwwAuthenticate.FirstOrDefault();
-                string? token = null;
-
+                var authHeader = probeResp.Headers.WwwAuthenticate.FirstOrDefault();
                 if (authHeader != null && authHeader.Scheme.Equals("Bearer", StringComparison.OrdinalIgnoreCase))
                 {
                     var param = authHeader.Parameter ?? "";
@@ -718,14 +870,13 @@ public class HelmUpdateService : IHelmUpdateService
                         using var tokenReq = new HttpRequestMessage(HttpMethod.Get, tokenUrlBuilder.ToString());
                         tokenReq.Headers.UserAgent.ParseAdd("ControlPlane-HomelabManager/1.0");
 
-                        // If registry credentials are known (e.g. for ghcr.io), supply Basic auth to obtain the bearer token
                         if (_credentialStore != null)
                         {
-                            var creds = _credentialStore.TryGetCredentials(registry);
+                            var creds = _credentialStore.TryGetCredentials(registry) ?? _credentialStore.TryGetCredentials(rawRegistry);
                             if (creds != null && !string.IsNullOrWhiteSpace(creds.Value.Password))
                             {
-                                var basicAuth = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{creds.Value.Username}:{creds.Value.Password}"));
-                                tokenReq.Headers.Authorization = new AuthenticationHeaderValue("Basic", basicAuth);
+                                var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{creds.Value.Username}:{creds.Value.Password}"));
+                                tokenReq.Headers.Authorization = new AuthenticationHeaderValue("Basic", encoded);
                             }
                         }
 
@@ -737,76 +888,93 @@ public class HelmUpdateService : IHelmUpdateService
                             if (tokenDoc.RootElement.TryGetProperty("token", out var tProp) ||
                                 tokenDoc.RootElement.TryGetProperty("access_token", out tProp))
                             {
-                                token = tProp.GetString();
+                                bearerToken = tProp.GetString();
                             }
                         }
                     }
                 }
                 else if (authHeader != null && authHeader.Scheme.Equals("Basic", StringComparison.OrdinalIgnoreCase) && _credentialStore != null)
                 {
-                    var creds = _credentialStore.TryGetCredentials(registry);
+                    var creds = _credentialStore.TryGetCredentials(registry) ?? _credentialStore.TryGetCredentials(rawRegistry);
                     if (creds != null && !string.IsNullOrWhiteSpace(creds.Value.Password))
                     {
-                        using var directReq = new HttpRequestMessage(HttpMethod.Get, tagsUrl);
-                        var basicAuth = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{creds.Value.Username}:{creds.Value.Password}"));
-                        directReq.Headers.Authorization = new AuthenticationHeaderValue("Basic", basicAuth);
-                        directReq.Headers.UserAgent.ParseAdd("ControlPlane-HomelabManager/1.0");
-                        using var directResp = await client.SendAsync(directReq, ct);
-                        if (directResp.IsSuccessStatusCode)
-                        {
-                            tagsJson = await directResp.Content.ReadAsStringAsync(ct);
-                            goto ParseTags;
-                        }
+                        basicAuthHeader = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{creds.Value.Username}:{creds.Value.Password}"));
                     }
                 }
 
-                if (!string.IsNullOrWhiteSpace(token))
-                {
-                    using var authReq = new HttpRequestMessage(HttpMethod.Get, tagsUrl);
-                    authReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-                    authReq.Headers.UserAgent.ParseAdd("ControlPlane-HomelabManager/1.0");
-                    using var authResp = await client.SendAsync(authReq, ct);
-                    if (!authResp.IsSuccessStatusCode) return (null, null, versions);
-                    tagsJson = await authResp.Content.ReadAsStringAsync(ct);
-                }
-                else
+                if (string.IsNullOrWhiteSpace(bearerToken) && string.IsNullOrWhiteSpace(basicAuthHeader))
                 {
                     return (null, null, versions);
                 }
+
+                using var authReq = new HttpRequestMessage(HttpMethod.Get, initialTagsUrl);
+                authReq.Headers.UserAgent.ParseAdd("ControlPlane-HomelabManager/1.0");
+                if (!string.IsNullOrWhiteSpace(bearerToken))
+                    authReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+                else if (!string.IsNullOrWhiteSpace(basicAuthHeader))
+                    authReq.Headers.Authorization = new AuthenticationHeaderValue("Basic", basicAuthHeader);
+
+                using var authResp = await client.SendAsync(authReq, ct);
+                if (!authResp.IsSuccessStatusCode) return (null, null, versions);
+                firstPageJson = await authResp.Content.ReadAsStringAsync(ct);
+                nextPageUrl = ExtractNextOciLink(authResp, registry);
             }
-            else if (!resp.IsSuccessStatusCode)
+            else if (!probeResp.IsSuccessStatusCode)
             {
                 return (null, null, versions);
             }
             else
             {
-                tagsJson = await resp.Content.ReadAsStringAsync(ct);
+                firstPageJson = await probeResp.Content.ReadAsStringAsync(ct);
+                nextPageUrl = ExtractNextOciLink(probeResp, registry);
             }
 
-        ParseTags:
-            using var doc = JsonDocument.Parse(tagsJson);
-            if (doc.RootElement.TryGetProperty("tags", out var tagsProp) && tagsProp.ValueKind == JsonValueKind.Array)
+            void CollectTagsFromJson(string jsonText)
             {
-                foreach (var tagElem in tagsProp.EnumerateArray())
+                using var doc = JsonDocument.Parse(jsonText);
+                if (doc.RootElement.TryGetProperty("tags", out var tagsProp) && tagsProp.ValueKind == JsonValueKind.Array)
                 {
-                    var tagStr = tagElem.GetString();
-                    if (!string.IsNullOrWhiteSpace(tagStr) && SemVerRegex.IsMatch(tagStr))
+                    foreach (var tagElem in tagsProp.EnumerateArray())
                     {
-                        versions.Add(tagStr.Trim());
+                        var tagStr = tagElem.GetString();
+                        if (!string.IsNullOrWhiteSpace(tagStr) && SemVerRegex.IsMatch(tagStr))
+                        {
+                            versions.Add(tagStr.Trim());
+                        }
                     }
                 }
             }
 
-            var sorted = versions
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderByDescending(v =>
-                {
-                    var m = SemVerRegex.Match(v);
-                    return m.Success ? ParseSemVer(m) : (-1, -1, -1, -1);
-                })
-                .ToList();
+            if (!string.IsNullOrWhiteSpace(firstPageJson))
+            {
+                CollectTagsFromJson(firstPageJson);
+            }
 
-            string? candidateVersion = sorted.FirstOrDefault();
+            // Follow OCI Link pagination up to 4 additional pages
+            int pageCount = 1;
+            while (!string.IsNullOrWhiteSpace(nextPageUrl) && pageCount++ < 5)
+            {
+                using var pageReq = new HttpRequestMessage(HttpMethod.Get, nextPageUrl);
+                pageReq.Headers.UserAgent.ParseAdd("ControlPlane-HomelabManager/1.0");
+                if (!string.IsNullOrWhiteSpace(bearerToken))
+                    pageReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+                else if (!string.IsNullOrWhiteSpace(basicAuthHeader))
+                    pageReq.Headers.Authorization = new AuthenticationHeaderValue("Basic", basicAuthHeader);
+
+                using var pageResp = await client.SendAsync(pageReq, ct);
+                if (!pageResp.IsSuccessStatusCode) break;
+
+                var pageJson = await pageResp.Content.ReadAsStringAsync(ct);
+                CollectTagsFromJson(pageJson);
+                nextPageUrl = ExtractNextOciLink(pageResp, registry);
+            }
+
+            var sorted = SortVersionsDescending(versions);
+
+            string? candidateVersion = allowPreRelease
+                ? sorted.FirstOrDefault()
+                : sorted.FirstOrDefault(v => !PreReleaseRegex.IsMatch(v)) ?? sorted.FirstOrDefault();
+
             return (candidateVersion, candidateVersion, sorted);
         }
         catch (Exception ex)
@@ -816,10 +984,56 @@ public class HelmUpdateService : IHelmUpdateService
         }
     }
 
+    private static string? ExtractNextOciLink(HttpResponseMessage resp, string registry)
+    {
+        if (!resp.Headers.TryGetValues("Link", out var linkValues)) return null;
+        foreach (var linkHeader in linkValues)
+        {
+            var match = Regex.Match(linkHeader, @"<([^>]+)>;\s*rel=""?next""?", RegexOptions.IgnoreCase);
+            if (match.Success)
+            {
+                var rel = match.Groups[1].Value.Trim();
+                if (rel.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                    rel.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                {
+                    return rel;
+                }
+                if (!rel.StartsWith('/')) rel = "/" + rel;
+                return $"https://{registry}{rel}";
+            }
+        }
+        return null;
+    }
+
+    private static List<string> SortVersionsDescending(IEnumerable<string> versions)
+    {
+        return versions
+            .Where(v => !string.IsNullOrWhiteSpace(v))
+            .Select(v => v.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(v =>
+            {
+                var m = SemVerRegex.Match(v);
+                return m.Success ? ParseSemVer(m) : (-1, -1, -1, -1);
+            })
+            .ToList();
+    }
+
+    private static string NormalizeRepoUrlForComparison(string url)
+    {
+        var trimmed = url.Trim().TrimEnd('/');
+        if (trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            return trimmed.Substring("https://".Length).ToLowerInvariant();
+        if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            return trimmed.Substring("http://".Length).ToLowerInvariant();
+        return trimmed.ToLowerInvariant();
+    }
+
     private void SaveToCache(string key, string cacheKey, HelmChartUpdateInfoDto result)
     {
+        var ttl = string.IsNullOrWhiteSpace(result.LatestVersion) ? NegativeCacheDuration : CacheDuration;
         _latestResults[key] = result;
-        _cache.Set(cacheKey, result, CacheDuration);
+        _cache.Set(cacheKey, result, ttl);
     }
 
     private static string BuildKey(string chartName, string version) =>
@@ -852,6 +1066,8 @@ public class HelmUpdateService : IHelmUpdateService
         string? RepoName,
         bool Official,
         bool VerifiedPublisher,
-        int Stars
+        bool Deprecated,
+        int Stars,
+        int ProductionOrganizationsCount
     );
 }

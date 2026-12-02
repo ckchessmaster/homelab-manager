@@ -123,10 +123,20 @@ export function HelmReleaseDetailDrawer({
                   <Sparkles className="w-3 h-3 text-amber-400" />
                   Update available
                 </span>
-              ) : updateInfo && !updateInfo.isOutdated ? (
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-full">
+              ) : updateInfo && !updateInfo.isOutdated && updateInfo.latestVersion ? (
+                <span
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-full"
+                  title={updateInfo.message || undefined}
+                >
                   <Check className="w-3 h-3 text-emerald-400" />
                   Up to date
+                </span>
+              ) : updateInfo && !updateInfo.latestVersion ? (
+                <span
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-400 bg-zinc-800/70 border border-zinc-700 px-2 py-0.5 rounded-full"
+                  title={updateInfo.message || 'No remote repository or version found for chart'}
+                >
+                  Unverified
                 </span>
               ) : null}
             </div>

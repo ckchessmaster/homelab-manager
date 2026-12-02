@@ -877,15 +877,50 @@ public class HelmClient : IHelmClient
         }
     }
 
-    private static (string Name, string Version) ParseChartField(string? chart)
+    public async Task<List<HelmRepositoryDto>> ListRepositoriesAsync(CancellationToken ct = default)
+    {
+        var helmPath = FindHelmPath();
+        if (helmPath == null) return new List<HelmRepositoryDto>();
+
+        try
+        {
+            var (exitCode, stdout, _) = await RunCommandAsync(helmPath, "repo list -o json", 10, ct);
+            if (exitCode != 0 || string.IsNullOrWhiteSpace(stdout) || stdout.Trim() == "[]")
+            {
+                return new List<HelmRepositoryDto>();
+            }
+
+            var raw = JsonSerializer.Deserialize<List<RawHelmRepoEntry>>(stdout);
+            if (raw == null) return new List<HelmRepositoryDto>();
+
+            return raw
+                .Where(r => !string.IsNullOrWhiteSpace(r.Name) && !string.IsNullOrWhiteSpace(r.Url))
+                .Select(r => new HelmRepositoryDto(r.Name!.Trim(), r.Url!.Trim()))
+                .ToList();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to list local Helm repositories");
+            return new List<HelmRepositoryDto>();
+        }
+    }
+
+    public static (string Name, string Version) ParseChartField(string? chart)
     {
         if (string.IsNullOrWhiteSpace(chart)) return ("", "");
-        var match = Regex.Match(chart, @"^(.*?)-(\d+.*)$");
-        if (match.Success)
+        var semverMatch = Regex.Match(chart.Trim(), @"^(.*?)-(v?\d+\.\d+(?:\.\d+)*(?:[-+].*)?)$");
+        if (semverMatch.Success)
         {
-            return (match.Groups[1].Value, match.Groups[2].Value);
+            return (semverMatch.Groups[1].Value, semverMatch.Groups[2].Value);
         }
-        return (chart, "");
+
+        var fallbackMatch = Regex.Match(chart.Trim(), @"^(.*?)-(v?\d+.*)$");
+        if (fallbackMatch.Success)
+        {
+            return (fallbackMatch.Groups[1].Value, fallbackMatch.Groups[2].Value);
+        }
+
+        return (chart.Trim(), "");
     }
 
     private static int ParseRevision(object? revision)
@@ -926,5 +961,10 @@ public class HelmClient : IHelmClient
         [property: JsonPropertyName("chart")] string? Chart,
         [property: JsonPropertyName("app_version")] string? AppVersion,
         [property: JsonPropertyName("description")] string? Description
+    );
+
+    private record RawHelmRepoEntry(
+        [property: JsonPropertyName("name")] string? Name,
+        [property: JsonPropertyName("url")] string? Url
     );
 }

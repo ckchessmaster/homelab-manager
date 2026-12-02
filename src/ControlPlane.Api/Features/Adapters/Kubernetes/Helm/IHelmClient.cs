@@ -65,4 +65,7 @@ public interface IHelmClient
         string namespaceName,
         string releaseName,
         CancellationToken ct = default);
+
+    Task<List<HelmRepositoryDto>> ListRepositoriesAsync(CancellationToken ct = default)
+        => Task.FromResult(new List<HelmRepositoryDto>());
 }

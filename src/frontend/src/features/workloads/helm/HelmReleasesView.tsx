@@ -446,10 +446,20 @@ export function HelmReleasesView({
                                 )}
                               </span>
                             </div>
-                          ) : r.updateInfo && !r.updateInfo.isOutdated ? (
-                            <div className="flex items-center gap-1 text-[10px] text-emerald-400/80">
+                          ) : r.updateInfo && !r.updateInfo.isOutdated && r.updateInfo.latestVersion ? (
+                            <div
+                              className="flex items-center gap-1 text-[10px] text-emerald-400/80"
+                              title={r.updateInfo.message || undefined}
+                            >
                               <Check className="w-3 h-3 text-emerald-400" />
                               <span>Up to date</span>
+                            </div>
+                          ) : r.updateInfo && !r.updateInfo.latestVersion ? (
+                            <div
+                              className="flex items-center gap-1 text-[10px] text-zinc-500"
+                              title={r.updateInfo.message || 'No remote repository or version found for chart'}
+                            >
+                              <span>Unverified</span>
                             </div>
                           ) : null}
                         </div>

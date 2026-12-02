@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## v1.11.2
+
+### Added
+* **Backend Helm Repository URL Persistence & Local Repo Discovery**:
+  * Added `IHelmRepoStore` (`HelmRepoStore`) backed by `ControlPlaneDbContext.SystemSettings` (dual-provider EF Core LINQ for PostgreSQL and SQLite) to persist chart and release repository URLs on install/upgrade and supply resolved repository hints during update checks and release detail lookups.
+  * Added `IHelmClient.ListRepositoriesAsync` (`helm repo list -o json`) to discover configured local Helm repositories as fallback hints.
+
+### Fixed
+* **Helm Chart Update Detection Across Artifact Hub, `index.yaml`, and OCI Registries**:
+  * Fixed `HelmUpdateService.QueryArtifactHubAsync` using `?name=` (ignored by Artifact Hub, returning only the global top-20 starred packages) instead of `?ts_query_web=...&limit=60&deprecated=false`.
+  * Fixed Artifact Hub candidate ranking (`Official` -> `Stars` -> `ProductionOrganizationsCount` -> `VerifiedPublisher`) and filtered out deprecated packages so low-star third-party mirrors no longer shadow official repositories.
+  * Added pre-release fallback via `/api/v1/packages/helm/{repo}/{chart}` (`available_versions`) and `-pre` tag recognition so charts whose newest release is a pre-release (e.g. `cilium 1.21.0-pre.4`) still report newer stable updates.
+  * Fixed `QueryIndexYamlAsync` stopping at 2,000 lines, bleeding into subsequent chart blocks, and picking the first entry instead of the highest compatible SemVer.
+  * Normalized `docker.io` / `index.docker.io` to `registry-1.docker.io` and added `Link` pagination in `QueryOciTagsAsync`.
+  * Enforced cache TTL expiration (30 minutes for valid results, 5 minutes for unverified/failed checks) in `HelmUpdateService.GetCached`.
+  * Updated `HelmClient.ParseChartField` to parse `v`-prefixed chart versions (e.g. `cert-manager-v1.14.4`).
+* **Helm Releases UI Status & Initial Check Responsiveness**:
+  * `WorkloadService.ListHelmReleasesAsync` now waits up to 3 seconds for uncached update checks on initial load, while `useHelmReleases` polls every 3 seconds until all releases receive update metadata.
+  * Fixed `HelmReleasesView` and `HelmReleaseDetailDrawer` displaying `"Up to date"` when `latestVersion` was `null`; unverified charts now display `"Unverified"` with the diagnostic tooltip.
+
+---
+
 ## v1.11.1
 
 ### Added

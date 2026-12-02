@@ -43,7 +43,6 @@ public class ControlPlaneMcpTools
     private readonly IProxmoxClientFactory? _proxmoxClientFactory;
     private readonly IHostCorrelationService? _hostCorrelationService;
     private readonly IHomeAssistantClientFactory? _homeAssistantClientFactory;
-    private readonly IHelmUpdateService? _helmUpdateService;
     private readonly IAgentBinarySyncService? _agentBinarySyncService;
     private readonly ISystemLogBuffer? _systemLogBuffer;
     private readonly Features.Hosts.Hardware.IHostHardwareService? _hostHardwareService;
@@ -86,7 +85,7 @@ public class ControlPlaneMcpTools
         _proxmoxClientFactory = proxmoxClientFactory;
         _hostCorrelationService = hostCorrelationService;
         _homeAssistantClientFactory = homeAssistantClientFactory;
-        _helmUpdateService = helmUpdateService;
+        _ = helmUpdateService;
         _agentBinarySyncService = agentBinarySyncService;
         _systemLogBuffer = systemLogBuffer;
         _hostHardwareService = hostHardwareService;
@@ -1259,14 +1258,8 @@ public class ControlPlaneMcpTools
         {
             return new { error = "Workload service is not available." };
         }
-        if (_helmUpdateService == null)
-        {
-            return new { error = "Helm update service is not available." };
-        }
 
-        var releases = await _workloadService.ListHelmReleasesAsync(clusterId ?? "", null, cancellationToken);
-        var results = await _helmUpdateService.CheckReleasesAsync(releases, force, cancellationToken);
-        return results;
+        return await _workloadService.CheckHelmUpdatesAsync(clusterId ?? "", force, null, cancellationToken);
     }
 
     [McpServerTool]

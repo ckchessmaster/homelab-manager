@@ -15,6 +15,13 @@ public interface IHelmUpdateService
         bool forceRefresh = false,
         CancellationToken ct = default);
 
+    Task<Dictionary<string, HelmChartUpdateInfoDto>> CheckReleasesAsync(
+        IEnumerable<HelmReleaseSummaryDto> releases,
+        IReadOnlyDictionary<string, string>? repoHints,
+        bool forceRefresh = false,
+        CancellationToken ct = default)
+        => CheckReleasesAsync(releases, forceRefresh, ct);
+
     HelmChartUpdateInfoDto? GetCached(string chartName, string currentVersion);
 
     IReadOnlyDictionary<string, HelmChartUpdateInfoDto> GetAllCached();

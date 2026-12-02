@@ -224,4 +224,21 @@ public class HelmClientTests
         Assert.DoesNotContain("secret-pat-12345", sanitized);
         Assert.Contains("********", sanitized);
     }
+
+    [Theory]
+    [InlineData("cert-manager-v1.14.4", "cert-manager", "v1.14.4")]
+    [InlineData("ingress-nginx-4.10.0", "ingress-nginx", "4.10.0")]
+    [InlineData("kube-prometheus-stack-58.2.0", "kube-prometheus-stack", "58.2.0")]
+    [InlineData("my-app-v2-1.2.3", "my-app-v2", "1.2.3")]
+    [InlineData("my-chart-1.2.3-rc.1", "my-chart", "1.2.3-rc.1")]
+    public void ParseChartField_HandlesVPrefixedAndHyphenatedChartNames(
+        string rawChart,
+        string expectedName,
+        string expectedVersion)
+    {
+        var (name, version) = HelmClient.ParseChartField(rawChart);
+
+        Assert.Equal(expectedName, name);
+        Assert.Equal(expectedVersion, version);
+    }
 }

@@ -1,5 +1,6 @@
 using ControlPlane.Api.Features.Adapters.Config;
 using ControlPlane.Api.Features.Adapters.Kubernetes;
+using ControlPlane.Api.Features.Adapters.Kubernetes.Helm;
 using ControlPlane.Api.Features.Adapters.Proxmox;
 using ControlPlane.Api.Features.Workloads;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -210,5 +211,129 @@ public class WorkloadServiceTests
 
         var scaleSuccess = await service.ScaleWorkloadAsync("cluster-1", "default", "web-app", 5);
         Assert.True(scaleSuccess);
+    }
+
+    private class InMemoryHelmRepoStore : IHelmRepoStore
+    {
+        private readonly Dictionary<string, string> _store = new(StringComparer.OrdinalIgnoreCase);
+
+        public Task SaveReleaseRepoAsync(string clusterId, string namespaceName, string releaseName, string chartName, string repoUrl, CancellationToken ct = default)
+        {
+            _store[HelmRepoStore.BuildReleaseKey(clusterId, namespaceName, releaseName)] = repoUrl;
+            _store[HelmRepoStore.BuildChartKey(chartName)] = repoUrl;
+            return Task.CompletedTask;
+        }
+
+        public Task<string?> GetReleaseRepoAsync(string clusterId, string namespaceName, string releaseName, string? chartName = null, CancellationToken ct = default)
+        {
+            if (_store.TryGetValue(HelmRepoStore.BuildReleaseKey(clusterId, namespaceName, releaseName), out var r))
+                return Task.FromResult<string?>(r);
+            if (!string.IsNullOrWhiteSpace(chartName) && _store.TryGetValue(HelmRepoStore.BuildChartKey(chartName), out var c))
+                return Task.FromResult<string?>(c);
+            return Task.FromResult<string?>(null);
+        }
+
+        public Task<IReadOnlyDictionary<string, string>> GetAllMappingsAsync(CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyDictionary<string, string>>(_store);
+    }
+
+    private class FakeHelmClient : IHelmClient
+    {
+        public List<HelmReleaseSummaryDto> Releases { get; set; } = new();
+        public List<HelmRepositoryDto> Repositories { get; set; } = new();
+
+        public Task<List<HelmReleaseSummaryDto>> ListReleasesAsync(string? kubeconfigYaml, string? apiServerUrl, string? token, bool skipTlsVerify, string? namespaceName = null, CancellationToken ct = default)
+            => Task.FromResult(Releases);
+
+        public Task<HelmReleaseDetailDto?> GetReleaseDetailAsync(string? kubeconfigYaml, string? apiServerUrl, string? token, bool skipTlsVerify, string namespaceName, string releaseName, CancellationToken ct = default)
+            => Task.FromResult<HelmReleaseDetailDto?>(null);
+
+        public Task<List<HelmReleaseRevisionDto>> GetReleaseHistoryAsync(string? kubeconfigYaml, string? apiServerUrl, string? token, bool skipTlsVerify, string namespaceName, string releaseName, CancellationToken ct = default)
+            => Task.FromResult(new List<HelmReleaseRevisionDto>());
+
+        public Task<HelmOperationResultDto> InstallOrUpgradeReleaseAsync(string? kubeconfigYaml, string? apiServerUrl, string? token, bool skipTlsVerify, InstallHelmReleaseRequestDto request, CancellationToken ct = default)
+            => Task.FromResult(new HelmOperationResultDto(true, "ok", request.ReleaseName, 1));
+
+        public Task<HelmOperationResultDto> RollbackReleaseAsync(string? kubeconfigYaml, string? apiServerUrl, string? token, bool skipTlsVerify, string namespaceName, string releaseName, int revision, CancellationToken ct = default)
+            => Task.FromResult(new HelmOperationResultDto(true, "ok", releaseName, revision));
+
+        public Task<HelmOperationResultDto> UninstallReleaseAsync(string? kubeconfigYaml, string? apiServerUrl, string? token, bool skipTlsVerify, string namespaceName, string releaseName, CancellationToken ct = default)
+            => Task.FromResult(new HelmOperationResultDto(true, "ok", releaseName));
+
+        public Task<List<HelmRepositoryDto>> ListRepositoriesAsync(CancellationToken ct = default)
+            => Task.FromResult(Repositories);
+    }
+
+    private class FakeHelmUpdateService : IHelmUpdateService
+    {
+        public IReadOnlyDictionary<string, string>? LastRepoHints { get; private set; }
+        private readonly Dictionary<string, HelmChartUpdateInfoDto> _cache = new(StringComparer.OrdinalIgnoreCase);
+
+        public Task<HelmChartUpdateInfoDto> CheckChartUpdateAsync(string chartName, string currentVersion, string? currentAppVersion = null, string? repoUrl = null, bool forceRefresh = false, CancellationToken ct = default)
+            => Task.FromResult(new HelmChartUpdateInfoDto(chartName, currentVersion, "2.0.0", currentAppVersion, "2.0.0", true, "major", repoUrl, "Major update available"));
+
+        public Task<Dictionary<string, HelmChartUpdateInfoDto>> CheckReleasesAsync(IEnumerable<HelmReleaseSummaryDto> releases, bool forceRefresh = false, CancellationToken ct = default)
+            => CheckReleasesAsync(releases, null, forceRefresh, ct);
+
+        public Task<Dictionary<string, HelmChartUpdateInfoDto>> CheckReleasesAsync(IEnumerable<HelmReleaseSummaryDto> releases, IReadOnlyDictionary<string, string>? repoHints, bool forceRefresh = false, CancellationToken ct = default)
+        {
+            LastRepoHints = repoHints;
+            var dict = new Dictionary<string, HelmChartUpdateInfoDto>();
+            foreach (var r in releases)
+            {
+                string? hint = null;
+                repoHints?.TryGetValue($"{r.Namespace}/{r.Name}", out hint);
+                var dto = new HelmChartUpdateInfoDto(r.ChartName, r.ChartVersion, "2.0.0", r.AppVersion, "2.0.0", true, "major", hint, "Major update available");
+                _cache[$"{r.ChartName}:{r.ChartVersion}"] = dto;
+                dict[$"{r.Namespace}/{r.Name}"] = dto;
+            }
+            return Task.FromResult(dict);
+        }
+
+        public HelmChartUpdateInfoDto? GetCached(string chartName, string currentVersion)
+            => _cache.TryGetValue($"{chartName}:{currentVersion}", out var dto) ? dto : null;
+
+        public IReadOnlyDictionary<string, HelmChartUpdateInfoDto> GetAllCached() => _cache;
+
+        public Task<List<string>> GetChartVersionsAsync(string chartName, string? repoUrl = null, CancellationToken ct = default)
+            => Task.FromResult(new List<string> { "2.0.0", "1.0.0" });
+    }
+
+    [Fact]
+    public async Task InstallAndListHelmReleases_PersistsRepoUrlAndReturnsPromptUpdateInfo()
+    {
+        var configService = new FakeAdapterConfigService();
+        var factory = new FakeKubernetesClientFactory();
+        var repoStore = new InMemoryHelmRepoStore();
+        var helmClient = new FakeHelmClient
+        {
+            Releases = new List<HelmReleaseSummaryDto>
+            {
+                new("my-custom", "apps", 1, DateTimeOffset.UtcNow, "deployed", "custom-chart-1.0.0", "custom-chart", "1.0.0", "1.0.0")
+            }
+        };
+        var updateService = new FakeHelmUpdateService();
+
+        var service = new WorkloadService(
+            configService,
+            factory,
+            NullLogger<WorkloadService>.Instance,
+            helmClient: helmClient,
+            helmUpdateService: updateService,
+            helmRepoStore: repoStore);
+
+        var installRes = await service.InstallOrUpgradeHelmReleaseAsync(
+            "cluster-1",
+            new InstallHelmReleaseRequestDto("my-custom", "apps", "custom-chart", "https://charts.myhomelab.local", "1.0.0"));
+        Assert.True(installRes.Success);
+
+        var releases = await service.ListHelmReleasesAsync("cluster-1");
+
+        Assert.Single(releases);
+        Assert.NotNull(releases[0].UpdateInfo);
+        Assert.True(releases[0].UpdateInfo!.IsOutdated);
+        Assert.Equal("https://charts.myhomelab.local", releases[0].UpdateInfo!.RepoUrl);
+        Assert.NotNull(updateService.LastRepoHints);
+        Assert.Equal("https://charts.myhomelab.local", updateService.LastRepoHints!["apps/my-custom"]);
     }
 }
