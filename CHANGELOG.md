@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## v1.11.1
+
+### Added
+* **Fleet Batch Force-Termination & History Management**:
+  * Added `POST /api/v1/orchestration/temporal/batch/{batchId}/terminate` (force-terminates parent and child Temporal workflows and cancels matching active `UpdateJobs`), `POST /api/v1/orchestration/temporal/batch/terminate-all` (sweeps all active/stuck batches and orphaned Temporal workflows), `POST /api/v1/orchestration/temporal/batch/purge`, and `DELETE /api/v1/orchestration/temporal/batch/{batchId}`.
+  * Added **Kill** / **Kill All Stuck**, **Delete** / **Clear Fleet History**, and **Force Kill** controls to `WorkflowsView` and `FleetRollingDashboardModal`.
+
+### Fixed
+* **Fleet Batch Status Persistence & Expired/Canceled Display**:
+  * Fixed `GET /api/v1/orchestration/temporal/batch` and `/active` defaulting to `"Pending"` whenever Temporal workflow lookup threw `NotFound` (after retention expiry or Temporal reset); missing workflows are now persisted as `"Expired"` instead of remaining `"Pending"` forever.
+  * Persisted `LastKnownStatus`, `CompletedHosts`, `FailedHosts`, `ActiveHostname`, `IsPaused`, and `FinishedAt` inside `StoredRollingBatch` so closed/completed batches retain progress counts and avoid redundant Temporal queries, and removed SQLite-incompatible `DateTimeOffset` SQL ordering/comparisons in batch endpoints.
+  * Normalized Temporal's `"Canceled"` status to `"Cancelled"` and recognized `"Terminated"`, `"TimedOut"`, `"PartiallyFailed"`, and `"Expired"` in both backend endpoints and frontend status badges/polling.
+  * Updated `POST /api/v1/orchestration/temporal/batch/{batchId}/signals/cancel` to fall back to force-termination if cooperative signaling fails and persist `"Cancelled"` state immediately.
+
+---
+
 ## v1.11.0
 
 ### Added

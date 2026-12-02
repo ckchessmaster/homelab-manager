@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Temporalio.Client;
+using Temporalio.Exceptions;
 
 namespace ControlPlane.Api.Features.Orchestration.Temporal.Endpoints;
 
@@ -68,7 +69,13 @@ public record StoredRollingBatch(
     int MaxParallelism,
     string FailureStrategy,
     string InitiatedBy,
-    DateTimeOffset StartedAt
+    DateTimeOffset StartedAt,
+    string? LastKnownStatus = null,
+    int CompletedHosts = 0,
+    int FailedHosts = 0,
+    string? ActiveHostname = null,
+    bool IsPaused = false,
+    DateTimeOffset? FinishedAt = null
 );
 
 public record RollingBatchSummaryDto(
@@ -358,7 +365,8 @@ public static class TemporalWorkflowEndpoints
                     request.MaxParallelism,
                     request.FailureStrategy ?? "StopOnFirstFailure",
                     request.InitiatedBy ?? "Operator",
-                    DateTimeOffset.UtcNow
+                    DateTimeOffset.UtcNow,
+                    LastKnownStatus: "Running"
                 );
 
                 db.SystemSettings.Add(new SystemSetting
@@ -387,13 +395,12 @@ public static class TemporalWorkflowEndpoints
             ControlPlaneDbContext db,
             [FromServices] ITemporalClient? temporalClient = null) =>
         {
-            var rawBatches = await db.SystemSettings.AsNoTracking()
+            var rawBatches = await db.SystemSettings
                 .Where(s => s.Key.StartsWith("rolling_batch:"))
-                .OrderByDescending(s => s.UpdatedAt)
-                .Take(25)
                 .ToListAsync();
 
             var list = new List<RollingBatchSummaryDto>();
+            var dbDirty = false;
 
             foreach (var raw in rawBatches)
             {
@@ -402,11 +409,30 @@ public static class TemporalWorkflowEndpoints
                     var meta = System.Text.Json.JsonSerializer.Deserialize<StoredRollingBatch>(raw.ValueJson);
                     if (meta == null) continue;
 
-                    string status = "Pending";
-                    int completedHosts = 0;
-                    int failedHosts = 0;
-                    string? activeHostname = null;
-                    bool isPaused = false;
+                    var status = NormalizeBatchStatus(meta.LastKnownStatus) ?? "Unknown";
+                    var completedHosts = meta.CompletedHosts;
+                    var failedHosts = meta.FailedHosts;
+                    var activeHostname = meta.ActiveHostname;
+                    var isPaused = meta.IsPaused;
+
+                    if (IsTerminalBatchStatus(status))
+                    {
+                        list.Add(new RollingBatchSummaryDto(
+                            meta.BatchId,
+                            meta.WorkflowId,
+                            status,
+                            meta.Hostnames.Count,
+                            completedHosts,
+                            failedHosts,
+                            null,
+                            false,
+                            meta.HostIds,
+                            meta.Hostnames,
+                            meta.InitiatedBy,
+                            meta.StartedAt
+                        ));
+                        continue;
+                    }
 
                     if (temporalClient != null)
                     {
@@ -414,14 +440,14 @@ public static class TemporalWorkflowEndpoints
                         {
                             var handle = temporalClient.GetWorkflowHandle<IRollingUpgradeWorkflow>(meta.WorkflowId);
                             var describe = await handle.DescribeAsync();
-                            status = describe.Status.ToString();
+                            status = NormalizeBatchStatus(describe.Status.ToString()) ?? "Running";
 
                             try
                             {
                                 var state = await handle.QueryAsync(w => w.GetWorkflowState());
                                 if (state != null)
                                 {
-                                    status = state.Status;
+                                    status = NormalizeBatchStatus(state.Status) ?? status;
                                     completedHosts = state.CompletedHosts;
                                     failedHosts = state.FailedHosts;
                                     activeHostname = state.ActiveHostname;
@@ -430,10 +456,52 @@ public static class TemporalWorkflowEndpoints
                             }
                             catch
                             {
+                                // Closed/incompatible workflows may reject queries; preserve describe status & any stored counts
                             }
+
+                            if (IsTerminalBatchStatus(status))
+                            {
+                                activeHostname = null;
+                                isPaused = false;
+                            }
+
+                            var updatedMeta = meta with
+                            {
+                                LastKnownStatus = status,
+                                CompletedHosts = completedHosts,
+                                FailedHosts = failedHosts,
+                                ActiveHostname = activeHostname,
+                                IsPaused = isPaused,
+                                FinishedAt = IsTerminalBatchStatus(status) ? (meta.FinishedAt ?? DateTimeOffset.UtcNow) : null
+                            };
+
+                            if (updatedMeta != meta)
+                            {
+                                raw.ValueJson = System.Text.Json.JsonSerializer.Serialize(updatedMeta);
+                                dbDirty = true;
+                            }
+                        }
+                        catch (RpcException rpcEx) when (rpcEx.Code == RpcException.StatusCode.NotFound)
+                        {
+                            // Workflow no longer exists in Temporal (retention expired or Temporal reset);
+                            // never resurrect expired batches as "Pending".
+                            status = IsTerminalBatchStatus(meta.LastKnownStatus) ? meta.LastKnownStatus! : "Expired";
+                            activeHostname = null;
+                            isPaused = false;
+                            var expiredMeta = meta with
+                            {
+                                LastKnownStatus = status,
+                                ActiveHostname = null,
+                                IsPaused = false,
+                                FinishedAt = meta.FinishedAt ?? DateTimeOffset.UtcNow
+                            };
+                            raw.ValueJson = System.Text.Json.JsonSerializer.Serialize(expiredMeta);
+                            dbDirty = true;
                         }
                         catch
                         {
+                            // Temporal temporarily unreachable; surface last known state rather than "Pending"
+                            status = NormalizeBatchStatus(meta.LastKnownStatus) ?? "Unknown";
                         }
                     }
 
@@ -457,7 +525,19 @@ public static class TemporalWorkflowEndpoints
                 }
             }
 
-            return Results.Ok(list);
+            if (dbDirty)
+            {
+                try
+                {
+                    await db.SaveChangesAsync();
+                }
+                catch
+                {
+                    // Best-effort status cache update
+                }
+            }
+
+            return Results.Ok(list.OrderByDescending(b => b.StartedAt).Take(25).ToList());
         });
 
         batchGroup.MapGet("/active", async (
@@ -469,11 +549,15 @@ public static class TemporalWorkflowEndpoints
                 return Results.Ok((RollingBatchSummaryDto?)null);
             }
 
-            var rawBatches = await db.SystemSettings.AsNoTracking()
+            var rawBatches = (await db.SystemSettings
                 .Where(s => s.Key.StartsWith("rolling_batch:"))
+                .ToListAsync())
                 .OrderByDescending(s => s.UpdatedAt)
-                .Take(10)
-                .ToListAsync();
+                .Take(15)
+                .ToList();
+
+            var dbDirty = false;
+            RollingBatchSummaryDto? activeBatch = null;
 
             foreach (var raw in rawBatches)
             {
@@ -481,17 +565,18 @@ public static class TemporalWorkflowEndpoints
                 {
                     var meta = System.Text.Json.JsonSerializer.Deserialize<StoredRollingBatch>(raw.ValueJson);
                     if (meta == null) continue;
+                    if (IsTerminalBatchStatus(meta.LastKnownStatus)) continue;
 
                     var handle = temporalClient.GetWorkflowHandle<IRollingUpgradeWorkflow>(meta.WorkflowId);
                     var describe = await handle.DescribeAsync();
-                    var descStatus = describe.Status.ToString();
+                    var descStatus = NormalizeBatchStatus(describe.Status.ToString()) ?? "Running";
 
                     if (descStatus.Equals("Running", StringComparison.OrdinalIgnoreCase))
                     {
-                        int completedHosts = 0;
-                        int failedHosts = 0;
-                        string? activeHostname = null;
-                        bool isPaused = false;
+                        int completedHosts = meta.CompletedHosts;
+                        int failedHosts = meta.FailedHosts;
+                        string? activeHostname = meta.ActiveHostname;
+                        bool isPaused = meta.IsPaused;
                         string status = "Running";
 
                         try
@@ -499,7 +584,7 @@ public static class TemporalWorkflowEndpoints
                             var state = await handle.QueryAsync(w => w.GetWorkflowState());
                             if (state != null)
                             {
-                                status = state.Status;
+                                status = NormalizeBatchStatus(state.Status) ?? status;
                                 completedHosts = state.CompletedHosts;
                                 failedHosts = state.FailedHosts;
                                 activeHostname = state.ActiveHostname;
@@ -510,20 +595,58 @@ public static class TemporalWorkflowEndpoints
                         {
                         }
 
-                        return Results.Ok(new RollingBatchSummaryDto(
-                            meta.BatchId,
-                            meta.WorkflowId,
-                            status,
-                            meta.Hostnames.Count,
-                            completedHosts,
-                            failedHosts,
-                            activeHostname,
-                            isPaused,
-                            meta.HostIds,
-                            meta.Hostnames,
-                            meta.InitiatedBy,
-                            meta.StartedAt
-                        ));
+                        if (!IsTerminalBatchStatus(status))
+                        {
+                            activeBatch = new RollingBatchSummaryDto(
+                                meta.BatchId,
+                                meta.WorkflowId,
+                                status,
+                                meta.Hostnames.Count,
+                                completedHosts,
+                                failedHosts,
+                                activeHostname,
+                                isPaused,
+                                meta.HostIds,
+                                meta.Hostnames,
+                                meta.InitiatedBy,
+                                meta.StartedAt
+                            );
+                            break;
+                        }
+                    }
+                    else if (IsTerminalBatchStatus(descStatus))
+                    {
+                        var closedMeta = meta with
+                        {
+                            LastKnownStatus = descStatus,
+                            ActiveHostname = null,
+                            IsPaused = false,
+                            FinishedAt = meta.FinishedAt ?? DateTimeOffset.UtcNow
+                        };
+                        raw.ValueJson = System.Text.Json.JsonSerializer.Serialize(closedMeta);
+                        dbDirty = true;
+                    }
+                }
+                catch (RpcException rpcEx) when (rpcEx.Code == RpcException.StatusCode.NotFound)
+                {
+                    try
+                    {
+                        var meta = System.Text.Json.JsonSerializer.Deserialize<StoredRollingBatch>(raw.ValueJson);
+                        if (meta != null && !IsTerminalBatchStatus(meta.LastKnownStatus))
+                        {
+                            var expiredMeta = meta with
+                            {
+                                LastKnownStatus = "Expired",
+                                ActiveHostname = null,
+                                IsPaused = false,
+                                FinishedAt = meta.FinishedAt ?? DateTimeOffset.UtcNow
+                            };
+                            raw.ValueJson = System.Text.Json.JsonSerializer.Serialize(expiredMeta);
+                            dbDirty = true;
+                        }
+                    }
+                    catch
+                    {
                     }
                 }
                 catch
@@ -531,7 +654,18 @@ public static class TemporalWorkflowEndpoints
                 }
             }
 
-            return Results.Ok((RollingBatchSummaryDto?)null);
+            if (dbDirty)
+            {
+                try
+                {
+                    await db.SaveChangesAsync();
+                }
+                catch
+                {
+                }
+            }
+
+            return Results.Ok(activeBatch);
         });
 
         batchGroup.MapGet("/{batchId}/status", async (
@@ -563,9 +697,10 @@ public static class TemporalWorkflowEndpoints
                 // Query may not be available if workflow has not yet dispatched first task
             }
 
+            var normalizedStatus = NormalizeBatchStatus(describe.Status.ToString()) ?? describe.Status.ToString();
             return Results.Ok(new RollingUpgradeStatusResponse(
                 workflowId,
-                describe.Status.ToString(),
+                normalizedStatus,
                 state
             ));
         });
@@ -574,6 +709,8 @@ public static class TemporalWorkflowEndpoints
             string batchId,
             string signalName,
             [FromBody] SignalRequest? body,
+            ControlPlaneDbContext db,
+            IHubContext<JobLogHub, IJobClient> hubContext,
             [FromServices] ITemporalClient? temporalClient = null) =>
         {
             if (temporalClient == null)
@@ -584,9 +721,10 @@ public static class TemporalWorkflowEndpoints
                 );
             }
 
-            var workflowId = batchId.StartsWith("rolling-upgrade-", StringComparison.OrdinalIgnoreCase)
-                ? batchId
-                : $"rolling-upgrade-{batchId}";
+            var normalizedBatchId = batchId.StartsWith("rolling-upgrade-", StringComparison.OrdinalIgnoreCase)
+                ? batchId["rolling-upgrade-".Length..]
+                : batchId;
+            var workflowId = $"rolling-upgrade-{normalizedBatchId}";
 
             var handle = temporalClient.GetWorkflowHandle<IRollingUpgradeWorkflow>(workflowId);
 
@@ -605,23 +743,34 @@ public static class TemporalWorkflowEndpoints
             if (signalName.Equals("cancel", StringComparison.OrdinalIgnoreCase) ||
                 signalName.Equals("abort", StringComparison.OrdinalIgnoreCase))
             {
-                var cancelReason = body?.Reason;
+                var cancelReason = body?.Reason ?? "Operator aborted rolling upgrade";
+                bool signalSucceeded = false;
                 try
                 {
                     await handle.CancelAsync();
+                    signalSucceeded = true;
                 }
                 catch
                 {
-                    // Fall back to signal if direct workflow cancellation encounters an error
                 }
 
                 try
                 {
                     await handle.SignalAsync(w => w.CancelAsync(cancelReason));
+                    signalSucceeded = true;
                 }
                 catch
                 {
-                    // Workflow may have already terminated
+                }
+
+                // If cooperative cancel failed or workflow is stuck, force-terminate parent & children
+                if (!signalSucceeded)
+                {
+                    await TerminateBatchCoreAsync(normalizedBatchId, cancelReason, db, hubContext, temporalClient);
+                }
+                else
+                {
+                    await PersistBatchCancelledAsync(normalizedBatchId, cancelReason, db, hubContext, temporalClient, terminateChildren: false);
                 }
 
                 return Results.Ok(new { success = true, signal = "cancel", workflowId, reason = cancelReason });
@@ -634,6 +783,312 @@ public static class TemporalWorkflowEndpoints
         })
         .RequireAuthorization(AuthConstants.RequireOperator);
 
+        batchGroup.MapPost("/{batchId}/terminate", async (
+            string batchId,
+            [FromBody] SignalRequest? body,
+            ControlPlaneDbContext db,
+            IHubContext<JobLogHub, IJobClient> hubContext,
+            [FromServices] ITemporalClient? temporalClient = null) =>
+        {
+            var normalizedBatchId = batchId.StartsWith("rolling-upgrade-", StringComparison.OrdinalIgnoreCase)
+                ? batchId["rolling-upgrade-".Length..]
+                : batchId;
+            var reason = body?.Reason ?? "Force-terminated by operator";
+
+            var (terminatedWorkflows, cancelledJobs) = await TerminateBatchCoreAsync(
+                normalizedBatchId, reason, db, hubContext, temporalClient);
+
+            return Results.Ok(new
+            {
+                success = true,
+                batchId = normalizedBatchId,
+                workflowId = $"rolling-upgrade-{normalizedBatchId}",
+                terminatedWorkflows,
+                cancelledJobs,
+                reason
+            });
+        })
+        .RequireAuthorization(AuthConstants.RequireOperator);
+
+        batchGroup.MapPost("/terminate-all", async (
+            [FromBody] SignalRequest? body,
+            ControlPlaneDbContext db,
+            IHubContext<JobLogHub, IJobClient> hubContext,
+            [FromServices] ITemporalClient? temporalClient = null) =>
+        {
+            var reason = body?.Reason ?? "Bulk force-terminated by operator";
+            var terminatedBatches = 0;
+            var terminatedWorkflows = 0;
+            var cancelledJobs = 0;
+
+            var rawBatches = await db.SystemSettings
+                .Where(s => s.Key.StartsWith("rolling_batch:"))
+                .ToListAsync();
+
+            foreach (var raw in rawBatches)
+            {
+                StoredRollingBatch? meta = null;
+                try
+                {
+                    meta = System.Text.Json.JsonSerializer.Deserialize<StoredRollingBatch>(raw.ValueJson);
+                }
+                catch
+                {
+                }
+
+                if (meta == null) continue;
+                if (IsTerminalBatchStatus(meta.LastKnownStatus)) continue;
+
+                var (wfCount, jobCount) = await TerminateBatchCoreAsync(
+                    meta.BatchId, reason, db, hubContext, temporalClient);
+                terminatedBatches++;
+                terminatedWorkflows += wfCount;
+                cancelledJobs += jobCount;
+            }
+
+            // Sweep any orphaned Running Temporal workflows (rolling-upgrade-* or host-upgrade-*)
+            if (temporalClient != null)
+            {
+                try
+                {
+                    await foreach (var exec in temporalClient.ListWorkflowsAsync("ExecutionStatus = 'Running'"))
+                    {
+                        if (exec.Id.StartsWith("rolling-upgrade-", StringComparison.OrdinalIgnoreCase) ||
+                            exec.Id.StartsWith("host-upgrade-", StringComparison.OrdinalIgnoreCase))
+                        {
+                            try
+                            {
+                                var wfHandle = temporalClient.GetWorkflowHandle(exec.Id);
+                                await wfHandle.TerminateAsync(reason);
+                                terminatedWorkflows++;
+                            }
+                            catch
+                            {
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            // Sweep any remaining active UpdateJobs in DB
+            var activeStatuses = new[] { "Pending", "Running", "Verifying", "AwaitingReconnect", "AwaitingApproval" };
+            var activeJobs = await db.UpdateJobs
+                .Where(j => activeStatuses.Contains(j.Status))
+                .ToListAsync();
+
+            foreach (var job in activeJobs)
+            {
+                job.Status = UpdateJobState.Cancelled;
+                job.FailureReason = reason;
+                job.CompletedAt = DateTimeOffset.UtcNow;
+                cancelledJobs++;
+                _ = hubContext.Clients.Group(job.Id.ToString()).JobStatusChanged(job.Id, UpdateJobState.Cancelled, reason);
+            }
+
+            if (activeJobs.Count > 0)
+            {
+                await db.SaveChangesAsync();
+            }
+
+            return Results.Ok(new
+            {
+                success = true,
+                terminatedBatches,
+                terminatedWorkflows,
+                cancelledJobs,
+                reason
+            });
+        })
+        .RequireAuthorization(AuthConstants.RequireOperator);
+
+        batchGroup.MapDelete("/{batchId}", async (
+            string batchId,
+            ControlPlaneDbContext db) =>
+        {
+            var normalizedBatchId = batchId.StartsWith("rolling-upgrade-", StringComparison.OrdinalIgnoreCase)
+                ? batchId["rolling-upgrade-".Length..]
+                : batchId;
+            var key = $"rolling_batch:{normalizedBatchId}";
+            var setting = await db.SystemSettings.FirstOrDefaultAsync(s => s.Key == key);
+            if (setting == null)
+            {
+                return Results.NotFound(new { error = $"Fleet batch '{normalizedBatchId}' not found." });
+            }
+
+            db.SystemSettings.Remove(setting);
+            await db.SaveChangesAsync();
+            return Results.Ok(new { success = true, batchId = normalizedBatchId });
+        })
+        .RequireAuthorization(AuthConstants.RequireOperator);
+
+        batchGroup.MapPost("/purge", async (
+            ControlPlaneDbContext db) =>
+        {
+            var rawBatches = await db.SystemSettings
+                .Where(s => s.Key.StartsWith("rolling_batch:"))
+                .ToListAsync();
+
+            var toRemove = new List<SystemSetting>();
+            foreach (var raw in rawBatches)
+            {
+                try
+                {
+                    var meta = System.Text.Json.JsonSerializer.Deserialize<StoredRollingBatch>(raw.ValueJson);
+                    if (meta == null || IsTerminalBatchStatus(meta.LastKnownStatus))
+                    {
+                        toRemove.Add(raw);
+                    }
+                }
+                catch
+                {
+                    toRemove.Add(raw);
+                }
+            }
+
+            if (toRemove.Count > 0)
+            {
+                db.SystemSettings.RemoveRange(toRemove);
+                await db.SaveChangesAsync();
+            }
+
+            return Results.Ok(new { success = true, purgedCount = toRemove.Count });
+        })
+        .RequireAuthorization(AuthConstants.RequireOperator);
+
         return app;
+    }
+
+    private static string? NormalizeBatchStatus(string? status)
+    {
+        if (string.IsNullOrWhiteSpace(status)) return null;
+        return status.Equals("Canceled", StringComparison.OrdinalIgnoreCase)
+            ? "Cancelled"
+            : status;
+    }
+
+    private static bool IsTerminalBatchStatus(string? status)
+    {
+        if (string.IsNullOrWhiteSpace(status)) return false;
+        return status.Equals("Completed", StringComparison.OrdinalIgnoreCase) ||
+               status.Equals("Failed", StringComparison.OrdinalIgnoreCase) ||
+               status.Equals("PartiallyFailed", StringComparison.OrdinalIgnoreCase) ||
+               status.Equals("Cancelled", StringComparison.OrdinalIgnoreCase) ||
+               status.Equals("Canceled", StringComparison.OrdinalIgnoreCase) ||
+               status.Equals("Terminated", StringComparison.OrdinalIgnoreCase) ||
+               status.Equals("TimedOut", StringComparison.OrdinalIgnoreCase) ||
+               status.Equals("Expired", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task<(int TerminatedWorkflows, int CancelledJobs)> TerminateBatchCoreAsync(
+        string batchId,
+        string reason,
+        ControlPlaneDbContext db,
+        IHubContext<JobLogHub, IJobClient> hubContext,
+        ITemporalClient? temporalClient)
+    {
+        var terminatedWorkflows = 0;
+        if (temporalClient != null)
+        {
+            var workflowId = $"rolling-upgrade-{batchId}";
+            try
+            {
+                var handle = temporalClient.GetWorkflowHandle(workflowId);
+                await handle.TerminateAsync(reason);
+                terminatedWorkflows++;
+            }
+            catch
+            {
+            }
+        }
+
+        var cancelledJobs = await PersistBatchCancelledAsync(batchId, reason, db, hubContext, temporalClient, terminateChildren: true);
+        return (terminatedWorkflows, cancelledJobs);
+    }
+
+    private static async Task<int> PersistBatchCancelledAsync(
+        string batchId,
+        string reason,
+        ControlPlaneDbContext db,
+        IHubContext<JobLogHub, IJobClient> hubContext,
+        ITemporalClient? temporalClient,
+        bool terminateChildren)
+    {
+        var key = $"rolling_batch:{batchId}";
+        var setting = await db.SystemSettings.FirstOrDefaultAsync(s => s.Key == key);
+        StoredRollingBatch? meta = null;
+
+        if (setting != null)
+        {
+            try
+            {
+                meta = System.Text.Json.JsonSerializer.Deserialize<StoredRollingBatch>(setting.ValueJson);
+                if (meta != null)
+                {
+                    var updated = meta with
+                    {
+                        LastKnownStatus = "Cancelled",
+                        ActiveHostname = null,
+                        IsPaused = false,
+                        FinishedAt = meta.FinishedAt ?? DateTimeOffset.UtcNow
+                    };
+                    setting.ValueJson = System.Text.Json.JsonSerializer.Serialize(updated);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        var cancelledJobs = 0;
+        if (meta != null)
+        {
+            var hostGuids = meta.HostIds
+                .Select(id => Guid.TryParse(id, out var g) ? g : Guid.Empty)
+                .Where(g => g != Guid.Empty)
+                .ToList();
+
+            if (terminateChildren && temporalClient != null)
+            {
+                foreach (var hostGuid in hostGuids)
+                {
+                    try
+                    {
+                        var childHandle = temporalClient.GetWorkflowHandle($"host-upgrade-{hostGuid}-{meta.BatchId}");
+                        await childHandle.TerminateAsync(reason);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            if (hostGuids.Count > 0)
+            {
+                var activeStatuses = new[] { "Pending", "Running", "Verifying", "AwaitingReconnect", "AwaitingApproval" };
+                var minStart = meta.StartedAt.AddMinutes(-1);
+                var matchingJobs = (await db.UpdateJobs
+                    .Where(j => hostGuids.Contains(j.TargetHostId)
+                                && j.InitiatedBy == "RollingUpgradeWorkflow"
+                                && activeStatuses.Contains(j.Status))
+                    .ToListAsync())
+                    .Where(j => j.StartedAt == null || j.StartedAt >= minStart)
+                    .ToList();
+
+                foreach (var job in matchingJobs)
+                {
+                    job.Status = UpdateJobState.Cancelled;
+                    job.FailureReason = reason;
+                    job.CompletedAt = DateTimeOffset.UtcNow;
+                    cancelledJobs++;
+                    _ = hubContext.Clients.Group(job.Id.ToString()).JobStatusChanged(job.Id, UpdateJobState.Cancelled, reason);
+                }
+            }
+        }
+
+        await db.SaveChangesAsync();
+        return cancelledJobs;
     }
 }

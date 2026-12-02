@@ -692,6 +692,59 @@ export async function setupMockApi(page: Page, options?: {
     })
   })
 
+  // Terminate single rolling batch
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/orchestration\/temporal\/batch\/[^/]+\/terminate/, async (route) => {
+    const url = route.request().url()
+    const match = url.match(/\/batch\/([^/]+)\/terminate/)
+    const batchId = match ? match[1] : ''
+    mockRollingBatches = mockRollingBatches.map((b) =>
+      b.batchId === batchId ? { ...b, status: 'Cancelled', activeHostname: null, isPaused: false } : b
+    )
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: true, batchId, workflowId: `rolling-upgrade-${batchId}`, terminatedWorkflows: 1, cancelledJobs: 0 }),
+    })
+  })
+
+  // Terminate all rolling batches
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/orchestration\/temporal\/batch\/terminate-all/, async (route) => {
+    mockRollingBatches = mockRollingBatches.map((b) => ({ ...b, status: 'Cancelled', activeHostname: null, isPaused: false }))
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: true, terminatedBatches: mockRollingBatches.length, terminatedWorkflows: mockRollingBatches.length, cancelledJobs: 0 }),
+    })
+  })
+
+  // Purge finished rolling batches
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/orchestration\/temporal\/batch\/purge/, async (route) => {
+    const before = mockRollingBatches.length
+    mockRollingBatches = mockRollingBatches.filter((b) => b.status === 'Running' || b.status === 'Paused')
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: true, purgedCount: before - mockRollingBatches.length }),
+    })
+  })
+
+  // Delete single rolling batch
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/orchestration\/temporal\/batch\/[^/]+$/, async (route) => {
+    if (route.request().method() === 'DELETE') {
+      const url = route.request().url()
+      const match = url.match(/\/batch\/([^/]+)$/)
+      const batchId = match ? match[1] : ''
+      mockRollingBatches = mockRollingBatches.filter((b) => b.batchId !== batchId)
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: true, batchId }),
+      })
+    } else {
+      await route.fallback()
+    }
+  })
+
   // List batches endpoint (must be registered after more specific subpaths)
   await page.route(/^https?:\/\/[^/]+\/api\/v1\/orchestration\/temporal\/batch(\?.*)?$/, async (route) => {
     if (route.request().method() === 'GET') {

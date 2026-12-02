@@ -16,6 +16,7 @@ import {
   Loader2,
   ArrowUpRight,
   ShieldAlert,
+  StopCircle,
 } from 'lucide-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useJobs } from './useJobs'
@@ -39,8 +40,28 @@ import { WorkflowCanvasModal } from './canvas/WorkflowCanvasModal'
 import { FleetRollingLauncherModal, FleetRollingDashboardModal } from './fleet'
 import { RoleGate } from '../auth/RoleGate'
 import { deleteJob, purgeJobs, type JobSummary } from '../../api/jobs'
-import { listRollingBatches } from '../../api/temporal'
+import {
+  listRollingBatches,
+  terminateRollingBatch,
+  terminateAllRollingBatches,
+  deleteRollingBatch,
+  purgeRollingBatches,
+} from '../../api/temporal'
 import type { Host } from '../../api/hosts'
+
+const TERMINAL_BATCH_STATUSES = new Set([
+  'completed',
+  'failed',
+  'partiallyfailed',
+  'cancelled',
+  'canceled',
+  'terminated',
+  'timedout',
+  'expired',
+])
+
+const isTerminalBatchStatus = (status?: string | null) =>
+  Boolean(status && TERMINAL_BATCH_STATUSES.has(status.toLowerCase()))
 
 export function WorkflowsView() {
   const { data: jobs, isLoading, isFetching, refetch } = useJobs()
@@ -54,6 +75,10 @@ export function WorkflowsView() {
   const [isTriggerModalOpen, setIsTriggerModalOpen] = useState(false)
   const [isPurging, setIsPurging] = useState(false)
   const [deletingJobId, setDeletingJobId] = useState<string | null>(null)
+  const [killingBatchId, setKillingBatchId] = useState<string | null>(null)
+  const [deletingBatchId, setDeletingBatchId] = useState<string | null>(null)
+  const [isKillingAllBatches, setIsKillingAllBatches] = useState(false)
+  const [isPurgingBatches, setIsPurgingBatches] = useState(false)
   const [viewMode, setViewMode] = useState<'workflows' | 'fleet'>('workflows')
 
   // Query persisted & active rolling batches
@@ -70,8 +95,20 @@ export function WorkflowsView() {
 
   // Detect currently active rolling batch
   const activeRollingBatch = useMemo(() => {
-    return batchesList.find((b) => b.status === 'Running' || b.status === 'Paused') || null
+    return batchesList.find((b) => {
+      const st = b.status?.toLowerCase()
+      return st === 'running' || st === 'paused'
+    }) || null
   }, [batchesList])
+
+  const nonTerminalBatchesCount = useMemo(
+    () => batchesList.filter((b) => !isTerminalBatchStatus(b.status)).length,
+    [batchesList]
+  )
+  const terminalBatchesCount = useMemo(
+    () => batchesList.filter((b) => isTerminalBatchStatus(b.status)).length,
+    [batchesList]
+  )
 
   // Fleet rolling modal state
   const [isFleetLauncherOpen, setIsFleetLauncherOpen] = useState(false)
@@ -208,6 +245,54 @@ export function WorkflowsView() {
     }
   }
 
+  const handleTerminateBatch = async (batchId: string) => {
+    setKillingBatchId(batchId)
+    try {
+      await terminateRollingBatch(batchId, 'Force-terminated by operator')
+      queryClient.invalidateQueries({ queryKey: ['rollingBatches'] })
+      queryClient.invalidateQueries({ queryKey: ['jobs'] })
+    } finally {
+      setKillingBatchId(null)
+    }
+  }
+
+  const handleDeleteBatch = async (batchId: string) => {
+    setDeletingBatchId(batchId)
+    try {
+      await deleteRollingBatch(batchId)
+      queryClient.invalidateQueries({ queryKey: ['rollingBatches'] })
+    } finally {
+      setDeletingBatchId(null)
+    }
+  }
+
+  const handleTerminateAllBatches = async () => {
+    if (!window.confirm('Force-terminate all stuck/pending/running fleet upgrades and child jobs?')) {
+      return
+    }
+    setIsKillingAllBatches(true)
+    try {
+      await terminateAllRollingBatches('Bulk force-terminated by operator')
+      queryClient.invalidateQueries({ queryKey: ['rollingBatches'] })
+      queryClient.invalidateQueries({ queryKey: ['jobs'] })
+    } finally {
+      setIsKillingAllBatches(false)
+    }
+  }
+
+  const handlePurgeBatches = async () => {
+    if (!window.confirm('Clear all completed, failed, cancelled, and expired fleet batches from history?')) {
+      return
+    }
+    setIsPurgingBatches(true)
+    try {
+      await purgeRollingBatches()
+      queryClient.invalidateQueries({ queryKey: ['rollingBatches'] })
+    } finally {
+      setIsPurgingBatches(false)
+    }
+  }
+
   const getStatusBadge = (status: string) => {
     const s = status?.toLowerCase()
     if (s === 'awaitingapproval') {
@@ -249,10 +334,12 @@ export function WorkflowsView() {
           </span>
         )
       case 'Failed':
+      case 'PartiallyFailed':
+      case 'TimedOut':
         return (
           <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-rose-500/10 text-rose-300 border border-rose-500/20">
             <AlertCircle className="w-3.5 h-3.5 text-rose-400" />
-            Failed
+            {status === 'PartiallyFailed' ? 'Partially Failed' : status === 'TimedOut' ? 'Timed Out' : 'Failed'}
           </span>
         )
       case 'RolledBack':
@@ -263,10 +350,13 @@ export function WorkflowsView() {
           </span>
         )
       case 'Cancelled':
+      case 'Canceled':
+      case 'Terminated':
+      case 'Expired':
         return (
           <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-zinc-800 text-zinc-300 border border-zinc-700">
             <XCircle className="w-3.5 h-3.5 text-zinc-400" />
-            Cancelled
+            {status === 'Canceled' ? 'Cancelled' : status}
           </span>
         )
       default:
@@ -322,7 +412,47 @@ export function WorkflowsView() {
             Refresh
           </Button>
 
-          {completedJobs + failedJobs > 0 && (
+          {viewMode === 'fleet' && nonTerminalBatchesCount > 0 && (
+            <RoleGate requiredRole="Operator" mode="disable">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleTerminateAllBatches}
+                disabled={isKillingAllBatches}
+                className="text-xs h-9 gap-1.5 border-rose-800 bg-rose-950/40 text-rose-300 hover:bg-rose-900/60 hover:text-white transition-colors"
+                title="Force-terminate all stuck/pending/running fleet upgrades"
+              >
+                {isKillingAllBatches ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-400" />
+                ) : (
+                  <StopCircle className="w-3.5 h-3.5 text-rose-400" />
+                )}
+                Kill All Stuck ({nonTerminalBatchesCount})
+              </Button>
+            </RoleGate>
+          )}
+
+          {viewMode === 'fleet' && terminalBatchesCount > 0 && (
+            <RoleGate requiredRole="Operator" mode="disable">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handlePurgeBatches}
+                disabled={isPurgingBatches}
+                className="text-xs h-9 gap-1.5 border-zinc-700 bg-zinc-900 text-zinc-300 hover:text-rose-300 hover:border-rose-800 transition-colors"
+                title="Clear all finished and expired fleet batches from history"
+              >
+                {isPurgingBatches ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-400" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5 text-zinc-400" />
+                )}
+                Clear Fleet History
+              </Button>
+            </RoleGate>
+          )}
+
+          {completedJobs + failedJobs > 0 && viewMode === 'workflows' && (
             <RoleGate requiredRole="Operator" mode="disable">
               <Button
                 variant="outline"
@@ -638,15 +768,53 @@ export function WorkflowsView() {
                     </span>
                   </TableCell>
                   <TableCell className="text-right whitespace-nowrap">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => handleOpenFleetDashboard(batch)}
-                      className="text-xs h-7 px-2.5 gap-1.5 border-indigo-700/80 bg-indigo-950/40 hover:bg-indigo-900/60 text-indigo-300 hover:text-white inline-flex items-center"
-                    >
-                      <Layers className="w-3.5 h-3.5" />
-                      Dashboard
-                    </Button>
+                    <div className="flex items-center justify-end gap-1.5">
+                      {!isTerminalBatchStatus(batch.status) ? (
+                        <RoleGate requiredRole="Operator" mode="disable">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => handleTerminateBatch(batch.batchId)}
+                            disabled={killingBatchId === batch.batchId}
+                            className="text-xs h-7 px-2.5 gap-1 border-rose-800 bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 hover:text-white inline-flex items-center"
+                            title="Force-terminate this fleet upgrade and child jobs"
+                          >
+                            {killingBatchId === batch.batchId ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <StopCircle className="w-3.5 h-3.5" />
+                            )}
+                            Kill
+                          </Button>
+                        </RoleGate>
+                      ) : (
+                        <RoleGate requiredRole="Operator" mode="disable">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => handleDeleteBatch(batch.batchId)}
+                            disabled={deletingBatchId === batch.batchId}
+                            className="text-xs h-7 w-7 p-0 border-zinc-700/80 bg-zinc-800/40 hover:bg-rose-950/40 hover:border-rose-800 text-zinc-400 hover:text-rose-300 inline-flex items-center justify-center shrink-0 transition-colors"
+                            title="Delete this fleet batch from history"
+                          >
+                            {deletingBatchId === batch.batchId ? (
+                              <Loader2 className="w-3 h-3 animate-spin text-rose-400" />
+                            ) : (
+                              <Trash2 className="w-3 h-3" />
+                            )}
+                          </Button>
+                        </RoleGate>
+                      )}
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => handleOpenFleetDashboard(batch)}
+                        className="text-xs h-7 px-2.5 gap-1.5 border-indigo-700/80 bg-indigo-950/40 hover:bg-indigo-900/60 text-indigo-300 hover:text-white inline-flex items-center"
+                      >
+                        <Layers className="w-3.5 h-3.5" />
+                        Dashboard
+                      </Button>
+                    </div>
                   </TableCell>
                 </TableRow>
               )

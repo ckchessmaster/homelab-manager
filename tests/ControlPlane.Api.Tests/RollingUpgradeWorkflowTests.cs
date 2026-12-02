@@ -1,7 +1,24 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Reflection;
+using System.Text.Json;
 using ControlPlane.Api.Features.Adapters.Kubernetes;
+using ControlPlane.Api.Features.Orchestration.Temporal.Endpoints;
 using ControlPlane.Api.Features.Orchestration.Temporal.Workflows;
 using ControlPlane.Api.Features.Orchestration.Temporal.Workflows.Models;
+using ControlPlane.Api.Storage;
+using ControlPlane.Api.Storage.Entities;
+using EFCore.NamingConventions;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Temporalio.Client;
+using Temporalio.Client.Interceptors;
+using Temporalio.Exceptions;
 using Xunit;
+using HostEntity = ControlPlane.Api.Storage.Entities.Host;
 
 namespace ControlPlane.Api.Tests;
 
@@ -280,5 +297,255 @@ public class RollingUpgradeWorkflowTests
         var batch3 = RollingUpgradeWorkflow.SelectNextBatch(remaining, maxParallelism: 2, wave2Topology, null);
         Assert.Single(batch3);
         Assert.Equal("node-b", batch3[0].Hostname);
+    }
+
+    [Fact]
+    public async Task BatchEndpoints_ExpiredMissingWorkflow_MarksExpiredInsteadOfPending_AndTerminateAllAndPurgeCleanUp()
+    {
+        var tempDb = Path.Combine(Path.GetTempPath(), $"cp-batch-test-{Guid.NewGuid():N}.db");
+        try
+        {
+            var expiredBatchId = Guid.NewGuid().ToString();
+            var stuckBatchId = Guid.NewGuid().ToString();
+            var hostId = Guid.NewGuid();
+
+            var fakeClient = FakeTemporalClientProxy.Create(out var proxyState);
+            proxyState.NotFoundWorkflowIds.Add($"rolling-upgrade-{expiredBatchId}");
+            proxyState.RunningWorkflowIds.Add($"rolling-upgrade-{stuckBatchId}");
+
+            using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+            {
+                builder.UseSetting("STANDBY_MODE", "true");
+                builder.UseSetting("Temporal:Enabled", "false");
+                builder.UseSetting("ControlPlane:ApiKey", "test-key");
+                builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
+                builder.UseEnvironment("Development");
+                builder.ConfigureServices(services =>
+                {
+                    var dbDesc = services.SingleOrDefault(d => d.ServiceType == typeof(DbContextOptions<ControlPlaneDbContext>));
+                    if (dbDesc != null)
+                    {
+                        services.Remove(dbDesc);
+                    }
+                    services.AddDbContext<ControlPlaneDbContext>(options =>
+                    {
+                        options.UseSqlite($"Data Source={tempDb}")
+                            .UseSnakeCaseNamingConvention();
+                    });
+                    services.RemoveAll<ITemporalClient>();
+                    services.AddSingleton(fakeClient);
+                });
+            });
+
+            // Seed two legacy rolling_batch:* rows (without LastKnownStatus) and an active UpdateJob
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+                await db.Database.EnsureCreatedAsync();
+
+                db.Hosts.Add(new HostEntity
+                {
+                    Id = hostId,
+                    Hostname = "kube-host-01",
+                    IpAddress = "192.168.50.10"
+                });
+
+                db.SystemSettings.Add(new SystemSetting
+                {
+                    Key = $"rolling_batch:{expiredBatchId}",
+                    ValueJson = JsonSerializer.Serialize(new StoredRollingBatch(
+                        expiredBatchId,
+                        $"rolling-upgrade-{expiredBatchId}",
+                        new List<string> { hostId.ToString() },
+                        new List<string> { "kube-host-01" },
+                        1,
+                        "StopOnFirstFailure",
+                        "Operator",
+                        DateTimeOffset.UtcNow.AddDays(-2)
+                    )),
+                    UpdatedAt = DateTimeOffset.UtcNow.AddDays(-2)
+                });
+
+                db.SystemSettings.Add(new SystemSetting
+                {
+                    Key = $"rolling_batch:{stuckBatchId}",
+                    ValueJson = JsonSerializer.Serialize(new StoredRollingBatch(
+                        stuckBatchId,
+                        $"rolling-upgrade-{stuckBatchId}",
+                        new List<string> { hostId.ToString() },
+                        new List<string> { "kube-host-01" },
+                        1,
+                        "StopOnFirstFailure",
+                        "Operator",
+                        DateTimeOffset.UtcNow.AddMinutes(-30)
+                    )),
+                    UpdatedAt = DateTimeOffset.UtcNow.AddMinutes(-30)
+                });
+
+                db.UpdateJobs.Add(new UpdateJob
+                {
+                    Id = Guid.NewGuid(),
+                    TargetHostId = hostId,
+                    PipelineId = "temporal-host-upgrade",
+                    InitiatedBy = "RollingUpgradeWorkflow",
+                    Status = "Running",
+                    StartedAt = DateTimeOffset.UtcNow.AddMinutes(-29)
+                });
+
+                await db.SaveChangesAsync();
+            }
+
+            var client = factory.CreateClient();
+            client.DefaultRequestHeaders.Add("X-ControlPlane-Key", "test-key");
+
+            // 1. GET /batch should mark missing Temporal workflow as "Expired" (NOT "Pending") and running one as "Running"
+            var batches = await client.GetFromJsonAsync<List<RollingBatchSummaryDto>>("/api/v1/orchestration/temporal/batch");
+            Assert.NotNull(batches);
+            Assert.Equal(2, batches!.Count);
+
+            var expiredDto = batches.Single(b => b.BatchId == expiredBatchId);
+            Assert.Equal("Expired", expiredDto.Status);
+
+            var stuckDto = batches.Single(b => b.BatchId == stuckBatchId);
+            Assert.Equal("Running", stuckDto.Status);
+
+            // 2. POST /batch/terminate-all should force-terminate stuck parent & child workflows and cancel active UpdateJob
+            var terminateResp = await client.PostAsJsonAsync("/api/v1/orchestration/temporal/batch/terminate-all", new { reason = "Cleanup stuck" });
+            Assert.Equal(HttpStatusCode.OK, terminateResp.StatusCode);
+
+            Assert.Contains($"rolling-upgrade-{stuckBatchId}", proxyState.TerminatedWorkflowIds);
+            Assert.Contains($"host-upgrade-{hostId}-{stuckBatchId}", proxyState.TerminatedWorkflowIds);
+
+            using (var scope = factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+                var jobs = await db.UpdateJobs.Where(j => j.TargetHostId == hostId).ToListAsync();
+                Assert.All(jobs, j => Assert.Equal("Cancelled", j.Status));
+            }
+
+            // 3. GET /batch/active should now be null
+            var activeResp = await client.GetAsync("/api/v1/orchestration/temporal/batch/active");
+            Assert.Equal(HttpStatusCode.OK, activeResp.StatusCode);
+            var activeBody = await activeResp.Content.ReadAsStringAsync();
+            Assert.True(string.IsNullOrWhiteSpace(activeBody) || activeBody.Trim() == "null");
+
+            // 4. POST /batch/purge should clear all terminal/expired batches
+            var purgeResp = await client.PostAsync("/api/v1/orchestration/temporal/batch/purge", null);
+            Assert.Equal(HttpStatusCode.OK, purgeResp.StatusCode);
+
+            var afterPurge = await client.GetFromJsonAsync<List<RollingBatchSummaryDto>>("/api/v1/orchestration/temporal/batch");
+            Assert.NotNull(afterPurge);
+            Assert.Empty(afterPurge!);
+        }
+        finally
+        {
+            if (File.Exists(tempDb))
+            {
+                try { File.Delete(tempDb); } catch { }
+            }
+        }
+    }
+
+    private class FakeTemporalClientProxy : DispatchProxy
+    {
+        private FakeOutboundInterceptor _interceptor = null!;
+        public HashSet<string> NotFoundWorkflowIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> RunningWorkflowIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<string> TerminatedWorkflowIds { get; } = new();
+
+        public static ITemporalClient Create(out FakeTemporalClientProxy state)
+        {
+            var proxy = Create<ITemporalClient, FakeTemporalClientProxy>();
+            state = (FakeTemporalClientProxy)(object)proxy;
+            state._interceptor = new FakeOutboundInterceptor(state);
+            return proxy;
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            var name = targetMethod?.Name ?? "";
+            if (name == "get_OutboundInterceptor")
+            {
+                return _interceptor;
+            }
+
+            if (name == nameof(ITemporalClient.GetWorkflowHandle) && args?.Length >= 1)
+            {
+                var workflowId = args[0]?.ToString() ?? "";
+                var returnType = targetMethod!.ReturnType;
+                return Activator.CreateInstance(
+                    returnType,
+                    (ITemporalClient)(object)this,
+                    workflowId,
+                    null,
+                    null,
+                    null)!;
+            }
+
+            if (name == nameof(ITemporalClient.ListWorkflowsAsync))
+            {
+                return EmptyAsyncEnumerable();
+            }
+
+            throw new NotSupportedException($"Unexpected ITemporalClient call: {name}");
+        }
+
+        private static async IAsyncEnumerable<WorkflowExecution> EmptyAsyncEnumerable()
+        {
+            await Task.CompletedTask;
+            yield break;
+        }
+
+        private class FakeOutboundInterceptor : ClientOutboundInterceptor
+        {
+            private readonly FakeTemporalClientProxy _owner;
+
+            public FakeOutboundInterceptor(FakeTemporalClientProxy owner)
+                : base(null!)
+            {
+                _owner = owner;
+            }
+
+            public override async Task<WorkflowExecutionDescription> DescribeWorkflowAsync(DescribeWorkflowInput input)
+            {
+                if (_owner.NotFoundWorkflowIds.Contains(input.Id))
+                {
+                    throw new RpcException(RpcException.StatusCode.NotFound, "Workflow not found", Array.Empty<byte>());
+                }
+
+                var raw = new Temporalio.Api.WorkflowService.V1.DescribeWorkflowExecutionResponse
+                {
+                    WorkflowExecutionInfo = new Temporalio.Api.Workflow.V1.WorkflowExecutionInfo
+                    {
+                        Execution = new Temporalio.Api.Common.V1.WorkflowExecution
+                        {
+                            WorkflowId = input.Id,
+                            RunId = "run-1"
+                        },
+                        Status = _owner.RunningWorkflowIds.Contains(input.Id)
+                            ? Temporalio.Api.Enums.V1.WorkflowExecutionStatus.Running
+                            : Temporalio.Api.Enums.V1.WorkflowExecutionStatus.Completed
+                    }
+                };
+                var fromProto = typeof(WorkflowExecutionDescription).GetMethod(
+                    "FromProtoAsync",
+                    BindingFlags.NonPublic | BindingFlags.Static)!;
+                return await (Task<WorkflowExecutionDescription>)fromProto.Invoke(
+                    null,
+                    new object[] { raw, Temporalio.Converters.DataConverter.Default })!;
+            }
+
+            public override Task<TResult> QueryWorkflowAsync<TResult>(QueryWorkflowInput input)
+            {
+                throw new RpcException(RpcException.StatusCode.FailedPrecondition, "Query unavailable", Array.Empty<byte>());
+            }
+
+            public override Task TerminateWorkflowAsync(TerminateWorkflowInput input)
+            {
+                _owner.TerminatedWorkflowIds.Add(input.Id);
+                _owner.RunningWorkflowIds.Remove(input.Id);
+                return Task.CompletedTask;
+            }
+        }
     }
 }

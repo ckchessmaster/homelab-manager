@@ -49,6 +49,8 @@ export function FleetRollingDashboardModal({
     isResuming,
     abortFleet,
     isAborting,
+    terminateFleet,
+    isTerminating,
   } = useRollingUpgrade(isOpen ? batchId : null)
 
   const [selectedNodeJob, setSelectedNodeJob] = useState<JobSummary | null>(null)
@@ -97,11 +99,23 @@ export function FleetRollingDashboardModal({
 
   if (!isOpen || !batchId) return null
 
-  const status = batchData?.executionStatus || state?.status || 'Running'
-  const isPaused = state?.isPaused || status === 'Paused'
-  const isCompleted = status === 'Completed'
-  const isFailed = status === 'Failed' || status === 'PartiallyFailed'
-  const isCancelled = status === 'Cancelled' || state?.cancelled
+  const rawExec = batchData?.executionStatus
+  const rawStateStatus = state?.status
+  const rawStatus =
+    rawExec && rawExec.toLowerCase() !== 'running'
+      ? rawExec
+      : rawStateStatus || rawExec || 'Running'
+  const status = rawStatus.toLowerCase() === 'canceled' ? 'Cancelled' : rawStatus
+  const statusLower = status.toLowerCase()
+  const isPaused = state?.isPaused || statusLower === 'paused'
+  const isCompleted = statusLower === 'completed'
+  const isFailed = statusLower === 'failed' || statusLower === 'partiallyfailed' || statusLower === 'timedout'
+  const isCancelled =
+    statusLower === 'cancelled' ||
+    statusLower === 'canceled' ||
+    statusLower === 'terminated' ||
+    statusLower === 'expired' ||
+    Boolean(state?.cancelled)
 
   const totalHosts = state?.totalHosts || displayHosts.length
   const completedHosts = state?.completedHosts || 0
@@ -200,11 +214,23 @@ export function FleetRollingDashboardModal({
                   variant="outline"
                   size="sm"
                   onClick={() => abortFleet()}
-                  disabled={isAborting}
+                  disabled={isAborting || isTerminating}
                   className="text-xs h-8 gap-1.5 border-rose-800 bg-rose-950/40 text-rose-300 hover:bg-rose-900/60"
                 >
                   {isAborting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <StopCircle className="w-3.5 h-3.5" />}
                   Abort
+                </Button>
+
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => terminateFleet()}
+                  disabled={isTerminating || isAborting}
+                  className="text-xs h-8 gap-1.5 border-rose-700 bg-rose-900/40 text-rose-200 hover:bg-rose-800/70"
+                  title="Force-terminate stuck workflow & child jobs immediately"
+                >
+                  {isTerminating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <X className="w-3.5 h-3.5" />}
+                  Force Kill
                 </Button>
               </>
             )}

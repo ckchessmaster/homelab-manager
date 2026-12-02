@@ -189,3 +189,39 @@ export async function getActiveRollingBatch(): Promise<RollingBatchSummary | nul
     return null
   }
 }
+
+export async function terminateRollingBatch(
+  batchId: string,
+  reason?: string
+): Promise<{ success: boolean; batchId: string; workflowId: string; terminatedWorkflows: number; cancelledJobs: number }> {
+  return apiClient(
+    `/api/v1/orchestration/temporal/batch/${encodeURIComponent(batchId)}/terminate`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }
+  )
+}
+
+export async function terminateAllRollingBatches(
+  reason?: string
+): Promise<{ success: boolean; terminatedBatches: number; terminatedWorkflows: number; cancelledJobs: number }> {
+  return apiClient('/api/v1/orchestration/temporal/batch/terminate-all', {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  })
+}
+
+export async function deleteRollingBatch(
+  batchId: string
+): Promise<{ success: boolean; batchId: string }> {
+  return apiClient(`/api/v1/orchestration/temporal/batch/${encodeURIComponent(batchId)}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function purgeRollingBatches(): Promise<{ success: boolean; purgedCount: number }> {
+  return apiClient('/api/v1/orchestration/temporal/batch/purge', {
+    method: 'POST',
+  })
+}
