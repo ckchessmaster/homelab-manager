@@ -177,6 +177,15 @@ export async function setupMockApi(page: Page, options?: {
     })
   })
 
+  // 1b. Deployed app version (registered after the catch-all so it takes precedence)
+  await page.route(/^https?:\/\/[^/]+\/api\/version$/, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ version: '1.12.2' }),
+    })
+  })
+
   // 2. Storage status
   await page.route(/^https?:\/\/[^/]+\/api\/storage\/status/, async (route) => {
     await route.fulfill({

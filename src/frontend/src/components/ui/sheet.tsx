@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react'
 import { X } from 'lucide-react'
 import { cn } from '../../lib/utils'
+import { lockBodyScroll } from '../../lib/scrollLock'
 
 export interface SheetProps {
   open: boolean
@@ -24,13 +25,14 @@ export function Sheet({
       }
     }
     if (open) {
-      document.body.style.overflow = 'hidden'
+      const releaseScrollLock = lockBodyScroll()
       window.addEventListener('keydown', handleKeyDown)
+      return () => {
+        releaseScrollLock()
+        window.removeEventListener('keydown', handleKeyDown)
+      }
     }
-    return () => {
-      document.body.style.overflow = ''
-      window.removeEventListener('keydown', handleKeyDown)
-    }
+    return undefined
   }, [open, onClose])
 
   if (!open) return null
@@ -130,7 +132,7 @@ export function SheetBody({
   return (
     <div
       className={cn(
-        'px-5 py-5 overflow-y-auto flex-1 space-y-5 scrollbar-thin scrollbar-thumb-zinc-800 scrollbar-track-transparent',
+        'px-5 py-5 overflow-y-auto overscroll-contain flex-1 min-h-0 space-y-5 scrollbar-thin scrollbar-thumb-zinc-800 scrollbar-track-transparent',
         className
       )}
     >

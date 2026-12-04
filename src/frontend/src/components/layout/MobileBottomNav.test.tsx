@@ -1,6 +1,17 @@
 import { render, screen, fireEvent } from '@testing-library/react'
+import type { ReactElement } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { MobileBottomNav } from './MobileBottomNav'
+
+function renderWithProviders(ui: ReactElement) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: 0 } },
+  })
+  return render(
+    <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>
+  )
+}
 
 describe('MobileBottomNav', () => {
   const originalMatchMedia = window.matchMedia
@@ -11,7 +22,7 @@ describe('MobileBottomNav', () => {
 
   it('renders primary navigation tabs and more button', () => {
     const onSelectTab = vi.fn()
-    render(
+    renderWithProviders(
       <MobileBottomNav
         activeTab="hosts"
         onSelectTab={onSelectTab}
@@ -29,7 +40,7 @@ describe('MobileBottomNav', () => {
 
   it('calls onSelectTab when a primary tab is clicked', () => {
     const onSelectTab = vi.fn()
-    render(
+    renderWithProviders(
       <MobileBottomNav
         activeTab="hosts"
         onSelectTab={onSelectTab}
@@ -42,7 +53,7 @@ describe('MobileBottomNav', () => {
 
   it('opens More sheet when More button is clicked', () => {
     const onSelectTab = vi.fn()
-    render(
+    renderWithProviders(
       <MobileBottomNav
         activeTab="hosts"
         onSelectTab={onSelectTab}
@@ -57,7 +68,7 @@ describe('MobileBottomNav', () => {
 
   it('navigates to adapters from More sheet and closes it', () => {
     const onSelectTab = vi.fn()
-    render(
+    renderWithProviders(
       <MobileBottomNav
         activeTab="hosts"
         onSelectTab={onSelectTab}
@@ -71,7 +82,7 @@ describe('MobileBottomNav', () => {
 
   it('renders pending approval badge dot on workflows tab when pendingApprovalCount > 0', () => {
     const onSelectTab = vi.fn()
-    const { container } = render(
+    const { container } = renderWithProviders(
       <MobileBottomNav
         activeTab="hosts"
         onSelectTab={onSelectTab}
@@ -86,7 +97,7 @@ describe('MobileBottomNav', () => {
 
   it('shows Install ControlPlane App in More drawer in browser mode and hides it in standalone mode', () => {
     const onSelectTab = vi.fn()
-    const { unmount } = render(
+    const { unmount } = renderWithProviders(
       <MobileBottomNav activeTab="hosts" onSelectTab={onSelectTab} />
     )
 
@@ -105,7 +116,7 @@ describe('MobileBottomNav', () => {
       dispatchEvent: vi.fn(),
     }))
 
-    render(<MobileBottomNav activeTab="workloads" onSelectTab={onSelectTab} />)
+    renderWithProviders(<MobileBottomNav activeTab="workloads" onSelectTab={onSelectTab} />)
     fireEvent.click(screen.getByRole('button', { name: /More views and options/i }))
     expect(screen.queryByText('Install ControlPlane App')).not.toBeInTheDocument()
   })

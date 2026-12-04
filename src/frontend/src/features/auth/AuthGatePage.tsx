@@ -3,6 +3,7 @@ import { useAuthUser } from './useAuthUser'
 import { getAuthConfig } from './authConfig'
 import { Button } from '../../components/ui/button'
 import { Input } from '../../components/ui/input'
+import { useAppVersion } from '../../hooks/useAppVersion'
 import {
   Shield,
   Key,
@@ -17,6 +18,7 @@ import {
 
 export const AuthGatePage: React.FC = () => {
   const { authMode, login, switchAuthMode } = useAuthUser()
+  const appVersion = useAppVersion()
   const [apiKeyInput, setApiKeyInput] = useState('')
   const [showKey, setShowKey] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
@@ -68,7 +70,7 @@ export const AuthGatePage: React.FC = () => {
           <div>
             <span className="font-bold text-sm tracking-tight text-zinc-100">ControlPlane</span>
             <span className="ml-1.5 px-1.5 py-0.5 rounded text-[10px] font-mono bg-zinc-900 border border-zinc-800 text-zinc-400">
-              v1.9.0
+              {appVersion.label}
             </span>
           </div>
         </div>
