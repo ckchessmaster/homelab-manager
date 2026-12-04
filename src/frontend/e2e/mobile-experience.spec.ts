@@ -106,7 +106,7 @@ test.describe('Mobile Experience & Responsive Shell', () => {
 
     // Verify deep-link query param routing
     await page.goto('/?tab=settings&settingsTab=notifications')
-    await expect(page.getByText('Mobile App (PWA)')).toBeVisible()
-    await expect(page.getByText('Push Notifications')).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Mobile App (PWA)' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Push Notifications' })).toBeVisible()
   })
 })
