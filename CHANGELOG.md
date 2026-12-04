@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## v1.12.1
+
+### Added
+* **Installable Mobile PWA & Web Push Notifications** *(shipped in v1.12.0, released cleanly in v1.12.1)*:
+  * Added branded ControlPlane PWA icon suite (`icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png`, `badge-72.png`), `manifest.webmanifest`, App-Shell Service Worker (`sw.js`), offline banner, in-app install guide, and non-blocking update toast.
+  * Added zero-dependency `.NET 10` Web Push Notifications (`RFC 8291` / `RFC 8292` VAPID) with encrypted P-256 key management, per-device subscription preferences, and Settings UI controls across Docker Nginx, Helm chart, and Standby CLI.
+* **Automated PR & Main-Branch CI**:
+  * Enabled `push` and `pull_request` triggers (`branches: [main]`) with concurrency cancellation in `.github/workflows/ci.yml`.
+  * Added Vitest unit and component test execution (`npm test`) to both `ci.yml` and `release.yml`.
+
+### Fixed
+* **Release CI Compilation Failure (`CS1503`)**:
+  * Fixed `WebPushCrypto.EncryptPayload` passing a `ReadOnlySpan<byte>` to `HKDF.Extract` instead of `byte[]` (`userAuthSecret.ToArray()`), resolving the `.NET 10` Release build failure in `v1.12.0`.
+* **Playwright CI Runner Portability**:
+  * Guarded workstation-specific `/home/ckingdon/...` paths in `src/frontend/playwright.config.ts` with `fs.existsSync` so `e2e-tests` runs cleanly on GitHub Actions `ubuntu-latest` runners.
+
+---
+
 ## v1.11.2
 
 ### Added

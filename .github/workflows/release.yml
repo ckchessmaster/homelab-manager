@@ -141,6 +141,10 @@ jobs:
         working-directory: src/frontend
         run: npm run lint
 
+      - name: Run Unit & Component Tests (Vitest)
+        working-directory: src/frontend
+        run: npm test
+
       - name: Typecheck and Build Distribution Assets
         working-directory: src/frontend
         run: npm run build

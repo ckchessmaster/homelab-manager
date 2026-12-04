@@ -156,7 +156,7 @@ public static class WebPushCrypto
         var ecdhSecret = ephemeralEcdh.DeriveRawSecretAgreement(userEcdh.PublicKey);
 
         // PRK_key = HMAC-SHA-256(auth_secret, ecdh_secret)
-        var prkKey = HKDF.Extract(HashAlgorithmName.SHA256, ecdhSecret, userAuthSecret);
+        var prkKey = HKDF.Extract(HashAlgorithmName.SHA256, ecdhSecret, userAuthSecret.ToArray());
 
         // key_info = "WebPush: info" || 0x00 || ua_public || as_public
         var keyInfo = new byte[WebPushInfoPrefix.Length + 65 + 65];

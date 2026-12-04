@@ -199,6 +199,8 @@ public class PushEventTriggerTests : IDisposable
 
         var recorder = new RecordingPushService();
         var connMgr = new AgentConnectionManager(NullLogger<AgentConnectionManager>.Instance);
+        connMgr.RegisterSimulated(unexpectedOfflineHostId, "worker-01");
+        connMgr.RegisterSimulated(upgradingHostId, "worker-02");
         var service = new AgentLivenessBackgroundService(
             _provider.GetRequiredService<IServiceScopeFactory>(),
             connMgr,
@@ -209,7 +211,9 @@ public class PushEventTriggerTests : IDisposable
         await service.CheckLivenessAsync(seedOnly: true);
         Assert.Empty(recorder.Sent);
 
-        // 2. Both hosts miss heartbeats for > 60 seconds
+        // 2. Both hosts disconnect and miss heartbeats for > 60 seconds
+        connMgr.Unregister(unexpectedOfflineHostId);
+        connMgr.Unregister(upgradingHostId);
         using (var scope = _provider.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
