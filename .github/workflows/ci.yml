@@ -1,14 +1,15 @@
 name: Continuous Integration
 
-# NOTE: Automated triggers (push / pull_request) are kept commented out until ready to enable.
-# To enable automated CI, uncomment the following block:
-# on:
-#   push:
-#     branches: [ main ]
-#   pull_request:
-#     branches: [ main ]
 on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -108,6 +109,10 @@ jobs:
       - name: Lint Code (Oxlint)
         working-directory: src/frontend
         run: npm run lint
+
+      - name: Run Unit & Component Tests (Vitest)
+        working-directory: src/frontend
+        run: npm test
 
       - name: Typecheck and Build Distribution Assets
         working-directory: src/frontend

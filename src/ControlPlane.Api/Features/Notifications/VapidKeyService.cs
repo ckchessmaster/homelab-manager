@@ -16,7 +16,7 @@ public interface IVapidKeyService
 
 public class VapidKeyService : IVapidKeyService
 {
-    internal const string SystemSettingKey = "push.vapid_keys";
+    public const string SystemSettingKey = "push.vapid_keys";
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ISecretEncryptionService _encryption;
