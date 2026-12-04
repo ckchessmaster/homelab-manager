@@ -8,6 +8,7 @@ import {
   Database,
 } from 'lucide-react'
 import { Badge } from '../ui/badge'
+import { useAppVersion } from '../../hooks/useAppVersion'
 
 export type NavTab = 'hosts' | 'workloads' | 'discovery' | 'workflows' | 'adapters' | 'settings'
 
@@ -26,6 +27,8 @@ export function AppSidebar({
   rebootPendingCount = 0,
   pendingApprovalCount = 0,
 }: AppSidebarProps) {
+  const appVersion = useAppVersion()
+
   const navItems: {
     id: NavTab
     label: string
@@ -90,7 +93,7 @@ export function AppSidebar({
             <h1 className="text-sm font-bold text-zinc-100 tracking-tight flex items-center gap-1.5">
               ControlPlane
             </h1>
-            <span className="text-[10px] text-zinc-500 font-mono">v1.9.0</span>
+            <span className="text-[10px] text-zinc-500 font-mono">{appVersion.label}</span>
           </div>
         </div>
       </div>

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Reflection;
 using ControlPlane.Api.Security;
 using Microsoft.AspNetCore.Mvc;
 
@@ -9,6 +10,19 @@ public static class SystemEndpoints
 {
     public static IEndpointRouteBuilder MapSystemEndpoints(this IEndpointRouteBuilder app)
     {
+        app.MapGet("/api/version", () =>
+        {
+            var informational = typeof(SystemEndpoints).Assembly
+                .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            var version = string.IsNullOrWhiteSpace(informational)
+                ? "dev"
+                : informational.Split('+')[0];
+            return Results.Ok(new { version });
+        })
+        .WithName("GetApiVersion")
+        .WithSummary("Retrieve the deployed ControlPlane API version")
+        .AllowAnonymous();
+
         var group = app.MapGroup("/api/v1/system")
             .WithTags("System & Diagnostics");
 

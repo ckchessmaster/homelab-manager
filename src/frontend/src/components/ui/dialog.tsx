@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react'
 import { X } from 'lucide-react'
 import { cn } from '../../lib/utils'
+import { lockBodyScroll } from '../../lib/scrollLock'
 
 export interface DialogProps {
   open: boolean
@@ -17,13 +18,14 @@ export function Dialog({ open, onClose, children, maxWidth = 'md' }: DialogProps
       }
     }
     if (open) {
-      document.body.style.overflow = 'hidden'
+      const releaseScrollLock = lockBodyScroll()
       window.addEventListener('keydown', handleKeyDown)
+      return () => {
+        releaseScrollLock()
+        window.removeEventListener('keydown', handleKeyDown)
+      }
     }
-    return () => {
-      document.body.style.overflow = ''
-      window.removeEventListener('keydown', handleKeyDown)
-    }
+    return undefined
   }, [open, onClose])
 
   if (!open) return null
@@ -125,7 +127,7 @@ export function DialogBody({
   className?: string
 }) {
   return (
-    <div className={cn('px-6 py-5 overflow-y-auto space-y-4 flex-1 text-sm text-zinc-200', className)}>
+    <div className={cn('px-6 py-5 overflow-y-auto overscroll-contain space-y-4 flex-1 min-h-0 text-sm text-zinc-200', className)}>
       {children}
     </div>
   )

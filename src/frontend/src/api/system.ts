@@ -38,6 +38,14 @@ export interface SystemInfoDto {
   isDemoMode?: boolean
 }
 
+export interface AppVersionDto {
+  version: string
+}
+
+export async function fetchAppVersion(): Promise<AppVersionDto> {
+  return apiClient<AppVersionDto>('/api/version')
+}
+
 export interface DemoStatusDto {
   enabled: boolean
   isDemoMode?: boolean

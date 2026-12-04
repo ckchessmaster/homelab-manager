@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## v1.12.2
+
+### Fixed
+* **Mobile touch scrolling & overlay scroll-lock hardening**:
+  * Added a reference-counted body scroll lock (`lockBodyScroll`) used by `Dialog` and `Sheet`: nested overlays can no longer release the background scroll lock while another overlay is still open, and the lock is always fully released on close. The lock now pins both `<html>` and `<body>` so background scrolling is prevented on iOS Safari as well.
+  * Scrollable overlay bodies (`SheetBody`, `DialogBody`) use `overscroll-behavior: contain` with `min-h-0` so drawer/modal content scrolls independently without chaining to the page behind.
+  * Removed the global `max-width: 100vw` clamp from `html, body` (a mobile layout/scroll quirk source); horizontal clipping remains via `overflow-x: hidden`.
+  * Added real touch-drag Playwright regressions (Pixel 7 & iPhone 14 profiles) covering main-view touch scrolling and scrollability after opening/closing the More drawer and host inspector.
+* **Stale version shown in the UI**:
+  * Added an anonymous `GET /api/version` endpoint returning the deployed API's assembly `InformationalVersion` (single source of truth: `ControlPlane.Api.csproj` `<Version>`).
+  * Frontend now resolves the runtime version via the `useAppVersion()` hook (fetched once, cached indefinitely) and renders it in the desktop sidebar, mobile "More" drawer, auth gate, and System & Settings header. Falls back to the build-time `package.json` version (labeled `(build)`) when the API is unreachable, e.g. frontend-only local dev.
+  * Removed all hardcoded `v1.9.0` version literals from frontend components so the displayed version can never drift from the deployed backend again.
+
 ## v1.12.1
 
 ### Added

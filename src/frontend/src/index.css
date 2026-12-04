@@ -29,7 +29,6 @@ body {
   min-height: 100vh;
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;
-  max-width: 100vw;
 }
 
 @media (display-mode: standalone) {

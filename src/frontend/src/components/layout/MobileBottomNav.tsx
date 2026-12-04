@@ -16,6 +16,7 @@ import { Sheet, SheetHeader, SheetTitle, SheetDescription, SheetBody } from '../
 import { Badge } from '../ui/badge'
 import type { NavTab } from './AppSidebar'
 import { usePwa } from '../../features/pwa/usePwa'
+import { useAppVersion } from '../../hooks/useAppVersion'
 
 interface MobileBottomNavProps {
   activeTab: NavTab
@@ -36,6 +37,7 @@ export function MobileBottomNav({
 }: MobileBottomNavProps) {
   const [moreOpen, setMoreOpen] = useState(false)
   const { isStandalone, canPromptInstall, promptInstall, openInstallModal } = usePwa()
+  const appVersion = useAppVersion()
 
   const primaryTabs: {
     id: NavTab
@@ -252,7 +254,7 @@ export function MobileBottomNav({
           </div>
 
           <div className="pt-2 text-center">
-            <span className="text-[10px] font-mono text-zinc-400">ControlPlane v1.9.0</span>
+            <span className="text-[10px] font-mono text-zinc-400">ControlPlane {appVersion.label}</span>
           </div>
         </SheetBody>
       </Sheet>

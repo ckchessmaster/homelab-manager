@@ -22,12 +22,14 @@ import { useAuthUser } from '../auth/useAuthUser'
 import { getApiKey } from '../../api/client'
 import { fetchSystemInfo, type SystemInfoDto } from '../../api/system'
 import { Badge } from '../../components/ui/badge'
+import { useAppVersion } from '../../hooks/useAppVersion'
 
 export type SettingsSubTab = 'logs' | 'security' | 'agents' | 'hardware' | 'storage' | 'notifications'
 
 export function SystemSettingsView({ initialSubTab }: { initialSubTab?: SettingsSubTab }) {
   const [activeSubTab, setActiveSubTab] = useState<SettingsSubTab>(initialSubTab ?? 'logs')
   const { authMode } = useAuthUser()
+  const appVersion = useAppVersion()
 
   useEffect(() => {
     if (initialSubTab) {
@@ -61,6 +63,9 @@ export function SystemSettingsView({ initialSubTab }: { initialSubTab?: Settings
           <h2 className="text-lg font-bold text-zinc-100 tracking-tight flex items-center gap-2">
             <Layers className="h-5 w-5 text-sky-400" />
             System & Settings
+            <span className="text-[10px] font-mono font-normal text-zinc-500 border border-zinc-800 bg-zinc-900/60 rounded px-1.5 py-0.5">
+              {appVersion.label}
+            </span>
           </h2>
           <p className="text-xs text-zinc-400 mt-0.5">
             Diagnostics, live backend logs, authentication credentials, and platform infrastructure.
