@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   Terminal,
@@ -11,21 +11,29 @@ import {
   Layers,
   HardDrive,
   Sliders,
+  Bell,
 } from 'lucide-react'
 import { SystemLogsView } from '../system/SystemLogsView'
 import { PersonalAccessTokensCard } from '../auth/PersonalAccessTokensCard'
 import { AgentBinariesCard } from './AgentBinariesCard'
 import { HardwareThresholdsCard } from './HardwareThresholdsCard'
+import { NotificationsSettingsCard } from './NotificationsSettingsCard'
 import { useAuthUser } from '../auth/useAuthUser'
 import { getApiKey } from '../../api/client'
 import { fetchSystemInfo, type SystemInfoDto } from '../../api/system'
 import { Badge } from '../../components/ui/badge'
 
-type SettingsSubTab = 'logs' | 'security' | 'agents' | 'hardware' | 'storage'
+export type SettingsSubTab = 'logs' | 'security' | 'agents' | 'hardware' | 'storage' | 'notifications'
 
-export function SystemSettingsView() {
-  const [activeSubTab, setActiveSubTab] = useState<SettingsSubTab>('logs')
+export function SystemSettingsView({ initialSubTab }: { initialSubTab?: SettingsSubTab }) {
+  const [activeSubTab, setActiveSubTab] = useState<SettingsSubTab>(initialSubTab ?? 'logs')
   const { authMode } = useAuthUser()
+
+  useEffect(() => {
+    if (initialSubTab) {
+      setActiveSubTab(initialSubTab)
+    }
+  }, [initialSubTab])
 
   const { data: sysInfo } = useQuery<SystemInfoDto>({
     queryKey: ['system-info'],
@@ -60,11 +68,11 @@ export function SystemSettingsView() {
         </div>
 
         {/* Tab Pills */}
-        <div className="flex items-center gap-1.5 p-1 bg-zinc-900/80 border border-zinc-800 rounded-xl">
+        <div className="flex items-center gap-1.5 p-1 bg-zinc-900/80 border border-zinc-800 rounded-xl overflow-x-auto max-w-full">
           <button
             type="button"
             onClick={() => setActiveSubTab('logs')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 transition-all cursor-pointer ${
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
               activeSubTab === 'logs'
                 ? 'bg-sky-500 text-zinc-950 font-semibold shadow-xs'
                 : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
@@ -77,20 +85,33 @@ export function SystemSettingsView() {
           <button
             type="button"
             onClick={() => setActiveSubTab('security')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 transition-all cursor-pointer ${
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
               activeSubTab === 'security'
                 ? 'bg-sky-500 text-zinc-950 font-semibold shadow-xs'
                 : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
             }`}
           >
             <ShieldCheck className="w-3.5 h-3.5" />
-            <span>Security & Tokens</span>
+            <span>Security &amp; Tokens</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('notifications')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              activeSubTab === 'notifications'
+                ? 'bg-sky-500 text-zinc-950 font-semibold shadow-xs'
+                : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
+            }`}
+          >
+            <Bell className="w-3.5 h-3.5" />
+            <span>App &amp; Notifications</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveSubTab('agents')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 transition-all cursor-pointer ${
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
               activeSubTab === 'agents'
                 ? 'bg-sky-500 text-zinc-950 font-semibold shadow-xs'
                 : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
@@ -103,7 +124,7 @@ export function SystemSettingsView() {
           <button
             type="button"
             onClick={() => setActiveSubTab('hardware')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 transition-all cursor-pointer ${
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
               activeSubTab === 'hardware'
                 ? 'bg-sky-500 text-zinc-950 font-semibold shadow-xs'
                 : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
@@ -116,14 +137,14 @@ export function SystemSettingsView() {
           <button
             type="button"
             onClick={() => setActiveSubTab('storage')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 transition-all cursor-pointer ${
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
               activeSubTab === 'storage'
                 ? 'bg-sky-500 text-zinc-950 font-semibold shadow-xs'
                 : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
             }`}
           >
             <Database className="w-3.5 h-3.5" />
-            <span>Storage & Runtime</span>
+            <span>Storage &amp; Runtime</span>
           </button>
         </div>
       </div>
@@ -156,6 +177,9 @@ export function SystemSettingsView() {
           <PersonalAccessTokensCard />
         </div>
       )}
+
+      {/* Tab 3: App & Notifications */}
+      {activeSubTab === 'notifications' && <NotificationsSettingsCard />}
 
       {/* Tab 3: Agent Binaries */}
       {activeSubTab === 'agents' && (

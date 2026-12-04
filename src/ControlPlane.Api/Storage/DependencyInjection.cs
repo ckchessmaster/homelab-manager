@@ -294,6 +294,30 @@ public static class DependencyInjection
             await context.Database.ExecuteSqlRawAsync(
                 "CREATE TABLE IF NOT EXISTS api_tokens (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL, token_prefix TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT, last_used_at TEXT, is_revoked INTEGER NOT NULL);",
                 cancellationToken);
+            await context.Database.ExecuteSqlRawAsync(
+                @"CREATE TABLE IF NOT EXISTS push_subscriptions (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    user_name TEXT NOT NULL,
+                    device_label TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    p256dh TEXT NOT NULL,
+                    auth_encrypted TEXT NOT NULL,
+                    notify_workflow_approval INTEGER NOT NULL DEFAULT 1,
+                    notify_workflow_failed INTEGER NOT NULL DEFAULT 1,
+                    notify_host_offline INTEGER NOT NULL DEFAULT 1,
+                    notify_workflow_completed INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    last_used_at TEXT,
+                    failure_count INTEGER NOT NULL DEFAULT 0
+                );",
+                cancellationToken);
+            await context.Database.ExecuteSqlRawAsync(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_push_subscriptions_endpoint ON push_subscriptions (endpoint);",
+                cancellationToken);
+            await context.Database.ExecuteSqlRawAsync(
+                "CREATE INDEX IF NOT EXISTS ix_push_subscriptions_user_id ON push_subscriptions (user_id);",
+                cancellationToken);
             try
             {
                 await context.Database.ExecuteSqlRawAsync("ALTER TABLE hosts ADD COLUMN proxmox_instance_id TEXT;", cancellationToken);

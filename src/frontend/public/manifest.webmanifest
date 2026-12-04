@@ -1,0 +1,64 @@
+{
+  "id": "/",
+  "name": "ControlPlane",
+  "short_name": "ControlPlane",
+  "description": "Homelab Orchestration & Management Plane",
+  "start_url": "/?source=pwa",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
+  "categories": ["utilities", "developer"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Host Inventory",
+      "short_name": "Hosts",
+      "description": "View managed servers, VMs & node agents",
+      "url": "/?tab=hosts",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Workloads",
+      "short_name": "Workloads",
+      "description": "Multi-cluster Kubernetes deployments & pods",
+      "url": "/?tab=workloads",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Workflows & Approvals",
+      "short_name": "Workflows",
+      "description": "DAG pipelines & reboot approval gates",
+      "url": "/?tab=workflows",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "System & Settings",
+      "short_name": "Settings",
+      "description": "Logs, push notifications & security tokens",
+      "url": "/?tab=settings",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

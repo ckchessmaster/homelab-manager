@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Layout } from './components/layout/Layout'
 import type { NavTab } from './components/layout/AppSidebar'
 import { HostTable } from './features/hosts/HostTable'
@@ -23,14 +23,104 @@ import { MetricStrip } from './components/ui/metric-strip'
 import { CallbackPage } from './features/auth/CallbackPage'
 import { AuthGatePage } from './features/auth/AuthGatePage'
 import { useAuthUser } from './features/auth/useAuthUser'
-import { SystemSettingsView } from './features/settings/SystemSettingsView'
+import { SystemSettingsView, type SettingsSubTab } from './features/settings/SystemSettingsView'
 import { ErrorBoundary } from './components/ErrorBoundary'
+import { usePwa } from './features/pwa/usePwa'
+
+const VALID_NAV_TABS: readonly NavTab[] = [
+  'hosts',
+  'workloads',
+  'discovery',
+  'workflows',
+  'adapters',
+  'settings',
+]
+
+const VALID_SETTINGS_TABS: readonly SettingsSubTab[] = [
+  'logs',
+  'security',
+  'agents',
+  'hardware',
+  'storage',
+  'notifications',
+]
+
+function parseDeepLink(searchOrUrl: string): {
+  tab?: NavTab
+  approvalsOpen?: boolean
+  settingsTab?: SettingsSubTab
+} {
+  try {
+    const parsed = searchOrUrl.startsWith('http') || searchOrUrl.startsWith('/')
+      ? new URL(searchOrUrl, 'http://localhost')
+      : new URL(`/${searchOrUrl.startsWith('?') ? searchOrUrl : `?${searchOrUrl}`}`, 'http://localhost')
+    const params = parsed.searchParams
+    const rawTab = params.get('tab') as NavTab | null
+    const rawSettingsTab = params.get('settingsTab') as SettingsSubTab | null
+    const approvalsOpen = params.get('approvals') === 'open'
+    return {
+      tab: rawTab && VALID_NAV_TABS.includes(rawTab) ? rawTab : undefined,
+      approvalsOpen: approvalsOpen || undefined,
+      settingsTab:
+        rawSettingsTab && VALID_SETTINGS_TABS.includes(rawSettingsTab)
+          ? rawSettingsTab
+          : undefined,
+    }
+  } catch {
+    return {}
+  }
+}
 
 function AuthenticatedApp() {
-  const [activeTab, setActiveTab] = useState<NavTab>('hosts')
+  const initialLink =
+    typeof window !== 'undefined' ? parseDeepLink(window.location.search) : {}
+
+  const [activeTab, setActiveTab] = useState<NavTab>(initialLink.tab ?? 'hosts')
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab | undefined>(
+    initialLink.settingsTab
+  )
   const [addHostOpen, setAddHostOpen] = useState(false)
-  const [quickApprovalOpen, setQuickApprovalOpen] = useState(false)
+  const [quickApprovalOpen, setQuickApprovalOpen] = useState(
+    Boolean(initialLink.approvalsOpen)
+  )
   const [canvasJob, setCanvasJob] = useState<JobSummary | null>(null)
+  const { subscribeNavigate } = usePwa()
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    if (
+      params.has('tab') ||
+      params.has('approvals') ||
+      params.has('settingsTab') ||
+      params.has('source')
+    ) {
+      params.delete('tab')
+      params.delete('approvals')
+      params.delete('settingsTab')
+      params.delete('source')
+      const remaining = params.toString()
+      const nextUrl = remaining
+        ? `${window.location.pathname}?${remaining}`
+        : window.location.pathname
+      window.history.replaceState({}, document.title, nextUrl)
+    }
+  }, [])
+
+  useEffect(() => {
+    return subscribeNavigate((url) => {
+      const target = parseDeepLink(url)
+      if (target.tab) {
+        setActiveTab(target.tab)
+      }
+      if (target.settingsTab) {
+        setSettingsSubTab(target.settingsTab)
+      }
+      if (target.approvalsOpen) {
+        setQuickApprovalOpen(true)
+      }
+    })
+  }, [subscribeNavigate])
 
   const { data: allHosts } = useHosts()
   const { pendingApprovals, pendingCount } = usePendingApprovals()
@@ -128,7 +218,7 @@ function AuthenticatedApp() {
 
       {activeTab === 'settings' && (
         <ErrorBoundary fallbackTitle="System & Settings Encountered an Error">
-          <SystemSettingsView />
+          <SystemSettingsView initialSubTab={settingsSubTab} />
         </ErrorBoundary>
       )}
     </Layout>

@@ -14,6 +14,7 @@ using ControlPlane.Api.Features.Cluster;
 using ControlPlane.Api.Features.Discovery;
 using ControlPlane.Api.Features.Hosts;
 using ControlPlane.Api.Features.Jobs;
+using ControlPlane.Api.Features.Notifications;
 using ControlPlane.Api.Features.Orchestration;
 using ControlPlane.Api.Features.Orchestration.Pipelines;
 using ControlPlane.Api.Features.Orchestration.Temporal;
@@ -31,6 +32,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.StaticFiles;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -216,6 +218,7 @@ public static class ServeCommand
         builder.Services.Configure<SecurityOptions>(builder.Configuration.GetSection(SecurityOptions.SectionName));
         builder.Services.AddSingleton<ISecurityKeyProvider, EnvironmentOrFileKeyProvider>();
         builder.Services.AddSingleton<ISecretEncryptionService, SecretEncryptionService>();
+        builder.Services.AddPushNotifications(builder.Configuration);
         builder.Services.AddScoped<IAdapterConfigService, AdapterConfigService>();
         builder.Services.AddScoped<ProxmoxTaskPoller>();
         builder.Services.AddScoped<IProxmoxClient, ProxmoxClient>();
@@ -353,8 +356,26 @@ public static class ServeCommand
 
         // Embedded static file provider for React SPA
         var embeddedProvider = new ManifestEmbeddedFileProvider(typeof(ServeCommand).Assembly, "wwwroot");
+        var contentTypeProvider = new FileExtensionContentTypeProvider();
+        contentTypeProvider.Mappings[".webmanifest"] = "application/manifest+json";
         app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = embeddedProvider });
-        app.UseStaticFiles(new StaticFileOptions { FileProvider = embeddedProvider });
+        app.UseStaticFiles(new StaticFileOptions
+        {
+            FileProvider = embeddedProvider,
+            ContentTypeProvider = contentTypeProvider,
+            OnPrepareResponse = ctx =>
+            {
+                var path = ctx.Context.Request.Path.Value;
+                if (string.Equals(path, "/sw.js", StringComparison.OrdinalIgnoreCase))
+                {
+                    ctx.Context.Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
+                }
+                else if (string.Equals(path, "/index.html", StringComparison.OrdinalIgnoreCase) || string.Equals(path, "/", StringComparison.OrdinalIgnoreCase))
+                {
+                    ctx.Context.Response.Headers.CacheControl = "no-cache";
+                }
+            }
+        });
 
         app.MapGet("/api/status", () => Results.Ok(new
         {
@@ -385,6 +406,7 @@ public static class ServeCommand
         app.MapWorkloadEndpoints();
         app.MapDiscoveryEndpoints();
         app.MapSecurityEndpoints();
+        app.MapPushNotificationEndpoints();
         app.MapTemporalWorkflowEndpoints();
         app.MapHub<JobLogHub>("/hubs/jobs");
 

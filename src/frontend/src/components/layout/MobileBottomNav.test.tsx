@@ -1,8 +1,14 @@
 import { render, screen, fireEvent } from '@testing-library/react'
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi, afterEach } from 'vitest'
 import { MobileBottomNav } from './MobileBottomNav'
 
 describe('MobileBottomNav', () => {
+  const originalMatchMedia = window.matchMedia
+
+  afterEach(() => {
+    window.matchMedia = originalMatchMedia
+  })
+
   it('renders primary navigation tabs and more button', () => {
     const onSelectTab = vi.fn()
     render(
@@ -76,5 +82,31 @@ describe('MobileBottomNav', () => {
     const workflowsButton = screen.getByRole('button', { name: 'Workflows' })
     expect(workflowsButton).toBeInTheDocument()
     expect(container.querySelector('.bg-amber-400')).toBeInTheDocument()
+  })
+
+  it('shows Install ControlPlane App in More drawer in browser mode and hides it in standalone mode', () => {
+    const onSelectTab = vi.fn()
+    const { unmount } = render(
+      <MobileBottomNav activeTab="hosts" onSelectTab={onSelectTab} />
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /More views and options/i }))
+    expect(screen.getByText('Install ControlPlane App')).toBeInTheDocument()
+    unmount()
+
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(display-mode: standalone)',
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }))
+
+    render(<MobileBottomNav activeTab="workloads" onSelectTab={onSelectTab} />)
+    fireEvent.click(screen.getByRole('button', { name: /More views and options/i }))
+    expect(screen.queryByText('Install ControlPlane App')).not.toBeInTheDocument()
   })
 })

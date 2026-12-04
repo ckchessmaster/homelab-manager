@@ -77,4 +77,36 @@ test.describe('Mobile Experience & Responsive Shell', () => {
     await closeBtn.click()
     await expect(page.getByRole('heading', { name: 'k8s-control-01' })).not.toBeVisible()
   })
+
+  test('exposes valid PWA manifest, icons, standalone meta tags, and App & Notifications settings', async ({ page, request }) => {
+    // Check PWA head tags
+    const manifestHref = await page.locator('link[rel="manifest"]').getAttribute('href')
+    expect(manifestHref).toBe('/manifest.webmanifest')
+
+    const appleIconHref = await page.locator('link[rel="apple-touch-icon"]').getAttribute('href')
+    expect(appleIconHref).toBe('/icons/apple-touch-icon.png')
+
+    const viewportContent = await page.locator('meta[name="viewport"]').getAttribute('content')
+    expect(viewportContent).toContain('viewport-fit=cover')
+
+    // Fetch and validate manifest JSON
+    const manifestRes = await request.get('/manifest.webmanifest')
+    expect(manifestRes.ok()).toBe(true)
+    const manifest = await manifestRes.json()
+    expect(manifest.name).toBe('ControlPlane')
+    expect(manifest.display).toBe('standalone')
+    expect(Array.isArray(manifest.icons)).toBe(true)
+    expect(manifest.icons.length).toBeGreaterThanOrEqual(3)
+    expect(Array.isArray(manifest.shortcuts)).toBe(true)
+    expect(manifest.shortcuts.some((s: { url: string }) => s.url.includes('tab=workflows'))).toBe(true)
+
+    // Verify icons resolve
+    const iconRes = await request.get('/icons/icon-192.png')
+    expect(iconRes.ok()).toBe(true)
+
+    // Verify deep-link query param routing
+    await page.goto('/?tab=settings&settingsTab=notifications')
+    await expect(page.getByText('Mobile App (PWA)')).toBeVisible()
+    await expect(page.getByText('Push Notifications')).toBeVisible()
+  })
 })
