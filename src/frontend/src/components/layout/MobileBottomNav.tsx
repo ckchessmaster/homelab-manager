@@ -10,10 +10,12 @@ import {
   Key,
   Database,
   ExternalLink,
+  Smartphone,
 } from 'lucide-react'
 import { Sheet, SheetHeader, SheetTitle, SheetDescription, SheetBody } from '../ui/sheet'
 import { Badge } from '../ui/badge'
 import type { NavTab } from './AppSidebar'
+import { usePwa } from '../../features/pwa/usePwa'
 
 interface MobileBottomNavProps {
   activeTab: NavTab
@@ -33,6 +35,7 @@ export function MobileBottomNav({
   onOpenSettings,
 }: MobileBottomNavProps) {
   const [moreOpen, setMoreOpen] = useState(false)
+  const { isStandalone, canPromptInstall, promptInstall, openInstallModal } = usePwa()
 
   const primaryTabs: {
     id: NavTab
@@ -188,8 +191,32 @@ export function MobileBottomNav({
           {/* Quick Actions */}
           <div className="space-y-1 pt-2 border-t border-zinc-800">
             <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-              Security & Environment
+              Security &amp; Environment
             </div>
+
+            {!isStandalone && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreOpen(false)
+                  if (canPromptInstall) {
+                    void promptInstall()
+                  } else {
+                    openInstallModal()
+                  }
+                }}
+                className="w-full flex items-center justify-between p-3 min-h-[44px] rounded-xl bg-sky-500/10 text-sky-200 border border-sky-500/30 hover:bg-sky-500/20 transition-colors cursor-pointer mb-2"
+              >
+                <div className="flex items-center gap-2.5">
+                  <Smartphone className="w-4 h-4 text-sky-400 shrink-0" />
+                  <div className="text-left">
+                    <div className="text-xs font-semibold text-zinc-100">Install ControlPlane App</div>
+                    <div className="text-[11px] text-zinc-400">Add to home screen &amp; enable push alerts</div>
+                  </div>
+                </div>
+                <Badge variant="info" className="text-[10px] shrink-0">PWA</Badge>
+              </button>
+            )}
 
             {onOpenSettings && (
               <button

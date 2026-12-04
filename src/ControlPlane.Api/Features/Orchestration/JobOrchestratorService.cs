@@ -1,4 +1,5 @@
 using ControlPlane.Api.Features.Agents;
+using ControlPlane.Api.Features.Notifications;
 using ControlPlane.Api.Features.Orchestration.Pipelines;
 using ControlPlane.Api.Hubs;
 using ControlPlane.Api.Storage;
@@ -17,6 +18,7 @@ public class JobOrchestratorService
     private readonly AgentConnectionManager _connectionManager;
     private readonly IPipelineCatalog _pipelineCatalog;
     private readonly ITemporalClient? _temporalClient;
+    private readonly IPushNotificationService? _pushNotifications;
     private readonly ILogger<JobOrchestratorService> _logger;
 
     public JobOrchestratorService(
@@ -26,7 +28,8 @@ public class JobOrchestratorService
         AgentConnectionManager connectionManager,
         IPipelineCatalog pipelineCatalog,
         ILogger<JobOrchestratorService> logger,
-        ITemporalClient? temporalClient = null)
+        ITemporalClient? temporalClient = null,
+        IPushNotificationService? pushNotifications = null)
     {
         _scopeFactory = scopeFactory;
         _hubContext = hubContext;
@@ -35,6 +38,7 @@ public class JobOrchestratorService
         _pipelineCatalog = pipelineCatalog;
         _logger = logger;
         _temporalClient = temporalClient;
+        _pushNotifications = pushNotifications;
     }
 
     public async Task<(UpdateJob? Job, string? Error)> CreateAndStartJobAsync(
@@ -127,7 +131,8 @@ public class JobOrchestratorService
             _hubContext,
             _commandExecutor,
             _connectionManager,
-            _logger
+            _logger,
+            _pushNotifications
         );
 
         var pipeline = _pipelineCatalog.BuildPipeline(job.PipelineId, scope.ServiceProvider);

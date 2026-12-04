@@ -8,6 +8,10 @@ data:
   ASPNETCORE_ENVIRONMENT: "Production"
   ASPNETCORE_HTTP_PORTS: "8080"
   ENABLE_MCP_SERVER: {{ .Values.mcp.enabled | quote }}
+  {{- if .Values.push }}
+  Push__Enabled: {{ .Values.push.enabled | quote }}
+  Push__VapidSubject: {{ .Values.push.vapidSubject | default "mailto:admin@controlplane.local" | quote }}
+  {{- end }}
   {{- if .Values.hubUrl }}
   ControlPlane__HubUrl: {{ .Values.hubUrl | quote }}
   {{- else if and .Values.ingress.enabled .Values.ingress.hosts }}

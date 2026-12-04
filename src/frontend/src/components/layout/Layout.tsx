@@ -7,6 +7,9 @@ import { Input } from '../ui/input'
 import { Button } from '../ui/button'
 import { getApiKey, setApiKey } from '../../api/client'
 import { Key } from 'lucide-react'
+import { OfflineBanner } from '../../features/pwa/OfflineBanner'
+import { PwaUpdateToast } from '../../features/pwa/PwaUpdateToast'
+import { InstallAppModal } from '../../features/pwa/InstallAppModal'
 
 interface LayoutProps {
   activeTab: NavTab
@@ -38,7 +41,7 @@ export function Layout({
   }
 
   return (
-    <div className="min-h-screen bg-[#09090b] text-zinc-100 flex">
+    <div className="min-h-[100dvh] bg-[#09090b] text-zinc-100 flex">
       {/* Sidebar */}
       <AppSidebar
         activeTab={activeTab}
@@ -59,10 +62,16 @@ export function Layout({
           onOpenApprovals={onOpenApprovals}
         />
 
+        <OfflineBanner />
+
         <main className="flex-1 p-3 sm:p-4 md:p-6 pb-20 md:pb-6 overflow-y-auto overflow-x-hidden">
           {children}
         </main>
       </div>
+
+      {/* PWA Update Toast & Install Modal */}
+      <PwaUpdateToast />
+      <InstallAppModal />
 
       {/* Mobile Bottom Navigation Bar (<md) */}
       <MobileBottomNav

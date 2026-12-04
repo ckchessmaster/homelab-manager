@@ -1116,4 +1116,98 @@ export async function setupMockApi(page: Page, options?: {
       body: JSON.stringify([]),
     })
   })
+
+  // Web Push Notifications
+  let pushSubscriptions: Array<{
+    id: string
+    userId: string
+    userName: string
+    deviceLabel: string
+    endpoint: string
+    notifyWorkflowApproval: boolean
+    notifyWorkflowFailed: boolean
+    notifyHostOffline: boolean
+    notifyWorkflowCompleted: boolean
+    createdAt: string
+    lastUsedAt: string | null
+    failureCount: number
+  }> = []
+
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/push\/vapid-public-key$/, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        enabled: true,
+        publicKey: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4',
+      }),
+    })
+  })
+
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/push\/subscriptions$/, async (route) => {
+    if (route.request().method() === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(pushSubscriptions),
+      })
+      return
+    }
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON() as { endpoint: string; deviceLabel?: string }
+      const item = {
+        id: 'push-sub-e2e-1',
+        userId: 'api-key-admin',
+        userName: 'API Key Admin',
+        deviceLabel: body.deviceLabel || 'Mobile Device',
+        endpoint: body.endpoint,
+        notifyWorkflowApproval: true,
+        notifyWorkflowFailed: true,
+        notifyHostOffline: true,
+        notifyWorkflowCompleted: false,
+        createdAt: new Date().toISOString(),
+        lastUsedAt: null,
+        failureCount: 0,
+      }
+      pushSubscriptions = [item]
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(item),
+      })
+      return
+    }
+    await route.continue()
+  })
+
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/push\/subscriptions\/[^/]+\/preferences$/, async (route) => {
+    const body = route.request().postDataJSON() as Record<string, unknown>
+    pushSubscriptions = pushSubscriptions.map((s) => ({ ...s, ...body }))
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(pushSubscriptions[0] || {}),
+    })
+  })
+
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/push\/subscriptions\/[^/]+\/test$/, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        delivered: true,
+        statusCode: 201,
+        message: 'Test notification delivered to push service.',
+      }),
+    })
+  })
+
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/push\/subscriptions\/[^/]+$/, async (route) => {
+    if (route.request().method() === 'DELETE') {
+      pushSubscriptions = []
+      await route.fulfill({ status: 204 })
+      return
+    }
+    await route.continue()
+  })
 }

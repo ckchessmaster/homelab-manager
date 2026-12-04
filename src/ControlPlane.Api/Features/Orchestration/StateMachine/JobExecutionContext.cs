@@ -1,4 +1,5 @@
 using ControlPlane.Api.Features.Agents;
+using ControlPlane.Api.Features.Notifications;
 using ControlPlane.Api.Hubs;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
@@ -23,6 +24,7 @@ public class JobExecutionContext
     public IAgentCommandExecutor CommandExecutor { get; }
     public AgentConnectionManager ConnectionManager { get; }
     public ILogger Logger { get; }
+    public IPushNotificationService? PushNotifications { get; }
     public IDictionary<string, object?> State { get; } = new Dictionary<string, object?>();
 
     public Guid HostId => TargetHost.Id;
@@ -34,7 +36,8 @@ public class JobExecutionContext
         IHubContext<JobLogHub, IJobClient> hubContext,
         IAgentCommandExecutor commandExecutor,
         AgentConnectionManager connectionManager,
-        ILogger logger)
+        ILogger logger,
+        IPushNotificationService? pushNotifications = null)
     {
         Job = job;
         JobId = job.Id;
@@ -44,6 +47,7 @@ public class JobExecutionContext
         CommandExecutor = commandExecutor;
         ConnectionManager = connectionManager;
         Logger = logger;
+        PushNotifications = pushNotifications;
     }
 
     /// <summary>
@@ -94,6 +98,7 @@ public class JobExecutionContext
         string? failureReason = null,
         CancellationToken ct = default)
     {
+        var previousStatus = Job.Status;
         Job.Status = status;
         Job.ActiveStep = activeStep;
         if (!string.IsNullOrEmpty(failureReason))
@@ -127,6 +132,17 @@ public class JobExecutionContext
                 status,
                 activeStep
             );
+
+            JobPushNotificationHelper.DispatchJobStatusNotification(
+                PushNotifications,
+                JobId,
+                HostId,
+                TargetHost.FriendlyName ?? TargetHost.Hostname,
+                Job.PipelineId,
+                previousStatus,
+                status,
+                activeStep,
+                Job.FailureReason);
         }
         catch (Exception ex)
         {

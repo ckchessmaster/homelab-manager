@@ -104,6 +104,10 @@ spec:
             - secretRef:
                 name: {{ .Values.database.passwordSecretName }}
             {{- end }}
+            {{- if and .Values.push .Values.push.existingSecret }}
+            - secretRef:
+                name: {{ .Values.push.existingSecret }}
+            {{- end }}
             {{- with .Values.api.extraEnvFrom }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

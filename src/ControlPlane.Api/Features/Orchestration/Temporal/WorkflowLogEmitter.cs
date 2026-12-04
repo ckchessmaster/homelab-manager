@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 
 using ControlPlane.Api.Features.Agents.Messaging;
+using ControlPlane.Api.Features.Notifications;
 
 namespace ControlPlane.Api.Features.Orchestration.Temporal;
 
@@ -25,18 +26,21 @@ public class WorkflowLogEmitter : IWorkflowLogEmitter
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IHubContext<JobLogHub, IJobClient> _hubContext;
     private readonly IAgentMessageBus? _messageBus;
+    private readonly IPushNotificationService? _pushNotifications;
     private readonly ILogger<WorkflowLogEmitter> _logger;
 
     public WorkflowLogEmitter(
         IServiceScopeFactory scopeFactory,
         IHubContext<JobLogHub, IJobClient> hubContext,
         ILogger<WorkflowLogEmitter> logger,
-        IAgentMessageBus? messageBus = null)
+        IAgentMessageBus? messageBus = null,
+        IPushNotificationService? pushNotifications = null)
     {
         _scopeFactory = scopeFactory;
         _hubContext = hubContext;
         _logger = logger;
         _messageBus = messageBus;
+        _pushNotifications = pushNotifications;
     }
 
     private async Task<long> GetNextSequenceIdAsync(Guid jobId, ControlPlaneDbContext db, CancellationToken ct)
@@ -134,7 +138,16 @@ public class WorkflowLogEmitter : IWorkflowLogEmitter
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
 
-            var job = await db.UpdateJobs.FirstOrDefaultAsync(j => j.Id == jobId, ct);
+            string? previousStatus = null;
+            string? pipelineId = null;
+            Guid? resolvedHostId = hostId;
+
+            var job = await db.UpdateJobs
+                .Include(j => j.TargetHost)
+                .FirstOrDefaultAsync(j => j.Id == jobId, ct);
+
+            string? hostDisplayName = job?.TargetHost?.FriendlyName ?? job?.TargetHost?.Hostname;
+
             if (job == null && hostId.HasValue && hostId.Value != Guid.Empty)
             {
                 job = new UpdateJob
@@ -148,11 +161,15 @@ public class WorkflowLogEmitter : IWorkflowLogEmitter
                     StartedAt = DateTimeOffset.UtcNow,
                     FailureReason = failureReason
                 };
+                pipelineId = job.PipelineId;
                 db.UpdateJobs.Add(job);
                 await db.SaveChangesAsync(ct);
             }
             else if (job != null)
             {
+                previousStatus = job.Status;
+                pipelineId = job.PipelineId;
+                resolvedHostId ??= job.TargetHostId;
                 job.Status = status;
                 job.ActiveStep = activeStep;
                 job.FailureReason = failureReason;
@@ -174,6 +191,29 @@ public class WorkflowLogEmitter : IWorkflowLogEmitter
             if (_messageBus != null)
             {
                 _ = _messageBus.PublishJobStatusAsync(jobId, status, activeStep, ct);
+            }
+
+            if (_pushNotifications != null && !string.Equals(previousStatus, status, StringComparison.Ordinal))
+            {
+                if (string.IsNullOrWhiteSpace(hostDisplayName) && resolvedHostId.HasValue && resolvedHostId.Value != Guid.Empty)
+                {
+                    hostDisplayName = await db.Hosts
+                        .AsNoTracking()
+                        .Where(h => h.Id == resolvedHostId.Value)
+                        .Select(h => h.FriendlyName ?? h.Hostname)
+                        .FirstOrDefaultAsync(ct);
+                }
+
+                JobPushNotificationHelper.DispatchJobStatusNotification(
+                    _pushNotifications,
+                    jobId,
+                    resolvedHostId,
+                    hostDisplayName,
+                    pipelineId,
+                    previousStatus,
+                    status,
+                    activeStep,
+                    failureReason);
             }
         }
         catch (Exception ex)

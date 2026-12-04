@@ -231,6 +231,16 @@ mcp:
     enabled: false
     path: /mcp
 
+push:
+  # Built-in Web Push Notifications (RFC 8291 & RFC 8292) for the installable mobile PWA.
+  # When vapidPublicKey/vapidPrivateKey are omitted, ControlPlane auto-generates and stores
+  # an AES-256-GCM encrypted P-256 VAPID keypair in system_settings.
+  enabled: true
+  vapidSubject: "mailto:admin@controlplane.local"
+  vapidPublicKey: ""
+  vapidPrivateKey: ""
+  existingSecret: ""
+
 ingress:
   enabled: true
   className: "traefik"
