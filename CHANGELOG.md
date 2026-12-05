@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## v1.12.3
+
+### Fixed
+* **Standalone-PWA touch scrolling regression**:
+  * Removed the `@media (display-mode: standalone)` rule in `src/frontend/src/index.css` that set `overscroll-behavior-y: contain` on `html, body`. Combined with `overflow-x: hidden`, this trapped touch-scroll gestures on `body` and prevented scroll chaining to the viewport when running as an installed PWA (standalone mode), while the same build scrolled normally in a mobile browser.
+  * Added a Playwright stylesheet regression guard in `mobile-scroll.spec.ts` ensuring no page-root (`html`, `body`, `:root`) CSS rule sets `overscroll-behavior` / `overscroll-behavior-y` to `contain` or `none` (including inside `@media`, `@layer`, or `@supports` blocks).
+
 ## v1.12.2
 
 ### Fixed

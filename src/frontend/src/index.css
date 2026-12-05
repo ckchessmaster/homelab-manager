@@ -31,13 +31,6 @@ body {
   overflow-x: hidden;
 }
 
-@media (display-mode: standalone) {
-  html,
-  body {
-    overscroll-behavior-y: contain;
-  }
-}
-
 /* Custom styling for xterm.js terminal canvas & viewport */
 .xterm {
   height: 100% !important;
