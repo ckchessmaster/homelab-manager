@@ -182,7 +182,7 @@ export async function setupMockApi(page: Page, options?: {
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify({ version: '1.12.2' }),
+      body: JSON.stringify({ version: '1.12.3' }),
     })
   })
 

@@ -30,7 +30,7 @@ import (
 )
 
 var (
-	Version = "1.12.2"
+	Version = "1.12.3"
 )
 
 type HeartbeatPayload struct {
