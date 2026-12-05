@@ -153,7 +153,10 @@ public class AgentHubTests
 
         // 5. Close socket and verify session unregistered
         await webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closing", cts.Token);
-        await Task.Delay(100);
+        for (var i = 0; i < 30 && connManager.IsOnline(hostId); i++)
+        {
+            await Task.Delay(50);
+        }
         Assert.False(connManager.IsOnline(hostId));
     }
 

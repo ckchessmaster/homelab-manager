@@ -402,14 +402,15 @@ public class DeterministicRebootTests
 
         var context = new JobExecutionContext(job, host, scopeFactory, hubContext, new MockCommandExecutor(), connMgr, NullLogger.Instance);
         context.State["PreRebootKernel"] = "6.1.0-20-amd64";
+        context.State["RebootDispatchedAt"] = DateTimeOffset.UtcNow;
 
-        var step = new AwaitReconnectionStep(TimeSpan.FromSeconds(5));
+        var step = new AwaitReconnectionStep(TimeSpan.FromSeconds(10));
 
-        // Background task reconnecting after 100ms with updated kernel
+        // Background task reconnecting after 50ms with updated kernel
         using var wsCts = new CancellationTokenSource();
         var reconnectTask = Task.Run(async () =>
         {
-            await Task.Delay(100);
+            await Task.Delay(50);
             var wsClient = factory.Server.CreateWebSocketClient();
             var ws = await wsClient.ConnectAsync(
                 new Uri(factory.Server.BaseAddress, $"/agent-hub?token=dev-secret-key-123&hostId={hostId}"),
@@ -417,7 +418,10 @@ public class DeterministicRebootTests
             );
 
             // Wait for Register to complete on server
-            await Task.Delay(200);
+            for (var i = 0; i < 200 && !connMgr.IsOnline(hostId); i++)
+            {
+                await Task.Delay(25);
+            }
 
             // Send heartbeat with updated kernel
             connMgr.UpdateHeartbeat(hostId, new AgentHeartbeatMessage
