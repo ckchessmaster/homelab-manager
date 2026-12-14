@@ -9,4 +9,5 @@ public interface IRedfishClient
     Task<List<RedfishDriveInfo>> GetDrivesAsync(string hostOrIp, string username, string password, bool insecureTls = true, CancellationToken ct = default);
     Task<RedfishPowerVitals> GetPowerVitalsAsync(string hostOrIp, string username, string password, bool insecureTls = true, CancellationToken ct = default);
     Task<List<RedfishMemoryInfo>> GetMemoryModulesAsync(string hostOrIp, string username, string password, bool insecureTls = true, CancellationToken ct = default);
+    Task<List<RedfishPcieDeviceInfo>> GetPcieDevicesAsync(string hostOrIp, string username, string password, bool insecureTls = true, CancellationToken ct = default);
 }

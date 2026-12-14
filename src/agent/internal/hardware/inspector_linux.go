@@ -51,6 +51,7 @@ func (li *linuxInspector) Inspect(ctx context.Context) (*HardwareSummary, error)
 		}
 	}
 
+	summary.Gpus = inspectLinuxGpus(ctx)
 	summary.ScanDuration = time.Since(start).String()
 	return summary, nil
 }

@@ -16,6 +16,8 @@ export function HardwareThresholdsCard() {
     criticalDiskTemperatureCelsius: 65.0,
     alertOnPsuRedundancyLost: true,
     alertOnEccErrors: true,
+    maxGpuTemperatureCelsius: 80.0,
+    criticalGpuTemperatureCelsius: 90.0,
   })
 
   const [savedSuccess, setSavedSuccess] = useState(false)
@@ -177,6 +179,44 @@ export function HardwareThresholdsCard() {
               }))
             }
             helperText="Trigger a Critical alert when a physical drive reaches or exceeds this temperature."
+          />
+        </div>
+
+        {/* GPU Temperature Warning */}
+        <div className="p-4 bg-zinc-950/60 border border-zinc-800/80 rounded-xl space-y-2">
+          <Input
+            label="GPU Warning Temperature (°C)"
+            type="number"
+            step="1"
+            min="45"
+            max="100"
+            value={form.maxGpuTemperatureCelsius ?? 80}
+            onChange={(e) =>
+              setForm((prev) => ({
+                ...prev,
+                maxGpuTemperatureCelsius: parseFloat(e.target.value) || 0,
+              }))
+            }
+            helperText="Trigger a Warning when a GPU thermal sensor reaches or exceeds this temperature."
+          />
+        </div>
+
+        {/* GPU Temperature Critical */}
+        <div className="p-4 bg-zinc-950/60 border border-zinc-800/80 rounded-xl space-y-2">
+          <Input
+            label="GPU Critical Temperature (°C)"
+            type="number"
+            step="1"
+            min="55"
+            max="110"
+            value={form.criticalGpuTemperatureCelsius ?? 90}
+            onChange={(e) =>
+              setForm((prev) => ({
+                ...prev,
+                criticalGpuTemperatureCelsius: parseFloat(e.target.value) || 0,
+              }))
+            }
+            helperText="Trigger a Critical alert when a GPU thermal sensor reaches or exceeds this temperature."
           />
         </div>
       </div>

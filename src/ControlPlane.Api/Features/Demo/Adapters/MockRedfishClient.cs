@@ -84,4 +84,12 @@ public class MockRedfishClient : IRedfishClient
             new("DIMM.Socket.B2", "DIMM B2", 34359738368, "2933", "OK", "Enabled")
         });
     }
+
+    public Task<List<RedfishPcieDeviceInfo>> GetPcieDevicesAsync(string hostOrIp, string username, string password, bool insecureTls = true, CancellationToken ct = default)
+    {
+        return Task.FromResult(new List<RedfishPcieDeviceInfo>
+        {
+            new("PCIe.Slot.2", "NVIDIA Tesla T4", "NVIDIA", "Tesla T4", "1324520001234", "SingleFunction", "ProcessingAccelerators", "OK", "PCIe Slot 2", "0000:3b:00.0")
+        });
+    }
 }

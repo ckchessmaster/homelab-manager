@@ -799,6 +799,7 @@ public class IdracClient : IIdracClient
         var controllers = new List<Features.Hosts.Hardware.StorageControllerDto>();
         var psus = new List<Features.Hosts.Hardware.PowerSupplyDto>();
         var memory = new List<Features.Hosts.Hardware.MemoryModuleDto>();
+        var gpus = new List<Features.Hosts.Hardware.GpuDeviceDto>();
 
         if (_redfishClient != null)
         {
@@ -876,6 +877,33 @@ public class IdracClient : IIdracClient
                         Status: mStatus
                     ));
                 }
+
+                var rPcie = await _redfishClient.GetPcieDevicesAsync(bmcUrl, username, password, allowSelfSigned, ct);
+                foreach (var pcie in rPcie)
+                {
+                    if (!IsGpuPcieDevice(pcie)) continue;
+
+                    var gStatus = string.Equals(pcie.HealthStatus, "OK", StringComparison.OrdinalIgnoreCase)
+                        ? Features.Hosts.Hardware.HardwareHealthStatus.Ok
+                        : (string.Equals(pcie.HealthStatus, "Critical", StringComparison.OrdinalIgnoreCase)
+                            ? Features.Hosts.Hardware.HardwareHealthStatus.Critical
+                            : Features.Hosts.Hardware.HardwareHealthStatus.Warning);
+
+                    var displayName = !string.IsNullOrWhiteSpace(pcie.Model)
+                        ? pcie.Model
+                        : pcie.Name;
+
+                    gpus.Add(new Features.Hosts.Hardware.GpuDeviceDto(
+                        DeviceId: pcie.Id,
+                        Name: displayName,
+                        Vendor: NormalizeGpuVendor(pcie.Manufacturer ?? displayName),
+                        PciBusId: pcie.PciBusId,
+                        SerialNumber: pcie.SerialNumber,
+                        Status: gStatus,
+                        SlotLocation: pcie.SlotLocation ?? pcie.Id,
+                        Source: "BMC"
+                    ));
+                }
             }
             catch (Exception ex)
             {
@@ -883,7 +911,35 @@ public class IdracClient : IIdracClient
             }
         }
 
-        return new BmcHardwareInventoryDto(disks, controllers, psus, memory);
+        return new BmcHardwareInventoryDto(disks, controllers, psus, memory, gpus);
+    }
+
+    private static bool IsGpuPcieDevice(Redfish.RedfishPcieDeviceInfo pcie)
+    {
+        if (string.Equals(pcie.DeviceClass, "DisplayController", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(pcie.DeviceClass, "ProcessingAccelerators", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var combined = $"{pcie.Name} {pcie.Model} {pcie.Manufacturer}";
+        return combined.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("GeForce", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("Tesla", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("Quadro", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("Radeon", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("Instinct", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("Arc ", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("GPU", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? NormalizeGpuVendor(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        if (raw.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase)) return "NVIDIA";
+        if (raw.Contains("AMD", StringComparison.OrdinalIgnoreCase) || raw.Contains("Advanced Micro", StringComparison.OrdinalIgnoreCase) || raw.Contains("Radeon", StringComparison.OrdinalIgnoreCase)) return "AMD";
+        if (raw.Contains("Intel", StringComparison.OrdinalIgnoreCase)) return "Intel";
+        return raw;
     }
 
     public Task<BmcHardwareInventoryDto> GetInstanceHardwareInventoryAsync(

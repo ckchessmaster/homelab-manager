@@ -36,11 +36,27 @@ public class AgentWindowsLicenseSummary
     public string? Error { get; set; }
 }
 
+public class AgentGpuMetrics
+{
+    public int Index { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string? Vendor { get; set; }
+    public double? UtilizationPct { get; set; }
+    public double? MemoryUsedMB { get; set; }
+    public double? MemoryTotalMB { get; set; }
+    public double? TemperatureCelsius { get; set; }
+    public double? PowerDrawWatts { get; set; }
+}
+
 public class AgentMetrics
 {
     public double CpuUsagePct { get; set; }
     public double MemoryUsagePct { get; set; }
     public double DiskFreePct { get; set; }
+    public double? GpuUsagePct { get; set; }
+    public double? GpuMemoryUsagePct { get; set; }
+    public double? GpuTemperatureCelsius { get; set; }
+    public List<AgentGpuMetrics>? Gpus { get; set; }
 }
 
 public class AgentPackageSummary
@@ -53,8 +69,31 @@ public class AgentPackageSummary
 public class AgentHardwareSummary
 {
     public List<AgentPhysicalDisk> Disks { get; set; } = new();
+    public List<AgentGpuDevice>? Gpus { get; set; }
     public string? CollectedAt { get; set; }
     public string? ScanDuration { get; set; }
+}
+
+public class AgentGpuDevice
+{
+    public string DeviceId { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string? Vendor { get; set; }
+    public string? PciBusId { get; set; }
+    public string? Driver { get; set; }
+    public string? DriverVersion { get; set; }
+    public string? SerialNumber { get; set; }
+    public double? VramTotalMB { get; set; }
+    public double? VramUsedMB { get; set; }
+    public double? UtilizationPct { get; set; }
+    public double? TemperatureCelsius { get; set; }
+    public double? PowerDrawWatts { get; set; }
+    public double? PowerLimitWatts { get; set; }
+    public double? FanSpeedPct { get; set; }
+    public string Status { get; set; } = "Ok";
+    public bool IsPassthrough { get; set; }
+    public string? Source { get; set; }
+    public Dictionary<string, string>? Attributes { get; set; }
 }
 
 public class AgentPhysicalDisk

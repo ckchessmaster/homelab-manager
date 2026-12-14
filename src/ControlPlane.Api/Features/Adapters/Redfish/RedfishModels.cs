@@ -88,3 +88,16 @@ public record RedfishMemoryInfo(
     string HealthStatus,
     string State
 );
+
+public record RedfishPcieDeviceInfo(
+    string Id,
+    string Name,
+    string? Manufacturer,
+    string? Model,
+    string? SerialNumber,
+    string? DeviceType,
+    string? DeviceClass,
+    string HealthStatus,
+    string? SlotLocation = null,
+    string? PciBusId = null
+);

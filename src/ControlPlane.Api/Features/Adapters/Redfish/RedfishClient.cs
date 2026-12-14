@@ -468,6 +468,135 @@ public class RedfishClient : IRedfishClient
         return modules;
     }
 
+    public async Task<List<RedfishPcieDeviceInfo>> GetPcieDevicesAsync(string hostOrIp, string username, string password, bool insecureTls = true, CancellationToken ct = default)
+    {
+        var devices = new List<RedfishPcieDeviceInfo>();
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            var client = CreateClient(insecureTls);
+            var collectionPaths = new[]
+            {
+                "/redfish/v1/Systems/System.Embedded.1/PCIeDevices",
+                "/redfish/v1/Chassis/System.Embedded.1/PCIeDevices"
+            };
+
+            foreach (var colPath in collectionPaths)
+            {
+                var url = FormatUrl(hostOrIp, colPath);
+                using var request = CreateRequest(HttpMethod.Get, url, username, password);
+                using var response = await client.SendAsync(request, ct);
+                if (!response.IsSuccessStatusCode) continue;
+
+                using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+                if (!doc.RootElement.TryGetProperty("Members", out var members) || members.ValueKind != JsonValueKind.Array)
+                {
+                    continue;
+                }
+
+                foreach (var member in members.EnumerateArray())
+                {
+                    if (!member.TryGetProperty("@odata.id", out var odataId)) continue;
+                    var devUrl = FormatUrl(hostOrIp, odataId.GetString() ?? "");
+                    try
+                    {
+                        using var dReq = CreateRequest(HttpMethod.Get, devUrl, username, password);
+                        using var dResp = await client.SendAsync(dReq, ct);
+                        if (!dResp.IsSuccessStatusCode) continue;
+
+                        using var dDoc = await JsonDocument.ParseAsync(await dResp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+                        var dRoot = dDoc.RootElement;
+
+                        var dId = dRoot.TryGetProperty("Id", out var idProp) ? idProp.GetString() ?? string.Empty : string.Empty;
+                        if (string.IsNullOrWhiteSpace(dId) || !seenIds.Add(dId)) continue;
+
+                        var dName = dRoot.TryGetProperty("Name", out var nProp) ? nProp.GetString() ?? dId : dId;
+                        var manufacturer = dRoot.TryGetProperty("Manufacturer", out var mfgProp) ? mfgProp.GetString() : null;
+                        var model = dRoot.TryGetProperty("Model", out var modProp) ? modProp.GetString() : null;
+                        var serial = dRoot.TryGetProperty("SerialNumber", out var serProp) ? serProp.GetString() : null;
+                        var devType = dRoot.TryGetProperty("DeviceType", out var dtProp) ? dtProp.GetString() : null;
+
+                        var health = "OK";
+                        if (dRoot.TryGetProperty("Status", out var stObj) && stObj.TryGetProperty("Health", out var hProp))
+                        {
+                            health = hProp.GetString() ?? "OK";
+                        }
+
+                        string? slot = null;
+                        if (dRoot.TryGetProperty("Slot", out var slotObj) &&
+                            slotObj.TryGetProperty("Location", out var locObj) &&
+                            locObj.TryGetProperty("PartLocation", out var partObj) &&
+                            partObj.TryGetProperty("ServiceLabel", out var lblProp))
+                        {
+                            slot = lblProp.GetString();
+                        }
+
+                        string? devClass = null;
+                        var fnUrlPath = dRoot.TryGetProperty("PCIeFunctions", out var fnsObj) && fnsObj.TryGetProperty("@odata.id", out var fnId)
+                            ? fnId.GetString()
+                            : null;
+                        if (!string.IsNullOrWhiteSpace(fnUrlPath))
+                        {
+                            try
+                            {
+                                using var fReq = CreateRequest(HttpMethod.Get, FormatUrl(hostOrIp, fnUrlPath), username, password);
+                                using var fResp = await client.SendAsync(fReq, ct);
+                                if (fResp.IsSuccessStatusCode)
+                                {
+                                    using var fDoc = await JsonDocument.ParseAsync(await fResp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+                                    if (fDoc.RootElement.TryGetProperty("Members", out var fMembers) && fMembers.ValueKind == JsonValueKind.Array)
+                                    {
+                                        var firstFn = fMembers.EnumerateArray().FirstOrDefault();
+                                        if (firstFn.ValueKind == JsonValueKind.Object && firstFn.TryGetProperty("@odata.id", out var firstFnOdata))
+                                        {
+                                            using var fnReq = CreateRequest(HttpMethod.Get, FormatUrl(hostOrIp, firstFnOdata.GetString() ?? ""), username, password);
+                                            using var fnResp = await client.SendAsync(fnReq, ct);
+                                            if (fnResp.IsSuccessStatusCode)
+                                            {
+                                                using var fnDoc = await JsonDocument.ParseAsync(await fnResp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+                                                if (fnDoc.RootElement.TryGetProperty("DeviceClass", out var dcProp))
+                                                {
+                                                    devClass = dcProp.GetString();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogDebug(ex, "Failed to query PCIeFunctions at {Url}", fnUrlPath);
+                            }
+                        }
+
+                        devices.Add(new RedfishPcieDeviceInfo(
+                            Id: dId,
+                            Name: dName,
+                            Manufacturer: manufacturer,
+                            Model: model,
+                            SerialNumber: serial,
+                            DeviceType: devType,
+                            DeviceClass: devClass,
+                            HealthStatus: health,
+                            SlotLocation: slot
+                        ));
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(ex, "Failed to parse PCIe device at {Url}", devUrl);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to query Redfish PCIe devices for {Host}", hostOrIp);
+        }
+
+        return devices;
+    }
+
     private static string FormatUrl(string hostOrIp, string path)
     {
         if (hostOrIp.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||

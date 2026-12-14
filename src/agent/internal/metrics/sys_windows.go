@@ -73,10 +73,17 @@ func (c *windowsCollector) Collect() (*Metrics, error) {
 	memPct := c.getMemoryUsage()
 	diskPct := c.getDiskFree()
 
+	gpus := collectWindowsGpuMetrics()
+	gpuUsage, gpuMem, gpuTemp := aggregateGpuMetrics(gpus)
+
 	return &Metrics{
-		CPUUsagePct:    round(cpuPct, 1),
-		MemoryUsagePct: round(memPct, 1),
-		DiskFreePct:    round(diskPct, 1),
+		CPUUsagePct:           round(cpuPct, 1),
+		MemoryUsagePct:        round(memPct, 1),
+		DiskFreePct:           round(diskPct, 1),
+		GpuUsagePct:           gpuUsage,
+		GpuMemoryUsagePct:     gpuMem,
+		GpuTemperatureCelsius: gpuTemp,
+		Gpus:                  gpus,
 	}, nil
 }
 

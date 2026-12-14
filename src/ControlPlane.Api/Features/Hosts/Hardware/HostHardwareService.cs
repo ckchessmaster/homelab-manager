@@ -91,6 +91,17 @@ public class HostHardwareService : IHostHardwareService
         List<ZfsPoolHealthDto>? zfsPools,
         HardwareThresholds thresholds,
         out List<string> alerts)
+        => EvaluateHealth(disks, controllers, powerSupplies, memoryModules, zfsPools, null, thresholds, out alerts);
+
+    public HardwareHealthStatus EvaluateHealth(
+        List<PhysicalDiskDto> disks,
+        List<StorageControllerDto> controllers,
+        List<PowerSupplyDto> powerSupplies,
+        List<MemoryModuleDto> memoryModules,
+        List<ZfsPoolHealthDto>? zfsPools,
+        List<GpuDeviceDto>? gpus,
+        HardwareThresholds thresholds,
+        out List<string> alerts)
     {
         var localAlerts = new List<string>();
         var worst = HardwareHealthStatus.Ok;
@@ -218,6 +229,36 @@ public class HostHardwareService : IHostHardwareService
             }
         }
 
+        // 6. GPUs & Accelerators
+        if (gpus != null)
+        {
+            foreach (var gpu in gpus)
+            {
+                var gpuLabel = !string.IsNullOrWhiteSpace(gpu.Name) ? gpu.Name : gpu.DeviceId;
+
+                if (gpu.Status == HardwareHealthStatus.Critical)
+                {
+                    Elevate(HardwareHealthStatus.Critical, $"GPU '{gpuLabel}' health status is critical.");
+                }
+                else if (gpu.Status == HardwareHealthStatus.Warning)
+                {
+                    Elevate(HardwareHealthStatus.Warning, $"GPU '{gpuLabel}' health status is degraded.");
+                }
+
+                if (!gpu.IsPassthrough && gpu.TemperatureCelsius.HasValue)
+                {
+                    if (gpu.TemperatureCelsius.Value >= thresholds.CriticalGpuTemperatureCelsius)
+                    {
+                        Elevate(HardwareHealthStatus.Critical, $"GPU '{gpuLabel}' temperature critical: {gpu.TemperatureCelsius.Value:F0}°C.");
+                    }
+                    else if (gpu.TemperatureCelsius.Value >= thresholds.MaxGpuTemperatureCelsius)
+                    {
+                        Elevate(HardwareHealthStatus.Warning, $"GPU '{gpuLabel}' temperature elevated: {gpu.TemperatureCelsius.Value:F0}°C.");
+                    }
+                }
+            }
+        }
+
         alerts = localAlerts;
         return worst;
     }
@@ -233,12 +274,13 @@ public class HostHardwareService : IHostHardwareService
         var controllers = new List<StorageControllerDto>();
         var powerSupplies = new List<PowerSupplyDto>();
         var memoryModules = new List<MemoryModuleDto>();
+        var gpus = new List<GpuDeviceDto>();
         List<ZfsPoolHealthDto>? zfsPools = null;
         var sourceList = new List<string>();
 
         // 1. Ingest Agent telemetry if present
         var agentHw = _connectionManager.GetLatestHardware(hostId);
-        if (agentHw != null && agentHw.Disks.Count > 0)
+        if (agentHw != null && (agentHw.Disks.Count > 0 || (agentHw.Gpus != null && agentHw.Gpus.Count > 0)))
         {
             sourceList.Add("agent");
             foreach (var d in agentHw.Disks)
@@ -257,6 +299,14 @@ public class HostHardwareService : IHostHardwareService
                     SmartHealthStatus: d.SmartHealthStatus,
                     Attributes: d.Attributes
                 ));
+            }
+
+            if (agentHw.Gpus != null)
+            {
+                foreach (var g in agentHw.Gpus)
+                {
+                    gpus.Add(MapAgentGpu(g));
+                }
             }
         }
 
@@ -290,6 +340,11 @@ public class HostHardwareService : IHostHardwareService
                         controllers.AddRange(bmcHw.Controllers);
                         powerSupplies.AddRange(bmcHw.PowerSupplies);
                         memoryModules.AddRange(bmcHw.MemoryModules);
+
+                        if (bmcHw.Gpus != null && bmcHw.Gpus.Count > 0)
+                        {
+                            MergeBmcGpus(gpus, bmcHw.Gpus);
+                        }
 
                         var hasOnlyVirtualDisks = disks.Count > 0 && disks.All(d =>
                             d.Model?.Contains("PERC", StringComparison.OrdinalIgnoreCase) == true ||
@@ -416,7 +471,7 @@ public class HostHardwareService : IHostHardwareService
         }
 
         // 4. Fallback to persisted snapshot if live queries yielded nothing
-        if (disks.Count == 0 && controllers.Count == 0 && powerSupplies.Count == 0 && memoryModules.Count == 0)
+        if (disks.Count == 0 && controllers.Count == 0 && powerSupplies.Count == 0 && memoryModules.Count == 0 && gpus.Count == 0)
         {
             if (!string.IsNullOrWhiteSpace(host.HardwareInventoryJson))
             {
@@ -433,7 +488,7 @@ public class HostHardwareService : IHostHardwareService
         }
 
         // 5. Evaluate Health & Thresholds
-        var overallHealth = EvaluateHealth(disks, controllers, powerSupplies, memoryModules, zfsPools, thresholds, out var alerts);
+        var overallHealth = EvaluateHealth(disks, controllers, powerSupplies, memoryModules, zfsPools, gpus, thresholds, out var alerts);
 
         var inventory = new HostHardwareInventoryDto(
             HostId: hostId,
@@ -445,7 +500,8 @@ public class HostHardwareService : IHostHardwareService
             PowerSupplies: powerSupplies,
             MemoryModules: memoryModules,
             ZfsPools: zfsPools,
-            Source: sourceList.Count > 0 ? string.Join("+", sourceList) : "system"
+            Source: sourceList.Count > 0 ? string.Join("+", sourceList) : "system",
+            Gpus: gpus.Count > 0 ? gpus : null
         );
 
         // Persist to database asynchronously
@@ -503,7 +559,9 @@ public class HostHardwareService : IHostHardwareService
             Attributes: d.Attributes
         )).ToList();
 
-        // Preserve existing controllers, PSUs, and memory from previous snapshot if present
+        var gpus = hardware.Gpus?.Select(MapAgentGpu).ToList() ?? new List<GpuDeviceDto>();
+
+        // Preserve existing controllers, PSUs, memory, and BMC GPUs from previous snapshot if present
         var controllers = new List<StorageControllerDto>();
         var powerSupplies = new List<PowerSupplyDto>();
         var memoryModules = new List<MemoryModuleDto>();
@@ -520,6 +578,14 @@ public class HostHardwareService : IHostHardwareService
                     powerSupplies = prev.PowerSupplies;
                     memoryModules = prev.MemoryModules;
                     zfsPools = prev.ZfsPools;
+                    if (prev.Gpus != null && prev.Gpus.Count > 0)
+                    {
+                        var bmcGpus = prev.Gpus.Where(g => string.Equals(g.Source, "BMC", StringComparison.OrdinalIgnoreCase)).ToList();
+                        if (bmcGpus.Count > 0)
+                        {
+                            MergeBmcGpus(gpus, bmcGpus);
+                        }
+                    }
                 }
             }
             catch
@@ -528,7 +594,7 @@ public class HostHardwareService : IHostHardwareService
             }
         }
 
-        var health = EvaluateHealth(disks, controllers, powerSupplies, memoryModules, zfsPools, thresholds, out var alerts);
+        var health = EvaluateHealth(disks, controllers, powerSupplies, memoryModules, zfsPools, gpus, thresholds, out var alerts);
 
         var inventory = new HostHardwareInventoryDto(
             HostId: hostId,
@@ -540,11 +606,66 @@ public class HostHardwareService : IHostHardwareService
             PowerSupplies: powerSupplies,
             MemoryModules: memoryModules,
             ZfsPools: zfsPools,
-            Source: "agent"
+            Source: "agent",
+            Gpus: gpus.Count > 0 ? gpus : null
         );
 
         host.HardwareInventoryJson = JsonSerializer.Serialize(inventory, JsonOptions);
         await _db.SaveChangesAsync(ct);
+    }
+
+    public static GpuDeviceDto MapAgentGpu(AgentGpuDevice g)
+    {
+        return new GpuDeviceDto(
+            DeviceId: g.DeviceId,
+            Name: g.Name,
+            Vendor: g.Vendor,
+            PciBusId: g.PciBusId,
+            Driver: g.Driver,
+            DriverVersion: g.DriverVersion,
+            SerialNumber: g.SerialNumber,
+            VramTotalMB: g.VramTotalMB,
+            VramUsedMB: g.VramUsedMB,
+            UtilizationPct: g.UtilizationPct,
+            TemperatureCelsius: g.TemperatureCelsius,
+            PowerDrawWatts: g.PowerDrawWatts,
+            PowerLimitWatts: g.PowerLimitWatts,
+            FanSpeedPct: g.FanSpeedPct,
+            Status: ParseStatus(g.Status),
+            IsPassthrough: g.IsPassthrough,
+            Source: g.Source ?? "Agent",
+            Attributes: g.Attributes
+        );
+    }
+
+    public static void MergeBmcGpus(List<GpuDeviceDto> targetGpus, List<GpuDeviceDto> bmcGpus)
+    {
+        foreach (var bmcGpu in bmcGpus)
+        {
+            var matchIdx = targetGpus.FindIndex(ag =>
+                (!string.IsNullOrWhiteSpace(ag.PciBusId) && !string.IsNullOrWhiteSpace(bmcGpu.PciBusId) &&
+                 string.Equals(ag.PciBusId, bmcGpu.PciBusId, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(ag.SerialNumber) && !string.IsNullOrWhiteSpace(bmcGpu.SerialNumber) &&
+                 string.Equals(ag.SerialNumber, bmcGpu.SerialNumber, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(ag.Name) && !string.IsNullOrWhiteSpace(bmcGpu.Name) &&
+                 (ag.Name.Contains(bmcGpu.Name, StringComparison.OrdinalIgnoreCase) ||
+                  bmcGpu.Name.Contains(ag.Name, StringComparison.OrdinalIgnoreCase))));
+
+            if (matchIdx >= 0)
+            {
+                var existing = targetGpus[matchIdx];
+                targetGpus[matchIdx] = existing with
+                {
+                    SlotLocation = existing.SlotLocation ?? bmcGpu.SlotLocation,
+                    SerialNumber = string.IsNullOrWhiteSpace(existing.SerialNumber) ? bmcGpu.SerialNumber : existing.SerialNumber,
+                    PciBusId = string.IsNullOrWhiteSpace(existing.PciBusId) ? bmcGpu.PciBusId : existing.PciBusId
+                };
+            }
+            else
+            {
+                targetGpus.Add(bmcGpu);
+            }
+        }
     }
 
     private static HardwareHealthStatus ParseStatus(string? status)

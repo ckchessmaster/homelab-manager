@@ -1,5 +1,5 @@
 import type { HostVitals } from '../../api/hosts'
-import { Activity, Cpu, HardDrive, Zap, Thermometer, Clock } from 'lucide-react'
+import { Activity, Cpu, HardDrive, Zap, Thermometer, Clock, Monitor } from 'lucide-react'
 
 interface HostVitalsBadgeProps {
   vitals?: HostVitals | null
@@ -43,9 +43,11 @@ export function HostVitalsBadge({
   const hasDisk = vitals.diskFreePct != null && !isNaN(vitals.diskFreePct)
   const hasPower = vitals.powerWatts != null && !isNaN(vitals.powerWatts)
   const hasTemp = vitals.temperatureCelsius != null && !isNaN(vitals.temperatureCelsius)
+  const hasGpu = vitals.gpuUsagePct != null && !isNaN(vitals.gpuUsagePct)
+  const hasGpuDetails = (vitals.gpus && vitals.gpus.length > 0) || hasGpu
 
   // If no metric data is present, render nothing to keep the view clean
-  if (!hasCpu && !hasMem && !hasDisk && !hasPower && !hasTemp) {
+  if (!hasCpu && !hasMem && !hasDisk && !hasPower && !hasTemp && !hasGpuDetails) {
     return null
   }
 
@@ -55,6 +57,7 @@ export function HostVitalsBadge({
     const tooltipParts: string[] = []
     if (hasCpu) tooltipParts.push(`CPU: ${vitals.cpuUsagePct?.toFixed(1)}%`)
     if (hasMem) tooltipParts.push(`RAM: ${vitals.memoryUsagePct?.toFixed(1)}%`)
+    if (hasGpu) tooltipParts.push(`GPU: ${vitals.gpuUsagePct?.toFixed(1)}%`)
     if (hasDisk) tooltipParts.push(`Disk Free: ${vitals.diskFreePct?.toFixed(1)}%`)
     if (hasPower) tooltipParts.push(`Power: ${vitals.powerWatts?.toFixed(0)}W`)
     if (hasTemp) tooltipParts.push(`Temp: ${vitals.temperatureCelsius?.toFixed(1)}°C`)
@@ -82,6 +85,18 @@ export function HostVitalsBadge({
               {vitals.memoryUsagePct?.toFixed(0)}%
             </span>
           </span>
+        )}
+
+        {hasGpu && (
+          <>
+            {(hasCpu || hasMem) && <span className="text-zinc-700">·</span>}
+            <span className="flex items-center gap-1">
+              <span className="text-zinc-500 font-sans text-[10px]">GPU</span>
+              <span className={`font-semibold ${getUsageColor(vitals.gpuUsagePct)}`}>
+                {vitals.gpuUsagePct?.toFixed(0)}%
+              </span>
+            </span>
+          </>
         )}
 
         {diskUsedPct != null && diskUsedPct >= 85 && (
@@ -203,6 +218,76 @@ export function HostVitalsBadge({
           </div>
         )}
       </div>
+
+      {/* GPU Live Vitals */}
+      {vitals.gpus && vitals.gpus.length > 0 && (
+        <div className="pt-2 border-t border-zinc-800/60 space-y-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-300">
+            <Monitor className="h-3.5 w-3.5 text-sky-400" />
+            <span>GPU ({vitals.gpus.length})</span>
+          </div>
+          <div className="space-y-2">
+            {vitals.gpus.map((gpu) => {
+              const vramPct =
+                gpu.memoryUsedMB != null && gpu.memoryTotalMB != null && gpu.memoryTotalMB > 0
+                  ? (gpu.memoryUsedMB / gpu.memoryTotalMB) * 100
+                  : null
+              return (
+                <div
+                  key={`${gpu.index}-${gpu.name}`}
+                  className="p-2.5 bg-zinc-900/50 rounded-lg border border-zinc-800/80 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-xs font-medium text-zinc-200 truncate">{gpu.name}</span>
+                    <div className="flex items-center gap-2 text-[11px] font-mono text-zinc-400">
+                      {gpu.temperatureCelsius != null && (
+                        <span>{gpu.temperatureCelsius.toFixed(0)}°C</span>
+                      )}
+                      {gpu.powerDrawWatts != null && (
+                        <span>{gpu.powerDrawWatts.toFixed(0)}W</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {gpu.utilizationPct != null && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-zinc-400">Core</span>
+                          <span className={`font-mono font-semibold ${getUsageColor(gpu.utilizationPct)}`}>
+                            {gpu.utilizationPct.toFixed(0)}%
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-500 rounded-full ${getBarColor(gpu.utilizationPct)}`}
+                            style={{ width: `${Math.min(100, Math.max(2, gpu.utilizationPct))}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                    {vramPct != null && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-zinc-400">VRAM</span>
+                          <span className={`font-mono font-semibold ${getUsageColor(vramPct)}`}>
+                            {(gpu.memoryUsedMB! / 1024).toFixed(1)} / {(gpu.memoryTotalMB! / 1024).toFixed(1)} GB
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-500 rounded-full ${getBarColor(vramPct)}`}
+                            style={{ width: `${Math.min(100, Math.max(2, vramPct))}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Secondary Hardware Vitals (Power, Temperature, Uptime) if present */}
       {(hasPower || hasTemp || vitals.uptimeSeconds != null) && (

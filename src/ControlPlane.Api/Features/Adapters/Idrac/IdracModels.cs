@@ -29,7 +29,8 @@ public record BmcHardwareInventoryDto(
     List<ControlPlane.Api.Features.Hosts.Hardware.PhysicalDiskDto> Disks,
     List<ControlPlane.Api.Features.Hosts.Hardware.StorageControllerDto> Controllers,
     List<ControlPlane.Api.Features.Hosts.Hardware.PowerSupplyDto> PowerSupplies,
-    List<ControlPlane.Api.Features.Hosts.Hardware.MemoryModuleDto> MemoryModules
+    List<ControlPlane.Api.Features.Hosts.Hardware.MemoryModuleDto> MemoryModules,
+    List<ControlPlane.Api.Features.Hosts.Hardware.GpuDeviceDto>? Gpus = null
 );
 
 public record IdracPowerControlRequest(

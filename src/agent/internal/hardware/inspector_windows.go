@@ -44,6 +44,7 @@ func (wi *windowsInspector) Inspect(ctx context.Context) (*HardwareSummary, erro
 	if err != nil || len(out) == 0 {
 		// Fallback to Win32_DiskDrive if Storage namespace is unavailable
 		summary.Disks = inspectWin32DiskDrive(ctx)
+		summary.Gpus = inspectWindowsGpus(ctx)
 		summary.ScanDuration = time.Since(start).String()
 		return summary, nil
 	}
@@ -84,6 +85,7 @@ func (wi *windowsInspector) Inspect(ctx context.Context) (*HardwareSummary, erro
 		})
 	}
 
+	summary.Gpus = inspectWindowsGpus(ctx)
 	summary.ScanDuration = time.Since(start).String()
 	return summary, nil
 }

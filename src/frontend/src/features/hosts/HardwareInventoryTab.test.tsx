@@ -70,6 +70,33 @@ describe('HardwareInventoryTab', () => {
         },
       ],
       zfsPools: [],
+      gpus: [
+        {
+          deviceId: '0000:01:00.0',
+          name: 'NVIDIA GeForce RTX 3090',
+          vendor: 'NVIDIA',
+          pciBusId: '0000:01:00.0',
+          driver: 'nvidia',
+          driverVersion: '550.54.14',
+          vramTotalMB: 24576,
+          vramUsedMB: 4096,
+          temperatureCelsius: 52,
+          powerDrawWatts: 110,
+          powerLimitWatts: 350,
+          fanSpeedPct: 45,
+          status: 'Ok',
+          isPassthrough: false,
+        },
+        {
+          deviceId: '0000:02:00.0',
+          name: 'NVIDIA Tesla T4',
+          vendor: 'NVIDIA',
+          pciBusId: '0000:02:00.0',
+          driver: 'vfio-pci',
+          status: 'Ok',
+          isPassthrough: true,
+        },
+      ],
     })
 
     render(
@@ -82,6 +109,11 @@ describe('HardwareInventoryTab', () => {
     expect(screen.getByText('SMART: PASSED')).toBeInTheDocument()
     expect(screen.getByText(/97.5% remaining life/i)).toBeInTheDocument()
     expect(screen.getByText('41°C')).toBeInTheDocument()
+    expect(screen.getByText('GPUs & Accelerators (2)')).toBeInTheDocument()
+    expect(screen.getByText('NVIDIA GeForce RTX 3090')).toBeInTheDocument()
+    expect(screen.getByText('4.0 / 24.0 GB')).toBeInTheDocument()
+    expect(screen.getByText('NVIDIA Tesla T4')).toBeInTheDocument()
+    expect(screen.getByText('VFIO Passthrough')).toBeInTheDocument()
     expect(screen.getByText('PERC H730P')).toBeInTheDocument()
     expect(screen.getByText('BBU: Healthy')).toBeInTheDocument()
     expect(screen.getByText('PSU 1')).toBeInTheDocument()

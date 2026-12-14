@@ -118,7 +118,11 @@ public class HostService
                     CpuUsagePct: Math.Round(agentMetrics.CpuUsagePct, 1),
                     MemoryUsagePct: Math.Round(agentMetrics.MemoryUsagePct, 1),
                     DiskFreePct: Math.Round(agentMetrics.DiskFreePct, 1),
-                    Source: "agent"
+                    Source: "agent",
+                    GpuUsagePct: agentMetrics.GpuUsagePct.HasValue ? Math.Round(agentMetrics.GpuUsagePct.Value, 1) : null,
+                    GpuMemoryUsagePct: agentMetrics.GpuMemoryUsagePct.HasValue ? Math.Round(agentMetrics.GpuMemoryUsagePct.Value, 1) : null,
+                    GpuTemperatureCelsius: agentMetrics.GpuTemperatureCelsius.HasValue ? Math.Round(agentMetrics.GpuTemperatureCelsius.Value, 1) : null,
+                    Gpus: MapGpuVitals(agentMetrics.Gpus)
                 );
             }
 
@@ -175,7 +179,11 @@ public class HostService
                 CpuUsagePct: Math.Round(metrics.CpuUsagePct, 1),
                 MemoryUsagePct: Math.Round(metrics.MemoryUsagePct, 1),
                 DiskFreePct: Math.Round(metrics.DiskFreePct, 1),
-                Source: "agent"
+                Source: "agent",
+                GpuUsagePct: metrics.GpuUsagePct.HasValue ? Math.Round(metrics.GpuUsagePct.Value, 1) : null,
+                GpuMemoryUsagePct: metrics.GpuMemoryUsagePct.HasValue ? Math.Round(metrics.GpuMemoryUsagePct.Value, 1) : null,
+                GpuTemperatureCelsius: metrics.GpuTemperatureCelsius.HasValue ? Math.Round(metrics.GpuTemperatureCelsius.Value, 1) : null,
+                Gpus: MapGpuVitals(metrics.Gpus)
             );
         }
 
@@ -588,8 +596,27 @@ public class HostService
             HealthStatus: health,
             Source: source,
             HardwareHealth: hwHealth,
-            HardwareAlerts: hwAlerts
+            HardwareAlerts: hwAlerts,
+            GpuUsagePct: agentMetrics?.GpuUsagePct.HasValue == true ? Math.Round(agentMetrics.GpuUsagePct.Value, 1) : null,
+            GpuMemoryUsagePct: agentMetrics?.GpuMemoryUsagePct.HasValue == true ? Math.Round(agentMetrics.GpuMemoryUsagePct.Value, 1) : null,
+            GpuTemperatureCelsius: agentMetrics?.GpuTemperatureCelsius.HasValue == true ? Math.Round(agentMetrics.GpuTemperatureCelsius.Value, 1) : null,
+            Gpus: MapGpuVitals(agentMetrics?.Gpus)
         );
+    }
+
+    public static List<HostGpuVitalsDto>? MapGpuVitals(List<Features.Agents.Models.AgentGpuMetrics>? gpus)
+    {
+        if (gpus == null || gpus.Count == 0) return null;
+        return gpus.Select(g => new HostGpuVitalsDto(
+            Index: g.Index,
+            Name: g.Name,
+            Vendor: g.Vendor,
+            UtilizationPct: g.UtilizationPct.HasValue ? Math.Round(g.UtilizationPct.Value, 1) : null,
+            MemoryUsedMB: g.MemoryUsedMB.HasValue ? Math.Round(g.MemoryUsedMB.Value, 1) : null,
+            MemoryTotalMB: g.MemoryTotalMB.HasValue ? Math.Round(g.MemoryTotalMB.Value, 1) : null,
+            TemperatureCelsius: g.TemperatureCelsius.HasValue ? Math.Round(g.TemperatureCelsius.Value, 1) : null,
+            PowerDrawWatts: g.PowerDrawWatts.HasValue ? Math.Round(g.PowerDrawWatts.Value, 1) : null
+        )).ToList();
     }
 
     public static HostResponse MapToResponse(
