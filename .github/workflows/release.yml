@@ -233,16 +233,26 @@ jobs:
           TAG="${{ needs.metadata.outputs.release_tag }}"
           
           # Linux AMD64
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w -X main.version=${VERSION}" -o ../../dist/binaries/controlplane-agent-linux-amd64 ./cmd/agent
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w -X main.Version=${VERSION}" -o ../../dist/binaries/controlplane-agent-linux-amd64 ./cmd/agent
           tar -czvf ../../dist/controlplane-agent_${TAG}_linux_amd64.tar.gz -C ../../dist/binaries controlplane-agent-linux-amd64
           
           # Linux ARM64
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w -X main.version=${VERSION}" -o ../../dist/binaries/controlplane-agent-linux-arm64 ./cmd/agent
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w -X main.Version=${VERSION}" -o ../../dist/binaries/controlplane-agent-linux-arm64 ./cmd/agent
           tar -czvf ../../dist/controlplane-agent_${TAG}_linux_arm64.tar.gz -C ../../dist/binaries controlplane-agent-linux-arm64
           
           # Windows AMD64
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -X main.version=${VERSION}" -o ../../dist/binaries/controlplane-agent-windows-amd64.exe ./cmd/agent
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -X main.Version=${VERSION}" -o ../../dist/binaries/controlplane-agent-windows-amd64.exe ./cmd/agent
           zip -j ../../dist/controlplane-agent_${TAG}_windows_amd64.zip ../../dist/binaries/controlplane-agent-windows-amd64.exe
+
+      - name: Verify Embedded Agent Version
+        run: |
+          EXPECTED_VERSION="${{ needs.metadata.outputs.version }}"
+          ACTUAL_VERSION="$(./dist/binaries/controlplane-agent-linux-amd64 -version)"
+          if [ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" ]; then
+            echo "::error::Embedded agent version mismatch: expected '$EXPECTED_VERSION', got '$ACTUAL_VERSION'"
+            exit 1
+          fi
+          echo "Verified embedded agent version: $ACTUAL_VERSION"
 
       - name: Generate Checksums
         working-directory: dist

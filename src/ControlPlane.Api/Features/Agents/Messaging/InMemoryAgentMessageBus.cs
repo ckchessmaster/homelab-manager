@@ -32,6 +32,16 @@ public class InMemoryAgentMessageBus : IAgentMessageBus
         string? sessionId,
         IReadOnlyList<string>? capabilities,
         CancellationToken ct = default)
+        => PublishPresenceAsync(hostId, state, bootId, sessionId, capabilities, null, ct);
+
+    public Task PublishPresenceAsync(
+        Guid hostId,
+        string state,
+        string? bootId,
+        string? sessionId,
+        IReadOnlyList<string>? capabilities,
+        AgentMetrics? metrics,
+        CancellationToken ct = default)
     {
         _logger.LogDebug("Local presence event for host {HostId}: {State}", hostId, state);
         return Task.CompletedTask;

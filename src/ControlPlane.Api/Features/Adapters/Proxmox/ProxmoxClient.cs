@@ -218,6 +218,8 @@ public class ProxmoxClient : IProxmoxClient
                             var maxdisk = GetSafeLong(item, "maxdisk");
                             var uptime = GetSafeLong(item, "uptime");
                             var tags = GetSafeString(item, "tags");
+                            var cpu = GetSafeNullableDouble(item, "cpu");
+                            var maxcpu = GetSafeNullableInt(item, "maxcpu");
 
                             if (!resources.Any(r => r.Vmid == vmid && string.Equals(r.Node, node, StringComparison.OrdinalIgnoreCase)))
                             {
@@ -233,7 +235,9 @@ public class ProxmoxClient : IProxmoxClient
                                     MaxDisk: maxdisk,
                                     Disk: disk,
                                     Uptime: uptime,
-                                    Tags: tags
+                                    Tags: tags,
+                                    Cpu: cpu,
+                                    MaxCpu: maxcpu
                                 ));
                             }
                         }
@@ -290,6 +294,8 @@ public class ProxmoxClient : IProxmoxClient
                                 var maxdisk = GetSafeLong(vm, "maxdisk");
                                 var uptime = GetSafeLong(vm, "uptime");
                                 var tags = GetSafeString(vm, "tags");
+                                var cpu = GetSafeNullableDouble(vm, "cpu");
+                                var maxcpu = GetSafeNullableInt(vm, "maxcpu");
 
                                 if (!resources.Any(r => r.Vmid == vmid && string.Equals(r.Node, nodeName, StringComparison.OrdinalIgnoreCase)))
                                 {
@@ -305,7 +311,9 @@ public class ProxmoxClient : IProxmoxClient
                                         MaxDisk: maxdisk,
                                         Disk: disk,
                                         Uptime: uptime,
-                                        Tags: tags
+                                        Tags: tags,
+                                        Cpu: cpu,
+                                        MaxCpu: maxcpu
                                     ));
                                 }
                             }
@@ -344,6 +352,8 @@ public class ProxmoxClient : IProxmoxClient
                                 var maxdisk = GetSafeLong(ctElem, "maxdisk");
                                 var uptime = GetSafeLong(ctElem, "uptime");
                                 var tags = GetSafeString(ctElem, "tags");
+                                var cpu = GetSafeNullableDouble(ctElem, "cpu");
+                                var maxcpu = GetSafeNullableInt(ctElem, "maxcpu");
 
                                 if (!resources.Any(r => r.Vmid == vmid && string.Equals(r.Node, nodeName, StringComparison.OrdinalIgnoreCase)))
                                 {
@@ -359,7 +369,9 @@ public class ProxmoxClient : IProxmoxClient
                                         MaxDisk: maxdisk,
                                         Disk: disk,
                                         Uptime: uptime,
-                                        Tags: tags
+                                        Tags: tags,
+                                        Cpu: cpu,
+                                        MaxCpu: maxcpu
                                     ));
                                 }
                             }
@@ -404,6 +416,40 @@ public class ProxmoxClient : IProxmoxClient
             }
         }
         return nodes;
+    }
+
+    private static int? GetSafeNullableInt(JsonElement elem, string propName)
+    {
+        if (elem.TryGetProperty(propName, out var prop))
+        {
+            if (prop.ValueKind == JsonValueKind.Number)
+            {
+                if (prop.TryGetInt32(out var val)) return val;
+                if (prop.TryGetDouble(out var dVal)) return (int)dVal;
+            }
+            else if (prop.ValueKind == JsonValueKind.String && int.TryParse(prop.GetString(), out var parsed))
+            {
+                return parsed;
+            }
+        }
+        return null;
+    }
+
+    private static double? GetSafeNullableDouble(JsonElement elem, string propName)
+    {
+        if (elem.TryGetProperty(propName, out var prop))
+        {
+            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDouble(out var val))
+            {
+                return val;
+            }
+            if (prop.ValueKind == JsonValueKind.String &&
+                double.TryParse(prop.GetString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+            {
+                return parsed;
+            }
+        }
+        return null;
     }
 
     private static int GetSafeInt(JsonElement elem, string propName, int fallback = 0)

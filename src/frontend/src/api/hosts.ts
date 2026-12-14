@@ -42,6 +42,7 @@ export interface HostedVmSummary {
   vmid: number
   targetType: string
   isOnline: boolean
+  vitals?: HostVitals | null
 }
 
 export type HardwareHealthStatus = 'Ok' | 'Warning' | 'Critical' | 'Unknown'

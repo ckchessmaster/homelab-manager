@@ -247,7 +247,7 @@ public class AgentConnectionManager
 
             if (_messageBus != null)
             {
-                _ = _messageBus.PublishPresenceAsync(hostId, "Heartbeat", session.BootId, session.SessionId, session.Capabilities);
+                _ = _messageBus.PublishPresenceAsync(hostId, "Heartbeat", session.BootId, session.SessionId, session.Capabilities, session.LatestMetrics);
             }
 
             var bootIdChanged = !string.IsNullOrWhiteSpace(previousBootId)
@@ -424,6 +424,11 @@ public class AgentConnectionManager
         {
             return session.LatestMetrics;
         }
+        if (_remoteSessions.TryGetValue(hostId, out var remote) &&
+            DateTimeOffset.UtcNow - remote.LastSeenAt < TimeSpan.FromSeconds(45))
+        {
+            return remote.LatestMetrics;
+        }
         return null;
     }
 
@@ -532,6 +537,7 @@ public class AgentConnectionManager
                 var capabilities = payload.Capabilities != null
                     ? new List<string>(payload.Capabilities)
                     : (isConnectedEvent ? null : existingRemote?.Capabilities);
+                var metrics = payload.Metrics ?? (isConnectedEvent ? null : existingRemote?.LatestMetrics);
 
                 updatedRemote = new RemoteAgentSession(
                     payload.HostId,
@@ -540,7 +546,8 @@ public class AgentConnectionManager
                     connectedAt,
                     bootId,
                     sessionId,
-                    capabilities);
+                    capabilities,
+                    metrics);
                 _remoteSessions[payload.HostId] = updatedRemote;
             }
 

@@ -21,7 +21,8 @@ public record AgentPresencePayload(
     DateTimeOffset Timestamp,
     string? BootId = null,
     string? SessionId = null,
-    List<string>? Capabilities = null
+    List<string>? Capabilities = null,
+    AgentMetrics? Metrics = null
 );
 
 public record AgentCommandPayload(
@@ -58,5 +59,6 @@ public record RemoteAgentSession(
     DateTimeOffset? ConnectedAt = null,
     string? BootId = null,
     string? SessionId = null,
-    List<string>? Capabilities = null
+    List<string>? Capabilities = null,
+    AgentMetrics? LatestMetrics = null
 );

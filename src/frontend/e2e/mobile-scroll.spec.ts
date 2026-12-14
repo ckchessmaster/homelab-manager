@@ -88,7 +88,7 @@ test.describe('Mobile Touch Scrolling', () => {
     await expect(page.getByText('ControlPlane Navigation')).toBeVisible()
 
     // Runtime version from the mocked backend is rendered in the drawer footer
-    await expect(page.getByText('ControlPlane v1.12.3')).toBeVisible()
+    await expect(page.getByText('ControlPlane v1.13.1')).toBeVisible()
 
     await page.getByRole('button', { name: /Close dialog/i }).click()
     await expect(page.getByText('ControlPlane Navigation')).not.toBeVisible()

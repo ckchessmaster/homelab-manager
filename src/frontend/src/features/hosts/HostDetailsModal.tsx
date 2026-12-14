@@ -542,18 +542,19 @@ export function HostDetailsModal({
                 {host.hostedVms.map((vm) => (
                   <div
                     key={vm.hostId}
-                    className="p-2.5 flex items-center justify-between text-xs hover:bg-zinc-900/40 transition-colors"
+                    className="p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs hover:bg-zinc-900/40 transition-colors"
                   >
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-zinc-800 text-purple-300 border border-purple-500/20 font-semibold">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-zinc-800 text-purple-300 border border-purple-500/20 font-semibold shrink-0">
                         VM #{vm.vmid}
                       </span>
-                      <span className="font-medium text-zinc-200">{vm.hostname}</span>
+                      <span className="font-medium text-zinc-200 truncate">{vm.hostname}</span>
                       {vm.friendlyName && (
-                        <span className="text-zinc-500 text-[11px]">({vm.friendlyName})</span>
+                        <span className="text-zinc-500 text-[11px] truncate">({vm.friendlyName})</span>
                       )}
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <HostVitalsBadge vitals={vm.vitals} />
                       <span className="text-[11px] text-zinc-400">{vm.targetType}</span>
                       <span
                         className={`px-2 py-0.5 rounded text-[10px] font-semibold ${

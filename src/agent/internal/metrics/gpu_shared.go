@@ -2,14 +2,37 @@ package metrics
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 )
 
+func findNvidiaSmiPath() (string, bool) {
+	if path, err := exec.LookPath("nvidia-smi"); err == nil {
+		return path, true
+	}
+
+	if runtime.GOOS == "windows" {
+		candidates := []string{
+			`C:\Windows\System32\nvidia-smi.exe`,
+			`C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe`,
+		}
+		for _, candidate := range candidates {
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				return candidate, true
+			}
+		}
+	}
+
+	return "", false
+}
+
 func collectNvidiaSmiMetrics() []GpuMetrics {
-	if _, err := exec.LookPath("nvidia-smi"); err != nil {
+	smiPath, ok := findNvidiaSmiPath()
+	if !ok {
 		return nil
 	}
 
@@ -18,7 +41,7 @@ func collectNvidiaSmiMetrics() []GpuMetrics {
 
 	cmd := exec.CommandContext(
 		ctx,
-		"nvidia-smi",
+		smiPath,
 		"--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
 		"--format=csv,noheader,nounits",
 	)

@@ -15,6 +15,15 @@ public interface IAgentMessageBus
         IReadOnlyList<string>? capabilities,
         CancellationToken ct = default) => PublishPresenceAsync(hostId, state, ct);
 
+    Task PublishPresenceAsync(
+        Guid hostId,
+        string state,
+        string? bootId,
+        string? sessionId,
+        IReadOnlyList<string>? capabilities,
+        AgentMetrics? metrics,
+        CancellationToken ct = default) => PublishPresenceAsync(hostId, state, bootId, sessionId, capabilities, ct);
+
     Task PublishCommandAsync(Guid targetHostId, AgentCommandEnvelope command, CancellationToken ct = default);
     Task PublishRpcResponseAsync(Guid hostId, AgentDetachedCommandResponse response, CancellationToken ct = default) => Task.CompletedTask;
     Task PublishJobLogAsync(Guid jobId, long sequenceId, string streamType, string logLine, DateTimeOffset timestamp, CancellationToken ct = default);

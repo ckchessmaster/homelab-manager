@@ -2,6 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -78,5 +82,34 @@ func TestWireProtocolJSONContract(t *testing.T) {
 		if _, exists := respMap[key]; !exists {
 			t.Errorf("missing expected wire JSON key %q in %s", key, string(respRaw))
 		}
+	}
+}
+
+func TestVersionFlagAndLdflagsInjection(t *testing.T) {
+	if Version == "" {
+		t.Fatal("expected non-empty default Version")
+	}
+
+	binName := "agent-version-test"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
+
+	const expected = "9.8.7-test"
+	buildCmd := exec.Command("go", "build", "-ldflags=-s -w -X main.Version="+expected, "-o", binPath, ".")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, string(out))
+	}
+
+	verCmd := exec.Command(binPath, "-version")
+	out, err := verCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("agent -version failed: %v\n%s", err, string(out))
+	}
+
+	got := strings.TrimSpace(string(out))
+	if got != expected {
+		t.Fatalf("expected -version output %q, got %q", expected, got)
 	}
 }

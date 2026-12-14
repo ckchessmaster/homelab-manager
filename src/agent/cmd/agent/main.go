@@ -30,7 +30,7 @@ import (
 )
 
 var (
-	Version = "1.12.3"
+	Version = "1.13.1"
 )
 
 type HeartbeatPayload struct {
@@ -150,6 +150,11 @@ func main() {
 	cfg, err := config.LoadConfig(Version)
 	if err != nil {
 		log.Fatalf("Configuration error: %v", err)
+	}
+
+	if cfg.ShowVersion {
+		fmt.Println(Version)
+		return
 	}
 
 	collector := metrics.NewCollector()
@@ -696,6 +701,7 @@ func runTestMetrics(collector metrics.Collector, pkgInspector packages.Inspector
 	}
 
 	output := map[string]interface{}{
+		"agentVersion":   Version,
 		"kernelVersion":  collector.KernelVersion(),
 		"bootId":         collector.BootID(),
 		"pendingReboot":  collector.IsRebootRequired(),

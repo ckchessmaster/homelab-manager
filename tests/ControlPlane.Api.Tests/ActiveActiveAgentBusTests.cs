@@ -34,6 +34,26 @@ public class ActiveActiveAgentBusTests
             await _broker.BroadcastPresenceAsync(PodId, new AgentPresencePayload(hostId, state, PodId, DateTimeOffset.UtcNow));
         }
 
+        public async Task PublishPresenceAsync(
+            Guid hostId,
+            string state,
+            string? bootId,
+            string? sessionId,
+            IReadOnlyList<string>? capabilities,
+            AgentMetrics? metrics,
+            CancellationToken ct = default)
+        {
+            await _broker.BroadcastPresenceAsync(PodId, new AgentPresencePayload(
+                hostId,
+                state,
+                PodId,
+                DateTimeOffset.UtcNow,
+                bootId,
+                sessionId,
+                capabilities != null ? new List<string>(capabilities) : null,
+                metrics));
+        }
+
         public async Task PublishCommandAsync(Guid targetHostId, AgentCommandEnvelope command, CancellationToken ct = default)
         {
             await _broker.BroadcastCommandAsync(PodId, new AgentCommandPayload(targetHostId, command, PodId));
@@ -330,5 +350,105 @@ public class ActiveActiveAgentBusTests
         Assert.True(result.Success);
         Assert.Equal(0, result.ExitCode);
         Assert.Contains("Upgraded libssl3", result.StandardOutput);
+    }
+
+    [Fact]
+    public void MultiPod_MetricsAndGpuVitals_SynchronizedAcrossInstances()
+    {
+        var broker = new TestMessageBusBroker();
+        var busA = new TestMessageBus("pod-a", broker);
+        var busB = new TestMessageBus("pod-b", broker);
+
+        var managerA = new AgentConnectionManager(NullLogger<AgentConnectionManager>.Instance, busA);
+        var managerB = new AgentConnectionManager(NullLogger<AgentConnectionManager>.Instance, busB);
+
+        var vmHostId = Guid.NewGuid();
+
+        managerA.RegisterSimulated(vmHostId, "media-host");
+        managerA.UpdateHeartbeat(vmHostId, new AgentHeartbeatMessage
+        {
+            NodeId = "media-host",
+            Hostname = "media-host",
+            Metrics = new AgentMetrics
+            {
+                CpuUsagePct = 14.2,
+                MemoryUsagePct = 48.5,
+                DiskFreePct = 62.1,
+                GpuUsagePct = 35.0,
+                GpuMemoryUsagePct = 40.0,
+                GpuTemperatureCelsius = 54.0,
+                Gpus = new List<AgentGpuMetrics>
+                {
+                    new()
+                    {
+                        Index = 0,
+                        Name = "GRID T4-2Q",
+                        Vendor = "NVIDIA",
+                        UtilizationPct = 35.0,
+                        MemoryUsedMB = 1485,
+                        MemoryTotalMB = 3712,
+                        TemperatureCelsius = 54.0,
+                        PowerDrawWatts = 28.4
+                    }
+                }
+            }
+        });
+
+        var remoteMetrics = managerB.GetLatestMetrics(vmHostId);
+        Assert.NotNull(remoteMetrics);
+        Assert.Equal(14.2, remoteMetrics!.CpuUsagePct);
+        Assert.Equal(48.5, remoteMetrics.MemoryUsagePct);
+        Assert.Equal(62.1, remoteMetrics.DiskFreePct);
+        Assert.Equal(35.0, remoteMetrics.GpuUsagePct);
+        Assert.NotNull(remoteMetrics.Gpus);
+        Assert.Single(remoteMetrics.Gpus!);
+        Assert.Equal("GRID T4-2Q", remoteMetrics.Gpus![0].Name);
+
+        // After unregistering on Pod A, Pod B should no longer serve stale metrics
+        managerA.Unregister(vmHostId);
+        Assert.Null(managerB.GetLatestMetrics(vmHostId));
+    }
+
+    [Fact]
+    public void PostgresAgentMessageBus_BuildBoundedPresenceEnvelope_TruncatesOversizedGpuList()
+    {
+        var gpus = Enumerable.Range(0, 80).Select(i => new AgentGpuMetrics
+        {
+            Index = i,
+            Name = $"NVIDIA Enterprise Accelerator Very Long Model Name #{i} {new string('X', 60)}",
+            Vendor = "NVIDIA",
+            UtilizationPct = 50.0,
+            MemoryUsedMB = 4096,
+            MemoryTotalMB = 16384
+        }).ToList();
+
+        var metrics = new AgentMetrics
+        {
+            CpuUsagePct = 22.0,
+            MemoryUsagePct = 64.0,
+            DiskFreePct = 40.0,
+            GpuUsagePct = 50.0,
+            GpuMemoryUsagePct = 25.0,
+            Gpus = gpus
+        };
+
+        var jsonOptions = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
+        var envelope = PostgresAgentMessageBus.BuildBoundedPresenceEnvelope(
+            Guid.NewGuid(),
+            "Heartbeat",
+            "pod-a",
+            "boot-1",
+            "sess-1",
+            new[] { "shell" },
+            metrics,
+            jsonOptions);
+
+        var bytes = System.Text.Encoding.UTF8.GetByteCount(System.Text.Json.JsonSerializer.Serialize(envelope, jsonOptions));
+        Assert.True(bytes <= PostgresAgentMessageBus.MaxPgNotifyEnvelopeBytes);
+
+        var payload = System.Text.Json.JsonSerializer.Deserialize<AgentPresencePayload>(envelope.PayloadJson, jsonOptions);
+        Assert.NotNull(payload?.Metrics);
+        Assert.Equal(22.0, payload!.Metrics!.CpuUsagePct);
+        Assert.Equal(50.0, payload.Metrics.GpuUsagePct);
     }
 }
