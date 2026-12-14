@@ -11,12 +11,14 @@ import {
   Shield,
   Layers,
   Thermometer,
+  Monitor,
 } from 'lucide-react'
 import { Button } from '../../components/ui/button'
 import { Badge } from '../../components/ui/badge'
 import { useHostHardware, useTriggerHardwareScan } from './useHosts'
 import type {
   PhysicalDisk,
+  GpuDevice,
   StorageController,
   PowerSupply,
   MemoryModule,
@@ -201,6 +203,83 @@ function DiskCard({ disk }: { disk: PhysicalDisk }) {
           </div>
         </div>
       )}
+    </div>
+  )
+}
+
+function GpuCard({ gpu }: { gpu: GpuDevice }) {
+  const temp = gpu.temperatureCelsius
+  let tempColor = 'text-zinc-400'
+  if (temp !== null && temp !== undefined) {
+    if (temp >= 90) tempColor = 'text-rose-400 font-semibold'
+    else if (temp >= 80) tempColor = 'text-amber-400'
+    else tempColor = 'text-emerald-400'
+  }
+
+  const vramText =
+    gpu.vramTotalMB != null && gpu.vramTotalMB > 0
+      ? gpu.vramUsedMB != null
+        ? `${(gpu.vramUsedMB / 1024).toFixed(1)} / ${(gpu.vramTotalMB / 1024).toFixed(1)} GB`
+        : `${(gpu.vramTotalMB / 1024).toFixed(1)} GB`
+      : 'N/A'
+
+  return (
+    <div className="p-3 bg-zinc-950/60 border border-zinc-800/80 rounded-xl space-y-2 hover:border-zinc-700/80 transition-colors">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-2 min-w-0">
+          <Monitor className="h-4 w-4 text-sky-400 shrink-0" />
+          <span className="text-xs font-semibold text-zinc-100 truncate">{gpu.name}</span>
+          {gpu.vendor && (
+            <Badge variant="info" className="text-[10px] px-1.5 py-0 font-mono">
+              {gpu.vendor}
+            </Badge>
+          )}
+          {gpu.isPassthrough && (
+            <Badge variant="purple" className="text-[10px] px-1.5 py-0 font-mono">
+              VFIO Passthrough
+            </Badge>
+          )}
+          {(gpu.slotLocation || gpu.pciBusId) && (
+            <span className="text-[11px] font-mono px-1.5 py-0.2 rounded bg-zinc-800 text-zinc-300 border border-zinc-700/50">
+              {gpu.slotLocation || gpu.pciBusId}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          {getHealthBadge(gpu.status)}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs text-zinc-400 pt-1 border-t border-zinc-800/40">
+        <div>
+          <span className="text-[10px] text-zinc-500 uppercase tracking-wider block">VRAM</span>
+          <span className="font-mono text-zinc-300 font-medium block">{vramText}</span>
+        </div>
+        <div>
+          <span className="text-[10px] text-zinc-500 uppercase tracking-wider block">Driver</span>
+          <span className="font-mono text-zinc-300 text-[11px] truncate block">
+            {gpu.driverVersion
+              ? `${gpu.driver ? `${gpu.driver} ` : ''}${gpu.driverVersion}`
+              : gpu.driver || 'N/A'}
+          </span>
+        </div>
+        <div>
+          <span className="text-[10px] text-zinc-500 uppercase tracking-wider block">Temperature</span>
+          <span className={`font-mono text-xs flex items-center gap-1 ${tempColor}`}>
+            <Thermometer className="h-3 w-3 inline" />
+            {temp !== null && temp !== undefined ? `${temp.toFixed(0)}°C` : 'N/A'}
+          </span>
+        </div>
+        <div>
+          <span className="text-[10px] text-zinc-500 uppercase tracking-wider block">Power / Fan</span>
+          <span className="font-mono text-[11px] text-zinc-300 block">
+            {gpu.powerDrawWatts != null
+              ? `${gpu.powerDrawWatts.toFixed(0)}${gpu.powerLimitWatts != null ? `/${gpu.powerLimitWatts.toFixed(0)}` : ''}W`
+              : 'N/A'}
+            {gpu.fanSpeedPct != null ? ` · ${gpu.fanSpeedPct.toFixed(0)}% fan` : ''}
+          </span>
+        </div>
+      </div>
     </div>
   )
 }
@@ -413,6 +492,7 @@ export function HardwareInventoryTab({ hostId, isOnline = true }: HardwareInvent
   }
 
   const hasDisks = hardware.disks && hardware.disks.length > 0
+  const hasGpus = hardware.gpus && hardware.gpus.length > 0
   const hasControllers = hardware.controllers && hardware.controllers.length > 0
   const hasPowerSupplies = hardware.powerSupplies && hardware.powerSupplies.length > 0
   const hasMemory = hardware.memoryModules && hardware.memoryModules.length > 0
@@ -488,6 +568,21 @@ export function HardwareInventoryTab({ hostId, isOnline = true }: HardwareInvent
           </p>
         )}
       </div>
+
+      {/* 1.5 GPUs & Accelerators */}
+      {hasGpus && (
+        <div className="space-y-2.5">
+          <h4 className="text-xs font-semibold text-zinc-400 uppercase tracking-wider flex items-center gap-1.5">
+            <Monitor className="h-3.5 w-3.5 text-sky-400" />
+            GPUs & Accelerators ({hardware.gpus?.length || 0})
+          </h4>
+          <div className="space-y-2">
+            {hardware.gpus!.map((gpu) => (
+              <GpuCard key={gpu.deviceId} gpu={gpu} />
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* 2. ZFS Pools */}
       {hasZfs && (

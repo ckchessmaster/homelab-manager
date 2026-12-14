@@ -40,6 +40,17 @@ public record WindowsLicenseSummaryDto(
     string? Error = null
 );
 
+public record HostGpuVitalsDto(
+    int Index,
+    string Name,
+    string? Vendor = null,
+    double? UtilizationPct = null,
+    double? MemoryUsedMB = null,
+    double? MemoryTotalMB = null,
+    double? TemperatureCelsius = null,
+    double? PowerDrawWatts = null
+);
+
 public record HostVitalsDto(
     double? CpuUsagePct = null,
     double? MemoryUsagePct = null,
@@ -51,7 +62,11 @@ public record HostVitalsDto(
     string? HealthStatus = null,
     string? Source = null,
     string? HardwareHealth = null,
-    List<string>? HardwareAlerts = null
+    List<string>? HardwareAlerts = null,
+    double? GpuUsagePct = null,
+    double? GpuMemoryUsagePct = null,
+    double? GpuTemperatureCelsius = null,
+    List<HostGpuVitalsDto>? Gpus = null
 );
 
 public record HypervisorHostSummaryDto(Guid HostId, string Hostname, string? FriendlyName, string? NodeName);

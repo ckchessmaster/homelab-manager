@@ -330,7 +330,7 @@ public class ControlPlaneMcpTools
     }
 
     [McpServerTool]
-    [Description("Get live resource vitals (CPU %, RAM %, disk free %, BMC thermal & power draw) for a managed compute host.")]
+    [Description("Get live resource vitals (CPU %, RAM %, disk free %, GPU utilization/VRAM/temp/power, BMC thermal & power draw) for a managed compute host.")]
     public async Task<object?> GetHostVitals(
         [Description("The GUID of the host to inspect.")] Guid hostId,
         CancellationToken ct = default)
@@ -1671,7 +1671,7 @@ public class ControlPlaneMcpTools
     }
 
     [McpServerTool]
-    [Description("Get hardware health and telemetry inventory for a managed host (physical disks, SMART status, wear-out %, storage controllers, PSUs, memory modules/DIMMs, ZFS pools).")]
+    [Description("Get hardware health and telemetry inventory for a managed host (physical disks, SMART status, wear-out %, GPUs & accelerators, storage controllers, PSUs, memory modules/DIMMs, ZFS pools).")]
     public async Task<object> GetHostHardwareInventory(
         [Description("Unique GUID of the host.")] Guid? hostId = null,
         [Description("Force refresh telemetry from agent and adapters instead of using cache.")] bool forceRefresh = false,

@@ -17,4 +17,13 @@ public interface IHostHardwareService
         List<ZfsPoolHealthDto>? zfsPools,
         HardwareThresholds thresholds,
         out List<string> alerts);
+    HardwareHealthStatus EvaluateHealth(
+        List<PhysicalDiskDto> disks,
+        List<StorageControllerDto> controllers,
+        List<PowerSupplyDto> powerSupplies,
+        List<MemoryModuleDto> memoryModules,
+        List<ZfsPoolHealthDto>? zfsPools,
+        List<GpuDeviceDto>? gpus,
+        HardwareThresholds thresholds,
+        out List<string> alerts);
 }

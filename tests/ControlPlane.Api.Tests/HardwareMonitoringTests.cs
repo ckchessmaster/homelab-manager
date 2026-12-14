@@ -385,4 +385,151 @@ public class HardwareMonitoringTests
             Assert.Equal("Seagate IronWolf 8TB", inventory.Disks[0].Model);
         }
     }
+
+    [Fact]
+    public void EvaluateHealth_GpuThermalThresholds_ReturnsWarningAndCritical()
+    {
+        var (db, conn) = CreateTestDbContext();
+        using (conn)
+        {
+            var service = new HostHardwareService(
+                db,
+                new AgentConnectionManager(NullLogger<AgentConnectionManager>.Instance),
+                NullLogger<HostHardwareService>.Instance);
+
+            var thresholds = new HardwareThresholds
+            {
+                MaxGpuTemperatureCelsius = 80.0,
+                CriticalGpuTemperatureCelsius = 90.0
+            };
+
+            var warningGpus = new List<GpuDeviceDto>
+            {
+                new("0000:01:00.0", "NVIDIA GeForce RTX 3090", "NVIDIA", TemperatureCelsius: 83.0, Status: HardwareHealthStatus.Ok)
+            };
+            var warningHealth = service.EvaluateHealth(new(), new(), new(), new(), null, warningGpus, thresholds, out var warningAlerts);
+            Assert.Equal(HardwareHealthStatus.Warning, warningHealth);
+            Assert.Contains(warningAlerts, a => a.Contains("temperature elevated"));
+
+            var critGpus = new List<GpuDeviceDto>
+            {
+                new("0000:01:00.0", "NVIDIA GeForce RTX 3090", "NVIDIA", TemperatureCelsius: 92.0, Status: HardwareHealthStatus.Ok)
+            };
+            var critHealth = service.EvaluateHealth(new(), new(), new(), new(), null, critGpus, thresholds, out var critAlerts);
+            Assert.Equal(HardwareHealthStatus.Critical, critHealth);
+            Assert.Contains(critAlerts, a => a.Contains("temperature critical"));
+
+            // Passthrough GPUs without host sensors should remain Ok
+            var passthroughGpus = new List<GpuDeviceDto>
+            {
+                new("0000:02:00.0", "NVIDIA Tesla T4", "NVIDIA", Driver: "vfio-pci", IsPassthrough: true, Status: HardwareHealthStatus.Ok)
+            };
+            var ptHealth = service.EvaluateHealth(new(), new(), new(), new(), null, passthroughGpus, thresholds, out var ptAlerts);
+            Assert.Equal(HardwareHealthStatus.Ok, ptHealth);
+            Assert.Empty(ptAlerts);
+        }
+    }
+
+    [Fact]
+    public void MergeBmcGpus_EnrichesAgentGpuAndAppendsUnmatchedBmcGpu()
+    {
+        var target = new List<GpuDeviceDto>
+        {
+            new("0000:01:00.0", "NVIDIA GeForce RTX 3090", "NVIDIA", PciBusId: "0000:01:00.0", VramTotalMB: 24576, DriverVersion: "550.54.14")
+        };
+        var bmc = new List<GpuDeviceDto>
+        {
+            new("PCIe.Slot.1", "NVIDIA GeForce RTX 3090", "NVIDIA", PciBusId: "0000:01:00.0", SerialNumber: "SN-RTX3090", SlotLocation: "PCIe Slot 1", Source: "BMC"),
+            new("PCIe.Slot.2", "NVIDIA Tesla T4", "NVIDIA", PciBusId: "0000:3b:00.0", SlotLocation: "PCIe Slot 2", Source: "BMC")
+        };
+
+        HostHardwareService.MergeBmcGpus(target, bmc);
+
+        Assert.Equal(2, target.Count);
+        Assert.Equal("PCIe Slot 1", target[0].SlotLocation);
+        Assert.Equal("SN-RTX3090", target[0].SerialNumber);
+        Assert.Equal("550.54.14", target[0].DriverVersion);
+        Assert.Equal("NVIDIA Tesla T4", target[1].Name);
+        Assert.Equal("BMC", target[1].Source);
+    }
+
+    [Fact]
+    public async Task ProcessAgentHardwareHeartbeat_WithGpus_PersistsGpuInventory()
+    {
+        var (db, conn) = CreateTestDbContext();
+        using (conn)
+        {
+            var hostId = Guid.NewGuid();
+            db.Hosts.Add(new Host
+            {
+                Id = hostId,
+                Hostname = "proxmox",
+                IpAddress = "10.0.0.5",
+                OsFamily = "linux_debian",
+                TargetType = "baremetal"
+            });
+            await db.SaveChangesAsync();
+
+            var connMgr = new AgentConnectionManager(NullLogger<AgentConnectionManager>.Instance);
+            var service = new HostHardwareService(db, connMgr, NullLogger<HostHardwareService>.Instance);
+
+            var heartbeat = new AgentHardwareSummary
+            {
+                Disks = new(),
+                Gpus = new List<AgentGpuDevice>
+                {
+                    new()
+                    {
+                        DeviceId = "0000:01:00.0",
+                        Name = "NVIDIA GeForce RTX 3090",
+                        Vendor = "NVIDIA",
+                        PciBusId = "0000:01:00.0",
+                        Driver = "nvidia",
+                        DriverVersion = "550.54.14",
+                        VramTotalMB = 24576,
+                        VramUsedMB = 2048,
+                        UtilizationPct = 15,
+                        TemperatureCelsius = 48,
+                        PowerDrawWatts = 95,
+                        Status = "Ok"
+                    }
+                }
+            };
+
+            await service.ProcessAgentHardwareHeartbeatAsync(hostId, heartbeat);
+
+            var inventory = await service.GetHardwareInventoryAsync(hostId);
+            Assert.NotNull(inventory);
+            Assert.NotNull(inventory.Gpus);
+            Assert.Single(inventory.Gpus);
+            Assert.Equal("NVIDIA GeForce RTX 3090", inventory.Gpus[0].Name);
+            Assert.Equal(24576, inventory.Gpus[0].VramTotalMB);
+        }
+    }
+
+    [Fact]
+    public void HostService_MapGpuVitals_MapsLiveGpuTelemetry()
+    {
+        var agentGpus = new List<AgentGpuMetrics>
+        {
+            new()
+            {
+                Index = 0,
+                Name = "NVIDIA GeForce RTX 3090",
+                Vendor = "NVIDIA",
+                UtilizationPct = 42.34,
+                MemoryUsedMB = 8192,
+                MemoryTotalMB = 24576,
+                TemperatureCelsius = 58.26,
+                PowerDrawWatts = 185.2
+            }
+        };
+
+        var mapped = HostService.MapGpuVitals(agentGpus);
+        Assert.NotNull(mapped);
+        Assert.Single(mapped);
+        Assert.Equal(42.3, mapped[0].UtilizationPct);
+        Assert.Equal(58.3, mapped[0].TemperatureCelsius);
+        Assert.Equal(185.2, mapped[0].PowerDrawWatts);
+    }
 }

@@ -83,6 +83,10 @@ public class MockIdracClient : IIdracClient
                 new("DIMM.Socket.A2", 34359738368, "2933", HardwareHealthStatus.Ok, 0, 0),
                 new("DIMM.Socket.B1", 34359738368, "2933", HardwareHealthStatus.Ok, 0, 0),
                 new("DIMM.Socket.B2", 34359738368, "2933", HardwareHealthStatus.Ok, 0, 0)
+            },
+            Gpus: new List<GpuDeviceDto>
+            {
+                new("PCIe.Slot.2", "NVIDIA Tesla T4", "NVIDIA", "0000:3b:00.0", SerialNumber: "1324520001234", Status: HardwareHealthStatus.Ok, SlotLocation: "PCIe Slot 2", Source: "BMC")
             }
         );
         return Task.FromResult(inventory);

@@ -46,6 +46,17 @@ export interface HostedVmSummary {
 
 export type HardwareHealthStatus = 'Ok' | 'Warning' | 'Critical' | 'Unknown'
 
+export interface HostGpuVitals {
+  index: number
+  name: string
+  vendor?: string | null
+  utilizationPct?: number | null
+  memoryUsedMB?: number | null
+  memoryTotalMB?: number | null
+  temperatureCelsius?: number | null
+  powerDrawWatts?: number | null
+}
+
 export interface HostVitals {
   cpuUsagePct?: number | null
   memoryUsagePct?: number | null
@@ -58,6 +69,10 @@ export interface HostVitals {
   source?: string | null
   hardwareHealth?: HardwareHealthStatus | null
   hardwareAlerts?: string[] | null
+  gpuUsagePct?: number | null
+  gpuMemoryUsagePct?: number | null
+  gpuTemperatureCelsius?: number | null
+  gpus?: HostGpuVitals[] | null
 }
 
 export interface Host {
@@ -510,6 +525,28 @@ export interface ZfsPoolHealth {
   healthDetails?: string | null
 }
 
+export interface GpuDevice {
+  deviceId: string
+  name: string
+  vendor?: string | null
+  pciBusId?: string | null
+  driver?: string | null
+  driverVersion?: string | null
+  serialNumber?: string | null
+  vramTotalMB?: number | null
+  vramUsedMB?: number | null
+  utilizationPct?: number | null
+  temperatureCelsius?: number | null
+  powerDrawWatts?: number | null
+  powerLimitWatts?: number | null
+  fanSpeedPct?: number | null
+  status: HardwareHealthStatus
+  isPassthrough?: boolean
+  slotLocation?: string | null
+  source?: string | null
+  attributes?: Record<string, string> | null
+}
+
 export interface HostHardwareInventory {
   hostId: string
   collectedAt: string
@@ -521,6 +558,7 @@ export interface HostHardwareInventory {
   memoryModules: MemoryModule[]
   zfsPools?: ZfsPoolHealth[] | null
   source?: string | null
+  gpus?: GpuDevice[] | null
 }
 
 export interface HardwareThresholds {
@@ -530,6 +568,8 @@ export interface HardwareThresholds {
   criticalDiskTemperatureCelsius: number
   alertOnPsuRedundancyLost: boolean
   alertOnEccErrors: boolean
+  maxGpuTemperatureCelsius?: number
+  criticalGpuTemperatureCelsius?: number
 }
 
 export async function fetchHostHardware(hostId: string, forceRefresh = false): Promise<HostHardwareInventory> {

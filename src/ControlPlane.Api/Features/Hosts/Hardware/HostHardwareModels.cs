@@ -64,6 +64,28 @@ public record ZfsPoolHealthDto(
     string? HealthDetails = null
 );
 
+public record GpuDeviceDto(
+    string DeviceId,
+    string Name,
+    string? Vendor = null,
+    string? PciBusId = null,
+    string? Driver = null,
+    string? DriverVersion = null,
+    string? SerialNumber = null,
+    double? VramTotalMB = null,
+    double? VramUsedMB = null,
+    double? UtilizationPct = null,
+    double? TemperatureCelsius = null,
+    double? PowerDrawWatts = null,
+    double? PowerLimitWatts = null,
+    double? FanSpeedPct = null,
+    HardwareHealthStatus Status = HardwareHealthStatus.Ok,
+    bool IsPassthrough = false,
+    string? SlotLocation = null,
+    string? Source = null,
+    Dictionary<string, string>? Attributes = null
+);
+
 public record HostHardwareInventoryDto(
     Guid HostId,
     DateTimeOffset CollectedAt,
@@ -74,7 +96,8 @@ public record HostHardwareInventoryDto(
     List<PowerSupplyDto> PowerSupplies,
     List<MemoryModuleDto> MemoryModules,
     List<ZfsPoolHealthDto>? ZfsPools = null,
-    string? Source = null
+    string? Source = null,
+    List<GpuDeviceDto>? Gpus = null
 );
 
 public record HardwareThresholds(
@@ -83,5 +106,7 @@ public record HardwareThresholds(
     double MaxDiskTemperatureCelsius = 55.0,
     double CriticalDiskTemperatureCelsius = 65.0,
     bool AlertOnPsuRedundancyLost = true,
-    bool AlertOnEccErrors = true
+    bool AlertOnEccErrors = true,
+    double MaxGpuTemperatureCelsius = 80.0,
+    double CriticalGpuTemperatureCelsius = 90.0
 );
