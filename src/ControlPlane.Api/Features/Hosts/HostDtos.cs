@@ -71,7 +71,15 @@ public record HostVitalsDto(
 
 public record HypervisorHostSummaryDto(Guid HostId, string Hostname, string? FriendlyName, string? NodeName);
 
-public record HostedVmSummaryDto(Guid HostId, string Hostname, string? FriendlyName, int Vmid, string TargetType, bool IsOnline);
+public record HostedVmSummaryDto(
+    Guid HostId,
+    string Hostname,
+    string? FriendlyName,
+    int Vmid,
+    string TargetType,
+    bool IsOnline,
+    HostVitalsDto? Vitals = null
+);
 
 public record ProxmoxTargetDto(string Node, int Vmid, string? InstanceId = null);
 

@@ -4,14 +4,37 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 )
 
+func findNvidiaSmiPath() (string, bool) {
+	if path, err := exec.LookPath("nvidia-smi"); err == nil {
+		return path, true
+	}
+
+	if runtime.GOOS == "windows" {
+		candidates := []string{
+			`C:\Windows\System32\nvidia-smi.exe`,
+			`C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe`,
+		}
+		for _, candidate := range candidates {
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				return candidate, true
+			}
+		}
+	}
+
+	return "", false
+}
+
 func inspectNvidiaSmiInventory(ctx context.Context) []GpuDevice {
-	if _, err := exec.LookPath("nvidia-smi"); err != nil {
+	smiPath, ok := findNvidiaSmiPath()
+	if !ok {
 		return nil
 	}
 
@@ -20,7 +43,7 @@ func inspectNvidiaSmiInventory(ctx context.Context) []GpuDevice {
 
 	cmd := exec.CommandContext(
 		cmdCtx,
-		"nvidia-smi",
+		smiPath,
 		"--query-gpu=index,name,uuid,pci.bus_id,driver_version,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw,power.limit,fan.speed",
 		"--format=csv,noheader,nounits",
 	)

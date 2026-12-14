@@ -83,7 +83,9 @@ public record ProxmoxClusterResourceDto(
     [property: JsonPropertyName("maxdisk")] long? MaxDisk = null,
     [property: JsonPropertyName("disk")] long? Disk = null,
     [property: JsonPropertyName("uptime")] long? Uptime = null,
-    [property: JsonPropertyName("tags")] string? Tags = null
+    [property: JsonPropertyName("tags")] string? Tags = null,
+    [property: JsonPropertyName("cpu")] double? Cpu = null,
+    [property: JsonPropertyName("maxcpu")] int? MaxCpu = null
 );
 
 public record ProxmoxClusterResourcesResponse(

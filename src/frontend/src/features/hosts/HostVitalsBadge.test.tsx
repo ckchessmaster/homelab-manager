@@ -11,6 +11,15 @@ describe('HostVitalsBadge', () => {
           cpuUsagePct: 24.5,
           memoryUsagePct: 51.2,
           gpuUsagePct: 68.0,
+          gpuMemoryUsagePct: 40.0,
+          gpuTemperatureCelsius: 55.0,
+          gpus: [
+            {
+              index: 0,
+              name: 'GRID T4-2Q',
+              utilizationPct: 68.0,
+            },
+          ],
         }}
       />
     )
@@ -19,6 +28,30 @@ describe('HostVitalsBadge', () => {
     expect(screen.getByText('25%')).toBeInTheDocument()
     expect(screen.getByText('GPU')).toBeInTheDocument()
     expect(screen.getByText('68%')).toBeInTheDocument()
+  })
+
+  it('renders compact VRAM percentage when GPU only reports memory usage', () => {
+    render(
+      <HostVitalsBadge
+        mode="compact"
+        vitals={{
+          cpuUsagePct: 10.4,
+          memoryUsagePct: 24.7,
+          gpuMemoryUsagePct: 34.2,
+          gpus: [
+            {
+              index: 0,
+              name: 'GRID T4-2Q',
+              memoryUsedMB: 1269,
+              memoryTotalMB: 3712,
+            },
+          ],
+        }}
+      />
+    )
+
+    expect(screen.getByText('VRAM')).toBeInTheDocument()
+    expect(screen.getByText('34%')).toBeInTheDocument()
   })
 
   it('renders detailed GPU vitals with VRAM, temp, and power', () => {

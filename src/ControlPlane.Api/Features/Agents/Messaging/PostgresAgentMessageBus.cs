@@ -45,24 +45,101 @@ public class PostgresAgentMessageBus : IAgentMessageBus, IHostedService
     public Task PublishPresenceAsync(Guid hostId, string state, CancellationToken ct = default)
         => PublishPresenceAsync(hostId, state, null, null, null, ct);
 
-    public async Task PublishPresenceAsync(
+    public Task PublishPresenceAsync(
         Guid hostId,
         string state,
         string? bootId,
         string? sessionId,
         IReadOnlyList<string>? capabilities,
         CancellationToken ct = default)
+        => PublishPresenceAsync(hostId, state, bootId, sessionId, capabilities, null, ct);
+
+    public async Task PublishPresenceAsync(
+        Guid hostId,
+        string state,
+        string? bootId,
+        string? sessionId,
+        IReadOnlyList<string>? capabilities,
+        AgentMetrics? metrics,
+        CancellationToken ct = default)
     {
-        var payload = new AgentPresencePayload(
+        var envelope = BuildBoundedPresenceEnvelope(
             hostId,
             state,
             PodId,
-            DateTimeOffset.UtcNow,
             bootId,
             sessionId,
-            capabilities != null ? new List<string>(capabilities) : null);
-        var envelope = new InterPodEnvelope("Presence", PodId, JsonSerializer.Serialize(payload, _jsonOptions), DateTimeOffset.UtcNow);
+            capabilities,
+            metrics,
+            _jsonOptions,
+            MaxPgNotifyEnvelopeBytes);
         await SendNotifyAsync(envelope, ct);
+    }
+
+    public static InterPodEnvelope BuildBoundedPresenceEnvelope(
+        Guid hostId,
+        string state,
+        string podId,
+        string? bootId,
+        string? sessionId,
+        IReadOnlyList<string>? capabilities,
+        AgentMetrics? metrics,
+        JsonSerializerOptions jsonOptions,
+        int maxEnvelopeUtf8Bytes = MaxPgNotifyEnvelopeBytes)
+    {
+        InterPodEnvelope CreateEnvelope(AgentMetrics? candidateMetrics)
+        {
+            var payload = new AgentPresencePayload(
+                hostId,
+                state,
+                podId,
+                DateTimeOffset.UtcNow,
+                bootId,
+                sessionId,
+                capabilities != null ? new List<string>(capabilities) : null,
+                candidateMetrics);
+            return new InterPodEnvelope("Presence", podId, JsonSerializer.Serialize(payload, jsonOptions), DateTimeOffset.UtcNow);
+        }
+
+        var envelope = CreateEnvelope(metrics);
+        if (metrics == null || Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(envelope, jsonOptions)) <= maxEnvelopeUtf8Bytes)
+        {
+            return envelope;
+        }
+
+        // Preserve aggregate CPU/RAM/Disk/GPU metrics while trimming per-GPU details if pg_notify limit would be exceeded
+        if (metrics.Gpus is { Count: > 0 })
+        {
+            var trimmed = new AgentMetrics
+            {
+                CpuUsagePct = metrics.CpuUsagePct,
+                MemoryUsagePct = metrics.MemoryUsagePct,
+                DiskFreePct = metrics.DiskFreePct,
+                GpuUsagePct = metrics.GpuUsagePct,
+                GpuMemoryUsagePct = metrics.GpuMemoryUsagePct,
+                GpuTemperatureCelsius = metrics.GpuTemperatureCelsius,
+                Gpus = new List<AgentGpuMetrics>(metrics.Gpus)
+            };
+
+            while (trimmed.Gpus.Count > 0 &&
+                   Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(CreateEnvelope(trimmed), jsonOptions)) > maxEnvelopeUtf8Bytes)
+            {
+                trimmed.Gpus.RemoveAt(trimmed.Gpus.Count - 1);
+            }
+
+            if (trimmed.Gpus.Count == 0)
+            {
+                trimmed.Gpus = null;
+            }
+
+            envelope = CreateEnvelope(trimmed);
+            if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(envelope, jsonOptions)) <= maxEnvelopeUtf8Bytes)
+            {
+                return envelope;
+            }
+        }
+
+        return CreateEnvelope(null);
     }
 
     public async Task PublishCommandAsync(Guid targetHostId, AgentCommandEnvelope command, CancellationToken ct = default)

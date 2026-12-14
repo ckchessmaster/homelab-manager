@@ -269,6 +269,56 @@ public class MassAgentUpdateTests
         Assert.DoesNotContain("http://manage.local.chriskingdon.com", fakeWs.LastSentJson);
     }
 
+    [Fact]
+    public async Task TriggerMassUpdate_AllOutdated_SkipsHostsWithMatchingPrefixedVersion()
+    {
+        using var factory = new AgentUpdateAppFactory();
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+        var connManager = scope.ServiceProvider.GetRequiredService<AgentConnectionManager>();
+        var binaryService = scope.ServiceProvider.GetRequiredService<AgentBinaryService>();
+        var logger = scope.ServiceProvider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<MassAgentUpdateService>>();
+        var config = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
+
+        var targetVersion = binaryService.GetTargetVersion();
+
+        var hostUpToDatePrefixed = new HostEntity
+        {
+            Id = Guid.NewGuid(),
+            Hostname = "prefixed-uptodate",
+            IpAddress = "192.168.1.160",
+            Agent = new AgentState
+            {
+                Installed = true,
+                Version = $"v{targetVersion}"
+            }
+        };
+        var hostOutdated = new HostEntity
+        {
+            Id = Guid.NewGuid(),
+            Hostname = "outdated-node",
+            IpAddress = "192.168.1.161",
+            Agent = new AgentState
+            {
+                Installed = true,
+                Version = "1.0.0"
+            }
+        };
+
+        db.Hosts.AddRange(hostUpToDatePrefixed, hostOutdated);
+        await db.SaveChangesAsync();
+
+        var service = new MassAgentUpdateService(db, connManager, binaryService, config, logger);
+        var info = await service.GetVersionInfoAsync();
+        Assert.DoesNotContain(info.OutdatedHosts, h => h.HostId == hostUpToDatePrefixed.Id);
+        Assert.Contains(info.OutdatedHosts, h => h.HostId == hostOutdated.Id);
+
+        var batch = await service.TriggerMassUpdateAsync(new MassUpdateRequest(HostIds: null, AllOutdated: true), "http://localhost:5029");
+        Assert.DoesNotContain(batch.Details, d => d.HostId == hostUpToDatePrefixed.Id);
+        Assert.Contains(batch.Details, d => d.HostId == hostOutdated.Id);
+    }
+
     private class TestWebSocket : System.Net.WebSockets.WebSocket
     {
         public string? LastSentJson { get; private set; }

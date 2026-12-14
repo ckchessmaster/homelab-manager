@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## v1.13.1
+
+### Fixed
+* **Agent release binary version injection (`ldflags` symbol case mismatch)**:
+  * Fixed `.github/workflows/release.yml` passing `-X main.version=${VERSION}` instead of `-X main.Version=${VERSION}` when cross-compiling `controlplane-agent`, which caused Go's linker to silently ignore the release version and ship `v1.13.0` binaries that still reported `1.12.3` in heartbeats (triggering repeated mass-update loops).
+  * Added a `-version` CLI flag to `controlplane-agent` and a post-build CI verification gate asserting the compiled binary reports the expected release version.
+  * Unified `MassAgentUpdateService.TriggerMassUpdateAsync` and `GetVersionInfoAsync` version comparison via `IsAgentOutdated` so `v`-prefixed versions are handled consistently across both endpoints.
+  * Synchronized all SemVer version references across Helm chart, API/CLI csprojs, `AgentBinaryService`, Go agent `Version`, and frontend package/e2e fixtures to `1.13.1`.
+* **Multi-Replica VM & GPU Resource Vitals**:
+  * Propagated live agent heartbeat metrics (CPU, RAM, disk, and GPU utilization/VRAM/temperature) across active-active `controlplane-api` replicas via `PostgresAgentMessageBus` (`BuildBoundedPresenceEnvelope`) and `AgentConnectionManager.GetLatestMetrics` so VMs/hosts connected to peer pods no longer appear without resource usage.
+  * Added short-TTL cached Proxmox VE VM/LXC fallback telemetry (`cpu`, `maxcpu`, memory, disk, uptime) in `HostService` and `ProxmoxVitalsCache` for VMs without an installed or online agent (such as Home Assistant OS), and surfaced live VM vitals and GPU usage inside hypervisor `HostedVms` summaries.
+  * Added standard Windows install path fallbacks (`System32` / `NVIDIA Corporation\NVSMI`) for `nvidia-smi.exe` in `controlplane-agent`, and enhanced `HostVitalsBadge` compact mode to surface VRAM percentage and GPU tooltips on VMs.
+
+## v1.13.0
+
+### Added
+* **End-to-End GPU Telemetry & Hardware Inventory**:
+  * Added live GPU utilization, VRAM usage, temperature, and power draw collection in `controlplane-agent` (Linux via `nvidia-smi` + `/sys/class/drm`, Windows via `nvidia-smi` + `Win32_VideoController` / CIM) and Redfish/iDRAC PCIe fallback.
+  * Added GPU inventory cards, live GPU vitals badges, GPU health evaluation, configurable GPU temperature thresholds, and MCP telemetry support.
+
 ## v1.12.3
 
 ### Fixed

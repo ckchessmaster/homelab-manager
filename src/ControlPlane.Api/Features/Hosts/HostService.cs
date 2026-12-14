@@ -1,6 +1,8 @@
 using System.Net;
 using ControlPlane.Api.Features.Adapters.Idrac;
+using ControlPlane.Api.Features.Adapters.Proxmox;
 using ControlPlane.Api.Features.Agents;
+using ControlPlane.Api.Features.Agents.Models;
 using ControlPlane.Api.Features.Hosts.Hardware;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
@@ -15,17 +17,23 @@ public class HostService
     private readonly ILogger<HostService> _logger;
     private readonly AgentConnectionManager? _connectionManager;
     private readonly IIdracClientFactory? _idracFactory;
+    private readonly IProxmoxClientFactory? _proxmoxFactory;
+    private readonly ProxmoxVitalsCache? _proxmoxVitalsCache;
 
     public HostService(
         ControlPlaneDbContext db,
         ILogger<HostService> logger,
         AgentConnectionManager? connectionManager = null,
-        IIdracClientFactory? idracFactory = null)
+        IIdracClientFactory? idracFactory = null,
+        IProxmoxClientFactory? proxmoxFactory = null,
+        ProxmoxVitalsCache? proxmoxVitalsCache = null)
     {
         _db = db;
         _logger = logger;
         _connectionManager = connectionManager;
         _idracFactory = idracFactory;
+        _proxmoxFactory = proxmoxFactory;
+        _proxmoxVitalsCache = proxmoxVitalsCache;
     }
 
     public async Task<List<HostResponse>> ListHostsAsync(HostFilterQuery query, CancellationToken cancellationToken = default)
@@ -71,6 +79,55 @@ public class HostService
         }
 
         var list = await q.OrderBy(h => h.Hostname).ToListAsync(cancellationToken);
+
+        var agentMetricsByHost = new Dictionary<Guid, AgentMetrics?>();
+        foreach (var h in list)
+        {
+            agentMetricsByHost[h.Id] = _connectionManager?.GetLatestMetrics(h.Id);
+        }
+
+        // Only query Proxmox when at least one Proxmox VM/LXC lacks live agent metrics
+        var proxmoxResourcesByInstance = new Dictionary<string, List<ProxmoxClusterResourceDto>>(StringComparer.OrdinalIgnoreCase);
+        if (_proxmoxFactory != null)
+        {
+            var missingInstanceKeys = list
+                .Where(h => h.Proxmox != null && h.Proxmox.Vmid > 0 && agentMetricsByHost[h.Id] == null)
+                .Select(h => string.IsNullOrWhiteSpace(h.Proxmox!.InstanceId) ? string.Empty : h.Proxmox!.InstanceId!.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            foreach (var instanceKey in missingInstanceKeys)
+            {
+                var resources = await GetProxmoxResourcesSafeAsync(
+                    string.IsNullOrEmpty(instanceKey) ? null : instanceKey,
+                    cancellationToken);
+                proxmoxResourcesByInstance[instanceKey] = resources;
+            }
+        }
+
+        HostVitalsDto? ResolveListVitals(HostEntity host)
+        {
+            if (agentMetricsByHost.TryGetValue(host.Id, out var metrics) && metrics != null)
+            {
+                return BuildAgentVitals(metrics);
+            }
+
+            if (host.Proxmox != null && host.Proxmox.Vmid > 0)
+            {
+                var key = string.IsNullOrWhiteSpace(host.Proxmox.InstanceId) ? string.Empty : host.Proxmox.InstanceId.Trim();
+                if (proxmoxResourcesByInstance.TryGetValue(key, out var resources))
+                {
+                    var match = FindProxmoxVmResource(resources, host.Proxmox);
+                    if (match != null)
+                    {
+                        return BuildProxmoxVmVitals(match, includeStoppedPowerState: false);
+                    }
+                }
+            }
+
+            return null;
+        }
+
         return list.Select(h =>
         {
             var isOnline = _connectionManager?.IsOnline(h.Id) ?? false;
@@ -104,29 +161,14 @@ public class HostService
                     vm.FriendlyName,
                     vm.Proxmox!.Vmid,
                     vm.TargetType,
-                    _connectionManager?.IsOnline(vm.Id) ?? false
+                    _connectionManager?.IsOnline(vm.Id) ?? false,
+                    ResolveListVitals(vm)
                 )).ToList();
 
                 if (hostedList.Count > 0) hosted = hostedList;
             }
 
-            HostVitalsDto? vitals = null;
-            var agentMetrics = _connectionManager?.GetLatestMetrics(h.Id);
-            if (agentMetrics != null)
-            {
-                vitals = new HostVitalsDto(
-                    CpuUsagePct: Math.Round(agentMetrics.CpuUsagePct, 1),
-                    MemoryUsagePct: Math.Round(agentMetrics.MemoryUsagePct, 1),
-                    DiskFreePct: Math.Round(agentMetrics.DiskFreePct, 1),
-                    Source: "agent",
-                    GpuUsagePct: agentMetrics.GpuUsagePct.HasValue ? Math.Round(agentMetrics.GpuUsagePct.Value, 1) : null,
-                    GpuMemoryUsagePct: agentMetrics.GpuMemoryUsagePct.HasValue ? Math.Round(agentMetrics.GpuMemoryUsagePct.Value, 1) : null,
-                    GpuTemperatureCelsius: agentMetrics.GpuTemperatureCelsius.HasValue ? Math.Round(agentMetrics.GpuTemperatureCelsius.Value, 1) : null,
-                    Gpus: MapGpuVitals(agentMetrics.Gpus)
-                );
-            }
-
-            return MapToResponse(h, isOnline, hyp, hosted, vitals);
+            return MapToResponse(h, isOnline, hyp, hosted, ResolveListVitals(h));
         }).ToList();
     }
 
@@ -160,14 +202,50 @@ public class HostService
 
             if (hostedEntities.Count > 0)
             {
-                hosted = hostedEntities.Select(vm => new HostedVmSummaryDto(
-                    vm.Id,
-                    vm.Hostname,
-                    vm.FriendlyName,
-                    vm.Proxmox!.Vmid,
-                    vm.TargetType,
-                    _connectionManager?.IsOnline(vm.Id) ?? false
-                )).ToList();
+                var proxmoxResourcesByInstance = new Dictionary<string, List<ProxmoxClusterResourceDto>>(StringComparer.OrdinalIgnoreCase);
+                if (_proxmoxFactory != null)
+                {
+                    var missingInstances = hostedEntities
+                        .Where(vm => _connectionManager?.GetLatestMetrics(vm.Id) == null)
+                        .Select(vm => string.IsNullOrWhiteSpace(vm.Proxmox!.InstanceId) ? string.Empty : vm.Proxmox!.InstanceId!.Trim())
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+
+                    foreach (var instanceKey in missingInstances)
+                    {
+                        proxmoxResourcesByInstance[instanceKey] = await GetProxmoxResourcesSafeAsync(
+                            string.IsNullOrEmpty(instanceKey) ? null : instanceKey,
+                            cancellationToken);
+                    }
+                }
+
+                hosted = hostedEntities.Select(vm =>
+                {
+                    var vmMetrics = _connectionManager?.GetLatestMetrics(vm.Id);
+                    HostVitalsDto? vmVitals = vmMetrics != null ? BuildAgentVitals(vmMetrics) : null;
+                    if (vmVitals == null && vm.Proxmox != null)
+                    {
+                        var key = string.IsNullOrWhiteSpace(vm.Proxmox.InstanceId) ? string.Empty : vm.Proxmox.InstanceId.Trim();
+                        if (proxmoxResourcesByInstance.TryGetValue(key, out var resources))
+                        {
+                            var match = FindProxmoxVmResource(resources, vm.Proxmox);
+                            if (match != null)
+                            {
+                                vmVitals = BuildProxmoxVmVitals(match, includeStoppedPowerState: false);
+                            }
+                        }
+                    }
+
+                    return new HostedVmSummaryDto(
+                        vm.Id,
+                        vm.Hostname,
+                        vm.FriendlyName,
+                        vm.Proxmox!.Vmid,
+                        vm.TargetType,
+                        _connectionManager?.IsOnline(vm.Id) ?? false,
+                        vmVitals
+                    );
+                }).ToList();
             }
         }
 
@@ -175,16 +253,16 @@ public class HostService
         var metrics = _connectionManager?.GetLatestMetrics(host.Id);
         if (metrics != null)
         {
-            hostVitals = new HostVitalsDto(
-                CpuUsagePct: Math.Round(metrics.CpuUsagePct, 1),
-                MemoryUsagePct: Math.Round(metrics.MemoryUsagePct, 1),
-                DiskFreePct: Math.Round(metrics.DiskFreePct, 1),
-                Source: "agent",
-                GpuUsagePct: metrics.GpuUsagePct.HasValue ? Math.Round(metrics.GpuUsagePct.Value, 1) : null,
-                GpuMemoryUsagePct: metrics.GpuMemoryUsagePct.HasValue ? Math.Round(metrics.GpuMemoryUsagePct.Value, 1) : null,
-                GpuTemperatureCelsius: metrics.GpuTemperatureCelsius.HasValue ? Math.Round(metrics.GpuTemperatureCelsius.Value, 1) : null,
-                Gpus: MapGpuVitals(metrics.Gpus)
-            );
+            hostVitals = BuildAgentVitals(metrics);
+        }
+        else if (_proxmoxFactory != null && host.Proxmox != null && host.Proxmox.Vmid > 0)
+        {
+            var resources = await GetProxmoxResourcesSafeAsync(host.Proxmox.InstanceId, cancellationToken);
+            var match = FindProxmoxVmResource(resources, host.Proxmox);
+            if (match != null)
+            {
+                hostVitals = BuildProxmoxVmVitals(match, includeStoppedPowerState: false);
+            }
         }
 
         return MapToResponse(host, isOnline, hyp, hosted, hostVitals);
@@ -509,11 +587,31 @@ public class HostService
         double? cpuUsage = agentMetrics != null ? Math.Round(agentMetrics.CpuUsagePct, 1) : null;
         double? memUsage = agentMetrics != null ? Math.Round(agentMetrics.MemoryUsagePct, 1) : null;
         double? diskFree = agentMetrics != null ? Math.Round(agentMetrics.DiskFreePct, 1) : null;
+        long? uptimeSeconds = null;
         double? temp = null;
         double? power = null;
         string? powerState = isOnline ? "On" : null;
         string? health = "OK";
         string source = agentMetrics != null ? "agent" : "system";
+
+        if (agentMetrics == null && _proxmoxFactory != null && host.Proxmox != null && host.Proxmox.Vmid > 0)
+        {
+            var resources = await GetProxmoxResourcesSafeAsync(host.Proxmox.InstanceId, cancellationToken);
+            var match = FindProxmoxVmResource(resources, host.Proxmox);
+            if (match != null)
+            {
+                var pveVitals = BuildProxmoxVmVitals(match, includeStoppedPowerState: true);
+                if (pveVitals != null)
+                {
+                    cpuUsage = pveVitals.CpuUsagePct;
+                    memUsage = pveVitals.MemoryUsagePct;
+                    diskFree = pveVitals.DiskFreePct;
+                    uptimeSeconds = pveVitals.UptimeSeconds;
+                    powerState = pveVitals.PowerState ?? powerState;
+                    source = "proxmox";
+                }
+            }
+        }
 
         if (_idracFactory != null)
         {
@@ -592,6 +690,7 @@ public class HostService
             DiskFreePct: diskFree,
             TemperatureCelsius: temp,
             PowerWatts: power,
+            UptimeSeconds: uptimeSeconds,
             PowerState: powerState,
             HealthStatus: health,
             Source: source,
@@ -601,6 +700,105 @@ public class HostService
             GpuMemoryUsagePct: agentMetrics?.GpuMemoryUsagePct.HasValue == true ? Math.Round(agentMetrics.GpuMemoryUsagePct.Value, 1) : null,
             GpuTemperatureCelsius: agentMetrics?.GpuTemperatureCelsius.HasValue == true ? Math.Round(agentMetrics.GpuTemperatureCelsius.Value, 1) : null,
             Gpus: MapGpuVitals(agentMetrics?.Gpus)
+        );
+    }
+
+    private async Task<List<ProxmoxClusterResourceDto>> GetProxmoxResourcesSafeAsync(string? instanceId, CancellationToken ct)
+    {
+        if (_proxmoxFactory == null) return new List<ProxmoxClusterResourceDto>();
+
+        if (_proxmoxVitalsCache != null)
+        {
+            return await _proxmoxVitalsCache.GetResourcesAsync(_proxmoxFactory, instanceId, ct);
+        }
+
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+            var client = await _proxmoxFactory.GetClientAsync(instanceId, timeoutCts.Token);
+            return await client.DiscoverClusterResourcesAsync(timeoutCts.Token);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger.LogDebug(ex, "Could not fetch Proxmox fallback resource vitals for instance '{InstanceId}'", instanceId);
+            return new List<ProxmoxClusterResourceDto>();
+        }
+    }
+
+    private static ProxmoxClusterResourceDto? FindProxmoxVmResource(
+        List<ProxmoxClusterResourceDto> resources,
+        ProxmoxTarget proxmox)
+    {
+        if (resources.Count == 0 || proxmox.Vmid <= 0) return null;
+
+        return resources.FirstOrDefault(r =>
+            r.Vmid == proxmox.Vmid &&
+            (string.IsNullOrWhiteSpace(proxmox.Node) ||
+             string.Equals(r.Node, proxmox.Node, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    public static HostVitalsDto BuildAgentVitals(AgentMetrics metrics)
+    {
+        return new HostVitalsDto(
+            CpuUsagePct: Math.Round(metrics.CpuUsagePct, 1),
+            MemoryUsagePct: Math.Round(metrics.MemoryUsagePct, 1),
+            DiskFreePct: Math.Round(metrics.DiskFreePct, 1),
+            Source: "agent",
+            GpuUsagePct: metrics.GpuUsagePct.HasValue ? Math.Round(metrics.GpuUsagePct.Value, 1) : null,
+            GpuMemoryUsagePct: metrics.GpuMemoryUsagePct.HasValue ? Math.Round(metrics.GpuMemoryUsagePct.Value, 1) : null,
+            GpuTemperatureCelsius: metrics.GpuTemperatureCelsius.HasValue ? Math.Round(metrics.GpuTemperatureCelsius.Value, 1) : null,
+            Gpus: MapGpuVitals(metrics.Gpus)
+        );
+    }
+
+    public static HostVitalsDto? BuildProxmoxVmVitals(ProxmoxClusterResourceDto resource, bool includeStoppedPowerState = false)
+    {
+        var isRunning = string.Equals(resource.Status, "running", StringComparison.OrdinalIgnoreCase);
+        if (!isRunning)
+        {
+            if (!includeStoppedPowerState) return null;
+            return new HostVitalsDto(
+                PowerState: string.Equals(resource.Status, "stopped", StringComparison.OrdinalIgnoreCase) ? "Off" : resource.Status,
+                Source: "proxmox"
+            );
+        }
+
+        double? cpuPct = null;
+        if (resource.Cpu.HasValue && !double.IsNaN(resource.Cpu.Value) && resource.Cpu.Value >= 0)
+        {
+            var raw = resource.Cpu.Value <= 1.0 ? resource.Cpu.Value * 100.0 : resource.Cpu.Value;
+            cpuPct = Math.Round(Math.Clamp(raw, 0.0, 100.0), 1);
+        }
+
+        double? memPct = null;
+        if (resource.MaxMem is > 0 && resource.Mem is >= 0)
+        {
+            memPct = Math.Round(Math.Clamp((double)resource.Mem.Value / resource.MaxMem.Value * 100.0, 0.0, 100.0), 1);
+        }
+
+        double? diskFreePct = null;
+        if (resource.MaxDisk is > 0 && resource.Disk is > 0)
+        {
+            diskFreePct = Math.Round(Math.Clamp((1.0 - (double)resource.Disk.Value / resource.MaxDisk.Value) * 100.0, 0.0, 100.0), 1);
+        }
+
+        long? uptime = resource.Uptime is > 0 ? resource.Uptime : null;
+
+        if (cpuPct == null && memPct == null && diskFreePct == null && uptime == null)
+        {
+            return includeStoppedPowerState
+                ? new HostVitalsDto(PowerState: "On", Source: "proxmox")
+                : null;
+        }
+
+        return new HostVitalsDto(
+            CpuUsagePct: cpuPct,
+            MemoryUsagePct: memPct,
+            DiskFreePct: diskFreePct,
+            UptimeSeconds: uptime,
+            PowerState: "On",
+            Source: "proxmox"
         );
     }
 

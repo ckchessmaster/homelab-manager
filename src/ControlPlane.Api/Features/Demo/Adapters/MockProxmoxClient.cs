@@ -46,11 +46,11 @@ public class MockProxmoxClient : IProxmoxClient
     {
         var resources = new List<ProxmoxClusterResourceDto>
         {
-            new("node/proxmox", "proxmox", "node", null, "proxmox", "online", 68719476736, 34359738368, 2000000000000, 850000000000, 1209600, null),
-            new("qemu/100", "proxmox", "qemu", 100, "k8s-cp-01", "running", 8589934592, 4294967296, 64424509440, 21474836480, 864000, "kubernetes;control-plane"),
-            new("qemu/101", "proxmox", "qemu", 101, "k8s-worker-01", "running", 17179869184, 8589934592, 85899345920, 32212254720, 864000, "kubernetes;worker"),
-            new("qemu/102", "proxmox", "qemu", 102, "gitlab-runner-vm", "running", 8589934592, 3221225472, 42949672960, 15032385536, 432000, "ci;runner"),
-            new("lxc/201", "proxmox", "lxc", 201, "pihole-dns", "running", 1073741824, 536870912, 10737418240, 3221225472, 1800000, "dns;adblock")
+            new("node/proxmox", "proxmox", "node", null, "proxmox", "online", 68719476736, 34359738368, 2000000000000, 850000000000, 1209600, null, 0.125, 32),
+            new("qemu/100", "proxmox", "qemu", 100, "k8s-cp-01", "running", 8589934592, 4294967296, 64424509440, 21474836480, 864000, "kubernetes;control-plane", 0.18, 4),
+            new("qemu/101", "proxmox", "qemu", 101, "k8s-worker-01", "running", 17179869184, 8589934592, 85899345920, 32212254720, 864000, "kubernetes;worker", 0.34, 8),
+            new("qemu/102", "proxmox", "qemu", 102, "gitlab-runner-vm", "running", 8589934592, 3221225472, 42949672960, 15032385536, 432000, "ci;runner", 0.09, 4),
+            new("lxc/201", "proxmox", "lxc", 201, "pihole-dns", "running", 1073741824, 536870912, 10737418240, 3221225472, 1800000, "dns;adblock", 0.04, 2)
         };
         return Task.FromResult(resources);
     }

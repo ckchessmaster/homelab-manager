@@ -16,6 +16,7 @@ type Config struct {
 	NodeID            string
 	HeartbeatInterval time.Duration
 	TestMetrics       bool
+	ShowVersion       bool
 	Version           string
 	Insecure          bool
 }
@@ -44,6 +45,7 @@ func LoadConfig(version string) (*Config, error) {
 	flag.StringVar(&cfg.NodeID, "node-id", getEnv("CONTROLPLANE_NODE_ID", ""), "Persistent Node ID (UUID)")
 	flag.IntVar(&intervalSec, "heartbeat-interval", 10, "Heartbeat interval in seconds")
 	flag.BoolVar(&cfg.TestMetrics, "test-metrics", false, "Test mode: gather and output metrics to stdout, then exit")
+	flag.BoolVar(&cfg.ShowVersion, "version", false, "Print the agent version and exit")
 	flag.BoolVar(&cfg.Insecure, "insecure", getEnvBool("CONTROLPLANE_INSECURE", false), "Allow insecure/self-signed TLS certificates for hub connection")
 
 	flag.Parse()
@@ -51,7 +53,7 @@ func LoadConfig(version string) (*Config, error) {
 	cfg.HeartbeatInterval = time.Duration(intervalSec) * time.Second
 
 	// Ensure HubURL has scheme
-	if !cfg.TestMetrics && cfg.HubURL == "" {
+	if !cfg.ShowVersion && !cfg.TestMetrics && cfg.HubURL == "" {
 		return nil, fmt.Errorf("--hub-url is required")
 	}
 

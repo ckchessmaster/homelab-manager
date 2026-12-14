@@ -44,7 +44,9 @@ export function HostVitalsBadge({
   const hasPower = vitals.powerWatts != null && !isNaN(vitals.powerWatts)
   const hasTemp = vitals.temperatureCelsius != null && !isNaN(vitals.temperatureCelsius)
   const hasGpu = vitals.gpuUsagePct != null && !isNaN(vitals.gpuUsagePct)
-  const hasGpuDetails = (vitals.gpus && vitals.gpus.length > 0) || hasGpu
+  const hasGpuMem = vitals.gpuMemoryUsagePct != null && !isNaN(vitals.gpuMemoryUsagePct)
+  const hasGpuTemp = vitals.gpuTemperatureCelsius != null && !isNaN(vitals.gpuTemperatureCelsius)
+  const hasGpuDetails = (vitals.gpus && vitals.gpus.length > 0) || hasGpu || hasGpuMem
 
   // If no metric data is present, render nothing to keep the view clean
   if (!hasCpu && !hasMem && !hasDisk && !hasPower && !hasTemp && !hasGpuDetails) {
@@ -58,6 +60,11 @@ export function HostVitalsBadge({
     if (hasCpu) tooltipParts.push(`CPU: ${vitals.cpuUsagePct?.toFixed(1)}%`)
     if (hasMem) tooltipParts.push(`RAM: ${vitals.memoryUsagePct?.toFixed(1)}%`)
     if (hasGpu) tooltipParts.push(`GPU: ${vitals.gpuUsagePct?.toFixed(1)}%`)
+    if (hasGpuMem) tooltipParts.push(`VRAM: ${vitals.gpuMemoryUsagePct?.toFixed(1)}%`)
+    if (hasGpuTemp) tooltipParts.push(`GPU Temp: ${vitals.gpuTemperatureCelsius?.toFixed(0)}°C`)
+    if (vitals.gpus && vitals.gpus.length > 0) {
+      tooltipParts.push(`GPUs: ${vitals.gpus.map((g) => g.name).join(', ')}`)
+    }
     if (hasDisk) tooltipParts.push(`Disk Free: ${vitals.diskFreePct?.toFixed(1)}%`)
     if (hasPower) tooltipParts.push(`Power: ${vitals.powerWatts?.toFixed(0)}W`)
     if (hasTemp) tooltipParts.push(`Temp: ${vitals.temperatureCelsius?.toFixed(1)}°C`)
@@ -87,13 +94,13 @@ export function HostVitalsBadge({
           </span>
         )}
 
-        {hasGpu && (
+        {(hasGpu || hasGpuMem) && (
           <>
             {(hasCpu || hasMem) && <span className="text-zinc-700">·</span>}
             <span className="flex items-center gap-1">
-              <span className="text-zinc-500 font-sans text-[10px]">GPU</span>
-              <span className={`font-semibold ${getUsageColor(vitals.gpuUsagePct)}`}>
-                {vitals.gpuUsagePct?.toFixed(0)}%
+              <span className="text-zinc-500 font-sans text-[10px]">{hasGpu ? 'GPU' : 'VRAM'}</span>
+              <span className={`font-semibold ${getUsageColor(hasGpu ? vitals.gpuUsagePct : vitals.gpuMemoryUsagePct)}`}>
+                {(hasGpu ? vitals.gpuUsagePct : vitals.gpuMemoryUsagePct)?.toFixed(0)}%
               </span>
             </span>
           </>

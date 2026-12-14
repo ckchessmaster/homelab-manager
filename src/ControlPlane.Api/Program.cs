@@ -86,6 +86,7 @@ builder.Services.AddHostedService<SecretsMigrationWorker>();
 builder.Services.AddScoped<IAdapterConfigService, AdapterConfigService>();
 builder.Services.AddScoped<ProxmoxTaskPoller>();
 builder.Services.AddScoped<IProxmoxClientFactory, ProxmoxClientFactory>();
+builder.Services.AddSingleton<ProxmoxVitalsCache>();
 builder.Services.AddScoped<IProxmoxClient, ProxmoxClient>();
 builder.Services.AddScoped<ISnapshotRetentionService, SnapshotRetentionService>();
 builder.Services.AddHostedService<SnapshotRetentionWorker>();

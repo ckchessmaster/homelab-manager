@@ -40,8 +40,7 @@ public class MassAgentUpdateService
 
         foreach (var host in hosts)
         {
-            var isOutdated = string.IsNullOrWhiteSpace(host.Agent.Version) ||
-                             !string.Equals(host.Agent.Version.TrimStart('v'), targetVersion.TrimStart('v'), StringComparison.OrdinalIgnoreCase);
+            var isOutdated = IsAgentOutdated(host.Agent.Version, targetVersion);
 
             if (isOutdated)
             {
@@ -83,12 +82,12 @@ public class MassAgentUpdateService
         {
             query = query.Where(h => request.HostIds.Contains(h.Id));
         }
-        else if (request.AllOutdated)
-        {
-            query = query.Where(h => h.Agent.Version == null || h.Agent.Version != targetVersion);
-        }
 
         var targets = await query.ToListAsync(ct);
+        if ((request.HostIds == null || request.HostIds.Count == 0) && request.AllOutdated)
+        {
+            targets = targets.Where(h => IsAgentOutdated(h.Agent.Version, targetVersion)).ToList();
+        }
         var details = new List<HostUpdateStatusDto>();
         var dispatched = 0;
         var skippedOffline = 0;
@@ -195,6 +194,19 @@ public class MassAgentUpdateService
     {
         ActiveBatches.TryGetValue(batchId, out var result);
         return result;
+    }
+
+    public static bool IsAgentOutdated(string? agentVersion, string targetVersion)
+    {
+        if (string.IsNullOrWhiteSpace(agentVersion))
+        {
+            return true;
+        }
+
+        return !string.Equals(
+            agentVersion.Trim().TrimStart('v', 'V'),
+            targetVersion.Trim().TrimStart('v', 'V'),
+            StringComparison.OrdinalIgnoreCase);
     }
 
     public static string ResolveLanAddress(string defaultUrl, IConfiguration? config = null)
