@@ -1313,7 +1313,10 @@ public class KubernetesAdapter : IKubernetesAdapter
                     .Any(c => string.Equals(c.Type, "Ready", StringComparison.OrdinalIgnoreCase) && string.Equals(c.Status, "True", StringComparison.OrdinalIgnoreCase)) ?? false;
 
                 var specContainers = p.Spec?.Containers ?? new List<V1Container>();
-                var containers = specContainers.Select(c => c.Name).ToList();
+                var containers = specContainers
+                    .Where(c => !string.IsNullOrEmpty(c.Name))
+                    .Select(c => c.Name)
+                    .ToList();
 
                 metricsByPod.TryGetValue($"{podNs}/{podName}", out var podMetrics);
                 var containerMetricsMap = podMetrics?.Containers
@@ -1348,14 +1351,14 @@ public class KubernetesAdapter : IKubernetesAdapter
 
                     long? cCpuUsage = null;
                     long? cMemUsage = null;
-                    if (containerMetricsMap != null && containerMetricsMap.TryGetValue(c.Name, out var cm))
+                    if (containerMetricsMap != null && !string.IsNullOrEmpty(c.Name) && containerMetricsMap.TryGetValue(c.Name, out var cm))
                     {
                         cCpuUsage = cm.CpuUsageMillis;
                         cMemUsage = cm.MemoryUsageBytes;
                     }
 
                     containerResources.Add(new K8sContainerResourceUsageDto(
-                        Name: c.Name,
+                        Name: c.Name ?? string.Empty,
                         CpuUsageMillis: cCpuUsage,
                         MemoryUsageBytes: cMemUsage,
                         CpuRequestMillis: cpuReq,

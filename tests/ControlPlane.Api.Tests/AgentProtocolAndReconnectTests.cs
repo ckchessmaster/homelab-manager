@@ -333,6 +333,10 @@ public class AgentProtocolAndReconnectTests
         using var socket = new FakeAgentWebSocket();
 
         managerA.Register(hostId, "node-alpha", socket);
+        for (var i = 0; i < 80 && !managerB.GetRebootSnapshot(hostId).IsOnline; i++)
+        {
+            await Task.Delay(25);
+        }
         var connectedSnapshotB = managerB.GetRebootSnapshot(hostId);
         Assert.True(connectedSnapshotB.IsOnline);
         Assert.NotNull(connectedSnapshotB.ConnectedAt);
@@ -350,7 +354,10 @@ public class AgentProtocolAndReconnectTests
         });
 
         // Allow fire-and-forget presence broadcast on in-process test bus to settle
-        await Task.Delay(25);
+        for (var i = 0; i < 80 && managerB.GetRebootSnapshot(hostId).BootId != "boot-aaa"; i++)
+        {
+            await Task.Delay(25);
+        }
 
         var localSnap = managerA.GetRebootSnapshot(hostId);
         Assert.True(localSnap.IsOnline);
@@ -374,7 +381,10 @@ public class AgentProtocolAndReconnectTests
 
         // Unregister updates LastDisconnectedAt on both local and remote pods
         managerA.Unregister(hostId, socket);
-        await Task.Delay(25);
+        for (var i = 0; i < 80 && managerB.GetRebootSnapshot(hostId).IsOnline; i++)
+        {
+            await Task.Delay(25);
+        }
 
         var disconnectedLocal = managerA.GetRebootSnapshot(hostId);
         Assert.False(disconnectedLocal.IsOnline);

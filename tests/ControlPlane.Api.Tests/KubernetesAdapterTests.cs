@@ -2023,4 +2023,125 @@ status:
         Assert.Equal(10737418240L, pvc.CapacityBytes);
         Assert.DoesNotContain(requests, r => r.RequestUri!.AbsolutePath.Contains("/proxy/stats/summary"));
     }
+
+    [Fact]
+    public async Task ListPodsAsync_JoinsPodMetricsAndContainerResources_AndHandlesMissingMetricsServer()
+    {
+        static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        };
+
+        var podsJson = @"{
+            ""items"": [
+                {
+                    ""metadata"": { ""name"": ""app-pod-1"", ""namespace"": ""apps"" },
+                    ""spec"": {
+                        ""nodeName"": ""worker-01"",
+                        ""containers"": [
+                            {
+                                ""name"": ""app"",
+                                ""resources"": {
+                                    ""requests"": { ""cpu"": ""100m"", ""memory"": ""64Mi"" },
+                                    ""limits"": { ""cpu"": ""500m"", ""memory"": ""256Mi"" }
+                                }
+                            },
+                            {
+                                ""name"": ""sidecar"",
+                                ""resources"": {
+                                    ""requests"": { ""cpu"": ""50m"", ""memory"": ""32Mi"" },
+                                    ""limits"": { ""cpu"": ""0.25"", ""memory"": ""128Mi"" }
+                                }
+                            }
+                        ]
+                    },
+                    ""status"": {
+                        ""phase"": ""Running"",
+                        ""podIP"": ""10.244.0.10"",
+                        ""conditions"": [ { ""type"": ""Ready"", ""status"": ""True"" } ],
+                        ""containerStatuses"": [ { ""restartCount"": 1 }, { ""restartCount"": 2 } ]
+                    }
+                }
+            ]
+        }";
+
+        var podMetricsJson = @"{
+            ""items"": [
+                {
+                    ""metadata"": { ""name"": ""app-pod-1"", ""namespace"": ""apps"" },
+                    ""containers"": [
+                        { ""name"": ""app"", ""usage"": { ""cpu"": ""15000000n"", ""memory"": ""128Mi"" } },
+                        { ""name"": ""sidecar"", ""usage"": { ""cpu"": ""42000u"", ""memory"": ""64Mi"" } }
+                    ]
+                }
+            ]
+        }";
+
+        // Case 1: metrics-server available
+        var (clientWithMetrics, _) = CreateMockK8s(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/api/v1/pods")) return Json(podsJson);
+            if (path.Contains("/apis/metrics.k8s.io/v1beta1/pods")) return Json(podMetricsJson);
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var adapterWithMetrics = new KubernetesAdapter(clientWithMetrics, NullLogger<KubernetesAdapter>.Instance);
+        var podsWithMetrics = await adapterWithMetrics.ListPodsAsync();
+
+        var pod = Assert.Single(podsWithMetrics);
+        Assert.Equal("app-pod-1", pod.Name);
+        Assert.Equal("apps", pod.Namespace);
+        Assert.Equal(3, pod.RestartCount);
+        Assert.True(pod.IsReady);
+        Assert.Equal(57L, pod.CpuUsageMillis);
+        Assert.Equal(201_326_592L, pod.MemoryUsageBytes);
+        Assert.Equal(150L, pod.CpuRequestMillis);
+        Assert.Equal(750L, pod.CpuLimitMillis);
+        Assert.Equal(100_663_296L, pod.MemoryRequestBytes);
+        Assert.Equal(402_653_184L, pod.MemoryLimitBytes);
+        Assert.NotNull(pod.ContainerResources);
+        Assert.Equal(2, pod.ContainerResources!.Count);
+
+        var appContainer = Assert.Single(pod.ContainerResources, c => c.Name == "app");
+        Assert.Equal(15L, appContainer.CpuUsageMillis);
+        Assert.Equal(134_217_728L, appContainer.MemoryUsageBytes);
+        Assert.Equal(100L, appContainer.CpuRequestMillis);
+        Assert.Equal(500L, appContainer.CpuLimitMillis);
+        Assert.Equal(67_108_864L, appContainer.MemoryRequestBytes);
+        Assert.Equal(268_435_456L, appContainer.MemoryLimitBytes);
+
+        var sidecarContainer = Assert.Single(pod.ContainerResources, c => c.Name == "sidecar");
+        Assert.Equal(42L, sidecarContainer.CpuUsageMillis);
+        Assert.Equal(67_108_864L, sidecarContainer.MemoryUsageBytes);
+        Assert.Equal(50L, sidecarContainer.CpuRequestMillis);
+        Assert.Equal(250L, sidecarContainer.CpuLimitMillis);
+        Assert.Equal(33_554_432L, sidecarContainer.MemoryRequestBytes);
+        Assert.Equal(134_217_728L, sidecarContainer.MemoryLimitBytes);
+
+        // Case 2: metrics-server unavailable (404)
+        var (clientWithoutMetrics, _) = CreateMockK8s(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/api/v1/pods")) return Json(podsJson);
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var adapterWithoutMetrics = new KubernetesAdapter(clientWithoutMetrics, NullLogger<KubernetesAdapter>.Instance);
+        var podsWithoutMetrics = await adapterWithoutMetrics.ListPodsAsync();
+
+        var podNoMetrics = Assert.Single(podsWithoutMetrics);
+        Assert.Null(podNoMetrics.CpuUsageMillis);
+        Assert.Null(podNoMetrics.MemoryUsageBytes);
+        Assert.Equal(150L, podNoMetrics.CpuRequestMillis);
+        Assert.Equal(750L, podNoMetrics.CpuLimitMillis);
+        Assert.Equal(100_663_296L, podNoMetrics.MemoryRequestBytes);
+        Assert.Equal(402_653_184L, podNoMetrics.MemoryLimitBytes);
+        Assert.NotNull(podNoMetrics.ContainerResources);
+        Assert.All(podNoMetrics.ContainerResources!, c =>
+        {
+            Assert.Null(c.CpuUsageMillis);
+            Assert.Null(c.MemoryUsageBytes);
+        });
+    }
 }
