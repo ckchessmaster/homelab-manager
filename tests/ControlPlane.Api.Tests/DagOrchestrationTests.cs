@@ -190,8 +190,9 @@ public class DagOrchestrationTests
         );
         for (var i = 0; i < 100 && !connMgr.IsOnline(hostId); i++)
         {
-            await Task.Delay(10);
+            await Task.Delay(50);
         }
+        Assert.True(connMgr.IsOnline(hostId));
 
         var context = new JobExecutionContext(
             job,
@@ -539,8 +540,9 @@ public class DagOrchestrationTests
         );
         for (var i = 0; i < 100 && !connMgr.IsOnline(hostId); i++)
         {
-            await Task.Delay(10);
+            await Task.Delay(50);
         }
+        Assert.True(connMgr.IsOnline(hostId));
 
         connMgr.UpdateMetrics(hostId, new AgentMetrics { DiskFreePct = 45.0 });
 

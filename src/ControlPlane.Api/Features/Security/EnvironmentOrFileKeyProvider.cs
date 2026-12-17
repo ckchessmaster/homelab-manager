@@ -12,6 +12,7 @@ public class EnvironmentOrFileKeyProvider : ISecurityKeyProvider
 {
     public const string EnvironmentVariableName = "CONTROLPLANE_MASTER_KEY";
     public const int RequiredKeyLengthBytes = 32; // 256-bit key
+    private static readonly object KeyFileLock = new();
 
     private readonly SecurityOptions _options;
     private readonly ILogger<EnvironmentOrFileKeyProvider> _logger;
@@ -57,80 +58,127 @@ public class EnvironmentOrFileKeyProvider : ISecurityKeyProvider
         // 3. Resolve key file path
         var keyPath = ResolveKeyFilePath(_options.KeyFilePath);
 
-        if (File.Exists(keyPath))
+        lock (KeyFileLock)
         {
-            try
+            if (File.Exists(keyPath))
             {
-                var content = File.ReadAllText(keyPath).Trim();
-                var keyBytes = ParseAndValidateKey(content, $"Key File ({keyPath})");
-                _logger.LogInformation("Master encryption key loaded from persistent key file {KeyPath}.", keyPath);
-                return (keyBytes, "File", keyPath);
+                return LoadExistingKeyFile(keyPath);
             }
-            catch (Exception ex) when (ex is not CryptographicException)
-            {
-                throw new CryptographicException($"Failed to read master key from file '{keyPath}'.", ex);
-            }
-        }
 
-        // 4. Auto-generate if permitted
-        if (_options.AutoGenerateKeyIfMissing)
-        {
-            var generatedKey = RandomNumberGenerator.GetBytes(RequiredKeyLengthBytes);
-            var base64Key = Convert.ToBase64String(generatedKey);
-
-            try
+            // 4. Auto-generate if permitted
+            if (_options.AutoGenerateKeyIfMissing)
             {
-                var directory = Path.GetDirectoryName(keyPath);
-                if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+                var generatedKey = RandomNumberGenerator.GetBytes(RequiredKeyLengthBytes);
+                var base64Key = Convert.ToBase64String(generatedKey);
+
+                try
                 {
-                    Directory.CreateDirectory(directory);
+                    WriteAtomicKeyFile(keyPath, base64Key);
+                    _logger.LogWarning("Generated new 256-bit master encryption key and saved to {KeyPath} with restricted permissions (0600).", keyPath);
+                    return (generatedKey, "Generated", keyPath);
                 }
-
-                File.WriteAllText(keyPath, base64Key);
-
-                if (!OperatingSystem.IsWindows())
+                catch (IOException) when (File.Exists(keyPath))
                 {
-                    try
-                    {
-                        File.SetUnixFileMode(keyPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Could not set 0600 POSIX file mode on generated key file {KeyPath}.", keyPath);
-                    }
+                    return LoadExistingKeyFile(keyPath);
                 }
-
-                _logger.LogWarning("Generated new 256-bit master encryption key and saved to {KeyPath} with restricted permissions (0600).", keyPath);
-                return (generatedKey, "Generated", keyPath);
-            }
-            catch (Exception ex)
-            {
-                if (string.IsNullOrWhiteSpace(_options.KeyFilePath))
+                catch (Exception ex)
                 {
-                    try
+                    if (string.IsNullOrWhiteSpace(_options.KeyFilePath))
                     {
                         var tempPath = Path.Combine(Path.GetTempPath(), "controlplane", "master.key");
-                        var tempDir = Path.GetDirectoryName(tempPath);
-                        if (!string.IsNullOrEmpty(tempDir) && !Directory.Exists(tempDir))
+                        try
                         {
-                            Directory.CreateDirectory(tempDir);
+                            if (File.Exists(tempPath))
+                            {
+                                return LoadExistingKeyFile(tempPath);
+                            }
+
+                            WriteAtomicKeyFile(tempPath, base64Key);
+                            _logger.LogWarning("Generated new 256-bit master encryption key and saved to fallback temp path {KeyPath}.", tempPath);
+                            return (generatedKey, "Generated", tempPath);
                         }
-                        File.WriteAllText(tempPath, base64Key);
-                        _logger.LogWarning("Generated new 256-bit master encryption key and saved to fallback temp path {KeyPath}.", tempPath);
-                        return (generatedKey, "Generated", tempPath);
+                        catch (IOException) when (File.Exists(tempPath))
+                        {
+                            return LoadExistingKeyFile(tempPath);
+                        }
+                        catch
+                        {
+                            // continue to throw original exception
+                        }
                     }
-                    catch
-                    {
-                        // continue to throw original exception
-                    }
+                    throw new CryptographicException($"Failed to write auto-generated master key to '{keyPath}'.", ex);
                 }
-                throw new CryptographicException($"Failed to write auto-generated master key to '{keyPath}'.", ex);
             }
         }
 
         throw new CryptographicException(
             $"No master encryption key was found (Environment: {EnvironmentVariableName}, File: {keyPath}), " +
             "and auto-generation is disabled (AutoGenerateKeyIfMissing=false).");
+    }
+
+    private (byte[] Key, string Source, string? Path) LoadExistingKeyFile(string keyPath)
+    {
+        try
+        {
+            var content = File.ReadAllText(keyPath).Trim();
+            var keyBytes = ParseAndValidateKey(content, $"Key File ({keyPath})");
+            _logger.LogInformation("Master encryption key loaded from persistent key file {KeyPath}.", keyPath);
+            return (keyBytes, "File", keyPath);
+        }
+        catch (Exception ex) when (ex is not CryptographicException)
+        {
+            throw new CryptographicException($"Failed to read master key from file '{keyPath}'.", ex);
+        }
+    }
+
+    private void WriteAtomicKeyFile(string keyPath, string base64Key)
+    {
+        var directory = Path.GetDirectoryName(keyPath);
+        if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var tempWritePath = $"{keyPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(tempWritePath, base64Key);
+
+            if (!OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    File.SetUnixFileMode(tempWritePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Could not set 0600 POSIX file mode on generated key file {KeyPath}.", keyPath);
+                }
+            }
+
+            File.Move(tempWritePath, keyPath, overwrite: false);
+        }
+        catch
+        {
+            TryDeleteFile(tempWritePath);
+            throw;
+        }
+    }
+
+    private static void TryDeleteFile(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return;
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Ignore best-effort cleanup errors
+        }
     }
 
     private static byte[] ParseAndValidateKey(string rawValue, string sourceDescription)

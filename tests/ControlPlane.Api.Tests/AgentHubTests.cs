@@ -99,6 +99,10 @@ public class AgentHubTests
         Assert.Equal(WebSocketState.Open, webSocket.State);
 
         var connManager = factory.Services.GetRequiredService<AgentConnectionManager>();
+        for (var i = 0; i < 100 && !connManager.IsOnline(hostId); i++)
+        {
+            await Task.Delay(50);
+        }
         Assert.True(connManager.IsOnline(hostId));
 
         // 3. Send Heartbeat Message
@@ -153,7 +157,7 @@ public class AgentHubTests
 
         // 5. Close socket and verify session unregistered
         await webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closing", cts.Token);
-        for (var i = 0; i < 30 && connManager.IsOnline(hostId); i++)
+        for (var i = 0; i < 100 && connManager.IsOnline(hostId); i++)
         {
             await Task.Delay(50);
         }
@@ -190,33 +194,44 @@ public class AgentHubTests
         Assert.Equal(WebSocketState.Open, socket1.State);
 
         var connManager = factory.Services.GetRequiredService<AgentConnectionManager>();
-        for (int i = 0; i < 50 && !connManager.IsOnline(hostId); i++)
+        for (var i = 0; i < 100 && !connManager.IsOnline(hostId); i++)
         {
-            await Task.Delay(10);
+            await Task.Delay(50);
         }
         Assert.True(connManager.IsOnline(hostId));
+        var session1 = connManager.GetSession(hostId);
+        Assert.NotNull(session1);
 
         // Connect socket 2 (reconnection)
         var wsClient2 = factory.Server.CreateWebSocketClient();
         var socket2 = await wsClient2.ConnectAsync(uri, cts.Token);
         Assert.Equal(WebSocketState.Open, socket2.State);
-        for (int i = 0; i < 50 && !connManager.IsOnline(hostId); i++)
+        for (var i = 0; i < 100; i++)
         {
-            await Task.Delay(10);
+            var current = connManager.GetSession(hostId);
+            if (current != null && !ReferenceEquals(current, session1))
+            {
+                break;
+            }
+            await Task.Delay(50);
         }
+        var session2 = connManager.GetSession(hostId);
+        Assert.NotNull(session2);
+        Assert.NotSame(session1, session2);
         Assert.True(connManager.IsOnline(hostId));
 
         // Close socket 1 (its finally block executes Unregister)
         await socket1.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closed socket 1", cts.Token);
+        for (var i = 0; i < 40 && session1.Socket?.State == WebSocketState.Open; i++)
+        {
+            await Task.Delay(50);
+        }
 
         // Host must STILL be online because socket 2 is active!
         var isOnlineAfterSocket1Close = false;
-        string debugInfo = "";
-        for (int i = 0; i < 30; i++)
+        for (var i = 0; i < 40; i++)
         {
-            var s = connManager.GetSession(hostId);
-            debugInfo = $"Sess null={s == null}, socket State={s?.Socket.State}, clientSocket2 State={socket2.State}";
-            if (connManager.IsOnline(hostId))
+            if (connManager.IsOnline(hostId) && ReferenceEquals(connManager.GetSession(hostId), session2))
             {
                 isOnlineAfterSocket1Close = true;
                 break;
@@ -230,7 +245,7 @@ public class AgentHubTests
 
         // Now host is offline
         var isOfflineAfterSocket2Close = false;
-        for (int i = 0; i < 30; i++)
+        for (var i = 0; i < 100; i++)
         {
             if (!connManager.IsOnline(hostId))
             {

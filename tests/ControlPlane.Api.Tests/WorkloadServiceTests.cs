@@ -13,6 +13,7 @@ public class WorkloadServiceTests
     private class FakeKubernetesAdapter : IKubernetesAdapter
     {
         public List<K8sDeploymentSummaryDto> Deployments { get; set; } = new();
+        public List<K8sWorkloadItemDto>? Workloads { get; set; }
         public List<string> Namespaces { get; set; } = new();
         public List<K8sPodSummaryDto> Pods { get; set; } = new();
         public bool RestartResult { get; set; } = true;
@@ -44,6 +45,42 @@ public class WorkloadServiceTests
                 res = res.Where(p => p.Namespace == namespaceName).ToList();
             }
             return Task.FromResult(res);
+        }
+
+        public Task<List<K8sWorkloadItemDto>> ListAllWorkloadsAsync(string? namespaceName = null, CancellationToken ct = default)
+            => ListAllWorkloadsAsync(namespaceName, false, ct);
+
+        public Task<List<K8sWorkloadItemDto>> ListAllWorkloadsAsync(string? namespaceName, bool includeAllResources, CancellationToken ct = default)
+        {
+            if (Workloads == null)
+            {
+                var deps = string.IsNullOrWhiteSpace(namespaceName)
+                    ? Deployments
+                    : Deployments.Where(d => d.Namespace == namespaceName).ToList();
+
+                return Task.FromResult(deps.Select(d => new K8sWorkloadItemDto(
+                    Name: d.Name,
+                    Namespace: d.Namespace,
+                    Kind: "Deployment",
+                    DesiredReplicas: d.DesiredReplicas,
+                    ReadyReplicas: d.ReadyReplicas,
+                    AvailableReplicas: d.AvailableReplicas,
+                    Images: d.Images,
+                    CreationTimestamp: d.CreationTimestamp,
+                    IsProtected: false
+                )).ToList());
+            }
+
+            var items = Workloads.AsEnumerable();
+            if (!string.IsNullOrWhiteSpace(namespaceName))
+            {
+                items = items.Where(w => w.Namespace == namespaceName);
+            }
+            if (!includeAllResources)
+            {
+                items = items.Where(w => w.Kind is "Deployment" or "StatefulSet" or "DaemonSet" or "CronJob" or "Job");
+            }
+            return Task.FromResult(items.ToList());
         }
     }
 
@@ -335,5 +372,269 @@ public class WorkloadServiceTests
         Assert.Equal("https://charts.myhomelab.local", releases[0].UpdateInfo!.RepoUrl);
         Assert.NotNull(updateService.LastRepoHints);
         Assert.Equal("https://charts.myhomelab.local", updateService.LastRepoHints!["apps/my-custom"]);
+    }
+
+    [Fact]
+    public async Task GetAggregatedWorkloadsAsync_AggregatesPodResourceUsageWithoutPrefixCollision()
+    {
+        var configService = new FakeAdapterConfigService
+        {
+            Clusters = new List<KubernetesClusterDto>
+            {
+                new("cluster-1", "Prod Cluster", "https://10.0.0.1:6443", "default", true, false, true, DateTimeOffset.UtcNow)
+            }
+        };
+
+        var factory = new FakeKubernetesClientFactory();
+        factory.Adapters["cluster-1"] = new FakeKubernetesAdapter
+        {
+            Namespaces = new List<string> { "apps" },
+            Deployments = new List<K8sDeploymentSummaryDto>
+            {
+                new("api", "apps", 2, 2, 2, new List<string> { "api:1.0" }, DateTime.UtcNow),
+                new("api-worker", "apps", 1, 1, 1, new List<string> { "api-worker:1.0" }, DateTime.UtcNow)
+            },
+            Pods = new List<K8sPodSummaryDto>
+            {
+                new("api-7d9c8-aaa", "apps", "Running", "node-1", "10.0.0.10", 0, true, DateTime.UtcNow, new List<string> { "api" },
+                    CpuUsageMillis: 120, MemoryUsageBytes: 100_000_000, CpuRequestMillis: 100, CpuLimitMillis: 500, MemoryRequestBytes: 128_000_000, MemoryLimitBytes: 512_000_000),
+                new("api-7d9c8-bbb", "apps", "Running", "node-2", "10.0.0.11", 0, true, DateTime.UtcNow, new List<string> { "api" },
+                    CpuUsageMillis: 80, MemoryUsageBytes: 150_000_000, CpuRequestMillis: 100, CpuLimitMillis: 500, MemoryRequestBytes: 128_000_000, MemoryLimitBytes: 512_000_000),
+                new("api-worker-5f4c3-ccc", "apps", "Running", "node-1", "10.0.0.12", 0, true, DateTime.UtcNow, new List<string> { "worker" },
+                    CpuUsageMillis: 350, MemoryUsageBytes: 400_000_000, CpuRequestMillis: 200, CpuLimitMillis: 1000, MemoryRequestBytes: 256_000_000, MemoryLimitBytes: 1_024_000_000),
+                // Terminated pod should be ignored
+                new("api-7d9c8-old", "apps", "Succeeded", "node-1", "10.0.0.13", 0, false, DateTime.UtcNow, new List<string> { "api" },
+                    CpuUsageMillis: 999, MemoryUsageBytes: 999_000_000)
+            }
+        };
+
+        var service = new WorkloadService(configService, factory, NullLogger<WorkloadService>.Instance);
+        var result = await service.GetAggregatedWorkloadsAsync();
+
+        var api = result.Items.Single(w => w.Name == "api");
+        Assert.Equal(200, api.CpuUsageMillis);
+        Assert.Equal(250_000_000, api.MemoryUsageBytes);
+        Assert.Equal(200, api.CpuRequestMillis);
+        Assert.Equal(1000, api.CpuLimitMillis);
+        Assert.Equal(256_000_000, api.MemoryRequestBytes);
+        Assert.Equal(1_024_000_000, api.MemoryLimitBytes);
+        Assert.Equal(2, api.ActivePodCount);
+
+        var worker = result.Items.Single(w => w.Name == "api-worker");
+        Assert.Equal(350, worker.CpuUsageMillis);
+        Assert.Equal(400_000_000, worker.MemoryUsageBytes);
+        Assert.Equal(1, worker.ActivePodCount);
+    }
+
+    [Fact]
+    public async Task GetAggregatedWorkloadsAsync_LeavesUsageNullWhenMetricsServerUnavailable()
+    {
+        var configService = new FakeAdapterConfigService
+        {
+            Clusters = new List<KubernetesClusterDto>
+            {
+                new("cluster-1", "Prod Cluster", "https://10.0.0.1:6443", "default", true, false, true, DateTimeOffset.UtcNow)
+            }
+        };
+
+        var factory = new FakeKubernetesClientFactory();
+        factory.Adapters["cluster-1"] = new FakeKubernetesAdapter
+        {
+            Namespaces = new List<string> { "default" },
+            Deployments = new List<K8sDeploymentSummaryDto>
+            {
+                new("web", "default", 1, 1, 1, new List<string> { "nginx:alpine" }, DateTime.UtcNow)
+            },
+            Pods = new List<K8sPodSummaryDto>
+            {
+                new("web-abc-123", "default", "Running", "node-1", "10.0.0.20", 0, true, DateTime.UtcNow, new List<string> { "nginx" },
+                    CpuUsageMillis: null, MemoryUsageBytes: null, CpuRequestMillis: 100, CpuLimitMillis: 500, MemoryRequestBytes: 64_000_000, MemoryLimitBytes: 256_000_000)
+            }
+        };
+
+        var service = new WorkloadService(configService, factory, NullLogger<WorkloadService>.Instance);
+        var result = await service.GetAggregatedWorkloadsAsync();
+
+        var web = result.Items.Single(w => w.Name == "web");
+        Assert.Null(web.CpuUsageMillis);
+        Assert.Null(web.MemoryUsageBytes);
+        Assert.Equal(100, web.CpuRequestMillis);
+        Assert.Equal(500, web.CpuLimitMillis);
+        Assert.Equal(64_000_000, web.MemoryRequestBytes);
+        Assert.Equal(256_000_000, web.MemoryLimitBytes);
+        Assert.Equal(1, web.ActivePodCount);
+    }
+
+    [Theory]
+    [InlineData("250m", 250)]
+    [InlineData("15000000n", 15)]
+    [InlineData("42000u", 42)]
+    [InlineData("1.5", 1500)]
+    [InlineData("2", 2000)]
+    [InlineData("", 0)]
+    [InlineData(null, 0)]
+    public void KubernetesAdapter_ParseCpuToMillis_HandlesStandardUnits(string? input, long expectedMillis)
+    {
+        Assert.Equal(expectedMillis, KubernetesAdapter.ParseCpuToMillis(input));
+    }
+
+    [Theory]
+    [InlineData("1024Ki", 1024L * 1024L)]
+    [InlineData("128Mi", 128L * 1024L * 1024L)]
+    [InlineData("2Gi", 2L * 1024L * 1024L * 1024L)]
+    [InlineData("500M", 500_000_000L)]
+    [InlineData("", 0L)]
+    [InlineData(null, 0L)]
+    public void KubernetesAdapter_ParseQuantityToBytes_HandlesStandardUnits(string? input, long expectedBytes)
+    {
+        Assert.Equal(expectedBytes, KubernetesAdapter.ParseQuantityToBytes(input));
+    }
+
+    [Fact]
+    public async Task GetAggregatedWorkloadsAsync_IncludeAll_DoesNotStealControllerMetricsForPodsOrJobs()
+    {
+        var configService = new FakeAdapterConfigService
+        {
+            Clusters = new List<KubernetesClusterDto>
+            {
+                new("cluster-1", "Prod Cluster", "https://10.0.0.1:6443", "default", true, false, true, DateTimeOffset.UtcNow)
+            }
+        };
+
+        var factory = new FakeKubernetesClientFactory();
+        factory.Adapters["cluster-1"] = new FakeKubernetesAdapter
+        {
+            Namespaces = new List<string> { "apps" },
+            Workloads = new List<K8sWorkloadItemDto>
+            {
+                new("api", "apps", "Deployment", 2, 2, 2, new List<string> { "api:1.0" }, DateTime.UtcNow),
+                new("backup", "apps", "CronJob", 0, 1, 0, new List<string> { "backup:1.0" }, DateTime.UtcNow, Schedule: "0 * * * *"),
+                new("backup-28901234", "apps", "Job", 1, 0, 1, new List<string> { "backup:1.0" }, DateTime.UtcNow),
+                new("api-7d9c8-aaa", "apps", "Pod", 1, 1, 1, new List<string> { "api:1.0" }, DateTime.UtcNow),
+                new("api-7d9c8-bbb", "apps", "Pod", 1, 1, 1, new List<string> { "api:1.0" }, DateTime.UtcNow),
+                new("backup-28901234-xyz", "apps", "Pod", 1, 1, 1, new List<string> { "backup:1.0" }, DateTime.UtcNow),
+                new("debug-shell", "apps", "Pod", 1, 1, 1, new List<string> { "busybox" }, DateTime.UtcNow)
+            },
+            Pods = new List<K8sPodSummaryDto>
+            {
+                new("api-7d9c8-aaa", "apps", "Running", "node-1", "10.0.0.10", 0, true, DateTime.UtcNow, new List<string> { "api" },
+                    CpuUsageMillis: 120, MemoryUsageBytes: 100_000_000, CpuRequestMillis: 100, CpuLimitMillis: 500, MemoryRequestBytes: 128_000_000, MemoryLimitBytes: 512_000_000),
+                new("api-7d9c8-bbb", "apps", "Running", "node-2", "10.0.0.11", 0, true, DateTime.UtcNow, new List<string> { "api" },
+                    CpuUsageMillis: 80, MemoryUsageBytes: 150_000_000, CpuRequestMillis: 100, CpuLimitMillis: 500, MemoryRequestBytes: 128_000_000, MemoryLimitBytes: 512_000_000),
+                new("backup-28901234-xyz", "apps", "Running", "node-1", "10.0.0.12", 0, true, DateTime.UtcNow, new List<string> { "backup" },
+                    CpuUsageMillis: 250, MemoryUsageBytes: 200_000_000, CpuRequestMillis: 100, CpuLimitMillis: 1000, MemoryRequestBytes: 128_000_000, MemoryLimitBytes: 512_000_000),
+                new("debug-shell", "apps", "Running", "node-2", "10.0.0.13", 0, true, DateTime.UtcNow, new List<string> { "shell" },
+                    CpuUsageMillis: 15, MemoryUsageBytes: 32_000_000)
+            }
+        };
+
+        var service = new WorkloadService(configService, factory, NullLogger<WorkloadService>.Instance);
+        var result = await service.GetAggregatedWorkloadsAsync(clusterId: null, namespaceName: null, includeAll: true);
+
+        var apiDeployment = result.Items.Single(w => w.Kind == "Deployment" && w.Name == "api");
+        Assert.Equal(200, apiDeployment.CpuUsageMillis);
+        Assert.Equal(250_000_000, apiDeployment.MemoryUsageBytes);
+        Assert.Equal(2, apiDeployment.ActivePodCount);
+
+        var backupCronJob = result.Items.Single(w => w.Kind == "CronJob" && w.Name == "backup");
+        Assert.Equal(250, backupCronJob.CpuUsageMillis);
+        Assert.Equal(200_000_000, backupCronJob.MemoryUsageBytes);
+        Assert.Equal(1, backupCronJob.ActivePodCount);
+
+        var backupJob = result.Items.Single(w => w.Kind == "Job" && w.Name == "backup-28901234");
+        Assert.Equal(250, backupJob.CpuUsageMillis);
+        Assert.Equal(200_000_000, backupJob.MemoryUsageBytes);
+        Assert.Equal(1, backupJob.ActivePodCount);
+
+        var podA = result.Items.Single(w => w.Kind == "Pod" && w.Name == "api-7d9c8-aaa");
+        Assert.Equal(120, podA.CpuUsageMillis);
+        Assert.Equal(1, podA.ActivePodCount);
+
+        var debugPod = result.Items.Single(w => w.Kind == "Pod" && w.Name == "debug-shell");
+        Assert.Equal(15, debugPod.CpuUsageMillis);
+        Assert.Equal(32_000_000, debugPod.MemoryUsageBytes);
+        Assert.Equal(1, debugPod.ActivePodCount);
+    }
+
+    [Fact]
+    public async Task GetAggregatedWorkloadsAsync_WithOwnerReferences_AttributesExactControllersWithoutCrossKindStealing()
+    {
+        var configService = new FakeAdapterConfigService
+        {
+            Clusters = new List<KubernetesClusterDto>
+            {
+                new("cluster-1", "Prod Cluster", "https://10.0.0.1:6443", "default", true, false, true, DateTimeOffset.UtcNow)
+            }
+        };
+
+        var factory = new FakeKubernetesClientFactory();
+        factory.Adapters["cluster-1"] = new FakeKubernetesAdapter
+        {
+            Namespaces = new List<string> { "apps" },
+            Workloads = new List<K8sWorkloadItemDto>
+            {
+                new("app", "apps", "Deployment", 1, 1, 1, new List<string> { "app:1.0" }, DateTime.UtcNow),
+                new("app", "apps", "StatefulSet", 1, 1, 1, new List<string> { "db:1.0" }, DateTime.UtcNow),
+                new("api", "apps", "Deployment", 1, 1, 1, new List<string> { "api:1.0" }, DateTime.UtcNow),
+                new("api-migrate", "apps", "Job", 1, 0, 1, new List<string> { "migrate:1.0" }, DateTime.UtcNow),
+                new("nightly", "apps", "CronJob", 0, 1, 0, new List<string> { "nightly:1.0" }, DateTime.UtcNow, Schedule: "0 2 * * *"),
+                new("nightly-28901234", "apps", "Job", 1, 0, 1, new List<string> { "nightly:1.0" }, DateTime.UtcNow),
+                new("nightly-28901234-xyz", "apps", "Pod", 1, 1, 1, new List<string> { "nightly:1.0" }, DateTime.UtcNow)
+            },
+            Pods = new List<K8sPodSummaryDto>
+            {
+                new("app-7d9c8-111", "apps", "Running", "node-1", "10.0.0.10", 0, true, DateTime.UtcNow, new List<string> { "app" },
+                    CpuUsageMillis: 110, MemoryUsageBytes: 100_000_000,
+                    OwnerReferences: new List<K8sOwnerReferenceDto> { new("ReplicaSet", "app-7d9c8") }),
+                new("app-0", "apps", "Running", "node-1", "10.0.0.11", 0, true, DateTime.UtcNow, new List<string> { "db" },
+                    CpuUsageMillis: 450, MemoryUsageBytes: 800_000_000,
+                    OwnerReferences: new List<K8sOwnerReferenceDto> { new("StatefulSet", "app") }),
+                new("api-8f4c1-222", "apps", "Running", "node-1", "10.0.0.12", 0, true, DateTime.UtcNow, new List<string> { "api" },
+                    CpuUsageMillis: 90, MemoryUsageBytes: 64_000_000,
+                    OwnerReferences: new List<K8sOwnerReferenceDto> { new("ReplicaSet", "api-8f4c1") }),
+                new("api-migrate-abc", "apps", "Running", "node-2", "10.0.0.13", 0, true, DateTime.UtcNow, new List<string> { "migrate" },
+                    CpuUsageMillis: 300, MemoryUsageBytes: 256_000_000,
+                    OwnerReferences: new List<K8sOwnerReferenceDto> { new("Job", "api-migrate") }),
+                new("nightly-28901234-xyz", "apps", "Running", "node-2", "10.0.0.14", 0, true, DateTime.UtcNow, new List<string> { "nightly" },
+                    CpuUsageMillis: 175, MemoryUsageBytes: 128_000_000,
+                    OwnerReferences: new List<K8sOwnerReferenceDto> { new("Job", "nightly-28901234") })
+            }
+        };
+
+        var service = new WorkloadService(configService, factory, NullLogger<WorkloadService>.Instance);
+        var result = await service.GetAggregatedWorkloadsAsync(clusterId: null, namespaceName: null, includeAll: true);
+
+        var appDep = result.Items.Single(w => w.Kind == "Deployment" && w.Name == "app");
+        Assert.Equal(110, appDep.CpuUsageMillis);
+        Assert.Equal(100_000_000, appDep.MemoryUsageBytes);
+        Assert.Equal(1, appDep.ActivePodCount);
+
+        var appSts = result.Items.Single(w => w.Kind == "StatefulSet" && w.Name == "app");
+        Assert.Equal(450, appSts.CpuUsageMillis);
+        Assert.Equal(800_000_000, appSts.MemoryUsageBytes);
+        Assert.Equal(1, appSts.ActivePodCount);
+
+        var apiDep = result.Items.Single(w => w.Kind == "Deployment" && w.Name == "api");
+        Assert.Equal(90, apiDep.CpuUsageMillis);
+        Assert.Equal(64_000_000, apiDep.MemoryUsageBytes);
+        Assert.Equal(1, apiDep.ActivePodCount);
+
+        var migrateJob = result.Items.Single(w => w.Kind == "Job" && w.Name == "api-migrate");
+        Assert.Equal(300, migrateJob.CpuUsageMillis);
+        Assert.Equal(256_000_000, migrateJob.MemoryUsageBytes);
+        Assert.Equal(1, migrateJob.ActivePodCount);
+
+        var nightlyCron = result.Items.Single(w => w.Kind == "CronJob" && w.Name == "nightly");
+        Assert.Equal(175, nightlyCron.CpuUsageMillis);
+        Assert.Equal(128_000_000, nightlyCron.MemoryUsageBytes);
+        Assert.Equal(1, nightlyCron.ActivePodCount);
+
+        var nightlyJob = result.Items.Single(w => w.Kind == "Job" && w.Name == "nightly-28901234");
+        Assert.Equal(175, nightlyJob.CpuUsageMillis);
+        Assert.Equal(1, nightlyJob.ActivePodCount);
+
+        var nightlyPod = result.Items.Single(w => w.Kind == "Pod" && w.Name == "nightly-28901234-xyz");
+        Assert.Equal(175, nightlyPod.CpuUsageMillis);
+        Assert.Equal(1, nightlyPod.ActivePodCount);
     }
 }

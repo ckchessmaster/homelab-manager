@@ -201,7 +201,8 @@ public class DeterministicRebootTests
             new Uri(factory.Server.BaseAddress, $"/agent-hub?token=dev-secret-key-123&hostId={hostId}"),
             CancellationToken.None
         );
-        for (var i = 0; i < 50 && !connMgr.IsOnline(hostId); i++) await Task.Delay(10);
+        for (var i = 0; i < 100 && !connMgr.IsOnline(hostId); i++) { await Task.Delay(50); }
+        Assert.True(connMgr.IsOnline(hostId));
 
         string? executedProbe = null;
         var mockExecutor = new MockCommandExecutor
@@ -305,8 +306,9 @@ public class DeterministicRebootTests
         );
         for (var i = 0; i < 100 && !connMgr.IsOnline(hostId); i++)
         {
-            await Task.Delay(10);
+            await Task.Delay(50);
         }
+        Assert.True(connMgr.IsOnline(hostId));
 
         connMgr.UpdateHeartbeat(hostId, new AgentHeartbeatMessage
         {
@@ -575,10 +577,11 @@ public class DeterministicRebootTests
         );
 
         var connMgr = factory.Services.GetRequiredService<AgentConnectionManager>();
-        for (var i = 0; i < 50 && !connMgr.IsOnline(hostId); i++)
+        for (var i = 0; i < 100 && !connMgr.IsOnline(hostId); i++)
         {
-            await Task.Delay(20);
+            await Task.Delay(50);
         }
+        Assert.True(connMgr.IsOnline(hostId));
 
         var response = await client.PostAsJsonAsync("/api/v1/debug/test-reboot", new DebugRebootRequest(hostId));
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
@@ -623,10 +626,11 @@ public class DeterministicRebootTests
             new Uri(factory.Server.BaseAddress, $"/agent-hub?token=dev-secret-key-123&hostId={hostId}"),
             CancellationToken.None
         );
-        for (var i = 0; i < 50 && !connMgr.IsOnline(hostId); i++)
+        for (var i = 0; i < 100 && !connMgr.IsOnline(hostId); i++)
         {
-            await Task.Delay(20);
+            await Task.Delay(50);
         }
+        Assert.True(connMgr.IsOnline(hostId));
 
         connMgr.UpdateMetrics(hostId, new AgentMetrics { DiskFreePct = 40.0 });
 
@@ -713,7 +717,8 @@ public class DeterministicRebootTests
         var ws = await wsClient.ConnectAsync(
             new Uri(factory.Server.BaseAddress, $"/agent-hub?token=dev-secret-key-123&hostId={hostId}"),
             CancellationToken.None);
-        for (var i = 0; i < 50 && !connMgr.IsOnline(hostId); i++) await Task.Delay(10);
+        for (var i = 0; i < 100 && !connMgr.IsOnline(hostId); i++) { await Task.Delay(50); }
+        Assert.True(connMgr.IsOnline(hostId));
 
         connMgr.UpdateHeartbeat(hostId, new AgentHeartbeatMessage
         {

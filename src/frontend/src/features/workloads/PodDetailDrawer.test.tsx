@@ -250,4 +250,93 @@ describe('PodDetailDrawer - Pod Exec Terminal & Expandable Width', { timeout: 15
     expect(await screen.findByText(/No running pods available/i, {}, { timeout: 5000 })).toBeInTheDocument()
     expect(screen.queryByTestId('mock-pod-terminal')).not.toBeInTheDocument()
   })
+
+  it('displays drawer CPU/Memory totals, per-pod usage, and expandable multi-container breakdown', async () => {
+    vi.mocked(workloadsApi.getWorkloadPods).mockResolvedValue([
+      {
+        name: 'api-gateway-7d9c8-alpha',
+        namespace: 'apps',
+        phase: 'Running',
+        nodeName: 'worker-01',
+        podIp: '10.42.1.10',
+        restartCount: 0,
+        isReady: true,
+        containers: ['gateway', 'envoy'],
+        cpuUsageMillis: 150,
+        memoryUsageBytes: 256 * 1024 * 1024,
+        cpuRequestMillis: 100,
+        cpuLimitMillis: 500,
+        memoryRequestBytes: 128 * 1024 * 1024,
+        memoryLimitBytes: 512 * 1024 * 1024,
+        containerResources: [
+          {
+            name: 'gateway',
+            cpuUsageMillis: 110,
+            memoryUsageBytes: 192 * 1024 * 1024,
+            cpuRequestMillis: 75,
+            cpuLimitMillis: 350,
+            memoryRequestBytes: 96 * 1024 * 1024,
+            memoryLimitBytes: 384 * 1024 * 1024,
+          },
+          {
+            name: 'envoy',
+            cpuUsageMillis: 40,
+            memoryUsageBytes: 64 * 1024 * 1024,
+            cpuRequestMillis: 25,
+            cpuLimitMillis: 150,
+            memoryRequestBytes: 32 * 1024 * 1024,
+            memoryLimitBytes: 128 * 1024 * 1024,
+          },
+        ],
+      },
+      {
+        name: 'api-gateway-7d9c8-beta',
+        namespace: 'apps',
+        phase: 'Running',
+        nodeName: 'worker-02',
+        podIp: '10.42.2.11',
+        restartCount: 0,
+        isReady: true,
+        containers: ['gateway'],
+        cpuUsageMillis: 50,
+        memoryUsageBytes: 128 * 1024 * 1024,
+      },
+    ])
+
+    renderDrawer()
+
+    await screen.findByText('api-gateway-7d9c8-alpha', {}, { timeout: 5000 })
+
+    expect(within(screen.getByTestId('drawer-total-cpu')).getByText('200m')).toBeInTheDocument()
+    expect(within(screen.getByTestId('drawer-total-memory')).getByText('384 MiB')).toBeInTheDocument()
+
+    // Expand multi-container breakdown on alpha pod
+    const toggleBtn = screen.getByRole('button', { name: /Container Resource Breakdown \(2\)/i })
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(toggleBtn)
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByText('110m')).toBeInTheDocument()
+    expect(screen.getByText('40m')).toBeInTheDocument()
+  })
+
+  it('gracefully shows dash placeholders when metrics-server data is unavailable', async () => {
+    vi.mocked(workloadsApi.getWorkloadPods).mockResolvedValue([
+      {
+        name: 'api-gateway-no-metrics',
+        namespace: 'apps',
+        phase: 'Running',
+        nodeName: 'worker-01',
+        podIp: '10.42.1.15',
+        restartCount: 0,
+        isReady: true,
+        containers: ['gateway'],
+      },
+    ])
+
+    renderDrawer()
+
+    await screen.findByText('api-gateway-no-metrics', {}, { timeout: 5000 })
+    expect(within(screen.getByTestId('drawer-total-cpu')).getByText('—')).toBeInTheDocument()
+    expect(within(screen.getByTestId('drawer-total-memory')).getByText('—')).toBeInTheDocument()
+  })
 })

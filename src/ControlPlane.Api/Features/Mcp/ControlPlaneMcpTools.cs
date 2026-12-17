@@ -726,7 +726,7 @@ public class ControlPlaneMcpTools
     }
 
     [McpServerTool]
-    [Description("List aggregated Kubernetes workloads (Deployments, StatefulSets, DaemonSets) across clusters and namespaces with replica status.")]
+    [Description("List aggregated Kubernetes workloads (Deployments, StatefulSets, DaemonSets) across clusters and namespaces with replica status, live CPU/memory usage (when metrics-server is available), and container resource requests/limits.")]
     public async Task<object> ListWorkloads(
         [Description("Optional Kubernetes cluster ID filter.")] string? clusterId = null,
         [Description("Optional namespace filter (e.g. 'default', 'kube-system').")] string? namespaceName = null,

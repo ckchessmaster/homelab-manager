@@ -12,6 +12,16 @@ export interface ImageUpdateInfo {
   availableTags?: string[] | null
 }
 
+export interface ContainerResourceUsage {
+  name: string
+  cpuUsageMillis?: number | null
+  memoryUsageBytes?: number | null
+  cpuRequestMillis?: number | null
+  cpuLimitMillis?: number | null
+  memoryRequestBytes?: number | null
+  memoryLimitBytes?: number | null
+}
+
 export interface WorkloadSummary {
   clusterId: string
   clusterName: string
@@ -28,6 +38,13 @@ export interface WorkloadSummary {
   schedule?: string | null
   lastScheduleTime?: string | null
   imageUpdate?: ImageUpdateInfo | null
+  cpuUsageMillis?: number | null
+  memoryUsageBytes?: number | null
+  cpuRequestMillis?: number | null
+  cpuLimitMillis?: number | null
+  memoryRequestBytes?: number | null
+  memoryLimitBytes?: number | null
+  activePodCount?: number | null
 }
 
 export interface WorkloadAggregationResult {
@@ -67,6 +84,13 @@ export interface PodSummary {
   isReady: boolean
   startTime?: string | null
   containers?: string[]
+  cpuUsageMillis?: number | null
+  memoryUsageBytes?: number | null
+  cpuRequestMillis?: number | null
+  cpuLimitMillis?: number | null
+  memoryRequestBytes?: number | null
+  memoryLimitBytes?: number | null
+  containerResources?: ContainerResourceUsage[] | null
 }
 
 export interface ScaleWorkloadPayload {

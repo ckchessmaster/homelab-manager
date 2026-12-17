@@ -103,6 +103,35 @@ public record K8sDeploymentSummaryDto(
     DateTime? CreationTimestamp
 );
 
+public record K8sContainerResourceUsageDto(
+    string Name,
+    long? CpuUsageMillis = null,
+    long? MemoryUsageBytes = null,
+    long? CpuRequestMillis = null,
+    long? CpuLimitMillis = null,
+    long? MemoryRequestBytes = null,
+    long? MemoryLimitBytes = null
+);
+
+public record K8sContainerMetricsDto(
+    string Name,
+    long CpuUsageMillis,
+    long MemoryUsageBytes
+);
+
+public record K8sPodMetricsDto(
+    string PodName,
+    string Namespace,
+    long CpuUsageMillis,
+    long MemoryUsageBytes,
+    List<K8sContainerMetricsDto> Containers
+);
+
+public record K8sOwnerReferenceDto(
+    string Kind,
+    string Name
+);
+
 public record K8sPodSummaryDto(
     string Name,
     string Namespace,
@@ -112,7 +141,15 @@ public record K8sPodSummaryDto(
     int RestartCount,
     bool IsReady,
     DateTime? StartTime,
-    List<string>? Containers = null
+    List<string>? Containers = null,
+    long? CpuUsageMillis = null,
+    long? MemoryUsageBytes = null,
+    long? CpuRequestMillis = null,
+    long? CpuLimitMillis = null,
+    long? MemoryRequestBytes = null,
+    long? MemoryLimitBytes = null,
+    List<K8sContainerResourceUsageDto>? ContainerResources = null,
+    List<K8sOwnerReferenceDto>? OwnerReferences = null
 );
 
 public record K8sScaleDeploymentRequest(

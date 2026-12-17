@@ -409,9 +409,12 @@ public class AgentBinarySyncTests : IDisposable
             StartupDelay = TimeSpan.FromMilliseconds(20)
         };
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         await backgroundService.StartAsync(cts.Token);
-        await Task.Delay(100);
+        for (var i = 0; i < 200 && fakeSync.SyncCallCount == 0; i++)
+        {
+            await Task.Delay(25);
+        }
         await backgroundService.StopAsync(CancellationToken.None);
 
         Assert.True(fakeSync.SyncCallCount >= 1);

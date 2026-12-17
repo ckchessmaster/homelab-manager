@@ -314,6 +314,58 @@ public class SecretEncryptionTests : IDisposable
     }
 
     [Fact]
+    public async Task EnvironmentOrFileKeyProvider_ConcurrentInitialization_IsThreadSafeAndReturnsSameKey()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"master-key-concurrent-{Guid.NewGuid():N}");
+        var tempFile = Path.Combine(tempDir, "master.key");
+
+        var envVarName = EnvironmentOrFileKeyProvider.EnvironmentVariableName;
+        var originalEnv = Environment.GetEnvironmentVariable(envVarName);
+
+        try
+        {
+            Environment.SetEnvironmentVariable(envVarName, null);
+
+            var options = Options.Create(new SecurityOptions
+            {
+                KeyFilePath = tempFile,
+                AutoGenerateKeyIfMissing = true
+            });
+
+            using var startGate = new ManualResetEventSlim(false);
+            var tasks = Enumerable.Range(0, 16)
+                .Select(_ => Task.Run(() =>
+                {
+                    startGate.Wait();
+                    var provider = new EnvironmentOrFileKeyProvider(options, NullLogger<EnvironmentOrFileKeyProvider>.Instance);
+                    return provider.GetMasterKey();
+                }))
+                .ToArray();
+
+            startGate.Set();
+            var keys = await Task.WhenAll(tasks);
+
+            Assert.Equal(16, keys.Length);
+            Assert.Equal(32, keys[0].Length);
+            foreach (var key in keys)
+            {
+                Assert.Equal(keys[0], key);
+            }
+
+            Assert.True(File.Exists(tempFile));
+            Assert.Single(Directory.GetFiles(tempDir));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(envVarName, originalEnv);
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public async Task AdapterConfigService_EncryptsSecretInDatabase_AndMasksInDto_AndDecryptsForActiveOptions()
     {
         var defaultOptions = Options.Create(new ProxmoxOptions());
