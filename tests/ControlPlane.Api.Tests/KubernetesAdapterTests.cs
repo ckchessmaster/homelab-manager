@@ -2144,4 +2144,81 @@ status:
             Assert.Null(c.MemoryUsageBytes);
         });
     }
+
+    [Fact]
+    public async Task ListPodsAsync_PropagatesOwnerReferences_AndIgnoresMalformedMetricsTokens()
+    {
+        const string podsJson = """
+        {
+          "apiVersion": "v1",
+          "kind": "PodList",
+          "items": [
+            {
+              "metadata": {
+                "name": "api-7d9c8-aaa",
+                "namespace": "apps",
+                "ownerReferences": [
+                  { "kind": "ReplicaSet", "name": "api-7d9c8" }
+                ]
+              },
+              "spec": {
+                "nodeName": "worker-1",
+                "containers": [
+                  { "name": "app", "image": "api:1.0" }
+                ]
+              },
+              "status": {
+                "phase": "Running",
+                "conditions": [{ "type": "Ready", "status": "True" }]
+              }
+            }
+          ]
+        }
+        """;
+
+        const string malformedMetricsJson = """
+        {
+          "apiVersion": "metrics.k8s.io/v1beta1",
+          "kind": "PodMetricsList",
+          "items": [
+            {
+              "metadata": { "name": "bad-pod", "namespace": "apps" },
+              "containers": [
+                { "name": "c1", "usage": { "cpu": 123, "memory": null } }
+              ]
+            },
+            {
+              "metadata": { "name": "api-7d9c8-aaa", "namespace": "apps" },
+              "containers": [
+                { "name": "app", "usage": { "cpu": "50m", "memory": "64Mi" } }
+              ]
+            }
+          ]
+        }
+        """;
+
+        static HttpResponseMessage JsonResponse(string body) => new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        };
+
+        var (client, _) = CreateMockK8s(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/api/v1/pods")) return JsonResponse(podsJson);
+            if (path.Contains("/apis/metrics.k8s.io/v1beta1/pods")) return JsonResponse(malformedMetricsJson);
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var adapter = new KubernetesAdapter(client, NullLogger<KubernetesAdapter>.Instance);
+        var pods = await adapter.ListPodsAsync();
+
+        var pod = Assert.Single(pods);
+        Assert.NotNull(pod.OwnerReferences);
+        var owner = Assert.Single(pod.OwnerReferences!);
+        Assert.Equal("ReplicaSet", owner.Kind);
+        Assert.Equal("api-7d9c8", owner.Name);
+        Assert.Equal(50L, pod.CpuUsageMillis);
+        Assert.Equal(64L * 1024L * 1024L, pod.MemoryUsageBytes);
+    }
 }

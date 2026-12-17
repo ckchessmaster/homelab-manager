@@ -152,8 +152,9 @@ public class WorkloadService : IWorkloadService
                     _logger.LogDebug(ex, "Failed to fetch pods for resource aggregation on cluster {ClusterId}", cluster.Id);
                 }
 
-                // Match active (non-terminated) pods to pod-bearing workloads using longest-prefix-first
-                // per namespace so similarly named workloads (e.g. "api" vs "api-worker") never double-count.
+                // Match active (non-terminated) pods to pod-bearing workloads per namespace.
+                // Pod items match independently by name, and CronJob/Job hierarchies attribute
+                // up to both Job and parent CronJob without stealing from controllers.
                 var podsByWorkloadKey = BuildWorkloadPodBuckets(workloads, clusterPods);
 
                 foreach (var w in workloads)
@@ -287,12 +288,29 @@ public class WorkloadService : IWorkloadService
         );
     }
 
-    private static readonly HashSet<string> PodBearingKinds = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly HashSet<string> ControllerPodBearingKinds = new(StringComparer.OrdinalIgnoreCase)
     {
-        "Deployment", "StatefulSet", "DaemonSet", "CronJob", "Job", "Pod"
+        "Deployment", "StatefulSet", "DaemonSet", "CronJob", "Job"
     };
 
     private static string GetWorkloadKey(string ns, string kind, string name) => $"{ns}|{kind}|{name}";
+
+    private static void AddPodToBucket(
+        Dictionary<string, List<K8sPodSummaryDto>> buckets,
+        HashSet<string> addedKeysForPod,
+        K8sWorkloadItemDto workload,
+        K8sPodSummaryDto pod)
+    {
+        var key = GetWorkloadKey(workload.Namespace, workload.Kind, workload.Name);
+        if (!addedKeysForPod.Add(key)) return;
+
+        if (!buckets.TryGetValue(key, out var list))
+        {
+            list = new List<K8sPodSummaryDto>();
+            buckets[key] = list;
+        }
+        list.Add(pod);
+    }
 
     private static Dictionary<string, List<K8sPodSummaryDto>> BuildWorkloadPodBuckets(
         List<K8sWorkloadItemDto> workloads,
@@ -301,12 +319,29 @@ public class WorkloadService : IWorkloadService
         var buckets = new Dictionary<string, List<K8sPodSummaryDto>>(StringComparer.OrdinalIgnoreCase);
         if (workloads.Count == 0 || pods.Count == 0) return buckets;
 
-        var workloadsByNs = workloads
-            .Where(w => PodBearingKinds.Contains(w.Kind))
+        var podItemsByNs = workloads
+            .Where(w => string.Equals(w.Kind, "Pod", StringComparison.OrdinalIgnoreCase))
+            .GroupBy(w => w.Namespace, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                g => g.Key,
+                g => g.GroupBy(w => w.Name, StringComparer.OrdinalIgnoreCase)
+                      .ToDictionary(ng => ng.Key, ng => ng.First(), StringComparer.OrdinalIgnoreCase),
+                StringComparer.OrdinalIgnoreCase);
+
+        var controllersByNs = workloads
+            .Where(w => ControllerPodBearingKinds.Contains(w.Kind))
             .GroupBy(w => w.Namespace, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(
                 g => g.Key,
                 g => g.OrderByDescending(w => w.Name.Length).ThenBy(w => w.Kind, StringComparer.OrdinalIgnoreCase).ToList(),
+                StringComparer.OrdinalIgnoreCase);
+
+        var cronJobsByNs = workloads
+            .Where(w => string.Equals(w.Kind, "CronJob", StringComparison.OrdinalIgnoreCase))
+            .GroupBy(w => w.Namespace, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                g => g.Key,
+                g => g.OrderByDescending(w => w.Name.Length).ToList(),
                 StringComparer.OrdinalIgnoreCase);
 
         foreach (var pod in pods)
@@ -317,21 +352,88 @@ public class WorkloadService : IWorkloadService
                 continue;
             }
 
-            if (!workloadsByNs.TryGetValue(pod.Namespace, out var nsWorkloads)) continue;
+            var addedKeysForPod = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            var matched = nsWorkloads.FirstOrDefault(w =>
+            // 1. Attribute to standalone/extended Pod workload item independently so it never steals from controllers.
+            if (podItemsByNs.TryGetValue(pod.Namespace, out var nsPodItems) &&
+                nsPodItems.TryGetValue(pod.Name, out var podItem))
+            {
+                AddPodToBucket(buckets, addedKeysForPod, podItem, pod);
+            }
+
+            if (!controllersByNs.TryGetValue(pod.Namespace, out var nsControllers)) continue;
+
+            // 2. When OwnerReferences are present, attribute directly to the owning controller(s).
+            if (pod.OwnerReferences is { Count: > 0 })
+            {
+                foreach (var owner in pod.OwnerReferences)
+                {
+                    if (string.Equals(owner.Kind, "StatefulSet", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(owner.Kind, "DaemonSet", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var ownerWorkload = nsControllers.FirstOrDefault(w =>
+                            w.Kind.Equals(owner.Kind, StringComparison.OrdinalIgnoreCase) &&
+                            w.Name.Equals(owner.Name, StringComparison.OrdinalIgnoreCase));
+                        if (ownerWorkload != null)
+                        {
+                            AddPodToBucket(buckets, addedKeysForPod, ownerWorkload, pod);
+                        }
+                    }
+                    else if (string.Equals(owner.Kind, "ReplicaSet", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var ownerDeployment = nsControllers.FirstOrDefault(w =>
+                            w.Kind.Equals("Deployment", StringComparison.OrdinalIgnoreCase) &&
+                            owner.Name.StartsWith($"{w.Name}-", StringComparison.OrdinalIgnoreCase));
+                        if (ownerDeployment != null)
+                        {
+                            AddPodToBucket(buckets, addedKeysForPod, ownerDeployment, pod);
+                        }
+                    }
+                    else if (string.Equals(owner.Kind, "Job", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var ownerJob = nsControllers.FirstOrDefault(w =>
+                            w.Kind.Equals("Job", StringComparison.OrdinalIgnoreCase) &&
+                            w.Name.Equals(owner.Name, StringComparison.OrdinalIgnoreCase));
+                        if (ownerJob != null)
+                        {
+                            AddPodToBucket(buckets, addedKeysForPod, ownerJob, pod);
+                        }
+
+                        if (cronJobsByNs.TryGetValue(pod.Namespace, out var nsCronJobsForOwner))
+                        {
+                            var parentCronJob = nsCronJobsForOwner.FirstOrDefault(cj =>
+                                owner.Name.StartsWith($"{cj.Name}-", StringComparison.OrdinalIgnoreCase));
+                            if (parentCronJob != null)
+                            {
+                                AddPodToBucket(buckets, addedKeysForPod, parentCronJob, pod);
+                            }
+                        }
+                    }
+                }
+
+                continue;
+            }
+
+            // 3. Fallback longest-prefix-first matching across non-Pod controllers when OwnerReferences are absent.
+            var matched = nsControllers.FirstOrDefault(w =>
                 pod.Name.Equals(w.Name, StringComparison.OrdinalIgnoreCase) ||
                 pod.Name.StartsWith($"{w.Name}-", StringComparison.OrdinalIgnoreCase));
 
             if (matched == null) continue;
 
-            var key = GetWorkloadKey(matched.Namespace, matched.Kind, matched.Name);
-            if (!buckets.TryGetValue(key, out var list))
+            AddPodToBucket(buckets, addedKeysForPod, matched, pod);
+
+            // If matched controller is a Job spawned by a CronJob, also attribute to the parent CronJob.
+            if (string.Equals(matched.Kind, "Job", StringComparison.OrdinalIgnoreCase) &&
+                cronJobsByNs.TryGetValue(pod.Namespace, out var nsCronJobs))
             {
-                list = new List<K8sPodSummaryDto>();
-                buckets[key] = list;
+                var parentCronJob = nsCronJobs.FirstOrDefault(cj =>
+                    matched.Name.StartsWith($"{cj.Name}-", StringComparison.OrdinalIgnoreCase));
+                if (parentCronJob != null)
+                {
+                    AddPodToBucket(buckets, addedKeysForPod, parentCronJob, pod);
+                }
             }
-            list.Add(pod);
         }
 
         return buckets;

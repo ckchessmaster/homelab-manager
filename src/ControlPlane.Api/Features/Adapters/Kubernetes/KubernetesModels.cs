@@ -127,6 +127,11 @@ public record K8sPodMetricsDto(
     List<K8sContainerMetricsDto> Containers
 );
 
+public record K8sOwnerReferenceDto(
+    string Kind,
+    string Name
+);
+
 public record K8sPodSummaryDto(
     string Name,
     string Namespace,
@@ -143,7 +148,8 @@ public record K8sPodSummaryDto(
     long? CpuLimitMillis = null,
     long? MemoryRequestBytes = null,
     long? MemoryLimitBytes = null,
-    List<K8sContainerResourceUsageDto>? ContainerResources = null
+    List<K8sContainerResourceUsageDto>? ContainerResources = null,
+    List<K8sOwnerReferenceDto>? OwnerReferences = null
 );
 
 public record K8sScaleDeploymentRequest(

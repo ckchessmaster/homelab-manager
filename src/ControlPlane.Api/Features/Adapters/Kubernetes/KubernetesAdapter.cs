@@ -1238,9 +1238,13 @@ public class KubernetesAdapter : IKubernetesAdapter
             {
                 foreach (var pitem in pitems.EnumerateArray())
                 {
-                    if (!pitem.TryGetProperty("metadata", out var meta)) continue;
-                    var podName = meta.TryGetProperty("name", out var nameProp) ? nameProp.GetString() ?? string.Empty : string.Empty;
-                    var podNs = meta.TryGetProperty("namespace", out var nsProp) ? nsProp.GetString() ?? "default" : "default";
+                    if (!pitem.TryGetProperty("metadata", out var meta) || meta.ValueKind != JsonValueKind.Object) continue;
+                    var podName = meta.TryGetProperty("name", out var nameProp) && nameProp.ValueKind == JsonValueKind.String
+                        ? nameProp.GetString() ?? string.Empty
+                        : string.Empty;
+                    var podNs = meta.TryGetProperty("namespace", out var nsProp) && nsProp.ValueKind == JsonValueKind.String
+                        ? nsProp.GetString() ?? "default"
+                        : "default";
                     if (string.IsNullOrWhiteSpace(podName)) continue;
 
                     long podCpu = 0;
@@ -1251,13 +1255,17 @@ public class KubernetesAdapter : IKubernetesAdapter
                     {
                         foreach (var c in containers.EnumerateArray())
                         {
-                            var cName = c.TryGetProperty("name", out var cnProp) ? cnProp.GetString() ?? string.Empty : string.Empty;
+                            var cName = c.TryGetProperty("name", out var cnProp) && cnProp.ValueKind == JsonValueKind.String
+                                ? cnProp.GetString() ?? string.Empty
+                                : string.Empty;
                             long cCpu = 0;
                             long cMem = 0;
-                            if (c.TryGetProperty("usage", out var cusage))
+                            if (c.TryGetProperty("usage", out var cusage) && cusage.ValueKind == JsonValueKind.Object)
                             {
-                                if (cusage.TryGetProperty("cpu", out var ccpu)) cCpu = ParseCpuToMillis(ccpu.GetString());
-                                if (cusage.TryGetProperty("memory", out var cmem)) cMem = ParseQuantityToBytes(cmem.GetString());
+                                if (cusage.TryGetProperty("cpu", out var ccpu) && ccpu.ValueKind == JsonValueKind.String)
+                                    cCpu = ParseCpuToMillis(ccpu.GetString());
+                                if (cusage.TryGetProperty("memory", out var cmem) && cmem.ValueKind == JsonValueKind.String)
+                                    cMem = ParseQuantityToBytes(cmem.GetString());
                             }
                             podCpu += cCpu;
                             podMem += cMem;
@@ -1368,6 +1376,11 @@ public class KubernetesAdapter : IKubernetesAdapter
                     ));
                 }
 
+                var ownerRefs = p.Metadata?.OwnerReferences?
+                    .Where(o => !string.IsNullOrWhiteSpace(o.Kind) && !string.IsNullOrWhiteSpace(o.Name))
+                    .Select(o => new K8sOwnerReferenceDto(o.Kind, o.Name))
+                    .ToList();
+
                 return new K8sPodSummaryDto(
                     Name: podName,
                     Namespace: podNs,
@@ -1384,7 +1397,8 @@ public class KubernetesAdapter : IKubernetesAdapter
                     CpuLimitMillis: totalCpuLim,
                     MemoryRequestBytes: totalMemReq,
                     MemoryLimitBytes: totalMemLim,
-                    ContainerResources: containerResources.Count > 0 ? containerResources : null
+                    ContainerResources: containerResources.Count > 0 ? containerResources : null,
+                    OwnerReferences: ownerRefs is { Count: > 0 } ? ownerRefs : null
                 );
             }).ToList();
         }
@@ -3954,28 +3968,10 @@ public class KubernetesAdapter : IKubernetesAdapter
                     }
                 }
 
-                var podMetrics = await _client.CustomObjects.ListClusterCustomObjectAsync("metrics.k8s.io", "v1beta1", "pods", cancellationToken: ct);
-                if (podMetrics is JsonElement pmElem && pmElem.TryGetProperty("items", out var pitems) && pitems.ValueKind == JsonValueKind.Array)
+                var podMetricsList = await ListPodMetricsAsync(ct: ct);
+                foreach (var pm in podMetricsList)
                 {
-                    foreach (var pitem in pitems.EnumerateArray())
-                    {
-                        var pname = pitem.GetProperty("metadata").GetProperty("name").GetString() ?? "";
-                        var pns = pitem.GetProperty("metadata").GetProperty("namespace").GetString() ?? "default";
-                        long podCpu = 0;
-                        long podMem = 0;
-                        if (pitem.TryGetProperty("containers", out var containers) && containers.ValueKind == JsonValueKind.Array)
-                        {
-                            foreach (var c in containers.EnumerateArray())
-                            {
-                                if (c.TryGetProperty("usage", out var cusage))
-                                {
-                                    if (cusage.TryGetProperty("cpu", out var ccpu)) podCpu += ParseCpuToMillis(ccpu.GetString());
-                                    if (cusage.TryGetProperty("memory", out var cmem)) podMem += ParseQuantityToBytes(cmem.GetString());
-                                }
-                            }
-                        }
-                        podVitals.Add(new K8sPodVitalDto(pname, pns, podCpu, podMem));
-                    }
+                    podVitals.Add(new K8sPodVitalDto(pm.PodName, pm.Namespace, pm.CpuUsageMillis, pm.MemoryUsageBytes));
                 }
             }
             catch (Exception ex)
@@ -4105,15 +4101,15 @@ public class KubernetesAdapter : IKubernetesAdapter
         cpu = cpu.Trim();
         if (cpu.EndsWith("m", StringComparison.OrdinalIgnoreCase))
         {
-            if (long.TryParse(cpu.Substring(0, cpu.Length - 1), out var m)) return m;
+            if (long.TryParse(cpu.Substring(0, cpu.Length - 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var m)) return m;
         }
         if (cpu.EndsWith("u", StringComparison.OrdinalIgnoreCase))
         {
-            if (long.TryParse(cpu.Substring(0, cpu.Length - 1), out var u)) return u / 1_000;
+            if (long.TryParse(cpu.Substring(0, cpu.Length - 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var u)) return u / 1_000;
         }
         if (cpu.EndsWith("n", StringComparison.OrdinalIgnoreCase))
         {
-            if (long.TryParse(cpu.Substring(0, cpu.Length - 1), out var n)) return n / 1_000_000;
+            if (long.TryParse(cpu.Substring(0, cpu.Length - 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var n)) return n / 1_000_000;
         }
         if (double.TryParse(cpu, System.Globalization.CultureInfo.InvariantCulture, out var cores))
         {
