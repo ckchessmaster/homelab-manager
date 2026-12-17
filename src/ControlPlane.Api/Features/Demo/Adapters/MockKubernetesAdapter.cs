@@ -73,10 +73,91 @@ public class MockKubernetesAdapter : IKubernetesAdapter
     {
         var pods = new List<K8sPodSummaryDto>
         {
-            new("ingress-nginx-controller-748596-abcde", "ingress-nginx", "Running", "k8s-worker-01", "10.244.1.15", 0, true, DateTime.UtcNow.AddDays(-3), new List<string> { "controller" }),
-            new("ingress-nginx-controller-748596-fghij", "ingress-nginx", "Running", "k8s-worker-02", "10.244.2.22", 0, true, DateTime.UtcNow.AddDays(-3), new List<string> { "controller" }),
-            new("monitoring-grafana-67b8d-12345", "monitoring", "Running", "k8s-worker-01", "10.244.1.16", 0, true, DateTime.UtcNow.AddDays(-7), new List<string> { "grafana" }),
-            new("cert-manager-58f9d-67890", "cert-manager", "Running", "k8s-worker-02", "10.244.2.23", 0, true, DateTime.UtcNow.AddDays(-10), new List<string> { "cert-manager" })
+            new(
+                "ingress-nginx-controller-748596-abcde",
+                "ingress-nginx",
+                "Running",
+                "k8s-worker-01",
+                "10.244.1.15",
+                0,
+                true,
+                DateTime.UtcNow.AddDays(-3),
+                new List<string> { "controller" },
+                CpuUsageMillis: 45,
+                MemoryUsageBytes: 134_217_728,
+                CpuRequestMillis: 100,
+                CpuLimitMillis: 500,
+                MemoryRequestBytes: 94_371_840,
+                MemoryLimitBytes: 536_870_912,
+                ContainerResources: new List<K8sContainerResourceUsageDto>
+                {
+                    new("controller", 45, 134_217_728, 100, 500, 94_371_840, 536_870_912)
+                }
+            ),
+            new(
+                "ingress-nginx-controller-748596-fghij",
+                "ingress-nginx",
+                "Running",
+                "k8s-worker-02",
+                "10.244.2.22",
+                0,
+                true,
+                DateTime.UtcNow.AddDays(-3),
+                new List<string> { "controller" },
+                CpuUsageMillis: 38,
+                MemoryUsageBytes: 125_829_120,
+                CpuRequestMillis: 100,
+                CpuLimitMillis: 500,
+                MemoryRequestBytes: 94_371_840,
+                MemoryLimitBytes: 536_870_912,
+                ContainerResources: new List<K8sContainerResourceUsageDto>
+                {
+                    new("controller", 38, 125_829_120, 100, 500, 94_371_840, 536_870_912)
+                }
+            ),
+            new(
+                "monitoring-grafana-67b8d-12345",
+                "monitoring",
+                "Running",
+                "k8s-worker-01",
+                "10.244.1.16",
+                0,
+                true,
+                DateTime.UtcNow.AddDays(-7),
+                new List<string> { "grafana", "grafana-sc-dashboard" },
+                CpuUsageMillis: 92,
+                MemoryUsageBytes: 268_435_456,
+                CpuRequestMillis: 150,
+                CpuLimitMillis: 1000,
+                MemoryRequestBytes: 268_435_456,
+                MemoryLimitBytes: 1_073_741_824,
+                ContainerResources: new List<K8sContainerResourceUsageDto>
+                {
+                    new("grafana", 78, 220_200_960, 100, 750, 201_326_592, 805_306_368),
+                    new("grafana-sc-dashboard", 14, 48_234_496, 50, 250, 67_108_864, 268_435_456)
+                }
+            ),
+            new(
+                "cert-manager-58f9d-67890",
+                "cert-manager",
+                "Running",
+                "k8s-worker-02",
+                "10.244.2.23",
+                0,
+                true,
+                DateTime.UtcNow.AddDays(-10),
+                new List<string> { "cert-manager" },
+                CpuUsageMillis: 12,
+                MemoryUsageBytes: 58_720_256,
+                CpuRequestMillis: 50,
+                CpuLimitMillis: 250,
+                MemoryRequestBytes: 67_108_864,
+                MemoryLimitBytes: 268_435_456,
+                ContainerResources: new List<K8sContainerResourceUsageDto>
+                {
+                    new("cert-manager", 12, 58_720_256, 50, 250, 67_108_864, 268_435_456)
+                }
+            )
         };
 
         if (!string.IsNullOrWhiteSpace(namespaceName))
@@ -89,6 +170,23 @@ public class MockKubernetesAdapter : IKubernetesAdapter
         }
 
         return Task.FromResult(pods);
+    }
+
+    public async Task<List<K8sPodMetricsDto>> ListPodMetricsAsync(string? namespaceName = null, CancellationToken ct = default)
+    {
+        var pods = await ListPodsAsync(namespaceName, null, ct);
+        return pods
+            .Where(p => p.CpuUsageMillis.HasValue || p.MemoryUsageBytes.HasValue)
+            .Select(p => new K8sPodMetricsDto(
+                PodName: p.Name,
+                Namespace: p.Namespace,
+                CpuUsageMillis: p.CpuUsageMillis ?? 0,
+                MemoryUsageBytes: p.MemoryUsageBytes ?? 0,
+                Containers: (p.ContainerResources ?? new List<K8sContainerResourceUsageDto>())
+                    .Select(c => new K8sContainerMetricsDto(c.Name, c.CpuUsageMillis ?? 0, c.MemoryUsageBytes ?? 0))
+                    .ToList()
+            ))
+            .ToList();
     }
 
     public Task<List<K8sWorkloadItemDto>> ListAllWorkloadsAsync(string? namespaceName = null, CancellationToken ct = default)

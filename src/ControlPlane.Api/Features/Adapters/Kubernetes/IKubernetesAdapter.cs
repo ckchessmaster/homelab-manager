@@ -48,6 +48,9 @@ public interface IKubernetesAdapter
     Task<List<K8sPodSummaryDto>> ListPodsAsync(string? namespaceName = null, string? nodeName = null, CancellationToken ct = default)
         => Task.FromResult(new List<K8sPodSummaryDto>());
 
+    Task<List<K8sPodMetricsDto>> ListPodMetricsAsync(string? namespaceName = null, CancellationToken ct = default)
+        => Task.FromResult(new List<K8sPodMetricsDto>());
+
     async Task<List<K8sWorkloadItemDto>> ListAllWorkloadsAsync(string? namespaceName = null, CancellationToken ct = default)
     {
         var deps = await ListDeploymentsAsync(namespaceName, ct);

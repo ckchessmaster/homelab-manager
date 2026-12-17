@@ -18,7 +18,14 @@ public record WorkloadSummaryDto(
     bool IsProtected = false,
     string? Schedule = null,
     DateTime? LastScheduleTime = null,
-    ImageUpdateInfoDto? ImageUpdate = null
+    ImageUpdateInfoDto? ImageUpdate = null,
+    long? CpuUsageMillis = null,
+    long? MemoryUsageBytes = null,
+    long? CpuRequestMillis = null,
+    long? CpuLimitMillis = null,
+    long? MemoryRequestBytes = null,
+    long? MemoryLimitBytes = null,
+    int? ActivePodCount = null
 );
 
 public record WorkloadAggregationResultDto(

@@ -29,12 +29,20 @@ import {
   SquareTerminal,
   Maximize2,
   Minimize2,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Input } from '../../components/ui/input'
 import { Select } from '../../components/ui/select'
 import { PodTerminal } from '../../components/terminal/PodTerminal'
+import { ResourceUsageBar } from './ResourceUsageBar'
+import {
+  formatCpuMillis,
+  formatMemoryBytes,
+  hasAnyResourceData,
+} from './resourceUsageUtils'
 import {
   useWorkloadPods,
   usePodLogs,
@@ -76,6 +84,7 @@ export function PodDetailDrawer({
   const [isExpanded, setIsExpanded] = useState<boolean>(resolvedInitialTab === 'terminal')
   const [copiedPod, setCopiedPod] = useState<string | null>(null)
   const [copiedLogs, setCopiedLogs] = useState(false)
+  const [expandedContainers, setExpandedContainers] = useState<Record<string, boolean>>({})
 
   // Live Logs & Terminal target state
   const [selectedPodName, setSelectedPodName] = useState<string>(initialPodName ?? '')
@@ -321,6 +330,21 @@ export function PodDetailDrawer({
 
   const runningCount = pods?.filter((p) => p.phase === 'Running').length ?? 0
   const totalRestarts = pods?.reduce((acc, p) => acc + p.restartCount, 0) ?? 0
+  const hasAnyCpuMetrics = Boolean(pods?.some((p) => p.cpuUsageMillis !== null && p.cpuUsageMillis !== undefined))
+  const hasAnyMemMetrics = Boolean(pods?.some((p) => p.memoryUsageBytes !== null && p.memoryUsageBytes !== undefined))
+  const totalCpuMillis = hasAnyCpuMetrics
+    ? pods!.reduce((acc, p) => acc + (p.cpuUsageMillis ?? 0), 0)
+    : null
+  const totalMemoryBytes = hasAnyMemMetrics
+    ? pods!.reduce((acc, p) => acc + (p.memoryUsageBytes ?? 0), 0)
+    : null
+
+  const toggleContainerBreakdown = (podName: string) => {
+    setExpandedContainers((prev) => ({
+      ...prev,
+      [podName]: !prev[podName],
+    }))
+  }
 
   // Filter logs by search query
   const displayedLogs = (logResult?.logs || '')
@@ -578,7 +602,7 @@ export function PodDetailDrawer({
         {effectiveTab === 'pods' && (
           <>
             {/* Quick Stats Bar */}
-            <div className="grid grid-cols-3 gap-2 p-3 border-b border-zinc-800 bg-zinc-900/30 text-center text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 p-3 border-b border-zinc-800 bg-zinc-900/30 text-center text-xs">
               <div className="p-2 bg-zinc-950/60 rounded-lg border border-zinc-800/80">
                 <span className="text-zinc-500 block text-[10px]">Total Pods</span>
                 <span className="text-base font-bold font-mono text-zinc-100">
@@ -599,6 +623,18 @@ export function PodDetailDrawer({
                   }`}
                 >
                   {totalRestarts}
+                </span>
+              </div>
+              <div className="p-2 bg-zinc-950/60 rounded-lg border border-zinc-800/80" data-testid="drawer-total-cpu">
+                <span className="text-zinc-500 block text-[10px]">Total CPU</span>
+                <span className="text-sm font-bold font-mono text-sky-400">
+                  {formatCpuMillis(totalCpuMillis)}
+                </span>
+              </div>
+              <div className="p-2 bg-zinc-950/60 rounded-lg border border-zinc-800/80 col-span-2 sm:col-span-1" data-testid="drawer-total-memory">
+                <span className="text-zinc-500 block text-[10px]">Total Memory</span>
+                <span className="text-sm font-bold font-mono text-emerald-400">
+                  {formatMemoryBytes(totalMemoryBytes)}
                 </span>
               </div>
             </div>
@@ -719,6 +755,89 @@ export function PodDetailDrawer({
                             {pod.restartCount}
                           </span>
                         </div>
+                      </div>
+
+                      {/* Pod Resource Usage (CPU & Memory) */}
+                      <div className="pt-1 border-t border-zinc-800/50 space-y-2">
+                        {hasAnyResourceData(pod) ? (
+                          <ResourceUsageBar
+                            cpuUsageMillis={pod.cpuUsageMillis}
+                            memoryUsageBytes={pod.memoryUsageBytes}
+                            cpuRequestMillis={pod.cpuRequestMillis}
+                            cpuLimitMillis={pod.cpuLimitMillis}
+                            memoryRequestBytes={pod.memoryRequestBytes}
+                            memoryLimitBytes={pod.memoryLimitBytes}
+                            variant="detailed"
+                          />
+                        ) : (
+                          <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500 px-2 py-1.5 rounded-lg bg-zinc-950/50 border border-zinc-800/60">
+                            <span>CPU / Memory</span>
+                            <span title="Metrics unavailable (metrics-server not reporting)">—</span>
+                          </div>
+                        )}
+
+                        {/* Expandable per-container resource breakdown for multi-container pods */}
+                        {pod.containerResources && pod.containerResources.length > 1 && (
+                          <div>
+                            <button
+                              type="button"
+                              onClick={() => toggleContainerBreakdown(pod.name)}
+                              aria-expanded={Boolean(expandedContainers[pod.name])}
+                              className="w-full min-h-[44px] sm:min-h-[32px] flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-zinc-950/60 hover:bg-zinc-900 border border-zinc-800/80 text-[11px] text-zinc-300 transition-colors cursor-pointer"
+                            >
+                              <span className="inline-flex items-center gap-1.5 font-medium">
+                                {expandedContainers[pod.name] ? (
+                                  <ChevronDown className="h-3.5 w-3.5 text-sky-400" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
+                                )}
+                                <span>
+                                  Container Resource Breakdown ({pod.containerResources.length})
+                                </span>
+                              </span>
+                              <span className="text-[10px] text-zinc-500 font-mono">
+                                {expandedContainers[pod.name] ? 'Hide' : 'Show'}
+                              </span>
+                            </button>
+
+                            {expandedContainers[pod.name] && (
+                              <div className="mt-2 space-y-2 pl-2 border-l-2 border-zinc-800">
+                                {pod.containerResources.map((cr) => (
+                                  <div
+                                    key={cr.name}
+                                    className="p-2 rounded-lg bg-zinc-950/50 border border-zinc-800/70 space-y-1.5"
+                                  >
+                                    <div className="flex items-center justify-between text-[11px]">
+                                      <span className="font-mono font-semibold text-zinc-200">
+                                        {cr.name}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedPodName(pod.name)
+                                          setSelectedContainer(cr.name)
+                                          setActiveTab('logs')
+                                        }}
+                                        className="text-[10px] text-sky-400 hover:text-sky-300 cursor-pointer"
+                                      >
+                                        View Logs
+                                      </button>
+                                    </div>
+                                    <ResourceUsageBar
+                                      cpuUsageMillis={cr.cpuUsageMillis}
+                                      memoryUsageBytes={cr.memoryUsageBytes}
+                                      cpuRequestMillis={cr.cpuRequestMillis}
+                                      cpuLimitMillis={cr.cpuLimitMillis}
+                                      memoryRequestBytes={cr.memoryRequestBytes}
+                                      memoryLimitBytes={cr.memoryLimitBytes}
+                                      variant="detailed"
+                                    />
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       {/* Containers Chips */}

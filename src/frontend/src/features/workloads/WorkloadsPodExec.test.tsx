@@ -249,4 +249,79 @@ describe('WorkloadCard & WorkloadsPage - Pod Exec Entry Points', { timeout: 15_0
     await screen.findByText('nginx-ingress', {}, { timeout: 5000 })
     expect(screen.queryByRole('button', { name: /^Exec$/i })).not.toBeInTheDocument()
   })
+
+  it('WorkloadsPage displays CPU / Memory column and sorts workloads by CPU and Memory', async () => {
+    vi.mocked(workloadsApi.getWorkloads).mockResolvedValue({
+      items: [
+        {
+          ...runningDeployment,
+          name: 'alpha-light',
+          cpuUsageMillis: 25,
+          memoryUsageBytes: 64 * 1024 * 1024,
+          cpuLimitMillis: 250,
+          memoryLimitBytes: 256 * 1024 * 1024,
+        },
+        {
+          ...runningDeployment,
+          name: 'beta-heavy-cpu',
+          cpuUsageMillis: 450,
+          memoryUsageBytes: 128 * 1024 * 1024,
+          cpuLimitMillis: 1000,
+          memoryLimitBytes: 512 * 1024 * 1024,
+        },
+        {
+          ...runningDeployment,
+          name: 'gamma-heavy-mem',
+          cpuUsageMillis: 80,
+          memoryUsageBytes: 512 * 1024 * 1024,
+        },
+        {
+          ...scaledDownDeployment,
+          name: 'delta-no-metrics',
+        },
+      ],
+      clusters: ['k3s-prod'],
+      namespaces: ['default'],
+      totalDeployments: 4,
+      healthyDeployments: 4,
+    })
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider value={createMockAuth()}>
+          <WorkloadsPage />
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    )
+
+    await screen.findByText('alpha-light', {}, { timeout: 5000 })
+    expect(screen.getByText('450m')).toBeInTheDocument()
+    expect(screen.getByText('512 MiB')).toBeInTheDocument()
+
+    const sortSelect = screen.getByLabelText('Sort workloads')
+    fireEvent.change(sortSelect, { target: { value: 'cpu-desc' } })
+
+    const getRowOrder = () => {
+      const names = ['alpha-light', 'beta-heavy-cpu', 'gamma-heavy-mem', 'delta-no-metrics']
+      return names
+        .map((n) => ({ name: n, row: screen.getByText(n).closest('tr')! }))
+        .sort((a, b) => (a.row.compareDocumentPosition(b.row) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))
+        .map((x) => x.name)
+    }
+
+    expect(getRowOrder()).toEqual([
+      'beta-heavy-cpu',
+      'gamma-heavy-mem',
+      'alpha-light',
+      'delta-no-metrics',
+    ])
+
+    fireEvent.change(sortSelect, { target: { value: 'memory-desc' } })
+    expect(getRowOrder()).toEqual([
+      'gamma-heavy-mem',
+      'beta-heavy-cpu',
+      'alpha-light',
+      'delta-no-metrics',
+    ])
+  })
 })

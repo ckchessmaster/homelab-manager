@@ -24,6 +24,7 @@ import {
   MoreHorizontal,
   ChevronsUpDown,
   ArrowUpCircle,
+  ArrowUpDown,
   Sparkles,
 } from 'lucide-react'
 import { Select } from '../../components/ui/select'
@@ -46,6 +47,7 @@ import {
 } from '../../components/ui/table-toolbar'
 import { useWorkloads, useRestartWorkload, useCheckImageUpdates } from './useWorkloads'
 import { WorkloadCard } from './WorkloadCard'
+import { ResourceUsageBar } from './ResourceUsageBar'
 import { ScaleWorkloadModal } from './ScaleWorkloadModal'
 import { PodDetailDrawer } from './PodDetailDrawer'
 import { AppEditorDrawer } from './AppEditorDrawer'
@@ -115,6 +117,7 @@ function getResourceIcon(kind?: string) {
 }
 
 type SubTab = 'applications' | 'helm' | 'config' | 'network' | 'storage' | 'vitals'
+type WorkloadSort = 'name' | 'cpu-desc' | 'cpu-asc' | 'memory-desc' | 'memory-asc'
 
 export function WorkloadsPage() {
   const [currentSubTab, setCurrentSubTab] = useState<SubTab>('applications')
@@ -123,6 +126,7 @@ export function WorkloadsPage() {
   const [workloadNamespace, setWorkloadNamespace] = useState('')
   const [kindFilter, setKindFilter] = useState<string>('main')
   const [statusFilter, setStatusFilter] = useState<'all' | 'ready' | 'degraded' | 'progressing' | 'scaleddown' | 'outdated'>('all')
+  const [sortBy, setSortBy] = useState<WorkloadSort>('name')
 
   // Modals & Drawers
   const [scalingWorkload, setScalingWorkload] = useState<WorkloadSummary | null>(null)
@@ -267,15 +271,49 @@ export function WorkloadsPage() {
     }
   }
 
+  const sortedFilteredItems = useMemo(() => {
+    const list = [...filteredItems]
+    if (sortBy === 'name') {
+      list.sort((a, b) => a.name.localeCompare(b.name))
+      return list
+    }
+
+    const compareNullable = (
+      aVal: number | null | undefined,
+      bVal: number | null | undefined,
+      desc: boolean
+    ) => {
+      const aHas = aVal !== null && aVal !== undefined
+      const bHas = bVal !== null && bVal !== undefined
+      if (!aHas && !bHas) return 0
+      if (!aHas) return 1
+      if (!bHas) return -1
+      return desc ? bVal - aVal : aVal - bVal
+    }
+
+    list.sort((a, b) => {
+      const primary =
+        sortBy === 'cpu-desc'
+          ? compareNullable(a.cpuUsageMillis, b.cpuUsageMillis, true)
+          : sortBy === 'cpu-asc'
+          ? compareNullable(a.cpuUsageMillis, b.cpuUsageMillis, false)
+          : sortBy === 'memory-desc'
+          ? compareNullable(a.memoryUsageBytes, b.memoryUsageBytes, true)
+          : compareNullable(a.memoryUsageBytes, b.memoryUsageBytes, false)
+      return primary !== 0 ? primary : a.name.localeCompare(b.name)
+    })
+    return list
+  }, [filteredItems, sortBy])
+
   const groupedByNamespace = useMemo(() => {
     const map = new Map<string, WorkloadSummary[]>()
-    for (const item of filteredItems) {
+    for (const item of sortedFilteredItems) {
       const list = map.get(item.namespace) || []
       list.push(item)
       map.set(item.namespace, list)
     }
     return Array.from(map.entries())
-  }, [filteredItems])
+  }, [sortedFilteredItems])
 
   const handleQuickRestart = async (workload: WorkloadSummary) => {
     try {
@@ -635,6 +673,22 @@ export function WorkloadsPage() {
                 </Select>
               </div>
 
+              {/* Sort Selector */}
+              <div className="min-w-[140px]">
+                <Select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as WorkloadSort)}
+                  className="h-9 text-xs"
+                  aria-label="Sort workloads"
+                >
+                  <option value="name">Sort: Name</option>
+                  <option value="cpu-desc">CPU: High → Low</option>
+                  <option value="cpu-asc">CPU: Low → High</option>
+                  <option value="memory-desc">Memory: High → Low</option>
+                  <option value="memory-asc">Memory: Low → High</option>
+                </Select>
+              </div>
+
               {/* Status Filter Chips */}
               <div className="flex items-center gap-1 p-0.5 bg-zinc-950/60 border border-zinc-800 rounded-lg">
                 {statusChips.map((chip) => {
@@ -765,6 +819,29 @@ export function WorkloadsPage() {
                       <th className="p-3 font-semibold">Workload / Resource</th>
                       <th className="p-3 font-semibold">Status</th>
                       <th className="p-3 font-semibold">Replicas / Info</th>
+                      <th className="p-3 font-semibold">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSortBy((prev) =>
+                              prev === 'cpu-desc'
+                                ? 'memory-desc'
+                                : prev === 'memory-desc'
+                                ? 'name'
+                                : 'cpu-desc'
+                            )
+                          }
+                          className="inline-flex items-center gap-1 uppercase tracking-wider hover:text-zinc-200 transition-colors cursor-pointer"
+                          title="Click to cycle sort by CPU, Memory, or Name"
+                        >
+                          <span>CPU / Memory</span>
+                          <ArrowUpDown
+                            className={`h-3 w-3 ${
+                              sortBy !== 'name' ? 'text-sky-400' : 'text-zinc-500'
+                            }`}
+                          />
+                        </button>
+                      </th>
                       <th className="p-3 font-semibold">Primary Image</th>
                       <th className="p-3 font-semibold">Age / Created</th>
                       <th className="p-3 font-semibold text-right">Actions</th>
@@ -789,7 +866,7 @@ export function WorkloadsPage() {
                             statusSummary={statusSummary}
                             isCollapsed={isCollapsed}
                             onToggle={() => toggleNamespace(ns)}
-                            colSpan={6}
+                            colSpan={7}
                           />
 
                           {!isCollapsed &&
@@ -872,6 +949,22 @@ export function WorkloadsPage() {
                                       >
                                         {w.readyReplicas ?? 0}/{w.desiredReplicas ?? 0} Ready
                                       </span>
+                                    )}
+                                  </td>
+
+                                  <td className="p-3">
+                                    {isPodWorkload ? (
+                                      <ResourceUsageBar
+                                        cpuUsageMillis={w.cpuUsageMillis}
+                                        memoryUsageBytes={w.memoryUsageBytes}
+                                        cpuRequestMillis={w.cpuRequestMillis}
+                                        cpuLimitMillis={w.cpuLimitMillis}
+                                        memoryRequestBytes={w.memoryRequestBytes}
+                                        memoryLimitBytes={w.memoryLimitBytes}
+                                        variant="compact"
+                                      />
+                                    ) : (
+                                      <span className="text-zinc-600 text-xs font-mono">—</span>
                                     )}
                                   </td>
 
@@ -1129,7 +1222,7 @@ export function WorkloadsPage() {
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-              {filteredItems.map((workload) => (
+              {sortedFilteredItems.map((workload) => (
                 <WorkloadCard
                   key={`${workload.clusterId}-${workload.namespace}-${workload.name}`}
                   workload={workload}

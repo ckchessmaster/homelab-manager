@@ -336,4 +336,120 @@ public class WorkloadServiceTests
         Assert.NotNull(updateService.LastRepoHints);
         Assert.Equal("https://charts.myhomelab.local", updateService.LastRepoHints!["apps/my-custom"]);
     }
+
+    [Fact]
+    public async Task GetAggregatedWorkloadsAsync_AggregatesPodResourceUsageWithoutPrefixCollision()
+    {
+        var configService = new FakeAdapterConfigService
+        {
+            Clusters = new List<KubernetesClusterDto>
+            {
+                new("cluster-1", "Prod Cluster", "https://10.0.0.1:6443", "default", true, false, true, DateTimeOffset.UtcNow)
+            }
+        };
+
+        var factory = new FakeKubernetesClientFactory();
+        factory.Adapters["cluster-1"] = new FakeKubernetesAdapter
+        {
+            Namespaces = new List<string> { "apps" },
+            Deployments = new List<K8sDeploymentSummaryDto>
+            {
+                new("api", "apps", 2, 2, 2, new List<string> { "api:1.0" }, DateTime.UtcNow),
+                new("api-worker", "apps", 1, 1, 1, new List<string> { "api-worker:1.0" }, DateTime.UtcNow)
+            },
+            Pods = new List<K8sPodSummaryDto>
+            {
+                new("api-7d9c8-aaa", "apps", "Running", "node-1", "10.0.0.10", 0, true, DateTime.UtcNow, new List<string> { "api" },
+                    CpuUsageMillis: 120, MemoryUsageBytes: 100_000_000, CpuRequestMillis: 100, CpuLimitMillis: 500, MemoryRequestBytes: 128_000_000, MemoryLimitBytes: 512_000_000),
+                new("api-7d9c8-bbb", "apps", "Running", "node-2", "10.0.0.11", 0, true, DateTime.UtcNow, new List<string> { "api" },
+                    CpuUsageMillis: 80, MemoryUsageBytes: 150_000_000, CpuRequestMillis: 100, CpuLimitMillis: 500, MemoryRequestBytes: 128_000_000, MemoryLimitBytes: 512_000_000),
+                new("api-worker-5f4c3-ccc", "apps", "Running", "node-1", "10.0.0.12", 0, true, DateTime.UtcNow, new List<string> { "worker" },
+                    CpuUsageMillis: 350, MemoryUsageBytes: 400_000_000, CpuRequestMillis: 200, CpuLimitMillis: 1000, MemoryRequestBytes: 256_000_000, MemoryLimitBytes: 1_024_000_000),
+                // Terminated pod should be ignored
+                new("api-7d9c8-old", "apps", "Succeeded", "node-1", "10.0.0.13", 0, false, DateTime.UtcNow, new List<string> { "api" },
+                    CpuUsageMillis: 999, MemoryUsageBytes: 999_000_000)
+            }
+        };
+
+        var service = new WorkloadService(configService, factory, NullLogger<WorkloadService>.Instance);
+        var result = await service.GetAggregatedWorkloadsAsync();
+
+        var api = result.Items.Single(w => w.Name == "api");
+        Assert.Equal(200, api.CpuUsageMillis);
+        Assert.Equal(250_000_000, api.MemoryUsageBytes);
+        Assert.Equal(200, api.CpuRequestMillis);
+        Assert.Equal(1000, api.CpuLimitMillis);
+        Assert.Equal(256_000_000, api.MemoryRequestBytes);
+        Assert.Equal(1_024_000_000, api.MemoryLimitBytes);
+        Assert.Equal(2, api.ActivePodCount);
+
+        var worker = result.Items.Single(w => w.Name == "api-worker");
+        Assert.Equal(350, worker.CpuUsageMillis);
+        Assert.Equal(400_000_000, worker.MemoryUsageBytes);
+        Assert.Equal(1, worker.ActivePodCount);
+    }
+
+    [Fact]
+    public async Task GetAggregatedWorkloadsAsync_LeavesUsageNullWhenMetricsServerUnavailable()
+    {
+        var configService = new FakeAdapterConfigService
+        {
+            Clusters = new List<KubernetesClusterDto>
+            {
+                new("cluster-1", "Prod Cluster", "https://10.0.0.1:6443", "default", true, false, true, DateTimeOffset.UtcNow)
+            }
+        };
+
+        var factory = new FakeKubernetesClientFactory();
+        factory.Adapters["cluster-1"] = new FakeKubernetesAdapter
+        {
+            Namespaces = new List<string> { "default" },
+            Deployments = new List<K8sDeploymentSummaryDto>
+            {
+                new("web", "default", 1, 1, 1, new List<string> { "nginx:alpine" }, DateTime.UtcNow)
+            },
+            Pods = new List<K8sPodSummaryDto>
+            {
+                new("web-abc-123", "default", "Running", "node-1", "10.0.0.20", 0, true, DateTime.UtcNow, new List<string> { "nginx" },
+                    CpuUsageMillis: null, MemoryUsageBytes: null, CpuRequestMillis: 100, CpuLimitMillis: 500, MemoryRequestBytes: 64_000_000, MemoryLimitBytes: 256_000_000)
+            }
+        };
+
+        var service = new WorkloadService(configService, factory, NullLogger<WorkloadService>.Instance);
+        var result = await service.GetAggregatedWorkloadsAsync();
+
+        var web = result.Items.Single(w => w.Name == "web");
+        Assert.Null(web.CpuUsageMillis);
+        Assert.Null(web.MemoryUsageBytes);
+        Assert.Equal(100, web.CpuRequestMillis);
+        Assert.Equal(500, web.CpuLimitMillis);
+        Assert.Equal(64_000_000, web.MemoryRequestBytes);
+        Assert.Equal(256_000_000, web.MemoryLimitBytes);
+        Assert.Equal(1, web.ActivePodCount);
+    }
+
+    [Theory]
+    [InlineData("250m", 250)]
+    [InlineData("15000000n", 15)]
+    [InlineData("42000u", 42)]
+    [InlineData("1.5", 1500)]
+    [InlineData("2", 2000)]
+    [InlineData("", 0)]
+    [InlineData(null, 0)]
+    public void KubernetesAdapter_ParseCpuToMillis_HandlesStandardUnits(string? input, long expectedMillis)
+    {
+        Assert.Equal(expectedMillis, KubernetesAdapter.ParseCpuToMillis(input));
+    }
+
+    [Theory]
+    [InlineData("1024Ki", 1024L * 1024L)]
+    [InlineData("128Mi", 128L * 1024L * 1024L)]
+    [InlineData("2Gi", 2L * 1024L * 1024L * 1024L)]
+    [InlineData("500M", 500_000_000L)]
+    [InlineData("", 0L)]
+    [InlineData(null, 0L)]
+    public void KubernetesAdapter_ParseQuantityToBytes_HandlesStandardUnits(string? input, long expectedBytes)
+    {
+        Assert.Equal(expectedBytes, KubernetesAdapter.ParseQuantityToBytes(input));
+    }
 }

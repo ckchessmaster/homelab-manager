@@ -139,8 +139,23 @@ public class WorkloadService : IWorkloadService
                     _logger.LogWarning(ex, "Failed to list namespaces for cluster {ClusterId}", cluster.Id);
                 }
 
-                // Collect workloads and optionally extended resources
+                // Collect workloads and pods in a single pass per cluster (no N+1 calls)
                 var workloads = await adapter.ListAllWorkloadsAsync(namespaceName, includeAll, ct);
+
+                List<K8sPodSummaryDto> clusterPods = new();
+                try
+                {
+                    clusterPods = await adapter.ListPodsAsync(namespaceName, ct: ct);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Failed to fetch pods for resource aggregation on cluster {ClusterId}", cluster.Id);
+                }
+
+                // Match active (non-terminated) pods to pod-bearing workloads using longest-prefix-first
+                // per namespace so similarly named workloads (e.g. "api" vs "api-worker") never double-count.
+                var podsByWorkloadKey = BuildWorkloadPodBuckets(workloads, clusterPods);
+
                 foreach (var w in workloads)
                 {
                     allNamespaces.Add(w.Namespace);
@@ -182,6 +197,28 @@ public class WorkloadService : IWorkloadService
                         imageUpdate = _imageUpdateService.GetCached(primaryImage);
                     }
 
+                    long? cpuUsageMillis = null;
+                    long? memoryUsageBytes = null;
+                    long? cpuRequestMillis = null;
+                    long? cpuLimitMillis = null;
+                    long? memoryRequestBytes = null;
+                    long? memoryLimitBytes = null;
+                    int? activePodCount = null;
+
+                    if (podsByWorkloadKey.TryGetValue(GetWorkloadKey(w.Namespace, w.Kind, w.Name), out var matchedPods) && matchedPods.Count > 0)
+                    {
+                        activePodCount = matchedPods.Count;
+                        foreach (var pod in matchedPods)
+                        {
+                            if (pod.CpuUsageMillis.HasValue) cpuUsageMillis = (cpuUsageMillis ?? 0) + pod.CpuUsageMillis.Value;
+                            if (pod.MemoryUsageBytes.HasValue) memoryUsageBytes = (memoryUsageBytes ?? 0) + pod.MemoryUsageBytes.Value;
+                            if (pod.CpuRequestMillis.HasValue) cpuRequestMillis = (cpuRequestMillis ?? 0) + pod.CpuRequestMillis.Value;
+                            if (pod.CpuLimitMillis.HasValue) cpuLimitMillis = (cpuLimitMillis ?? 0) + pod.CpuLimitMillis.Value;
+                            if (pod.MemoryRequestBytes.HasValue) memoryRequestBytes = (memoryRequestBytes ?? 0) + pod.MemoryRequestBytes.Value;
+                            if (pod.MemoryLimitBytes.HasValue) memoryLimitBytes = (memoryLimitBytes ?? 0) + pod.MemoryLimitBytes.Value;
+                        }
+                    }
+
                     allItems.Add(new WorkloadSummaryDto(
                         ClusterId: cluster.Id,
                         ClusterName: cluster.Name,
@@ -197,7 +234,14 @@ public class WorkloadService : IWorkloadService
                         IsProtected: w.IsProtected,
                         Schedule: w.Schedule,
                         LastScheduleTime: w.LastScheduleTime,
-                        ImageUpdate: imageUpdate
+                        ImageUpdate: imageUpdate,
+                        CpuUsageMillis: cpuUsageMillis,
+                        MemoryUsageBytes: memoryUsageBytes,
+                        CpuRequestMillis: cpuRequestMillis,
+                        CpuLimitMillis: cpuLimitMillis,
+                        MemoryRequestBytes: memoryRequestBytes,
+                        MemoryLimitBytes: memoryLimitBytes,
+                        ActivePodCount: activePodCount
                     ));
                 }
             }
@@ -241,6 +285,56 @@ public class WorkloadService : IWorkloadService
             TotalDeployments: allItems.Count,
             HealthyDeployments: healthy
         );
+    }
+
+    private static readonly HashSet<string> PodBearingKinds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Deployment", "StatefulSet", "DaemonSet", "CronJob", "Job", "Pod"
+    };
+
+    private static string GetWorkloadKey(string ns, string kind, string name) => $"{ns}|{kind}|{name}";
+
+    private static Dictionary<string, List<K8sPodSummaryDto>> BuildWorkloadPodBuckets(
+        List<K8sWorkloadItemDto> workloads,
+        List<K8sPodSummaryDto> pods)
+    {
+        var buckets = new Dictionary<string, List<K8sPodSummaryDto>>(StringComparer.OrdinalIgnoreCase);
+        if (workloads.Count == 0 || pods.Count == 0) return buckets;
+
+        var workloadsByNs = workloads
+            .Where(w => PodBearingKinds.Contains(w.Kind))
+            .GroupBy(w => w.Namespace, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                g => g.Key,
+                g => g.OrderByDescending(w => w.Name.Length).ThenBy(w => w.Kind, StringComparer.OrdinalIgnoreCase).ToList(),
+                StringComparer.OrdinalIgnoreCase);
+
+        foreach (var pod in pods)
+        {
+            if (string.Equals(pod.Phase, "Succeeded", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(pod.Phase, "Failed", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!workloadsByNs.TryGetValue(pod.Namespace, out var nsWorkloads)) continue;
+
+            var matched = nsWorkloads.FirstOrDefault(w =>
+                pod.Name.Equals(w.Name, StringComparison.OrdinalIgnoreCase) ||
+                pod.Name.StartsWith($"{w.Name}-", StringComparison.OrdinalIgnoreCase));
+
+            if (matched == null) continue;
+
+            var key = GetWorkloadKey(matched.Namespace, matched.Kind, matched.Name);
+            if (!buckets.TryGetValue(key, out var list))
+            {
+                list = new List<K8sPodSummaryDto>();
+                buckets[key] = list;
+            }
+            list.Add(pod);
+        }
+
+        return buckets;
     }
 
     public async Task<List<K8sPodSummaryDto>> GetWorkloadPodsAsync(

@@ -33,6 +33,8 @@ import {
   type PodDetailTab,
   type WorkloadSummary,
 } from '../../api/workloads'
+import { ResourceUsageBar } from './ResourceUsageBar'
+import { hasAnyResourceData } from './resourceUsageUtils'
 
 function getResourceIcon(kind?: string) {
   switch (kind) {
@@ -259,6 +261,19 @@ export function WorkloadCard({
               />
             </div>
           </div>
+        )}
+
+        {/* Aggregated Pod Resource Usage */}
+        {isPodWorkload && hasAnyResourceData(workload) && (
+          <ResourceUsageBar
+            cpuUsageMillis={workload.cpuUsageMillis}
+            memoryUsageBytes={workload.memoryUsageBytes}
+            cpuRequestMillis={workload.cpuRequestMillis}
+            cpuLimitMillis={workload.cpuLimitMillis}
+            memoryRequestBytes={workload.memoryRequestBytes}
+            memoryLimitBytes={workload.memoryLimitBytes}
+            variant="detailed"
+          />
         )}
 
         {/* Container Images */}

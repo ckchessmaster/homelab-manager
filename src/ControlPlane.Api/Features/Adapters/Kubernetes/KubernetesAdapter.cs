@@ -1223,36 +1223,165 @@ public class KubernetesAdapter : IKubernetesAdapter
         }
     }
 
+    public async Task<List<K8sPodMetricsDto>> ListPodMetricsAsync(string? namespaceName = null, CancellationToken ct = default)
+    {
+        var result = new List<K8sPodMetricsDto>();
+        try
+        {
+            var rawMetrics = string.IsNullOrWhiteSpace(namespaceName)
+                ? await _client.CustomObjects.ListClusterCustomObjectAsync("metrics.k8s.io", "v1beta1", "pods", cancellationToken: ct)
+                : await _client.CustomObjects.ListNamespacedCustomObjectAsync("metrics.k8s.io", "v1beta1", namespaceName, "pods", cancellationToken: ct);
+
+            if (rawMetrics is JsonElement pmElem &&
+                pmElem.TryGetProperty("items", out var pitems) &&
+                pitems.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var pitem in pitems.EnumerateArray())
+                {
+                    if (!pitem.TryGetProperty("metadata", out var meta)) continue;
+                    var podName = meta.TryGetProperty("name", out var nameProp) ? nameProp.GetString() ?? string.Empty : string.Empty;
+                    var podNs = meta.TryGetProperty("namespace", out var nsProp) ? nsProp.GetString() ?? "default" : "default";
+                    if (string.IsNullOrWhiteSpace(podName)) continue;
+
+                    long podCpu = 0;
+                    long podMem = 0;
+                    var containerMetrics = new List<K8sContainerMetricsDto>();
+
+                    if (pitem.TryGetProperty("containers", out var containers) && containers.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var c in containers.EnumerateArray())
+                        {
+                            var cName = c.TryGetProperty("name", out var cnProp) ? cnProp.GetString() ?? string.Empty : string.Empty;
+                            long cCpu = 0;
+                            long cMem = 0;
+                            if (c.TryGetProperty("usage", out var cusage))
+                            {
+                                if (cusage.TryGetProperty("cpu", out var ccpu)) cCpu = ParseCpuToMillis(ccpu.GetString());
+                                if (cusage.TryGetProperty("memory", out var cmem)) cMem = ParseQuantityToBytes(cmem.GetString());
+                            }
+                            podCpu += cCpu;
+                            podMem += cMem;
+                            if (!string.IsNullOrWhiteSpace(cName))
+                            {
+                                containerMetrics.Add(new K8sContainerMetricsDto(cName, cCpu, cMem));
+                            }
+                        }
+                    }
+
+                    result.Add(new K8sPodMetricsDto(podName, podNs, podCpu, podMem, containerMetrics));
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            _logger.LogDebug("Pod metrics query canceled.");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug("metrics.k8s.io pod metrics unavailable: {Message}", ex.Message);
+        }
+
+        return result;
+    }
+
     public async Task<List<K8sPodSummaryDto>> ListPodsAsync(string? namespaceName = null, string? nodeName = null, CancellationToken ct = default)
     {
         try
         {
             string? fieldSelector = !string.IsNullOrWhiteSpace(nodeName) ? $"spec.nodeName={nodeName}" : null;
 
-            var pods = string.IsNullOrWhiteSpace(namespaceName)
-                ? await _client.CoreV1.ListPodForAllNamespacesAsync(fieldSelector: fieldSelector, cancellationToken: ct)
-                : await _client.CoreV1.ListNamespacedPodAsync(namespaceName, fieldSelector: fieldSelector, cancellationToken: ct);
+            var podsTask = string.IsNullOrWhiteSpace(namespaceName)
+                ? _client.CoreV1.ListPodForAllNamespacesAsync(fieldSelector: fieldSelector, cancellationToken: ct)
+                : _client.CoreV1.ListNamespacedPodAsync(namespaceName, fieldSelector: fieldSelector, cancellationToken: ct);
+            var metricsTask = ListPodMetricsAsync(namespaceName, ct);
 
+            await Task.WhenAll(podsTask, metricsTask);
+
+            var pods = await podsTask;
             if (pods?.Items == null) return new List<K8sPodSummaryDto>();
+
+            var metricsByPod = (await metricsTask)
+                .GroupBy(m => $"{m.Namespace}/{m.PodName}", StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
             return pods.Items.Select(p =>
             {
+                var podName = p.Metadata?.Name ?? string.Empty;
+                var podNs = p.Metadata?.NamespaceProperty ?? "default";
                 var restartCount = p.Status?.ContainerStatuses?.Sum(cs => cs.RestartCount) ?? 0;
                 var isReady = p.Status?.Conditions?
                     .Any(c => string.Equals(c.Type, "Ready", StringComparison.OrdinalIgnoreCase) && string.Equals(c.Status, "True", StringComparison.OrdinalIgnoreCase)) ?? false;
 
-                var containers = p.Spec?.Containers?.Select(c => c.Name).ToList() ?? new List<string>();
+                var specContainers = p.Spec?.Containers ?? new List<V1Container>();
+                var containers = specContainers.Select(c => c.Name).ToList();
+
+                metricsByPod.TryGetValue($"{podNs}/{podName}", out var podMetrics);
+                var containerMetricsMap = podMetrics?.Containers
+                    .GroupBy(cm => cm.Name, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+                var containerResources = new List<K8sContainerResourceUsageDto>();
+                long? totalCpuReq = null;
+                long? totalCpuLim = null;
+                long? totalMemReq = null;
+                long? totalMemLim = null;
+
+                foreach (var c in specContainers)
+                {
+                    long? cpuReq = c.Resources?.Requests != null && c.Resources.Requests.TryGetValue("cpu", out var cr)
+                        ? ParseCpuToMillis(cr.Value)
+                        : null;
+                    long? cpuLim = c.Resources?.Limits != null && c.Resources.Limits.TryGetValue("cpu", out var cl)
+                        ? ParseCpuToMillis(cl.Value)
+                        : null;
+                    long? memReq = c.Resources?.Requests != null && c.Resources.Requests.TryGetValue("memory", out var mr)
+                        ? ParseQuantityToBytes(mr.Value)
+                        : null;
+                    long? memLim = c.Resources?.Limits != null && c.Resources.Limits.TryGetValue("memory", out var ml)
+                        ? ParseQuantityToBytes(ml.Value)
+                        : null;
+
+                    if (cpuReq.HasValue) totalCpuReq = (totalCpuReq ?? 0) + cpuReq.Value;
+                    if (cpuLim.HasValue) totalCpuLim = (totalCpuLim ?? 0) + cpuLim.Value;
+                    if (memReq.HasValue) totalMemReq = (totalMemReq ?? 0) + memReq.Value;
+                    if (memLim.HasValue) totalMemLim = (totalMemLim ?? 0) + memLim.Value;
+
+                    long? cCpuUsage = null;
+                    long? cMemUsage = null;
+                    if (containerMetricsMap != null && containerMetricsMap.TryGetValue(c.Name, out var cm))
+                    {
+                        cCpuUsage = cm.CpuUsageMillis;
+                        cMemUsage = cm.MemoryUsageBytes;
+                    }
+
+                    containerResources.Add(new K8sContainerResourceUsageDto(
+                        Name: c.Name,
+                        CpuUsageMillis: cCpuUsage,
+                        MemoryUsageBytes: cMemUsage,
+                        CpuRequestMillis: cpuReq,
+                        CpuLimitMillis: cpuLim,
+                        MemoryRequestBytes: memReq,
+                        MemoryLimitBytes: memLim
+                    ));
+                }
 
                 return new K8sPodSummaryDto(
-                    Name: p.Metadata?.Name ?? string.Empty,
-                    Namespace: p.Metadata?.NamespaceProperty ?? "default",
+                    Name: podName,
+                    Namespace: podNs,
                     Phase: p.Status?.Phase ?? "Unknown",
                     NodeName: p.Spec?.NodeName,
                     PodIp: p.Status?.PodIP,
                     RestartCount: restartCount,
                     IsReady: isReady,
                     StartTime: p.Status?.StartTime,
-                    Containers: containers
+                    Containers: containers,
+                    CpuUsageMillis: podMetrics?.CpuUsageMillis,
+                    MemoryUsageBytes: podMetrics?.MemoryUsageBytes,
+                    CpuRequestMillis: totalCpuReq,
+                    CpuLimitMillis: totalCpuLim,
+                    MemoryRequestBytes: totalMemReq,
+                    MemoryLimitBytes: totalMemLim,
+                    ContainerResources: containerResources.Count > 0 ? containerResources : null
                 );
             }).ToList();
         }
@@ -3967,13 +4096,17 @@ public class KubernetesAdapter : IKubernetesAdapter
         }
     }
 
-    private static long ParseCpuToMillis(string? cpu)
+    public static long ParseCpuToMillis(string? cpu)
     {
         if (string.IsNullOrWhiteSpace(cpu)) return 0;
         cpu = cpu.Trim();
         if (cpu.EndsWith("m", StringComparison.OrdinalIgnoreCase))
         {
             if (long.TryParse(cpu.Substring(0, cpu.Length - 1), out var m)) return m;
+        }
+        if (cpu.EndsWith("u", StringComparison.OrdinalIgnoreCase))
+        {
+            if (long.TryParse(cpu.Substring(0, cpu.Length - 1), out var u)) return u / 1_000;
         }
         if (cpu.EndsWith("n", StringComparison.OrdinalIgnoreCase))
         {
@@ -3986,7 +4119,7 @@ public class KubernetesAdapter : IKubernetesAdapter
         return 0;
     }
 
-    private static long ParseQuantityToBytes(string? q)
+    public static long ParseQuantityToBytes(string? q)
     {
         if (string.IsNullOrWhiteSpace(q)) return 0;
         q = q.Trim();
