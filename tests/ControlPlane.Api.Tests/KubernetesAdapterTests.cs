@@ -2146,6 +2146,80 @@ status:
     }
 
     [Fact]
+    public async Task ListPodsAsync_AggregatedLimitsAreNull_WhenAnyContainerIsUnbounded()
+    {
+        static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        };
+
+        // Mirrors monitoring/prometheus-k8s: a bounded sidecar (config-reloader)
+        // alongside an unbounded main container (prometheus). The pod-level
+        // aggregate limit must be null (unbounded), not the sidecar's partial sum.
+        var podsJson = @"{
+            ""items"": [
+                {
+                    ""metadata"": { ""name"": ""prometheus-k8s-0"", ""namespace"": ""monitoring"" },
+                    ""spec"": {
+                        ""containers"": [
+                            {
+                                ""name"": ""prometheus"",
+                                ""resources"": {
+                                    ""requests"": { ""cpu"": ""400m"", ""memory"": ""400Mi"" }
+                                }
+                            },
+                            {
+                                ""name"": ""config-reloader"",
+                                ""resources"": {
+                                    ""requests"": { ""cpu"": ""1m"", ""memory"": ""10Mi"" },
+                                    ""limits"": { ""cpu"": ""10m"", ""memory"": ""50Mi"" }
+                                }
+                            }
+                        ]
+                    },
+                    ""status"": {
+                        ""phase"": ""Running"",
+                        ""conditions"": [ { ""type"": ""Ready"", ""status"": ""True"" } ],
+                        ""containerStatuses"": [ { ""restartCount"": 0 }, { ""restartCount"": 0 } ]
+                    }
+                }
+            ]
+        }";
+
+        var (client, _) = CreateMockK8s(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/api/v1/pods")) return Json(podsJson);
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var adapter = new KubernetesAdapter(client, NullLogger<KubernetesAdapter>.Instance);
+        var pods = await adapter.ListPodsAsync();
+
+        var pod = Assert.Single(pods);
+        // Neither resource is fully bounded: no aggregated limit may be emitted.
+        Assert.Null(pod.CpuLimitMillis);
+        Assert.Null(pod.MemoryLimitBytes);
+        // Requests remain additive (omitted request ≈ 0).
+        Assert.Equal(401L, pod.CpuRequestMillis);
+        Assert.Equal(400L * 1024 * 1024 + 10L * 1024 * 1024, pod.MemoryRequestBytes);
+
+        // Per-container breakdown is unchanged so users can still inspect limits.
+        Assert.NotNull(pod.ContainerResources);
+        Assert.Equal(2, pod.ContainerResources!.Count);
+
+        var prometheus = Assert.Single(pod.ContainerResources, c => c.Name == "prometheus");
+        Assert.Equal(400L, prometheus.CpuRequestMillis);
+        Assert.Null(prometheus.CpuLimitMillis);
+        Assert.Equal(400L * 1024 * 1024, prometheus.MemoryRequestBytes);
+        Assert.Null(prometheus.MemoryLimitBytes);
+
+        var reloader = Assert.Single(pod.ContainerResources, c => c.Name == "config-reloader");
+        Assert.Equal(10L, reloader.CpuLimitMillis);
+        Assert.Equal(50L * 1024 * 1024, reloader.MemoryLimitBytes);
+    }
+
+    [Fact]
     public async Task ListPodsAsync_PropagatesOwnerReferences_AndIgnoresMalformedMetricsTokens()
     {
         const string podsJson = """

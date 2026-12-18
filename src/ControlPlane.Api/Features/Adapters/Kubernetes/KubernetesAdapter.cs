@@ -1336,6 +1336,10 @@ public class KubernetesAdapter : IKubernetesAdapter
                 long? totalCpuLim = null;
                 long? totalMemReq = null;
                 long? totalMemLim = null;
+                // An aggregate limit is only meaningful when EVERY container defines it;
+                // a container without a limit is unbounded, not zero.
+                bool allCpuLimited = true;
+                bool allMemLimited = true;
 
                 foreach (var c in specContainers)
                 {
@@ -1354,8 +1358,10 @@ public class KubernetesAdapter : IKubernetesAdapter
 
                     if (cpuReq.HasValue) totalCpuReq = (totalCpuReq ?? 0) + cpuReq.Value;
                     if (cpuLim.HasValue) totalCpuLim = (totalCpuLim ?? 0) + cpuLim.Value;
+                    else allCpuLimited = false;
                     if (memReq.HasValue) totalMemReq = (totalMemReq ?? 0) + memReq.Value;
                     if (memLim.HasValue) totalMemLim = (totalMemLim ?? 0) + memLim.Value;
+                    else allMemLimited = false;
 
                     long? cCpuUsage = null;
                     long? cMemUsage = null;
@@ -1394,9 +1400,9 @@ public class KubernetesAdapter : IKubernetesAdapter
                     CpuUsageMillis: podMetrics?.CpuUsageMillis,
                     MemoryUsageBytes: podMetrics?.MemoryUsageBytes,
                     CpuRequestMillis: totalCpuReq,
-                    CpuLimitMillis: totalCpuLim,
+                    CpuLimitMillis: allCpuLimited ? totalCpuLim : null,
                     MemoryRequestBytes: totalMemReq,
-                    MemoryLimitBytes: totalMemLim,
+                    MemoryLimitBytes: allMemLimited ? totalMemLim : null,
                     ContainerResources: containerResources.Count > 0 ? containerResources : null,
                     OwnerReferences: ownerRefs is { Count: > 0 } ? ownerRefs : null
                 );
