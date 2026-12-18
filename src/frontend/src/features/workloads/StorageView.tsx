@@ -6,12 +6,15 @@ import {
   Search,
   Layers,
   Boxes,
+  Info,
 } from 'lucide-react'
 import { Input } from '../../components/ui/input'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Select } from '../../components/ui/select'
 import { useStorageOverview } from './useWorkloads'
+import { ResourceInfoDrawer } from './ResourceInfoDrawer'
+import type { ResourceInspectTarget } from '../../api/workloads'
 
 interface StorageViewProps {
   clusterId: string
@@ -37,6 +40,7 @@ export function StorageView({
 }: StorageViewProps) {
   const [searchTerm, setSearchTerm] = useState('')
   const [localNamespace, setLocalNamespace] = useState(selectedNamespace || '')
+  const [inspectTarget, setInspectTarget] = useState<ResourceInspectTarget | null>(null)
 
   useEffect(() => {
     if (selectedNamespace !== undefined) {
@@ -123,9 +127,19 @@ export function StorageView({
         <div className="flex items-center gap-2 flex-wrap">
           <span className="text-xs font-semibold text-zinc-400">Storage Classes:</span>
           {storageClasses.map((sc) => (
-            <div
+            <button
               key={sc.name}
-              className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-zinc-900 border border-zinc-800 text-xs font-mono"
+              type="button"
+              onClick={() =>
+                setInspectTarget({
+                  clusterId,
+                  kind: 'StorageClass',
+                  name: sc.name,
+                  namespaceName: null,
+                })
+              }
+              className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-sky-500/40 hover:bg-zinc-800/80 text-xs font-mono transition-colors cursor-pointer"
+              title={`Inspect StorageClass ${sc.name}`}
             >
               <span className="font-bold text-zinc-200">{sc.name}</span>
               <span className="text-zinc-500 text-[10px]">({sc.provisioner.split('/').pop()})</span>
@@ -134,7 +148,7 @@ export function StorageView({
                   Default
                 </span>
               )}
-            </div>
+            </button>
           ))}
         </div>
       )}
@@ -223,6 +237,7 @@ export function StorageView({
                   <th className="p-3">Storage Class</th>
                   <th className="p-3">Access Mode</th>
                   <th className="p-3">Mounting Workload / Pod</th>
+                  <th className="p-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/60 font-mono">
@@ -239,7 +254,18 @@ export function StorageView({
                     && physicalBytes > pvc.usedBytes + Math.max(256 * 1024 * 1024, (pvc.capacityBytes ?? 0) * 0.05))
 
                   return (
-                    <tr key={`${pvc.namespace}-${pvc.name}`} className="hover:bg-zinc-800/40 transition-colors">
+                    <tr
+                      key={`${pvc.namespace}-${pvc.name}`}
+                      onClick={() =>
+                        setInspectTarget({
+                          clusterId,
+                          kind: 'PersistentVolumeClaim',
+                          name: pvc.name,
+                          namespaceName: pvc.namespace,
+                        })
+                      }
+                      className="hover:bg-zinc-800/40 transition-colors cursor-pointer"
+                    >
                       <td className="p-3 font-semibold text-zinc-100 flex items-center gap-1.5">
                         <HardDrive className="h-3.5 w-3.5 text-amber-400 shrink-0" />
                         <span>{pvc.name}</span>
@@ -339,18 +365,49 @@ export function StorageView({
                         {pvc.mountingPods && pvc.mountingPods.length > 0 ? (
                           <div className="flex flex-wrap gap-1">
                             {pvc.mountingPods.map((pod) => (
-                              <span
+                              <button
                                 key={pod}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-950 border border-zinc-800 text-emerald-400 text-[10px]"
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setInspectTarget({
+                                    clusterId,
+                                    kind: 'Pod',
+                                    name: pod,
+                                    namespaceName: pvc.namespace,
+                                  })
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-950 border border-zinc-800 hover:border-sky-500/40 text-emerald-400 hover:text-sky-300 text-[10px] cursor-pointer"
+                                title={`Inspect Pod ${pod}`}
                               >
                                 <Boxes className="h-2.5 w-2.5" />
                                 {pod}
-                              </span>
+                              </button>
                             ))}
                           </div>
                         ) : (
                           <span className="text-zinc-600">Unmounted</span>
                         )}
+                      </td>
+                      <td className="p-3 text-right font-sans">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setInspectTarget({
+                              clusterId,
+                              kind: 'PersistentVolumeClaim',
+                              name: pvc.name,
+                              namespaceName: pvc.namespace,
+                            })
+                          }}
+                          className="h-7 px-2.5 text-xs border-zinc-700 bg-zinc-900/80 hover:bg-zinc-800 text-zinc-300 hover:text-sky-300 gap-1.5 cursor-pointer"
+                          title={`Inspect PVC ${pvc.name}`}
+                        >
+                          <Info className="h-3 w-3 text-sky-400" />
+                          <span>Info</span>
+                        </Button>
                       </td>
                     </tr>
                   )
@@ -366,6 +423,11 @@ export function StorageView({
           </div>
         )}
       </div>
+      <ResourceInfoDrawer
+        target={inspectTarget}
+        isOpen={Boolean(inspectTarget)}
+        onClose={() => setInspectTarget(null)}
+      />
     </div>
   )
 }

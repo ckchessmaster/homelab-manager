@@ -24,7 +24,7 @@ namespace ControlPlane.Api.Tests;
 
 public class McpServerTests
 {
-    private (ControlPlaneDbContext Db, SqliteConnection Conn, IServiceProvider Sp) CreateTestServiceProvider()
+    private (ControlPlaneDbContext Db, SqliteConnection Conn, IServiceProvider Sp) CreateTestServiceProvider(bool registerWorkloadService = false)
     {
         var conn = new SqliteConnection("Data Source=:memory:");
         conn.Open();
@@ -44,6 +44,10 @@ public class McpServerTests
         services.AddScoped<IDiscoveryService, DiscoveryService>();
         services.AddScoped<Features.Adapters.Proxmox.IProxmoxClient, FakeProxmoxClient>();
         services.AddScoped<Features.Adapters.Kubernetes.IKubernetesAdapter, FakeKubernetesAdapter>();
+        if (registerWorkloadService)
+        {
+            services.AddScoped<Features.Workloads.IWorkloadService, FakeWorkloadService>();
+        }
         services.Configure<Features.Adapters.Proxmox.ProxmoxOptions>(_ => { });
         services.AddScoped<ControlPlaneMcpTools>();
 
@@ -292,6 +296,27 @@ public class McpServerTests
         Assert.True(root.TryGetProperty("vitals", out var vitalsProp));
     }
 
+    [Fact]
+    public async Task DescribeKubernetesResource_RespectsIncludeLiveYamlAndSecretRedaction()
+    {
+        var (db, conn, sp) = CreateTestServiceProvider(registerWorkloadService: true);
+        using var _ = conn;
+        using var __ = db;
+
+        using var scope = sp.CreateScope();
+        var tools = scope.ServiceProvider.GetRequiredService<ControlPlaneMcpTools>();
+
+        var compact = await tools.describe_kubernetes_resource("Secret", "db-creds", "apps");
+        var compactJson = JsonSerializer.Serialize(compact);
+        Assert.DoesNotContain("LiveYaml", compactJson);
+        Assert.Contains("SecretsMasked", compactJson);
+
+        var full = await tools.describe_kubernetes_resource("Secret", "db-creds", "apps", includeLiveYaml: true);
+        var fullJson = JsonSerializer.Serialize(full);
+        Assert.Contains("LiveYaml", fullJson);
+        Assert.Contains("REDACTED", fullJson);
+    }
+
 
 
     private class FakeProxmoxClient : Features.Adapters.Proxmox.IProxmoxClient
@@ -316,5 +341,128 @@ public class McpServerTests
         public Task<bool> UncordonNodeAsync(string nodeName, CancellationToken ct = default) => Task.FromResult(true);
         public Task<Features.Adapters.Kubernetes.K8sDrainResult> DrainNodeAsync(string nodeName, TimeSpan timeout, bool ignoreDaemonSets = true, bool deleteEmptyDirData = true, CancellationToken ct = default, Func<string, Task>? onProgress = null) => Task.FromResult(new Features.Adapters.Kubernetes.K8sDrainResult(nodeName, true, 0, 0, null));
         public Task<Features.Adapters.Kubernetes.K8sNodeStatus?> GetNodeStatusAsync(string nodeName, CancellationToken ct = default) => Task.FromResult<Features.Adapters.Kubernetes.K8sNodeStatus?>(null);
+
+        public Task<Features.Adapters.Kubernetes.K8sResourceDescribeDto?> DescribeResourceAsync(string kind, string name, string? namespaceName = null, string? apiVersion = null, CancellationToken ct = default)
+        {
+            return Task.FromResult<Features.Adapters.Kubernetes.K8sResourceDescribeDto?>(new Features.Adapters.Kubernetes.K8sResourceDescribeDto(
+                ClusterId: "k8s-1",
+                Kind: kind,
+                ApiVersion: apiVersion ?? "v1",
+                Name: name,
+                Namespace: namespaceName,
+                IsClusterScoped: false,
+                Uid: "uid-secret",
+                CreationTimestamp: DateTime.UtcNow,
+                StatusSummary: "Opaque",
+                StatusSeverity: "Healthy",
+                Labels: new Dictionary<string, string>(),
+                Annotations: new Dictionary<string, string>(),
+                OwnerReferences: new List<Features.Adapters.Kubernetes.K8sOwnerReferenceDto>(),
+                Conditions: new List<Features.Adapters.Kubernetes.K8sResourceConditionDto>(),
+                Sections: new List<Features.Adapters.Kubernetes.K8sResourceSectionDto>(),
+                ContainerStatuses: null,
+                InitContainerStatuses: null,
+                RelatedPods: null,
+                Events: new List<Features.Adapters.Kubernetes.K8sEventDto>(),
+                LiveYaml: "kind: Secret\ndata:\n  password: <REDACTED: 12 bytes>",
+                SecretsMasked: true
+            ));
+        }
+    }
+
+    private sealed class FakeWorkloadService : Features.Workloads.IWorkloadService
+    {
+        public Task<Features.Workloads.WorkloadAggregationResultDto> GetAggregatedWorkloadsAsync(string? clusterId = null, string? namespaceName = null, CancellationToken ct = default)
+            => Task.FromResult(new Features.Workloads.WorkloadAggregationResultDto(new List<Features.Workloads.WorkloadSummaryDto>(), new List<string>(), new List<string>(), 0, 0));
+        public Task<Features.Workloads.WorkloadAggregationResultDto> GetAggregatedWorkloadsAsync(string? clusterId, string? namespaceName, bool includeAll, CancellationToken ct = default)
+            => Task.FromResult(new Features.Workloads.WorkloadAggregationResultDto(new List<Features.Workloads.WorkloadSummaryDto>(), new List<string>(), new List<string>(), 0, 0));
+        public Task<Features.Adapters.Kubernetes.K8sAppBundleDto?> GetAppBundleAsync(string clusterId, string namespaceName, string appName, CancellationToken ct = default)
+            => Task.FromResult<Features.Adapters.Kubernetes.K8sAppBundleDto?>(null);
+        public Task<string?> GetResourceYamlAsync(string clusterId, string namespaceName, string name, string? kind = null, CancellationToken ct = default)
+            => Task.FromResult<string?>(null);
+        public Task<Features.Adapters.Kubernetes.K8sApplyResultDto> ApplyManifestYamlAsync(string clusterId, string yamlContent, bool dryRun = false, CancellationToken ct = default)
+            => Task.FromResult(new Features.Adapters.Kubernetes.K8sApplyResultDto(true, "ok", new List<string>()));
+        public Task<bool> DeleteAppBundleAsync(string clusterId, string namespaceName, string appName, Features.Adapters.Kubernetes.K8sDeleteOptionsDto options, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<List<Features.Adapters.Kubernetes.K8sPodSummaryDto>> GetWorkloadPodsAsync(string clusterId, string namespaceName, string workloadName, CancellationToken ct = default)
+            => Task.FromResult(new List<Features.Adapters.Kubernetes.K8sPodSummaryDto>());
+        public Task<bool> RestartWorkloadAsync(string clusterId, string namespaceName, string name, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<bool> RestartWorkloadAsync(string clusterId, string namespaceName, string name, string kind, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<bool> RecreateWorkloadPodsAsync(string clusterId, string namespaceName, string name, string kind = "Deployment", CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<bool> ScaleWorkloadAsync(string clusterId, string namespaceName, string name, int replicas, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<bool> TriggerCronJobAsync(string clusterId, string namespaceName, string cronJobName, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<bool> UpdateWorkloadImageAsync(string clusterId, string namespaceName, string name, string newImage, string? kind = "Deployment", string? containerName = null, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<List<Features.Adapters.Kubernetes.K8sServiceSummaryDto>> ListServicesAsync(string clusterId, string? namespaceName = null, CancellationToken ct = default)
+            => Task.FromResult(new List<Features.Adapters.Kubernetes.K8sServiceSummaryDto>());
+        public Task<Features.Adapters.Kubernetes.K8sServiceDetailDto?> GetServiceAsync(string clusterId, string namespaceName, string serviceName, CancellationToken ct = default)
+            => Task.FromResult<Features.Adapters.Kubernetes.K8sServiceDetailDto?>(null);
+        public Task<Features.Adapters.Kubernetes.K8sResourceOperationResultDto> UpdateServiceAsync(string clusterId, string namespaceName, string serviceName, Features.Adapters.Kubernetes.K8sUpdateServiceRequestDto request, CancellationToken ct = default)
+            => Task.FromResult(new Features.Adapters.Kubernetes.K8sResourceOperationResultDto(true, "ok", serviceName));
+        public Task<List<Features.Adapters.Kubernetes.K8sIngressSummaryDto>> ListIngressesAsync(string clusterId, string? namespaceName = null, CancellationToken ct = default)
+            => Task.FromResult(new List<Features.Adapters.Kubernetes.K8sIngressSummaryDto>());
+        public Task<Features.Adapters.Kubernetes.K8sIngressDetailDto?> GetIngressAsync(string clusterId, string namespaceName, string ingressName, CancellationToken ct = default)
+            => Task.FromResult<Features.Adapters.Kubernetes.K8sIngressDetailDto?>(null);
+        public Task<Features.Adapters.Kubernetes.K8sResourceOperationResultDto> UpdateIngressAsync(string clusterId, string namespaceName, string ingressName, Features.Adapters.Kubernetes.K8sUpdateIngressRequestDto request, CancellationToken ct = default)
+            => Task.FromResult(new Features.Adapters.Kubernetes.K8sResourceOperationResultDto(true, "ok", ingressName));
+        public Task<List<Features.Adapters.Kubernetes.K8sCertificateSummaryDto>> ListCertificatesAsync(string clusterId, string? namespaceName = null, CancellationToken ct = default)
+            => Task.FromResult(new List<Features.Adapters.Kubernetes.K8sCertificateSummaryDto>());
+        public Task<Features.Adapters.Kubernetes.K8sStorageOverviewDto> GetStorageOverviewAsync(string clusterId, string? namespaceName = null, CancellationToken ct = default)
+            => Task.FromResult(new Features.Adapters.Kubernetes.K8sStorageOverviewDto(0, 0, 0, new List<Features.Adapters.Kubernetes.K8sPvcSummaryDto>(), new List<Features.Adapters.Kubernetes.K8sStorageClassDto>(), false));
+        public Task<Features.Adapters.Kubernetes.K8sClusterVitalsDto> GetClusterVitalsAsync(string clusterId, CancellationToken ct = default)
+            => Task.FromResult(new Features.Adapters.Kubernetes.K8sClusterVitalsDto(false, 0, 0, 0, 0, new List<Features.Adapters.Kubernetes.K8sNodeVitalDto>(), new List<Features.Adapters.Kubernetes.K8sPodVitalDto>()));
+        public Task<bool> DeleteNamespaceAsync(string clusterId, string namespaceName, string confirmedName, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<bool> CreateNamespaceAsync(string clusterId, string namespaceName, Dictionary<string, string>? labels = null, Dictionary<string, string>? annotations = null, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<List<Features.Adapters.Kubernetes.K8sSecretSummaryDto>> ListSecretsAsync(string clusterId, string? namespaceName = null, CancellationToken ct = default)
+            => Task.FromResult(new List<Features.Adapters.Kubernetes.K8sSecretSummaryDto>());
+        public Task<Features.Adapters.Kubernetes.K8sSecretDetailDto?> GetSecretAsync(string clusterId, string namespaceName, string secretName, bool maskValues = true, CancellationToken ct = default)
+            => Task.FromResult<Features.Adapters.Kubernetes.K8sSecretDetailDto?>(null);
+        public Task<Features.Adapters.Kubernetes.K8sResourceOperationResultDto> CreateSecretAsync(string clusterId, string namespaceName, Features.Adapters.Kubernetes.K8sCreateSecretRequestDto request, CancellationToken ct = default)
+            => Task.FromResult(new Features.Adapters.Kubernetes.K8sResourceOperationResultDto(true, "ok", request.Name));
+        public Task<Features.Adapters.Kubernetes.K8sResourceOperationResultDto> UpdateSecretAsync(string clusterId, string namespaceName, string secretName, Features.Adapters.Kubernetes.K8sCreateSecretRequestDto request, CancellationToken ct = default)
+            => Task.FromResult(new Features.Adapters.Kubernetes.K8sResourceOperationResultDto(true, "ok", secretName));
+        public Task<bool> DeleteSecretAsync(string clusterId, string namespaceName, string secretName, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<List<Features.Adapters.Kubernetes.K8sConfigMapSummaryDto>> ListConfigMapsAsync(string clusterId, string? namespaceName = null, CancellationToken ct = default)
+            => Task.FromResult(new List<Features.Adapters.Kubernetes.K8sConfigMapSummaryDto>());
+        public Task<Features.Adapters.Kubernetes.K8sConfigMapDetailDto?> GetConfigMapAsync(string clusterId, string namespaceName, string configMapName, CancellationToken ct = default)
+            => Task.FromResult<Features.Adapters.Kubernetes.K8sConfigMapDetailDto?>(null);
+        public Task<Features.Adapters.Kubernetes.K8sResourceOperationResultDto> CreateConfigMapAsync(string clusterId, string namespaceName, Features.Adapters.Kubernetes.K8sCreateConfigMapRequestDto request, CancellationToken ct = default)
+            => Task.FromResult(new Features.Adapters.Kubernetes.K8sResourceOperationResultDto(true, "ok", request.Name));
+        public Task<Features.Adapters.Kubernetes.K8sResourceOperationResultDto> UpdateConfigMapAsync(string clusterId, string namespaceName, string configMapName, Features.Adapters.Kubernetes.K8sCreateConfigMapRequestDto request, CancellationToken ct = default)
+            => Task.FromResult(new Features.Adapters.Kubernetes.K8sResourceOperationResultDto(true, "ok", configMapName));
+        public Task<bool> DeleteConfigMapAsync(string clusterId, string namespaceName, string configMapName, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<List<Features.Adapters.Kubernetes.Helm.HelmReleaseSummaryDto>> ListHelmReleasesAsync(string clusterId, string? namespaceName = null, CancellationToken ct = default)
+            => Task.FromResult(new List<Features.Adapters.Kubernetes.Helm.HelmReleaseSummaryDto>());
+        public Task<Features.Adapters.Kubernetes.Helm.HelmReleaseDetailDto?> GetHelmReleaseAsync(string clusterId, string namespaceName, string releaseName, CancellationToken ct = default)
+            => Task.FromResult<Features.Adapters.Kubernetes.Helm.HelmReleaseDetailDto?>(null);
+        public Task<List<Features.Adapters.Kubernetes.Helm.HelmReleaseRevisionDto>> GetHelmReleaseHistoryAsync(string clusterId, string namespaceName, string releaseName, CancellationToken ct = default)
+            => Task.FromResult(new List<Features.Adapters.Kubernetes.Helm.HelmReleaseRevisionDto>());
+        public Task<Features.Adapters.Kubernetes.Helm.HelmOperationResultDto> InstallOrUpgradeHelmReleaseAsync(string clusterId, Features.Adapters.Kubernetes.Helm.InstallHelmReleaseRequestDto request, CancellationToken ct = default)
+            => Task.FromResult(new Features.Adapters.Kubernetes.Helm.HelmOperationResultDto(true, "ok"));
+        public Task<Features.Adapters.Kubernetes.Helm.HelmOperationResultDto> RollbackHelmReleaseAsync(string clusterId, string namespaceName, string releaseName, int revision, CancellationToken ct = default)
+            => Task.FromResult(new Features.Adapters.Kubernetes.Helm.HelmOperationResultDto(true, "ok"));
+        public Task<Features.Adapters.Kubernetes.Helm.HelmOperationResultDto> UninstallHelmReleaseAsync(string clusterId, string namespaceName, string releaseName, CancellationToken ct = default)
+            => Task.FromResult(new Features.Adapters.Kubernetes.Helm.HelmOperationResultDto(true, "ok"));
+        public IReadOnlyList<Features.Adapters.Kubernetes.Helm.HelmCatalogItemDto> GetHelmCatalog()
+            => Array.Empty<Features.Adapters.Kubernetes.Helm.HelmCatalogItemDto>();
+        public Task<string> GetPodLogsAsync(string clusterId, string namespaceName, string podName, string? container = null, int? tailLines = 100, CancellationToken ct = default)
+            => Task.FromResult(string.Empty);
+        public Task<Features.Adapters.Kubernetes.K8sResourceDescribeDto?> DescribeResourceAsync(string clusterId, string kind, string name, string? namespaceName = null, string? apiVersion = null, CancellationToken ct = default)
+            => new FakeKubernetesAdapter().DescribeResourceAsync(kind, name, namespaceName, apiVersion, ct);
+        public Task<List<Features.Adapters.Kubernetes.K8sDeploymentRevisionDto>> GetDeploymentRevisionsAsync(string clusterId, string namespaceName, string deploymentName, CancellationToken ct = default)
+            => Task.FromResult(new List<Features.Adapters.Kubernetes.K8sDeploymentRevisionDto>());
+        public Task<bool> RollbackDeploymentAsync(string clusterId, string namespaceName, string deploymentName, int revision, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<List<Features.Adapters.Kubernetes.K8sEventDto>> GetClusterEventsAsync(string? clusterId, string? namespaceName = null, string? type = null, CancellationToken ct = default)
+            => Task.FromResult(new List<Features.Adapters.Kubernetes.K8sEventDto>());
     }
 }

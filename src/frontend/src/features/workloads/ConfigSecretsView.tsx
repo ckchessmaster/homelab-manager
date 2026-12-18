@@ -15,6 +15,7 @@ import {
   Loader2,
   Edit,
   Boxes,
+  Info,
 } from 'lucide-react'
 import {
   isConnectionString,
@@ -48,6 +49,8 @@ import {
   useDeleteConfigMap,
 } from './useKubernetesResources'
 import type { K8sSecretSummary, K8sConfigMapSummary } from '../../api/kubernetesResources'
+import type { ResourceInspectTarget } from '../../api/workloads'
+import { ResourceInfoDrawer } from './ResourceInfoDrawer'
 import { useAuthUser } from '../auth/useAuthUser'
 
 interface ConfigSecretsViewProps {
@@ -81,6 +84,7 @@ export function ConfigSecretsView({
   // Inspection, Editing & Deletion Modals
   const [inspectSecret, setInspectSecret] = useState<K8sSecretSummary | null>(null)
   const [inspectConfigMap, setInspectConfigMap] = useState<K8sConfigMapSummary | null>(null)
+  const [describeTarget, setDescribeTarget] = useState<ResourceInspectTarget | null>(null)
   const [editingSecret, setEditingSecret] = useState<K8sSecretSummary | null>(null)
   const [editingConfigMap, setEditingConfigMap] = useState<K8sConfigMapSummary | null>(null)
   const [deletingSecret, setDeletingSecret] = useState<K8sSecretSummary | null>(null)
@@ -424,6 +428,22 @@ export function ConfigSecretsView({
                         <div className="flex items-center justify-end gap-1.5">
                           <button
                             type="button"
+                            onClick={() =>
+                              setDescribeTarget({
+                                clusterId,
+                                kind: 'Secret',
+                                name: s.name,
+                                namespaceName: s.namespace,
+                              })
+                            }
+                            className="px-2 py-1 rounded text-[11px] font-medium text-zinc-300 hover:text-sky-300 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 transition-colors cursor-pointer inline-flex items-center gap-1"
+                            title="Describe Secret metadata, events, and masked YAML"
+                          >
+                            <Info className="h-3 w-3 text-sky-400" />
+                            Info
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => setInspectSecret(s)}
                             className="px-2 py-1 rounded text-[11px] font-medium text-purple-300 hover:text-white bg-purple-950/30 hover:bg-purple-900/50 border border-purple-800/40 transition-colors cursor-pointer"
                           >
@@ -570,6 +590,22 @@ export function ConfigSecretsView({
                         <div className="flex items-center justify-end gap-1.5">
                           <button
                             type="button"
+                            onClick={() =>
+                              setDescribeTarget({
+                                clusterId,
+                                kind: 'ConfigMap',
+                                name: c.name,
+                                namespaceName: c.namespace,
+                              })
+                            }
+                            className="px-2 py-1 rounded text-[11px] font-medium text-zinc-300 hover:text-sky-300 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 transition-colors cursor-pointer inline-flex items-center gap-1"
+                            title="Describe ConfigMap metadata, events, and live YAML"
+                          >
+                            <Info className="h-3 w-3 text-sky-400" />
+                            Info
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => setInspectConfigMap(c)}
                             className="px-2 py-1 rounded text-[11px] font-medium text-sky-300 hover:text-white bg-sky-950/30 hover:bg-sky-900/50 border border-sky-800/40 transition-colors cursor-pointer"
                           >
@@ -606,6 +642,12 @@ export function ConfigSecretsView({
           )}
         </div>
       )}
+
+      <ResourceInfoDrawer
+        target={describeTarget}
+        isOpen={Boolean(describeTarget)}
+        onClose={() => setDescribeTarget(null)}
+      />
 
       {/* INSPECT SECRET MODAL */}
       {inspectSecret && (

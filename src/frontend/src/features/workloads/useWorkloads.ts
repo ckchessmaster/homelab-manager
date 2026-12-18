@@ -26,6 +26,7 @@ import {
   deleteNamespace,
   createNamespace,
   getPodLogs,
+  describeKubernetesResource,
   getWorkloadRevisions,
   rollbackWorkloadRevision,
   getClusterEvents,
@@ -36,6 +37,9 @@ import {
   type UpdateWorkloadImagePayload,
   type WorkloadAggregationResult,
   type PodSummary,
+  type PodLogsResult,
+  type ResourceDescribeResult,
+  type ResourceInspectTarget,
   type AppBundle,
   type IngressSummary,
   type K8sIngressDetail,
@@ -412,16 +416,45 @@ export function usePodLogs(
   podName?: string,
   container?: string,
   tailLines: number = 100,
-  enabled: boolean = true
+  enabled: boolean = true,
+  previous: boolean = false
 ) {
-  return useQuery<{ podName: string; container?: string; logs: string }>({
-    queryKey: ['podLogs', clusterId, namespaceName, podName, container, tailLines],
+  return useQuery<PodLogsResult>({
+    queryKey: ['podLogs', clusterId, namespaceName, podName, container, tailLines, previous],
     queryFn: () =>
       clusterId && namespaceName && podName
-        ? getPodLogs(clusterId, namespaceName, podName, container, tailLines)
-        : Promise.resolve({ podName: podName || '', logs: '' }),
+        ? getPodLogs(clusterId, namespaceName, podName, container, tailLines, previous)
+        : Promise.resolve({ podName: podName || '', logs: '', previous }),
     enabled: Boolean(enabled && clusterId && namespaceName && podName),
     refetchInterval: 4000,
+  })
+}
+
+export function useResourceDescribe(
+  target: ResourceInspectTarget | null | undefined,
+  enabled: boolean = true
+) {
+  return useQuery<ResourceDescribeResult>({
+    queryKey: [
+      'resourceDescribe',
+      target?.clusterId,
+      target?.kind,
+      target?.name,
+      target?.namespaceName || 'cluster-wide',
+      target?.apiVersion || '',
+    ],
+    queryFn: () =>
+      target && target.clusterId && target.kind && target.name
+        ? describeKubernetesResource(
+            target.clusterId,
+            target.kind,
+            target.name,
+            target.namespaceName,
+            target.apiVersion
+          )
+        : Promise.reject(new Error('Missing resource target')),
+    enabled: Boolean(enabled && target?.clusterId && target?.kind && target?.name),
+    refetchInterval: 5000,
   })
 }
 

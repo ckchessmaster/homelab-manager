@@ -184,6 +184,15 @@ public interface IKubernetesAdapter
     Task<string> GetPodLogsAsync(string namespaceName, string podName, string? container = null, int? tailLines = 100, CancellationToken ct = default)
         => Task.FromResult(string.Empty);
 
+    async Task<K8sPodLogsResultDto> GetPodLogsDetailedAsync(string namespaceName, string podName, string? container = null, int? tailLines = 100, bool previous = false, CancellationToken ct = default)
+    {
+        var logs = await GetPodLogsAsync(namespaceName, podName, container, tailLines, ct);
+        return new K8sPodLogsResultDto(podName, container, logs, previous);
+    }
+
+    Task<K8sResourceDescribeDto?> DescribeResourceAsync(string kind, string name, string? namespaceName = null, string? apiVersion = null, CancellationToken ct = default)
+        => Task.FromResult<K8sResourceDescribeDto?>(null);
+
     // Deployment Revisions & Rollback
     Task<List<K8sDeploymentRevisionDto>> GetDeploymentRevisionsAsync(string namespaceName, string deploymentName, CancellationToken ct = default)
         => Task.FromResult(new List<K8sDeploymentRevisionDto>());

@@ -20,6 +20,7 @@ import {
   Activity,
   Sparkles,
   SquareTerminal,
+  Info,
 } from 'lucide-react'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
@@ -71,6 +72,7 @@ interface WorkloadCardProps {
   onOpenPods: (workload: WorkloadSummary, initialTab?: PodDetailTab) => void
   onEdit?: (workload: WorkloadSummary) => void
   onDelete?: (workload: WorkloadSummary) => void
+  onInspectInfo?: (workload: WorkloadSummary) => void
   isOperator: boolean
   canExecPods?: boolean
 }
@@ -81,6 +83,7 @@ export function WorkloadCard({
   onOpenPods,
   onEdit,
   onDelete,
+  onInspectInfo,
   isOperator,
   canExecPods,
 }: WorkloadCardProps) {
@@ -443,6 +446,19 @@ export function WorkloadCard({
               </>
             )
           ) : null}
+
+          {onInspectInfo && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => onInspectInfo(workload)}
+              className="h-7 text-xs px-2 text-zinc-300 hover:text-sky-300 hover:bg-sky-950/40 gap-1"
+              title="Inspect live status, events, and YAML"
+            >
+              <Info className="h-3 w-3 text-sky-400" />
+              Info
+            </Button>
+          )}
 
           {isOperator && onEdit && (
             <Button

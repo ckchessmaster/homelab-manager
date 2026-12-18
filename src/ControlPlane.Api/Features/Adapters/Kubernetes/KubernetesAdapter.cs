@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using ControlPlane.Api.Features.Adapters.Config;
 using k8s;
@@ -1316,90 +1317,8 @@ public class KubernetesAdapter : IKubernetesAdapter
             {
                 var podName = p.Metadata?.Name ?? string.Empty;
                 var podNs = p.Metadata?.NamespaceProperty ?? "default";
-                var restartCount = p.Status?.ContainerStatuses?.Sum(cs => cs.RestartCount) ?? 0;
-                var isReady = p.Status?.Conditions?
-                    .Any(c => string.Equals(c.Type, "Ready", StringComparison.OrdinalIgnoreCase) && string.Equals(c.Status, "True", StringComparison.OrdinalIgnoreCase)) ?? false;
-
-                var specContainers = p.Spec?.Containers ?? new List<V1Container>();
-                var containers = specContainers
-                    .Where(c => !string.IsNullOrEmpty(c.Name))
-                    .Select(c => c.Name)
-                    .ToList();
-
                 metricsByPod.TryGetValue($"{podNs}/{podName}", out var podMetrics);
-                var containerMetricsMap = podMetrics?.Containers
-                    .GroupBy(cm => cm.Name, StringComparer.OrdinalIgnoreCase)
-                    .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
-
-                var containerResources = new List<K8sContainerResourceUsageDto>();
-                long? totalCpuReq = null;
-                long? totalCpuLim = null;
-                long? totalMemReq = null;
-                long? totalMemLim = null;
-
-                foreach (var c in specContainers)
-                {
-                    long? cpuReq = c.Resources?.Requests != null && c.Resources.Requests.TryGetValue("cpu", out var cr)
-                        ? ParseCpuToMillis(cr.Value)
-                        : null;
-                    long? cpuLim = c.Resources?.Limits != null && c.Resources.Limits.TryGetValue("cpu", out var cl)
-                        ? ParseCpuToMillis(cl.Value)
-                        : null;
-                    long? memReq = c.Resources?.Requests != null && c.Resources.Requests.TryGetValue("memory", out var mr)
-                        ? ParseQuantityToBytes(mr.Value)
-                        : null;
-                    long? memLim = c.Resources?.Limits != null && c.Resources.Limits.TryGetValue("memory", out var ml)
-                        ? ParseQuantityToBytes(ml.Value)
-                        : null;
-
-                    if (cpuReq.HasValue) totalCpuReq = (totalCpuReq ?? 0) + cpuReq.Value;
-                    if (cpuLim.HasValue) totalCpuLim = (totalCpuLim ?? 0) + cpuLim.Value;
-                    if (memReq.HasValue) totalMemReq = (totalMemReq ?? 0) + memReq.Value;
-                    if (memLim.HasValue) totalMemLim = (totalMemLim ?? 0) + memLim.Value;
-
-                    long? cCpuUsage = null;
-                    long? cMemUsage = null;
-                    if (containerMetricsMap != null && !string.IsNullOrEmpty(c.Name) && containerMetricsMap.TryGetValue(c.Name, out var cm))
-                    {
-                        cCpuUsage = cm.CpuUsageMillis;
-                        cMemUsage = cm.MemoryUsageBytes;
-                    }
-
-                    containerResources.Add(new K8sContainerResourceUsageDto(
-                        Name: c.Name ?? string.Empty,
-                        CpuUsageMillis: cCpuUsage,
-                        MemoryUsageBytes: cMemUsage,
-                        CpuRequestMillis: cpuReq,
-                        CpuLimitMillis: cpuLim,
-                        MemoryRequestBytes: memReq,
-                        MemoryLimitBytes: memLim
-                    ));
-                }
-
-                var ownerRefs = p.Metadata?.OwnerReferences?
-                    .Where(o => !string.IsNullOrWhiteSpace(o.Kind) && !string.IsNullOrWhiteSpace(o.Name))
-                    .Select(o => new K8sOwnerReferenceDto(o.Kind, o.Name))
-                    .ToList();
-
-                return new K8sPodSummaryDto(
-                    Name: podName,
-                    Namespace: podNs,
-                    Phase: p.Status?.Phase ?? "Unknown",
-                    NodeName: p.Spec?.NodeName,
-                    PodIp: p.Status?.PodIP,
-                    RestartCount: restartCount,
-                    IsReady: isReady,
-                    StartTime: p.Status?.StartTime,
-                    Containers: containers,
-                    CpuUsageMillis: podMetrics?.CpuUsageMillis,
-                    MemoryUsageBytes: podMetrics?.MemoryUsageBytes,
-                    CpuRequestMillis: totalCpuReq,
-                    CpuLimitMillis: totalCpuLim,
-                    MemoryRequestBytes: totalMemReq,
-                    MemoryLimitBytes: totalMemLim,
-                    ContainerResources: containerResources.Count > 0 ? containerResources : null,
-                    OwnerReferences: ownerRefs is { Count: > 0 } ? ownerRefs : null
-                );
+                return MapPodSummary(p, podMetrics);
             }).ToList();
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1417,6 +1336,302 @@ public class KubernetesAdapter : IKubernetesAdapter
             _logger.LogError(ex, "Failed to list Kubernetes pods");
             return new List<K8sPodSummaryDto>();
         }
+    }
+
+    private static K8sPodSummaryDto MapPodSummary(V1Pod p, K8sPodMetricsDto? podMetrics = null)
+    {
+        var podName = p.Metadata?.Name ?? string.Empty;
+        var podNs = p.Metadata?.NamespaceProperty ?? "default";
+        var isReady = p.Status?.Conditions?
+            .Any(c => string.Equals(c.Type, "Ready", StringComparison.OrdinalIgnoreCase) && string.Equals(c.Status, "True", StringComparison.OrdinalIgnoreCase)) ?? false;
+
+        var specContainers = p.Spec?.Containers ?? new List<V1Container>();
+        var containers = specContainers
+            .Where(c => !string.IsNullOrEmpty(c.Name))
+            .Select(c => c.Name)
+            .ToList();
+
+        var containerMetricsMap = podMetrics?.Containers
+            .GroupBy(cm => cm.Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        var containerResources = new List<K8sContainerResourceUsageDto>();
+        long? totalCpuReq = null;
+        long? totalCpuLim = null;
+        long? totalMemReq = null;
+        long? totalMemLim = null;
+
+        foreach (var c in specContainers)
+        {
+            long? cpuReq = c.Resources?.Requests != null && c.Resources.Requests.TryGetValue("cpu", out var cr)
+                ? ParseCpuToMillis(cr.Value)
+                : null;
+            long? cpuLim = c.Resources?.Limits != null && c.Resources.Limits.TryGetValue("cpu", out var cl)
+                ? ParseCpuToMillis(cl.Value)
+                : null;
+            long? memReq = c.Resources?.Requests != null && c.Resources.Requests.TryGetValue("memory", out var mr)
+                ? ParseQuantityToBytes(mr.Value)
+                : null;
+            long? memLim = c.Resources?.Limits != null && c.Resources.Limits.TryGetValue("memory", out var ml)
+                ? ParseQuantityToBytes(ml.Value)
+                : null;
+
+            if (cpuReq.HasValue) totalCpuReq = (totalCpuReq ?? 0) + cpuReq.Value;
+            if (cpuLim.HasValue) totalCpuLim = (totalCpuLim ?? 0) + cpuLim.Value;
+            if (memReq.HasValue) totalMemReq = (totalMemReq ?? 0) + memReq.Value;
+            if (memLim.HasValue) totalMemLim = (totalMemLim ?? 0) + memLim.Value;
+
+            long? cCpuUsage = null;
+            long? cMemUsage = null;
+            if (containerMetricsMap != null && !string.IsNullOrEmpty(c.Name) && containerMetricsMap.TryGetValue(c.Name, out var cm))
+            {
+                cCpuUsage = cm.CpuUsageMillis;
+                cMemUsage = cm.MemoryUsageBytes;
+            }
+
+            containerResources.Add(new K8sContainerResourceUsageDto(
+                Name: c.Name ?? string.Empty,
+                CpuUsageMillis: cCpuUsage,
+                MemoryUsageBytes: cMemUsage,
+                CpuRequestMillis: cpuReq,
+                CpuLimitMillis: cpuLim,
+                MemoryRequestBytes: memReq,
+                MemoryLimitBytes: memLim
+            ));
+        }
+
+        var ownerRefs = p.Metadata?.OwnerReferences?
+            .Where(o => !string.IsNullOrWhiteSpace(o.Kind) && !string.IsNullOrWhiteSpace(o.Name))
+            .Select(o => new K8sOwnerReferenceDto(o.Kind, o.Name))
+            .ToList();
+
+        var containerStatuses = MapContainerStatuses(p.Status?.ContainerStatuses, p.Spec?.Containers, isInit: false);
+        var initContainerStatuses = MapContainerStatuses(p.Status?.InitContainerStatuses, p.Spec?.InitContainers, isInit: true);
+        var conditions = p.Status?.Conditions?
+            .Select(c => new K8sPodConditionDto(
+                Type: c.Type ?? "Unknown",
+                Status: c.Status ?? "Unknown",
+                Reason: c.Reason,
+                Message: c.Message,
+                LastTransitionTime: c.LastTransitionTime))
+            .ToList();
+
+        var restartCount = (p.Status?.ContainerStatuses?.Sum(cs => cs.RestartCount) ?? 0)
+            + (p.Status?.InitContainerStatuses?.Sum(cs => cs.RestartCount) ?? 0);
+        var isTerminating = p.Metadata?.DeletionTimestamp != null;
+
+        var (effectiveStatus, statusReason, statusMessage) = ComputeEffectivePodStatus(
+            p, containerStatuses, initContainerStatuses, conditions, isTerminating);
+
+        return new K8sPodSummaryDto(
+            Name: podName,
+            Namespace: podNs,
+            Phase: p.Status?.Phase ?? "Unknown",
+            NodeName: p.Spec?.NodeName,
+            PodIp: p.Status?.PodIP,
+            RestartCount: restartCount,
+            IsReady: isReady,
+            StartTime: p.Status?.StartTime,
+            Containers: containers,
+            CpuUsageMillis: podMetrics?.CpuUsageMillis,
+            MemoryUsageBytes: podMetrics?.MemoryUsageBytes,
+            CpuRequestMillis: totalCpuReq,
+            CpuLimitMillis: totalCpuLim,
+            MemoryRequestBytes: totalMemReq,
+            MemoryLimitBytes: totalMemLim,
+            ContainerResources: containerResources.Count > 0 ? containerResources : null,
+            OwnerReferences: ownerRefs is { Count: > 0 } ? ownerRefs : null,
+            EffectiveStatus: effectiveStatus,
+            StatusReason: statusReason,
+            StatusMessage: statusMessage,
+            ContainerStatuses: containerStatuses is { Count: > 0 } ? containerStatuses : null,
+            InitContainerStatuses: initContainerStatuses is { Count: > 0 } ? initContainerStatuses : null,
+            Conditions: conditions is { Count: > 0 } ? conditions : null,
+            IsTerminating: isTerminating
+        );
+    }
+
+    private static List<K8sContainerStateDto> MapContainerStatuses(
+        IList<V1ContainerStatus>? statuses,
+        IList<V1Container>? specContainers,
+        bool isInit)
+    {
+        var result = new List<K8sContainerStateDto>();
+        if (statuses == null || statuses.Count == 0)
+        {
+            return result;
+        }
+
+        var specImages = specContainers?
+            .Where(c => !string.IsNullOrWhiteSpace(c.Name))
+            .GroupBy(c => c.Name)
+            .ToDictionary(g => g.Key, g => g.First().Image, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var cs in statuses)
+        {
+            var name = cs.Name ?? string.Empty;
+            var image = !string.IsNullOrWhiteSpace(cs.Image)
+                ? cs.Image
+                : (specImages != null && specImages.TryGetValue(name, out var si) ? si : null);
+
+            string state = "Unknown";
+            string? reason = null;
+            string? message = null;
+            int? exitCode = null;
+            DateTime? startedAt = null;
+            DateTime? finishedAt = null;
+
+            if (cs.State?.Waiting != null)
+            {
+                state = "Waiting";
+                reason = cs.State.Waiting.Reason;
+                message = cs.State.Waiting.Message;
+            }
+            else if (cs.State?.Terminated != null)
+            {
+                state = "Terminated";
+                reason = cs.State.Terminated.Reason;
+                message = cs.State.Terminated.Message;
+                exitCode = cs.State.Terminated.ExitCode;
+                startedAt = cs.State.Terminated.StartedAt;
+                finishedAt = cs.State.Terminated.FinishedAt;
+            }
+            else if (cs.State?.Running != null)
+            {
+                state = "Running";
+                startedAt = cs.State.Running.StartedAt;
+            }
+
+            string? lastReason = cs.LastState?.Terminated?.Reason ?? cs.LastState?.Waiting?.Reason;
+            string? lastMessage = cs.LastState?.Terminated?.Message ?? cs.LastState?.Waiting?.Message;
+            int? lastExitCode = cs.LastState?.Terminated?.ExitCode;
+            DateTime? lastFinishedAt = cs.LastState?.Terminated?.FinishedAt;
+
+            result.Add(new K8sContainerStateDto(
+                Name: name,
+                Image: image,
+                IsInitContainer: isInit,
+                Ready: cs.Ready,
+                Started: cs.Started ?? false,
+                RestartCount: cs.RestartCount,
+                State: state,
+                Reason: reason,
+                Message: message,
+                ExitCode: exitCode,
+                StartedAt: startedAt,
+                FinishedAt: finishedAt,
+                LastStateReason: lastReason,
+                LastStateMessage: lastMessage,
+                LastExitCode: lastExitCode,
+                LastFinishedAt: lastFinishedAt
+            ));
+        }
+
+        return result;
+    }
+
+    private static (string EffectiveStatus, string? Reason, string? Message) ComputeEffectivePodStatus(
+        V1Pod pod,
+        List<K8sContainerStateDto> containerStatuses,
+        List<K8sContainerStateDto> initContainerStatuses,
+        List<K8sPodConditionDto>? conditions,
+        bool isTerminating)
+    {
+        var phase = pod.Status?.Phase ?? "Unknown";
+
+        if (isTerminating)
+        {
+            return ("Terminating", "Terminating", pod.Metadata?.DeletionTimestamp != null
+                ? $"Pod is terminating (deleted at {pod.Metadata.DeletionTimestamp.Value:u})"
+                : "Pod is terminating");
+        }
+
+        // 2. Init containers
+        if (initContainerStatuses.Count > 0)
+        {
+            var doneCount = 0;
+            for (var i = 0; i < initContainerStatuses.Count; i++)
+            {
+                var init = initContainerStatuses[i];
+                if (init.State == "Terminated" && init.ExitCode == 0)
+                {
+                    doneCount++;
+                    continue;
+                }
+
+                if (init.State == "Waiting")
+                {
+                    var r = !string.IsNullOrWhiteSpace(init.Reason) ? init.Reason : "PodInitializing";
+                    var statusStr = string.Equals(r, "PodInitializing", StringComparison.OrdinalIgnoreCase)
+                        ? $"Init:{doneCount}/{initContainerStatuses.Count}"
+                        : $"Init:{r}";
+                    var msg = !string.IsNullOrWhiteSpace(init.Message) ? init.Message : init.LastStateMessage;
+                    return (statusStr, r, msg);
+                }
+
+                if (init.State == "Terminated" && init.ExitCode != 0)
+                {
+                    var r = !string.IsNullOrWhiteSpace(init.Reason) ? init.Reason : $"ExitCode:{init.ExitCode}";
+                    return ($"Init:{r}", r, init.Message);
+                }
+
+                if (init.State == "Running")
+                {
+                    return ($"Init:{doneCount}/{initContainerStatuses.Count}", "InitRunning", $"Init container '{init.Name}' is running");
+                }
+            }
+        }
+
+        // 3. Waiting app containers
+        var waiting = containerStatuses.FirstOrDefault(c => c.State == "Waiting");
+        if (waiting != null)
+        {
+            var r = !string.IsNullOrWhiteSpace(waiting.Reason) ? waiting.Reason : "Waiting";
+            var msg = !string.IsNullOrWhiteSpace(waiting.Message) ? waiting.Message : waiting.LastStateMessage;
+            if (string.Equals(r, "CrashLoopBackOff", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(waiting.LastStateMessage))
+            {
+                msg = waiting.LastStateMessage;
+            }
+            return (r, r, msg);
+        }
+
+        // 4. Terminated app containers
+        var failedTerminated = containerStatuses.FirstOrDefault(c => c.State == "Terminated" && c.ExitCode != 0);
+        if (failedTerminated != null)
+        {
+            var r = !string.IsNullOrWhiteSpace(failedTerminated.Reason) ? failedTerminated.Reason : $"ExitCode:{failedTerminated.ExitCode}";
+            return (r, r, failedTerminated.Message);
+        }
+
+        if (containerStatuses.Count > 0 && containerStatuses.All(c => c.State == "Terminated" && c.ExitCode == 0))
+        {
+            return ("Completed", "Completed", null);
+        }
+
+        // 5. Pod status reason (e.g. Evicted) or PodScheduled=False (Unschedulable) or other False conditions
+        if (!string.IsNullOrWhiteSpace(pod.Status?.Reason))
+        {
+            return (pod.Status.Reason, pod.Status.Reason, pod.Status.Message);
+        }
+
+        var unschedulable = conditions?.FirstOrDefault(c =>
+            string.Equals(c.Type, "PodScheduled", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(c.Status, "False", StringComparison.OrdinalIgnoreCase));
+        if (unschedulable != null)
+        {
+            var r = !string.IsNullOrWhiteSpace(unschedulable.Reason) ? unschedulable.Reason : "Unschedulable";
+            return (r, r, unschedulable.Message);
+        }
+
+        var failingCondition = conditions?.FirstOrDefault(c =>
+            string.Equals(c.Status, "False", StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(c.Message));
+        if (failingCondition != null && !string.Equals(phase, "Succeeded", StringComparison.OrdinalIgnoreCase))
+        {
+            return (phase, failingCondition.Reason, failingCondition.Message);
+        }
+
+        return (phase, null, null);
     }
 
     public Task<List<K8sWorkloadItemDto>> ListAllWorkloadsAsync(string? namespaceName = null, CancellationToken ct = default)
@@ -4752,22 +4967,76 @@ public class KubernetesAdapter : IKubernetesAdapter
 
     public async Task<string> GetPodLogsAsync(string namespaceName, string podName, string? container = null, int? tailLines = 100, CancellationToken ct = default)
     {
+        var result = await GetPodLogsDetailedAsync(namespaceName, podName, container, tailLines, previous: false, ct);
+        if (result.IsContainerUnavailable)
+        {
+            return $"[ControlPlane] Error retrieving pod logs: {result.UnavailableMessage ?? result.UnavailableReason ?? "Container logs unavailable"}";
+        }
+        return result.Logs;
+    }
+
+    public async Task<K8sPodLogsResultDto> GetPodLogsDetailedAsync(
+        string namespaceName,
+        string podName,
+        string? container = null,
+        int? tailLines = 100,
+        bool previous = false,
+        CancellationToken ct = default)
+    {
         try
         {
             var stream = await _client.CoreV1.ReadNamespacedPodLogAsync(
                 name: podName,
                 namespaceParameter: namespaceName,
                 container: container,
+                previous: previous ? true : null,
                 tailLines: tailLines ?? 100,
                 cancellationToken: ct);
 
             using var reader = new StreamReader(stream);
-            return await reader.ReadToEndAsync(ct);
+            var logs = await reader.ReadToEndAsync(ct);
+            return new K8sPodLogsResultDto(podName, container, logs, previous);
+        }
+        catch (HttpOperationException ex) when (ex.Response?.StatusCode == HttpStatusCode.BadRequest)
+        {
+            var cleanMessage = ExtractK8sErrorMessage(ex);
+            string reason = "LogUnavailable";
+            if (previous || cleanMessage.Contains("previous terminated container", StringComparison.OrdinalIgnoreCase))
+            {
+                reason = "NoPreviousLogs";
+            }
+            else
+            {
+                var match = Regex.Match(cleanMessage, @"is waiting to start:\s*([A-Za-z0-9_.:-]+)", RegexOptions.IgnoreCase);
+                if (match.Success)
+                {
+                    reason = match.Groups[1].Value;
+                }
+            }
+
+            _logger.LogDebug("Pod logs unavailable for '{Namespace}/{Pod}' (container: {Container}, previous: {Previous}): {Reason} - {Message}",
+                namespaceName, podName, container, previous, reason, cleanMessage);
+
+            return new K8sPodLogsResultDto(
+                PodName: podName,
+                Container: container,
+                Logs: string.Empty,
+                Previous: previous,
+                IsContainerUnavailable: true,
+                UnavailableReason: reason,
+                UnavailableMessage: cleanMessage);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to read logs for pod '{Namespace}/{Pod}' (container: {Container})", namespaceName, podName, container);
-            return $"[ControlPlane] Error retrieving pod logs: {ex.Message}";
+            _logger.LogWarning(ex, "Failed to read logs for pod '{Namespace}/{Pod}' (container: {Container}, previous: {Previous})", namespaceName, podName, container, previous);
+            return new K8sPodLogsResultDto(
+                PodName: podName,
+                Container: container,
+                Logs: string.Empty,
+                Previous: previous,
+                IsContainerUnavailable: true,
+                UnavailableReason: "LogError",
+                UnavailableMessage: ex.Message);
         }
     }
 
@@ -4897,5 +5166,1163 @@ public class KubernetesAdapter : IKubernetesAdapter
         }
 
         return eventsList.OrderByDescending(e => e.LastTimestamp ?? DateTime.MinValue).Take(200).ToList();
+    }
+
+    public async Task<K8sResourceDescribeDto?> DescribeResourceAsync(
+        string kind,
+        string name,
+        string? namespaceName = null,
+        string? apiVersion = null,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(kind) || string.IsNullOrWhiteSpace(name))
+        {
+            return null;
+        }
+
+        var normalizedNs = string.IsNullOrWhiteSpace(namespaceName) ||
+                           string.Equals(namespaceName.Trim(), "cluster-wide", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : namespaceName.Trim();
+
+        var effectiveNs = normalizedNs ?? "default";
+        var normalizedKind = kind.Trim();
+        var k = normalizedKind.ToLowerInvariant();
+
+        try
+        {
+            switch (k)
+            {
+                case "pod":
+                    return await DescribePodAsync(effectiveNs, name, ct);
+                case "deployment":
+                    return await DescribeDeploymentAsync(effectiveNs, name, ct);
+                case "statefulset":
+                    return await DescribeStatefulSetAsync(effectiveNs, name, ct);
+                case "daemonset":
+                    return await DescribeDaemonSetAsync(effectiveNs, name, ct);
+                case "replicaset":
+                    return await DescribeReplicaSetAsync(effectiveNs, name, ct);
+                case "job":
+                    return await DescribeJobAsync(effectiveNs, name, ct);
+                case "cronjob":
+                    return await DescribeCronJobAsync(effectiveNs, name, ct);
+                case "node":
+                    return await DescribeNodeAsync(name, ct);
+                case "service":
+                    return await DescribeServiceAsync(effectiveNs, name, ct);
+                case "ingress":
+                    return await DescribeIngressAsync(effectiveNs, name, ct);
+                case "persistentvolumeclaim" or "pvc":
+                    return await DescribePvcAsync(effectiveNs, name, ct);
+                case "storageclass":
+                    return await DescribeStorageClassAsync(name, ct);
+                case "persistentvolume" or "pv":
+                    return await DescribePersistentVolumeAsync(name, ct);
+                case "configmap":
+                    return await DescribeConfigMapAsync(effectiveNs, name, ct);
+                case "secret":
+                    return await DescribeSecretAsync(effectiveNs, name, ct);
+                case "serviceaccount":
+                    return await DescribeServiceAccountAsync(effectiveNs, name, ct);
+                case "namespace":
+                    return await DescribeNamespaceAsync(name, ct);
+                default:
+                    return await DescribeCustomResourceAsync(normalizedKind, name, normalizedNs, apiVersion, ct);
+            }
+        }
+        catch (HttpOperationException ex) when (ex.Response?.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to describe Kubernetes resource {Kind} '{Namespace}/{Name}'", normalizedKind, normalizedNs ?? "(cluster)", name);
+            throw;
+        }
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribePodAsync(string ns, string name, CancellationToken ct)
+    {
+        var pod = await _client.CoreV1.ReadNamespacedPodAsync(name, ns, cancellationToken: ct);
+        if (pod == null) return null;
+
+        var summary = MapPodSummary(pod);
+        var events = await ListScopedEventsAsync(ns, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name }, "Pod", ct);
+        var severity = DeterminePodSeverity(summary);
+
+        var sections = new List<K8sResourceSectionDto>();
+        var schedulingItems = new List<K8sKeyValueDto>
+        {
+            new("Phase", pod.Status?.Phase ?? "Unknown"),
+            new("Effective Status", summary.EffectiveStatus ?? summary.Phase),
+            new("Node", pod.Spec?.NodeName ?? "Unassigned"),
+            new("Pod IP", pod.Status?.PodIP ?? "-"),
+            new("Host IP", pod.Status?.HostIP ?? "-"),
+            new("QoS Class", pod.Status?.QosClass ?? "-"),
+            new("Service Account", pod.Spec?.ServiceAccountName ?? "default"),
+            new("Restart Policy", pod.Spec?.RestartPolicy ?? "Always")
+        };
+        if (!string.IsNullOrWhiteSpace(summary.StatusReason))
+            schedulingItems.Add(new("Status Reason", summary.StatusReason));
+        if (!string.IsNullOrWhiteSpace(summary.StatusMessage))
+            schedulingItems.Add(new("Status Message", summary.StatusMessage));
+        sections.Add(new K8sResourceSectionDto("Scheduling & Identity", schedulingItems));
+
+        if (pod.Spec?.Containers is { Count: > 0 })
+        {
+            var containerItems = pod.Spec.Containers.Select(c =>
+            {
+                var reqs = FormatResourceMap(c.Resources?.Requests);
+                var lims = FormatResourceMap(c.Resources?.Limits);
+                var ports = c.Ports is { Count: > 0 }
+                    ? string.Join(", ", c.Ports.Select(p => $"{p.ContainerPort}/{p.Protocol ?? "TCP"}"))
+                    : "-";
+                return new K8sKeyValueDto(c.Name, $"{c.Image} | Ports: {ports} | Req: {reqs} | Lim: {lims}");
+            }).ToList();
+            sections.Add(new K8sResourceSectionDto("Containers Spec", containerItems));
+        }
+
+        if (pod.Spec?.Volumes is { Count: > 0 })
+        {
+            var volItems = pod.Spec.Volumes.Select(v => new K8sKeyValueDto(v.Name, DescribeVolumeSource(v))).ToList();
+            sections.Add(new K8sResourceSectionDto("Volumes", volItems));
+        }
+
+        if (pod.Spec?.NodeSelector is { Count: > 0 } || pod.Spec?.Tolerations is { Count: > 0 })
+        {
+            var schedConstraints = new List<K8sKeyValueDto>();
+            if (pod.Spec.NodeSelector is { Count: > 0 })
+            {
+                schedConstraints.Add(new("Node Selector", string.Join(", ", pod.Spec.NodeSelector.Select(kv => $"{kv.Key}={kv.Value}"))));
+            }
+            if (pod.Spec.Tolerations is { Count: > 0 })
+            {
+                schedConstraints.Add(new("Tolerations", string.Join("; ", pod.Spec.Tolerations.Select(t => $"{t.Key ?? "*"}:{t.Effect ?? "*"} ({t.OperatorProperty ?? "Equal"})"))));
+            }
+            sections.Add(new K8sResourceSectionDto("Placement Constraints", schedConstraints));
+        }
+
+        return BuildDescribeDto(
+            clusterId: string.Empty,
+            kind: "Pod",
+            apiVersion: pod.ApiVersion ?? "v1",
+            meta: pod.Metadata,
+            isClusterScoped: false,
+            statusSummary: summary.EffectiveStatus ?? summary.Phase,
+            statusSeverity: severity,
+            conditions: MapPodConditionsToResourceConditions(summary.Conditions),
+            sections: sections,
+            containerStatuses: summary.ContainerStatuses,
+            initContainerStatuses: summary.InitContainerStatuses,
+            relatedPods: null,
+            events: events,
+            liveYaml: SerializeLiveYaml(pod, pod.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribeDeploymentAsync(string ns, string name, CancellationToken ct)
+    {
+        var dep = await _client.AppsV1.ReadNamespacedDeploymentAsync(name, ns, cancellationToken: ct);
+        if (dep == null) return null;
+
+        var rsList = await _client.AppsV1.ListNamespacedReplicaSetAsync(ns, cancellationToken: ct);
+        var ownedRsNames = new HashSet<string>(
+            rsList?.Items?
+                .Where(rs => rs.Metadata?.OwnerReferences?.Any(o => string.Equals(o.Kind, "Deployment", StringComparison.OrdinalIgnoreCase) && string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase)) == true)
+                .Select(rs => rs.Metadata!.Name!)
+                .Where(n => !string.IsNullOrWhiteSpace(n)) ?? Array.Empty<string>(),
+            StringComparer.OrdinalIgnoreCase);
+
+        var podsTask = _client.CoreV1.ListNamespacedPodAsync(ns, cancellationToken: ct);
+        var allPods = (await podsTask)?.Items ?? new List<V1Pod>();
+        var matchingPods = allPods
+            .Where(p => p.Metadata?.OwnerReferences?.Any(o =>
+                (string.Equals(o.Kind, "ReplicaSet", StringComparison.OrdinalIgnoreCase) && ownedRsNames.Contains(o.Name ?? string.Empty)) ||
+                (string.Equals(o.Kind, "Deployment", StringComparison.OrdinalIgnoreCase) && string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase))) == true
+                || MatchesSelector(p.Metadata?.Labels, dep.Spec?.Selector?.MatchLabels))
+            .Take(50)
+            .Select(p => MapPodSummary(p))
+            .ToList();
+
+        var involvedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name };
+        foreach (var rsName in ownedRsNames) involvedNames.Add(rsName);
+        foreach (var p in matchingPods) involvedNames.Add(p.Name);
+
+        var events = await ListScopedEventsAsync(ns, involvedNames, null, ct);
+
+        var desired = dep.Spec?.Replicas ?? 0;
+        var ready = dep.Status?.ReadyReplicas ?? 0;
+        var available = dep.Status?.AvailableReplicas ?? 0;
+        var updated = dep.Status?.UpdatedReplicas ?? 0;
+        var conditions = dep.Status?.Conditions?
+            .Select(c => new K8sResourceConditionDto(c.Type ?? "Unknown", c.Status ?? "Unknown", c.Reason, c.Message, c.LastTransitionTime))
+            .ToList() ?? new List<K8sResourceConditionDto>();
+
+        var (statusSummary, severity) = ComputeControllerStatus(desired, ready, available, matchingPods, conditions);
+
+        var sections = new List<K8sResourceSectionDto>
+        {
+            new("Rollout & Replicas", new List<K8sKeyValueDto>
+            {
+                new("Replicas", $"{ready}/{desired} ready ({updated} updated, {available} available)"),
+                new("Strategy", dep.Spec?.Strategy?.Type ?? "RollingUpdate"),
+                new("Revision", dep.Metadata?.Annotations?.TryGetValue("deployment.kubernetes.io/revision", out var rev) == true ? rev : "-"),
+                new("Selector", FormatSelector(dep.Spec?.Selector?.MatchLabels))
+            }),
+            BuildPodTemplateSection(dep.Spec?.Template)
+        };
+
+        return BuildDescribeDto(
+            clusterId: string.Empty,
+            kind: "Deployment",
+            apiVersion: dep.ApiVersion ?? "apps/v1",
+            meta: dep.Metadata,
+            isClusterScoped: false,
+            statusSummary: statusSummary,
+            statusSeverity: severity,
+            conditions: conditions,
+            sections: sections,
+            containerStatuses: null,
+            initContainerStatuses: null,
+            relatedPods: matchingPods,
+            events: events,
+            liveYaml: SerializeLiveYaml(dep, dep.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribeStatefulSetAsync(string ns, string name, CancellationToken ct)
+    {
+        var sts = await _client.AppsV1.ReadNamespacedStatefulSetAsync(name, ns, cancellationToken: ct);
+        if (sts == null) return null;
+
+        var allPods = (await _client.CoreV1.ListNamespacedPodAsync(ns, cancellationToken: ct))?.Items ?? new List<V1Pod>();
+        var matchingPods = allPods
+            .Where(p => p.Metadata?.OwnerReferences?.Any(o => string.Equals(o.Kind, "StatefulSet", StringComparison.OrdinalIgnoreCase) && string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase)) == true)
+            .Take(50)
+            .Select(p => MapPodSummary(p))
+            .ToList();
+
+        var involvedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name };
+        foreach (var p in matchingPods) involvedNames.Add(p.Name);
+        var events = await ListScopedEventsAsync(ns, involvedNames, null, ct);
+
+        var desired = sts.Spec?.Replicas ?? 0;
+        var ready = sts.Status?.ReadyReplicas ?? 0;
+        var conditions = sts.Status?.Conditions?
+            .Select(c => new K8sResourceConditionDto(c.Type ?? "Unknown", c.Status ?? "Unknown", c.Reason, c.Message, c.LastTransitionTime))
+            .ToList() ?? new List<K8sResourceConditionDto>();
+        var (statusSummary, severity) = ComputeControllerStatus(desired, ready, ready, matchingPods, conditions);
+
+        var sections = new List<K8sResourceSectionDto>
+        {
+            new("StatefulSet Spec & Status", new List<K8sKeyValueDto>
+            {
+                new("Replicas", $"{ready}/{desired} ready ({sts.Status?.CurrentReplicas ?? 0} current, {sts.Status?.UpdatedReplicas ?? 0} updated)"),
+                new("Service Name", sts.Spec?.ServiceName ?? "-"),
+                new("Pod Management Policy", sts.Spec?.PodManagementPolicy ?? "OrderedReady"),
+                new("Update Strategy", sts.Spec?.UpdateStrategy?.Type ?? "RollingUpdate")
+            }),
+            BuildPodTemplateSection(sts.Spec?.Template)
+        };
+
+        return BuildDescribeDto(string.Empty, "StatefulSet", sts.ApiVersion ?? "apps/v1", sts.Metadata, false, statusSummary, severity, conditions, sections, null, null, matchingPods, events, SerializeLiveYaml(sts, sts.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribeDaemonSetAsync(string ns, string name, CancellationToken ct)
+    {
+        var ds = await _client.AppsV1.ReadNamespacedDaemonSetAsync(name, ns, cancellationToken: ct);
+        if (ds == null) return null;
+
+        var allPods = (await _client.CoreV1.ListNamespacedPodAsync(ns, cancellationToken: ct))?.Items ?? new List<V1Pod>();
+        var matchingPods = allPods
+            .Where(p => p.Metadata?.OwnerReferences?.Any(o => string.Equals(o.Kind, "DaemonSet", StringComparison.OrdinalIgnoreCase) && string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase)) == true)
+            .Take(50)
+            .Select(p => MapPodSummary(p))
+            .ToList();
+
+        var involvedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name };
+        foreach (var p in matchingPods) involvedNames.Add(p.Name);
+        var events = await ListScopedEventsAsync(ns, involvedNames, null, ct);
+
+        var desired = ds.Status?.DesiredNumberScheduled ?? 0;
+        var ready = ds.Status?.NumberReady ?? 0;
+        var available = ds.Status?.NumberAvailable ?? 0;
+        var conditions = ds.Status?.Conditions?
+            .Select(c => new K8sResourceConditionDto(c.Type ?? "Unknown", c.Status ?? "Unknown", c.Reason, c.Message, c.LastTransitionTime))
+            .ToList() ?? new List<K8sResourceConditionDto>();
+        var (statusSummary, severity) = ComputeControllerStatus(desired, ready, available, matchingPods, conditions);
+
+        var sections = new List<K8sResourceSectionDto>
+        {
+            new("DaemonSet Scheduling", new List<K8sKeyValueDto>
+            {
+                new("Desired Scheduled", desired.ToString()),
+                new("Current Scheduled", (ds.Status?.CurrentNumberScheduled ?? 0).ToString()),
+                new("Number Ready", ready.ToString()),
+                new("Number Available", available.ToString()),
+                new("Number Misscheduled", (ds.Status?.NumberMisscheduled ?? 0).ToString()),
+                new("Update Strategy", ds.Spec?.UpdateStrategy?.Type ?? "RollingUpdate")
+            }),
+            BuildPodTemplateSection(ds.Spec?.Template)
+        };
+
+        return BuildDescribeDto(string.Empty, "DaemonSet", ds.ApiVersion ?? "apps/v1", ds.Metadata, false, statusSummary, severity, conditions, sections, null, null, matchingPods, events, SerializeLiveYaml(ds, ds.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribeReplicaSetAsync(string ns, string name, CancellationToken ct)
+    {
+        var rs = await _client.AppsV1.ReadNamespacedReplicaSetAsync(name, ns, cancellationToken: ct);
+        if (rs == null) return null;
+
+        var allPods = (await _client.CoreV1.ListNamespacedPodAsync(ns, cancellationToken: ct))?.Items ?? new List<V1Pod>();
+        var matchingPods = allPods
+            .Where(p => p.Metadata?.OwnerReferences?.Any(o => string.Equals(o.Kind, "ReplicaSet", StringComparison.OrdinalIgnoreCase) && string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase)) == true)
+            .Take(50)
+            .Select(p => MapPodSummary(p))
+            .ToList();
+
+        var involvedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name };
+        foreach (var p in matchingPods) involvedNames.Add(p.Name);
+        var events = await ListScopedEventsAsync(ns, involvedNames, null, ct);
+
+        var desired = rs.Spec?.Replicas ?? 0;
+        var ready = rs.Status?.ReadyReplicas ?? 0;
+        var conditions = rs.Status?.Conditions?
+            .Select(c => new K8sResourceConditionDto(c.Type ?? "Unknown", c.Status ?? "Unknown", c.Reason, c.Message, c.LastTransitionTime))
+            .ToList() ?? new List<K8sResourceConditionDto>();
+        var (statusSummary, severity) = ComputeControllerStatus(desired, ready, rs.Status?.AvailableReplicas ?? ready, matchingPods, conditions);
+
+        var sections = new List<K8sResourceSectionDto>
+        {
+            new("ReplicaSet Status", new List<K8sKeyValueDto>
+            {
+                new("Replicas", $"{ready}/{desired} ready"),
+                new("Selector", FormatSelector(rs.Spec?.Selector?.MatchLabels))
+            }),
+            BuildPodTemplateSection(rs.Spec?.Template)
+        };
+
+        return BuildDescribeDto(string.Empty, "ReplicaSet", rs.ApiVersion ?? "apps/v1", rs.Metadata, false, statusSummary, severity, conditions, sections, null, null, matchingPods, events, SerializeLiveYaml(rs, rs.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribeJobAsync(string ns, string name, CancellationToken ct)
+    {
+        var job = await _client.BatchV1.ReadNamespacedJobAsync(name, ns, cancellationToken: ct);
+        if (job == null) return null;
+
+        var allPods = (await _client.CoreV1.ListNamespacedPodAsync(ns, cancellationToken: ct))?.Items ?? new List<V1Pod>();
+        var matchingPods = allPods
+            .Where(p => p.Metadata?.OwnerReferences?.Any(o => string.Equals(o.Kind, "Job", StringComparison.OrdinalIgnoreCase) && string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase)) == true)
+            .Take(50)
+            .Select(p => MapPodSummary(p))
+            .ToList();
+
+        var involvedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name };
+        foreach (var p in matchingPods) involvedNames.Add(p.Name);
+        var events = await ListScopedEventsAsync(ns, involvedNames, null, ct);
+
+        var conditions = job.Status?.Conditions?
+            .Select(c => new K8sResourceConditionDto(c.Type ?? "Unknown", c.Status ?? "Unknown", c.Reason, c.Message, c.LastTransitionTime))
+            .ToList() ?? new List<K8sResourceConditionDto>();
+
+        var succeeded = job.Status?.Succeeded ?? 0;
+        var failed = job.Status?.Failed ?? 0;
+        var active = job.Status?.Active ?? 0;
+        var isFailed = conditions.Any(c => string.Equals(c.Type, "Failed", StringComparison.OrdinalIgnoreCase) && string.Equals(c.Status, "True", StringComparison.OrdinalIgnoreCase));
+        var isComplete = conditions.Any(c => string.Equals(c.Type, "Complete", StringComparison.OrdinalIgnoreCase) && string.Equals(c.Status, "True", StringComparison.OrdinalIgnoreCase));
+
+        var statusSummary = isFailed ? "Failed" : isComplete ? "Complete" : active > 0 ? $"Running ({active} active)" : $"{succeeded} succeeded";
+        var severity = isFailed ? "Error" : isComplete ? "Healthy" : "Warning";
+
+        var sections = new List<K8sResourceSectionDto>
+        {
+            new("Job Execution", new List<K8sKeyValueDto>
+            {
+                new("Active / Succeeded / Failed", $"{active} / {succeeded} / {failed}"),
+                new("Completions / Parallelism", $"{job.Spec?.Completions?.ToString() ?? "1"} / {job.Spec?.Parallelism?.ToString() ?? "1"}"),
+                new("Backoff Limit", (job.Spec?.BackoffLimit ?? 6).ToString()),
+                new("Start Time", job.Status?.StartTime?.ToString("u") ?? "-"),
+                new("Completion Time", job.Status?.CompletionTime?.ToString("u") ?? "-")
+            }),
+            BuildPodTemplateSection(job.Spec?.Template)
+        };
+
+        return BuildDescribeDto(string.Empty, "Job", job.ApiVersion ?? "batch/v1", job.Metadata, false, statusSummary, severity, conditions, sections, null, null, matchingPods, events, SerializeLiveYaml(job, job.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribeCronJobAsync(string ns, string name, CancellationToken ct)
+    {
+        var cj = await _client.BatchV1.ReadNamespacedCronJobAsync(name, ns, cancellationToken: ct);
+        if (cj == null) return null;
+
+        var jobs = (await _client.BatchV1.ListNamespacedJobAsync(ns, cancellationToken: ct))?.Items ?? new List<V1Job>();
+        var ownedJobNames = new HashSet<string>(
+            jobs.Where(j => j.Metadata?.OwnerReferences?.Any(o => string.Equals(o.Kind, "CronJob", StringComparison.OrdinalIgnoreCase) && string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase)) == true)
+                .Select(j => j.Metadata!.Name!)
+                .Where(n => !string.IsNullOrWhiteSpace(n)),
+            StringComparer.OrdinalIgnoreCase);
+
+        var allPods = (await _client.CoreV1.ListNamespacedPodAsync(ns, cancellationToken: ct))?.Items ?? new List<V1Pod>();
+        var matchingPods = allPods
+            .Where(p => p.Metadata?.OwnerReferences?.Any(o => string.Equals(o.Kind, "Job", StringComparison.OrdinalIgnoreCase) && ownedJobNames.Contains(o.Name ?? string.Empty)) == true)
+            .Take(50)
+            .Select(p => MapPodSummary(p))
+            .ToList();
+
+        var involvedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name };
+        foreach (var jn in ownedJobNames) involvedNames.Add(jn);
+        foreach (var p in matchingPods) involvedNames.Add(p.Name);
+        var events = await ListScopedEventsAsync(ns, involvedNames, null, ct);
+
+        var suspended = cj.Spec?.Suspend == true;
+        var activeCount = cj.Status?.Active?.Count ?? 0;
+        var statusSummary = suspended ? "Suspended" : activeCount > 0 ? $"Active ({activeCount})" : "Scheduled";
+        var severity = suspended ? "Warning" : "Healthy";
+
+        var sections = new List<K8sResourceSectionDto>
+        {
+            new("CronJob Schedule", new List<K8sKeyValueDto>
+            {
+                new("Schedule", cj.Spec?.Schedule ?? "-"),
+                new("Suspend", suspended ? "True" : "False"),
+                new("Concurrency Policy", cj.Spec?.ConcurrencyPolicy ?? "Allow"),
+                new("Last Schedule Time", cj.Status?.LastScheduleTime?.ToString("u") ?? "-"),
+                new("Last Successful Time", cj.Status?.LastSuccessfulTime?.ToString("u") ?? "-"),
+                new("Active Jobs", activeCount.ToString())
+            }),
+            BuildPodTemplateSection(cj.Spec?.JobTemplate?.Spec?.Template)
+        };
+
+        return BuildDescribeDto(string.Empty, "CronJob", cj.ApiVersion ?? "batch/v1", cj.Metadata, false, statusSummary, severity, new List<K8sResourceConditionDto>(), sections, null, null, matchingPods, events, SerializeLiveYaml(cj, cj.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribeNodeAsync(string name, CancellationToken ct)
+    {
+        var node = await _client.CoreV1.ReadNodeAsync(name, cancellationToken: ct);
+        if (node == null) return null;
+
+        var events = await ListScopedEventsAsync(null, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name }, "Node", ct);
+        var conditions = node.Status?.Conditions?
+            .Select(c => new K8sResourceConditionDto(c.Type ?? "Unknown", c.Status ?? "Unknown", c.Reason, c.Message, c.LastTransitionTime))
+            .ToList() ?? new List<K8sResourceConditionDto>();
+
+        var isReady = conditions.Any(c => string.Equals(c.Type, "Ready", StringComparison.OrdinalIgnoreCase) && string.Equals(c.Status, "True", StringComparison.OrdinalIgnoreCase));
+        var unschedulable = node.Spec?.Unschedulable == true;
+        var hasPressure = conditions.Any(c => !string.Equals(c.Type, "Ready", StringComparison.OrdinalIgnoreCase) && string.Equals(c.Status, "True", StringComparison.OrdinalIgnoreCase));
+
+        var statusSummary = !isReady ? "NotReady" : unschedulable ? "Ready,SchedulingDisabled" : hasPressure ? "Ready (Pressure)" : "Ready";
+        var severity = !isReady ? "Error" : (unschedulable || hasPressure) ? "Warning" : "Healthy";
+
+        var infoItems = new List<K8sKeyValueDto>
+        {
+            new("Kubelet Version", node.Status?.NodeInfo?.KubeletVersion ?? "-"),
+            new("OS / Architecture", $"{node.Status?.NodeInfo?.OsImage ?? "-"} ({node.Status?.NodeInfo?.Architecture ?? "-"})"),
+            new("Kernel Version", node.Status?.NodeInfo?.KernelVersion ?? "-"),
+            new("Container Runtime", node.Status?.NodeInfo?.ContainerRuntimeVersion ?? "-"),
+            new("Unschedulable", unschedulable ? "True" : "False")
+        };
+        if (node.Status?.Addresses is { Count: > 0 })
+        {
+            infoItems.Add(new("Addresses", string.Join(", ", node.Status.Addresses.Select(a => $"{a.Type}: {a.Address}"))));
+        }
+
+        var capacityItems = new List<K8sKeyValueDto>();
+        if (node.Status?.Capacity != null)
+        {
+            foreach (var kv in node.Status.Capacity)
+            {
+                var alloc = node.Status.Allocatable != null && node.Status.Allocatable.TryGetValue(kv.Key, out var av) ? av.ToString() : "-";
+                capacityItems.Add(new(kv.Key, $"Allocatable: {alloc} / Capacity: {kv.Value}"));
+            }
+        }
+
+        var sections = new List<K8sResourceSectionDto>
+        {
+            new("Node Info & Addresses", infoItems),
+            new("Capacity & Allocatable", capacityItems)
+        };
+
+        if (node.Spec?.Taints is { Count: > 0 })
+        {
+            sections.Add(new("Taints", node.Spec.Taints.Select(t => new K8sKeyValueDto(t.Key, $"{t.Value ?? ""}:{t.Effect}")).ToList()));
+        }
+
+        return BuildDescribeDto(string.Empty, "Node", node.ApiVersion ?? "v1", node.Metadata, true, statusSummary, severity, conditions, sections, null, null, null, events, SerializeLiveYaml(node, node.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribeServiceAsync(string ns, string name, CancellationToken ct)
+    {
+        var svc = await _client.CoreV1.ReadNamespacedServiceAsync(name, ns, cancellationToken: ct);
+        if (svc == null) return null;
+
+        V1Endpoints? endpoints = null;
+        try { endpoints = await _client.CoreV1.ReadNamespacedEndpointsAsync(name, ns, cancellationToken: ct); } catch { /* ignore if missing */ }
+
+        var events = await ListScopedEventsAsync(ns, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name }, "Service", ct);
+
+        var readyAddresses = endpoints?.Subsets?.SelectMany(s => s.Addresses ?? new List<V1EndpointAddress>()).Select(a => a.Ip).Where(ip => !string.IsNullOrWhiteSpace(ip)).ToList() ?? new List<string>();
+        var notReadyAddresses = endpoints?.Subsets?.SelectMany(s => s.NotReadyAddresses ?? new List<V1EndpointAddress>()).Select(a => a.Ip).Where(ip => !string.IsNullOrWhiteSpace(ip)).ToList() ?? new List<string>();
+
+        var hasSelector = svc.Spec?.Selector is { Count: > 0 };
+        var statusSummary = !hasSelector ? svc.Spec?.Type ?? "ClusterIP" : readyAddresses.Count > 0 ? $"{readyAddresses.Count} ready endpoint(s)" : "No ready endpoints";
+        var severity = hasSelector && readyAddresses.Count == 0 ? "Warning" : "Healthy";
+
+        var lbIngress = svc.Status?.LoadBalancer?.Ingress?.Select(i => i.Ip ?? i.Hostname).Where(x => !string.IsNullOrWhiteSpace(x)).ToList() ?? new List<string>();
+        var netItems = new List<K8sKeyValueDto>
+        {
+            new("Type", svc.Spec?.Type ?? "ClusterIP"),
+            new("Cluster IP", svc.Spec?.ClusterIP ?? "-"),
+            new("External / LB IPs", lbIngress.Count > 0 ? string.Join(", ", lbIngress) : (svc.Spec?.ExternalIPs is { Count: > 0 } ? string.Join(", ", svc.Spec.ExternalIPs) : "-")),
+            new("Session Affinity", svc.Spec?.SessionAffinity ?? "None"),
+            new("Selector", FormatSelector(svc.Spec?.Selector)),
+            new("Ready Endpoints", readyAddresses.Count > 0 ? string.Join(", ", readyAddresses) : "None"),
+            new("Not-Ready Endpoints", notReadyAddresses.Count > 0 ? string.Join(", ", notReadyAddresses) : "None")
+        };
+
+        var sections = new List<K8sResourceSectionDto> { new("Service Networking & Endpoints", netItems) };
+        if (svc.Spec?.Ports is { Count: > 0 })
+        {
+            sections.Add(new("Ports", svc.Spec.Ports.Select(p => new K8sKeyValueDto(
+                p.Name ?? p.Port.ToString(),
+                $"{p.Port} -> {p.TargetPort?.Value ?? p.Port.ToString()} ({p.Protocol ?? "TCP"}){(p.NodePort.HasValue ? $" [NodePort: {p.NodePort}]" : "")}"
+            )).ToList()));
+        }
+
+        return BuildDescribeDto(string.Empty, "Service", svc.ApiVersion ?? "v1", svc.Metadata, false, statusSummary, severity, new List<K8sResourceConditionDto>(), sections, null, null, null, events, SerializeLiveYaml(svc, svc.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribeIngressAsync(string ns, string name, CancellationToken ct)
+    {
+        var ing = await _client.NetworkingV1.ReadNamespacedIngressAsync(name, ns, cancellationToken: ct);
+        if (ing == null) return null;
+
+        var events = await ListScopedEventsAsync(ns, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name }, "Ingress", ct);
+        var lbAddrs = ing.Status?.LoadBalancer?.Ingress?.Select(i => i.Ip ?? i.Hostname).Where(x => !string.IsNullOrWhiteSpace(x)).ToList() ?? new List<string>();
+
+        var statusSummary = lbAddrs.Count > 0 ? string.Join(", ", lbAddrs) : "Pending LoadBalancer";
+        var severity = lbAddrs.Count > 0 ? "Healthy" : "Warning";
+
+        var sections = new List<K8sResourceSectionDto>
+        {
+            new("Ingress Routing", new List<K8sKeyValueDto>
+            {
+                new("Ingress Class", ing.Spec?.IngressClassName ?? "-"),
+                new("LoadBalancer Addresses", lbAddrs.Count > 0 ? string.Join(", ", lbAddrs) : "None"),
+                new("TLS Secrets", ing.Spec?.Tls is { Count: > 0 } ? string.Join(", ", ing.Spec.Tls.Select(t => $"{t.SecretName ?? "-"} ({string.Join(", ", t.Hosts ?? new List<string>())})")) : "None")
+            })
+        };
+
+        if (ing.Spec?.Rules is { Count: > 0 })
+        {
+            var ruleItems = new List<K8sKeyValueDto>();
+            foreach (var r in ing.Spec.Rules)
+            {
+                var paths = r.Http?.Paths?.Select(p => $"{p.Path ?? "/"} -> {p.Backend?.Service?.Name}:{p.Backend?.Service?.Port?.Number?.ToString() ?? p.Backend?.Service?.Port?.Name ?? "-"}") ?? Array.Empty<string>();
+                ruleItems.Add(new K8sKeyValueDto(r.Host ?? "*", string.Join("; ", paths)));
+            }
+            sections.Add(new("Rules & Backends", ruleItems));
+        }
+
+        return BuildDescribeDto(string.Empty, "Ingress", ing.ApiVersion ?? "networking.k8s.io/v1", ing.Metadata, false, statusSummary, severity, new List<K8sResourceConditionDto>(), sections, null, null, null, events, SerializeLiveYaml(ing, ing.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribePvcAsync(string ns, string name, CancellationToken ct)
+    {
+        var pvc = await _client.CoreV1.ReadNamespacedPersistentVolumeClaimAsync(name, ns, cancellationToken: ct);
+        if (pvc == null) return null;
+
+        var podsTask = _client.CoreV1.ListNamespacedPodAsync(ns, cancellationToken: ct);
+        var eventsTask = ListScopedEventsAsync(ns, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name }, "PersistentVolumeClaim", ct);
+        await Task.WhenAll(podsTask, eventsTask);
+
+        var mountingPods = (await podsTask)?.Items?
+            .Where(p => p.Spec?.Volumes?.Any(v => string.Equals(v.PersistentVolumeClaim?.ClaimName, name, StringComparison.OrdinalIgnoreCase)) == true)
+            .Take(50)
+            .Select(p => MapPodSummary(p))
+            .ToList() ?? new List<K8sPodSummaryDto>();
+
+        var phase = pvc.Status?.Phase ?? "Pending";
+        var severity = string.Equals(phase, "Bound", StringComparison.OrdinalIgnoreCase) ? "Healthy"
+            : string.Equals(phase, "Lost", StringComparison.OrdinalIgnoreCase) ? "Error" : "Warning";
+
+        var conditions = pvc.Status?.Conditions?
+            .Select(c => new K8sResourceConditionDto(c.Type ?? "Unknown", c.Status ?? "Unknown", c.Reason, c.Message, c.LastTransitionTime))
+            .ToList() ?? new List<K8sResourceConditionDto>();
+
+        var cap = pvc.Status?.Capacity != null && pvc.Status.Capacity.TryGetValue("storage", out var sc) ? sc.ToString() : null;
+        var req = pvc.Spec?.Resources?.Requests != null && pvc.Spec.Resources.Requests.TryGetValue("storage", out var sr) ? sr.ToString() : "-";
+
+        var sections = new List<K8sResourceSectionDto>
+        {
+            new("Volume Claim Details", new List<K8sKeyValueDto>
+            {
+                new("Phase", phase),
+                new("StorageClass", pvc.Spec?.StorageClassName ?? "-"),
+                new("Volume Name", pvc.Spec?.VolumeName ?? "Unbound"),
+                new("Capacity / Requested", $"{cap ?? "Pending"} / {req}"),
+                new("Access Modes", pvc.Spec?.AccessModes is { Count: > 0 } ? string.Join(", ", pvc.Spec.AccessModes) : "-"),
+                new("Volume Mode", pvc.Spec?.VolumeMode ?? "Filesystem")
+            })
+        };
+
+        return BuildDescribeDto(string.Empty, "PersistentVolumeClaim", pvc.ApiVersion ?? "v1", pvc.Metadata, false, phase, severity, conditions, sections, null, null, mountingPods, await eventsTask, SerializeLiveYaml(pvc, pvc.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribeStorageClassAsync(string name, CancellationToken ct)
+    {
+        var sc = await _client.StorageV1.ReadStorageClassAsync(name, cancellationToken: ct);
+        if (sc == null) return null;
+
+        var events = await ListScopedEventsAsync(null, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name }, "StorageClass", ct);
+        var sections = new List<K8sResourceSectionDto>
+        {
+            new("StorageClass Configuration", new List<K8sKeyValueDto>
+            {
+                new("Provisioner", sc.Provisioner ?? "-"),
+                new("Reclaim Policy", sc.ReclaimPolicy ?? "Delete"),
+                new("Volume Binding Mode", sc.VolumeBindingMode ?? "Immediate"),
+                new("Allow Volume Expansion", sc.AllowVolumeExpansion == true ? "True" : "False")
+            })
+        };
+        if (sc.Parameters is { Count: > 0 })
+        {
+            sections.Add(new("Parameters", sc.Parameters.Select(kv => new K8sKeyValueDto(kv.Key, kv.Value)).ToList()));
+        }
+
+        return BuildDescribeDto(string.Empty, "StorageClass", sc.ApiVersion ?? "storage.k8s.io/v1", sc.Metadata, true, "Active", "Healthy", new List<K8sResourceConditionDto>(), sections, null, null, null, events, SerializeLiveYaml(sc, sc.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribePersistentVolumeAsync(string name, CancellationToken ct)
+    {
+        var pv = await _client.CoreV1.ReadPersistentVolumeAsync(name, cancellationToken: ct);
+        if (pv == null) return null;
+
+        var events = await ListScopedEventsAsync(null, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name }, "PersistentVolume", ct);
+        var phase = pv.Status?.Phase ?? "Unknown";
+        var severity = string.Equals(phase, "Bound", StringComparison.OrdinalIgnoreCase) || string.Equals(phase, "Available", StringComparison.OrdinalIgnoreCase) ? "Healthy" : "Warning";
+
+        var sections = new List<K8sResourceSectionDto>
+        {
+            new("PersistentVolume Details", new List<K8sKeyValueDto>
+            {
+                new("Phase", phase),
+                new("StorageClass", pv.Spec?.StorageClassName ?? "-"),
+                new("Capacity", pv.Spec?.Capacity != null && pv.Spec.Capacity.TryGetValue("storage", out var cap) ? cap.ToString() : "-"),
+                new("Reclaim Policy", pv.Spec?.PersistentVolumeReclaimPolicy ?? "-"),
+                new("Claim", pv.Spec?.ClaimRef != null ? $"{pv.Spec.ClaimRef.NamespaceProperty}/{pv.Spec.ClaimRef.Name}" : "Unbound")
+            })
+        };
+
+        return BuildDescribeDto(string.Empty, "PersistentVolume", pv.ApiVersion ?? "v1", pv.Metadata, true, phase, severity, new List<K8sResourceConditionDto>(), sections, null, null, null, events, SerializeLiveYaml(pv, pv.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribeConfigMapAsync(string ns, string name, CancellationToken ct)
+    {
+        var cm = await _client.CoreV1.ReadNamespacedConfigMapAsync(name, ns, cancellationToken: ct);
+        if (cm == null) return null;
+
+        var events = await ListScopedEventsAsync(ns, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name }, "ConfigMap", ct);
+        var keyItems = cm.Data?.Select(kv => new K8sKeyValueDto(kv.Key, $"{Encoding.UTF8.GetByteCount(kv.Value ?? string.Empty)} bytes")).ToList() ?? new List<K8sKeyValueDto>();
+        if (cm.BinaryData != null)
+        {
+            foreach (var kv in cm.BinaryData)
+            {
+                keyItems.Add(new K8sKeyValueDto(kv.Key, $"{kv.Value?.Length ?? 0} bytes (binary)"));
+            }
+        }
+
+        var sections = new List<K8sResourceSectionDto>
+        {
+            new("ConfigMap Data Keys", keyItems.Count > 0 ? keyItems : new List<K8sKeyValueDto> { new("Keys", "0 entries") })
+        };
+
+        return BuildDescribeDto(string.Empty, "ConfigMap", cm.ApiVersion ?? "v1", cm.Metadata, false, $"{keyItems.Count} key(s)", "Healthy", new List<K8sResourceConditionDto>(), sections, null, null, null, events, SerializeLiveYaml(cm, cm.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribeSecretAsync(string ns, string name, CancellationToken ct)
+    {
+        var secret = await _client.CoreV1.ReadNamespacedSecretAsync(name, ns, cancellationToken: ct);
+        if (secret == null) return null;
+
+        var events = await ListScopedEventsAsync(ns, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name }, "Secret", ct);
+
+        var keyItems = new List<K8sKeyValueDto> { new("Type", secret.Type ?? "Opaque") };
+        var redactedData = new Dictionary<string, string>();
+        if (secret.Data != null)
+        {
+            foreach (var kv in secret.Data)
+            {
+                var len = kv.Value?.Length ?? 0;
+                keyItems.Add(new K8sKeyValueDto(kv.Key, $"<REDACTED: {len} bytes>"));
+                redactedData[kv.Key] = $"<REDACTED: {len} bytes>";
+            }
+        }
+        if (secret.StringData != null)
+        {
+            foreach (var kv in secret.StringData)
+            {
+                var len = Encoding.UTF8.GetByteCount(kv.Value ?? string.Empty);
+                keyItems.Add(new K8sKeyValueDto(kv.Key, $"<REDACTED: {len} bytes>"));
+                redactedData[kv.Key] = $"<REDACTED: {len} bytes>";
+            }
+        }
+
+        var redactedObj = new
+        {
+            apiVersion = secret.ApiVersion ?? "v1",
+            kind = "Secret",
+            metadata = CloneMetadataWithoutManagedFields(secret.Metadata),
+            type = secret.Type ?? "Opaque",
+            data = redactedData
+        };
+        var liveYaml = k8s.KubernetesYaml.Serialize(redactedObj);
+
+        var sections = new List<K8sResourceSectionDto>
+        {
+            new("Secret Summary (Values Redacted)", keyItems)
+        };
+
+        return BuildDescribeDto(
+            clusterId: string.Empty,
+            kind: "Secret",
+            apiVersion: secret.ApiVersion ?? "v1",
+            meta: secret.Metadata,
+            isClusterScoped: false,
+            statusSummary: secret.Type ?? "Opaque",
+            statusSeverity: "Healthy",
+            conditions: new List<K8sResourceConditionDto>(),
+            sections: sections,
+            containerStatuses: null,
+            initContainerStatuses: null,
+            relatedPods: null,
+            events: events,
+            liveYaml: liveYaml,
+            secretsMasked: true);
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribeServiceAccountAsync(string ns, string name, CancellationToken ct)
+    {
+        var sa = await _client.CoreV1.ReadNamespacedServiceAccountAsync(name, ns, cancellationToken: ct);
+        if (sa == null) return null;
+
+        var events = await ListScopedEventsAsync(ns, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name }, "ServiceAccount", ct);
+        var sections = new List<K8sResourceSectionDto>
+        {
+            new("ServiceAccount Details", new List<K8sKeyValueDto>
+            {
+                new("Secrets", sa.Secrets is { Count: > 0 } ? string.Join(", ", sa.Secrets.Select(s => s.Name)) : "None"),
+                new("ImagePullSecrets", sa.ImagePullSecrets is { Count: > 0 } ? string.Join(", ", sa.ImagePullSecrets.Select(s => s.Name)) : "None")
+            })
+        };
+
+        return BuildDescribeDto(string.Empty, "ServiceAccount", sa.ApiVersion ?? "v1", sa.Metadata, false, "Active", "Healthy", new List<K8sResourceConditionDto>(), sections, null, null, null, events, SerializeLiveYaml(sa, sa.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribeNamespaceAsync(string name, CancellationToken ct)
+    {
+        var nsObj = await _client.CoreV1.ReadNamespaceAsync(name, cancellationToken: ct);
+        if (nsObj == null) return null;
+
+        var events = await ListScopedEventsAsync(null, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name }, "Namespace", ct);
+        var phase = nsObj.Status?.Phase ?? "Active";
+        var severity = string.Equals(phase, "Active", StringComparison.OrdinalIgnoreCase) ? "Healthy" : "Warning";
+        var conditions = nsObj.Status?.Conditions?
+            .Select(c => new K8sResourceConditionDto(c.Type ?? "Unknown", c.Status ?? "Unknown", c.Reason, c.Message, c.LastTransitionTime))
+            .ToList() ?? new List<K8sResourceConditionDto>();
+
+        var sections = new List<K8sResourceSectionDto>
+        {
+            new("Namespace Status", new List<K8sKeyValueDto>
+            {
+                new("Phase", phase),
+                new("Finalizers", nsObj.Spec?.Finalizers is { Count: > 0 } ? string.Join(", ", nsObj.Spec.Finalizers) : "None")
+            })
+        };
+
+        return BuildDescribeDto(string.Empty, "Namespace", nsObj.ApiVersion ?? "v1", nsObj.Metadata, true, phase, severity, conditions, sections, null, null, null, events, SerializeLiveYaml(nsObj, nsObj.Metadata));
+    }
+
+    private async Task<K8sResourceDescribeDto?> DescribeCustomResourceAsync(
+        string kind,
+        string name,
+        string? ns,
+        string? apiVersion,
+        CancellationToken ct)
+    {
+        var crds = await _client.ApiextensionsV1.ListCustomResourceDefinitionAsync(cancellationToken: ct);
+        if (crds?.Items == null || crds.Items.Count == 0) return null;
+
+        string? preferredGroup = null;
+        if (!string.IsNullOrWhiteSpace(apiVersion) && apiVersion.Contains('/'))
+        {
+            preferredGroup = apiVersion.Split('/')[0];
+        }
+
+        var matchingCrd = crds.Items.FirstOrDefault(c =>
+            (preferredGroup == null || string.Equals(c.Spec?.Group, preferredGroup, StringComparison.OrdinalIgnoreCase)) &&
+            (string.Equals(c.Spec?.Names?.Kind, kind, StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(c.Spec?.Names?.Singular, kind, StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(c.Spec?.Names?.Plural, kind, StringComparison.OrdinalIgnoreCase) ||
+             (c.Spec?.Names?.ShortNames?.Any(s => string.Equals(s, kind, StringComparison.OrdinalIgnoreCase)) == true)))
+            ?? crds.Items.FirstOrDefault(c =>
+                string.Equals(c.Spec?.Names?.Kind, kind, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(c.Spec?.Names?.Plural, kind, StringComparison.OrdinalIgnoreCase));
+
+        if (matchingCrd?.Spec == null || string.IsNullOrWhiteSpace(matchingCrd.Spec.Group) || string.IsNullOrWhiteSpace(matchingCrd.Spec.Names?.Plural))
+        {
+            return null;
+        }
+
+        var group = matchingCrd.Spec.Group;
+        var version = matchingCrd.Spec.Versions?.FirstOrDefault(v => v.Served)?.Name
+            ?? matchingCrd.Spec.Versions?.FirstOrDefault()?.Name
+            ?? "v1";
+        var plural = matchingCrd.Spec.Names.Plural;
+        var resolvedKind = matchingCrd.Spec.Names.Kind ?? kind;
+        var isClusterScoped = string.Equals(matchingCrd.Spec.Scope, "Cluster", StringComparison.OrdinalIgnoreCase);
+
+        object? rawObj = isClusterScoped || string.IsNullOrWhiteSpace(ns)
+            ? await _client.CustomObjects.GetClusterCustomObjectAsync(group, version, plural, name, cancellationToken: ct)
+            : await _client.CustomObjects.GetNamespacedCustomObjectAsync(group, version, ns, plural, name, cancellationToken: ct);
+
+        if (rawObj == null) return null;
+
+        var jsonText = rawObj is JsonElement je ? je.GetRawText() : JsonSerializer.Serialize(rawObj);
+        var rootNode = JsonNode.Parse(jsonText) as JsonObject;
+        if (rootNode == null) return null;
+
+        var metaObj = rootNode["metadata"] as JsonObject;
+        metaObj?.Remove("managedFields");
+
+        var objNs = isClusterScoped ? null : (metaObj?["namespace"]?.GetValue<string>() ?? ns ?? "default");
+        var uid = metaObj?["uid"]?.GetValue<string>();
+        DateTime? created = null;
+        if (DateTime.TryParse(metaObj?["creationTimestamp"]?.GetValue<string>(), out var parsedCreated))
+        {
+            created = parsedCreated;
+        }
+
+        var labels = ExtractJsonStringMap(metaObj?["labels"] as JsonObject);
+        var annotations = ExtractJsonStringMap(metaObj?["annotations"] as JsonObject);
+        var ownerRefs = new List<K8sOwnerReferenceDto>();
+        if (metaObj?["ownerReferences"] is JsonArray ownerArr)
+        {
+            foreach (var o in ownerArr.OfType<JsonObject>())
+            {
+                var ok = o["kind"]?.GetValue<string>();
+                var on = o["name"]?.GetValue<string>();
+                if (!string.IsNullOrWhiteSpace(ok) && !string.IsNullOrWhiteSpace(on))
+                {
+                    ownerRefs.Add(new K8sOwnerReferenceDto(ok, on));
+                }
+            }
+        }
+
+        var conditions = new List<K8sResourceConditionDto>();
+        var statusObj = rootNode["status"] as JsonObject;
+        if (statusObj?["conditions"] is JsonArray condArr)
+        {
+            foreach (var c in condArr.OfType<JsonObject>())
+            {
+                DateTime? ltt = DateTime.TryParse(c["lastTransitionTime"]?.GetValue<string>(), out var dt) ? dt : null;
+                conditions.Add(new K8sResourceConditionDto(
+                    Type: c["type"]?.GetValue<string>() ?? "Unknown",
+                    Status: c["status"]?.GetValue<string>() ?? "Unknown",
+                    Reason: c["reason"]?.GetValue<string>(),
+                    Message: c["message"]?.GetValue<string>(),
+                    LastTransitionTime: ltt));
+            }
+        }
+
+        var sections = new List<K8sResourceSectionDto>();
+        if (statusObj != null)
+        {
+            var statusItems = statusObj
+                .Where(kv => kv.Key != "conditions" && kv.Value != null)
+                .Select(kv => new K8sKeyValueDto(kv.Key, FormatJsonNodeSummary(kv.Value!)))
+                .ToList();
+            if (statusItems.Count > 0) sections.Add(new K8sResourceSectionDto("Status", statusItems));
+        }
+
+        if (rootNode["spec"] is JsonObject specObj)
+        {
+            var specItems = specObj
+                .Where(kv => kv.Value != null)
+                .Take(20)
+                .Select(kv => new K8sKeyValueDto(kv.Key, FormatJsonNodeSummary(kv.Value!)))
+                .ToList();
+            if (specItems.Count > 0) sections.Add(new K8sResourceSectionDto("Spec Highlights", specItems));
+        }
+
+        var (statusSummary, severity) = ComputeConditionSummary(conditions, statusObj?["phase"]?.GetValue<string>() ?? statusObj?["state"]?.GetValue<string>());
+        var events = await ListScopedEventsAsync(objNs, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { name }, resolvedKind, ct);
+
+        var yamlInput = k8s.KubernetesYaml.Deserialize<object>(rootNode.ToJsonString());
+        var liveYaml = k8s.KubernetesYaml.Serialize(yamlInput);
+
+        return new K8sResourceDescribeDto(
+            ClusterId: string.Empty,
+            Kind: resolvedKind,
+            ApiVersion: rootNode["apiVersion"]?.GetValue<string>() ?? $"{group}/{version}",
+            Name: metaObj?["name"]?.GetValue<string>() ?? name,
+            Namespace: objNs,
+            IsClusterScoped: isClusterScoped,
+            Uid: uid,
+            CreationTimestamp: created,
+            StatusSummary: statusSummary,
+            StatusSeverity: severity,
+            Labels: labels,
+            Annotations: annotations,
+            OwnerReferences: ownerRefs,
+            Conditions: conditions,
+            Sections: sections,
+            ContainerStatuses: null,
+            InitContainerStatuses: null,
+            RelatedPods: null,
+            Events: events,
+            LiveYaml: liveYaml,
+            SecretsMasked: false);
+    }
+
+    private async Task<List<K8sEventDto>> ListScopedEventsAsync(
+        string? ns,
+        HashSet<string> involvedNames,
+        string? involvedKind,
+        CancellationToken ct)
+    {
+        var eventsList = new List<K8sEventDto>();
+        try
+        {
+            var fieldSelector = involvedNames.Count == 1 ? $"involvedObject.name={involvedNames.First()}" : null;
+            var events = string.IsNullOrWhiteSpace(ns)
+                ? await _client.CoreV1.ListEventForAllNamespacesAsync(fieldSelector: fieldSelector, cancellationToken: ct)
+                : await _client.CoreV1.ListNamespacedEventAsync(ns, fieldSelector: fieldSelector, cancellationToken: ct);
+
+            if (events?.Items != null)
+            {
+                foreach (var ev in events.Items)
+                {
+                    var objName = ev.InvolvedObject?.Name ?? string.Empty;
+                    if (!involvedNames.Contains(objName)) continue;
+                    if (!string.IsNullOrWhiteSpace(involvedKind) &&
+                        !string.Equals(ev.InvolvedObject?.Kind, involvedKind, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    var lastTs = ev.LastTimestamp ?? ev.EventTime ?? ev.FirstTimestamp ?? ev.Metadata?.CreationTimestamp;
+                    eventsList.Add(new K8sEventDto(
+                        Name: ev.Metadata?.Name ?? string.Empty,
+                        Namespace: ev.Metadata?.NamespaceProperty ?? ns ?? "default",
+                        Type: ev.Type ?? "Normal",
+                        Reason: ev.Reason ?? "Unknown",
+                        Message: ev.Message ?? string.Empty,
+                        InvolvedObjectKind: ev.InvolvedObject?.Kind ?? "Unknown",
+                        InvolvedObjectName: objName,
+                        Count: ev.Count,
+                        LastTimestamp: lastTs,
+                        SourceComponent: ev.Source?.Component
+                    ));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to list scoped events for {Namespace}", ns ?? "(all)");
+        }
+
+        return eventsList.OrderByDescending(e => e.LastTimestamp ?? DateTime.MinValue).Take(100).ToList();
+    }
+
+    private static K8sResourceDescribeDto BuildDescribeDto(
+        string clusterId,
+        string kind,
+        string apiVersion,
+        V1ObjectMeta? meta,
+        bool isClusterScoped,
+        string? statusSummary,
+        string statusSeverity,
+        List<K8sResourceConditionDto> conditions,
+        List<K8sResourceSectionDto> sections,
+        List<K8sContainerStateDto>? containerStatuses,
+        List<K8sContainerStateDto>? initContainerStatuses,
+        List<K8sPodSummaryDto>? relatedPods,
+        List<K8sEventDto> events,
+        string liveYaml,
+        bool secretsMasked = false)
+    {
+        var ownerRefs = meta?.OwnerReferences?
+            .Where(o => !string.IsNullOrWhiteSpace(o.Kind) && !string.IsNullOrWhiteSpace(o.Name))
+            .Select(o => new K8sOwnerReferenceDto(o.Kind, o.Name))
+            .ToList() ?? new List<K8sOwnerReferenceDto>();
+
+        return new K8sResourceDescribeDto(
+            ClusterId: clusterId,
+            Kind: kind,
+            ApiVersion: apiVersion,
+            Name: meta?.Name ?? string.Empty,
+            Namespace: isClusterScoped ? null : meta?.NamespaceProperty,
+            IsClusterScoped: isClusterScoped,
+            Uid: meta?.Uid,
+            CreationTimestamp: meta?.CreationTimestamp,
+            StatusSummary: statusSummary,
+            StatusSeverity: statusSeverity,
+            Labels: meta?.Labels != null ? new Dictionary<string, string>(meta.Labels) : new Dictionary<string, string>(),
+            Annotations: meta?.Annotations != null ? new Dictionary<string, string>(meta.Annotations) : new Dictionary<string, string>(),
+            OwnerReferences: ownerRefs,
+            Conditions: conditions,
+            Sections: sections,
+            ContainerStatuses: containerStatuses,
+            InitContainerStatuses: initContainerStatuses,
+            RelatedPods: relatedPods,
+            Events: events,
+            LiveYaml: liveYaml,
+            SecretsMasked: secretsMasked);
+    }
+
+    private static string SerializeLiveYaml(object? obj, V1ObjectMeta? metadata)
+    {
+        if (obj == null) return string.Empty;
+        var originalManagedFields = metadata?.ManagedFields;
+        if (metadata != null) metadata.ManagedFields = null;
+        try
+        {
+            return k8s.KubernetesYaml.Serialize(obj);
+        }
+        finally
+        {
+            if (metadata != null) metadata.ManagedFields = originalManagedFields;
+        }
+    }
+
+    private static V1ObjectMeta? CloneMetadataWithoutManagedFields(V1ObjectMeta? meta)
+    {
+        if (meta == null) return null;
+        return new V1ObjectMeta
+        {
+            Name = meta.Name,
+            NamespaceProperty = meta.NamespaceProperty,
+            Uid = meta.Uid,
+            ResourceVersion = meta.ResourceVersion,
+            CreationTimestamp = meta.CreationTimestamp,
+            Labels = meta.Labels != null ? new Dictionary<string, string>(meta.Labels) : null,
+            Annotations = meta.Annotations != null ? new Dictionary<string, string>(meta.Annotations) : null,
+            OwnerReferences = meta.OwnerReferences
+        };
+    }
+
+    private static List<K8sResourceConditionDto> MapPodConditionsToResourceConditions(List<K8sPodConditionDto>? conditions)
+        => conditions?.Select(c => new K8sResourceConditionDto(c.Type, c.Status, c.Reason, c.Message, c.LastTransitionTime)).ToList()
+           ?? new List<K8sResourceConditionDto>();
+
+    private static string DeterminePodSeverity(K8sPodSummaryDto pod)
+    {
+        if (pod.IsTerminating) return "Warning";
+        var eff = pod.EffectiveStatus ?? pod.Phase;
+        if (eff.Contains("BackOff", StringComparison.OrdinalIgnoreCase) ||
+            eff.Contains("Err", StringComparison.OrdinalIgnoreCase) ||
+            eff.Contains("OOMKilled", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(eff, "Failed", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(eff, "Unschedulable", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(eff, "Evicted", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Error";
+        }
+        if (pod.IsReady || string.Equals(eff, "Completed", StringComparison.OrdinalIgnoreCase) || string.Equals(eff, "Succeeded", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Healthy";
+        }
+        return "Warning";
+    }
+
+    private static (string Summary, string Severity) ComputeControllerStatus(
+        int desired,
+        int ready,
+        int available,
+        List<K8sPodSummaryDto> pods,
+        List<K8sResourceConditionDto> conditions)
+    {
+        if (desired == 0) return ("Scaled to 0", "Healthy");
+        if (ready >= desired && available >= desired) return ($"{ready}/{desired} Ready", "Healthy");
+
+        var hasErrorPod = pods.Any(p => DeterminePodSeverity(p) == "Error");
+        var hasReplicaFailure = conditions.Any(c => string.Equals(c.Type, "ReplicaFailure", StringComparison.OrdinalIgnoreCase) && string.Equals(c.Status, "True", StringComparison.OrdinalIgnoreCase));
+        var severity = (hasErrorPod || hasReplicaFailure) ? "Error" : "Warning";
+        return ($"{ready}/{desired} Ready", severity);
+    }
+
+    private static (string? Summary, string Severity) ComputeConditionSummary(List<K8sResourceConditionDto> conditions, string? fallbackPhase)
+    {
+        var readyCond = conditions.FirstOrDefault(c => string.Equals(c.Type, "Ready", StringComparison.OrdinalIgnoreCase));
+        if (readyCond != null)
+        {
+            var isTrue = string.Equals(readyCond.Status, "True", StringComparison.OrdinalIgnoreCase);
+            return (isTrue ? "Ready" : (readyCond.Reason ?? "NotReady"), isTrue ? "Healthy" : "Warning");
+        }
+        if (!string.IsNullOrWhiteSpace(fallbackPhase))
+        {
+            var ok = string.Equals(fallbackPhase, "Active", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(fallbackPhase, "Ready", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(fallbackPhase, "Bound", StringComparison.OrdinalIgnoreCase);
+            return (fallbackPhase, ok ? "Healthy" : "Warning");
+        }
+        return (conditions.Count > 0 ? "Active" : null, "Healthy");
+    }
+
+    private static K8sResourceSectionDto BuildPodTemplateSection(V1PodTemplateSpec? template)
+    {
+        var items = new List<K8sKeyValueDto>();
+        if (template?.Spec?.Containers != null)
+        {
+            foreach (var c in template.Spec.Containers)
+            {
+                items.Add(new K8sKeyValueDto($"Container: {c.Name}", c.Image ?? "-"));
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(template?.Spec?.ServiceAccountName))
+        {
+            items.Add(new K8sKeyValueDto("Service Account", template.Spec.ServiceAccountName));
+        }
+        return new K8sResourceSectionDto("Pod Template", items.Count > 0 ? items : new List<K8sKeyValueDto> { new("Containers", "-") });
+    }
+
+    private static bool MatchesSelector(IDictionary<string, string>? labels, IDictionary<string, string>? selector)
+    {
+        if (labels == null || selector == null || selector.Count == 0) return false;
+        return selector.All(kv => labels.TryGetValue(kv.Key, out var val) && string.Equals(val, kv.Value, StringComparison.Ordinal));
+    }
+
+    private static string FormatSelector(IDictionary<string, string>? selector)
+        => selector is { Count: > 0 } ? string.Join(", ", selector.Select(kv => $"{kv.Key}={kv.Value}")) : "-";
+
+    private static string FormatResourceMap(IDictionary<string, ResourceQuantity>? map)
+        => map is { Count: > 0 } ? string.Join(", ", map.Select(kv => $"{kv.Key}={kv.Value}")) : "-";
+
+    private static string DescribeVolumeSource(V1Volume v)
+    {
+        if (v.PersistentVolumeClaim != null) return $"PVC ({v.PersistentVolumeClaim.ClaimName})";
+        if (v.ConfigMap != null) return $"ConfigMap ({v.ConfigMap.Name})";
+        if (v.Secret != null) return $"Secret ({v.Secret.SecretName})";
+        if (v.EmptyDir != null) return "EmptyDir";
+        if (v.HostPath != null) return $"HostPath ({v.HostPath.Path})";
+        if (v.Projected != null) return "Projected";
+        return "Other";
+    }
+
+    private static Dictionary<string, string> ExtractJsonStringMap(JsonObject? obj)
+    {
+        var dict = new Dictionary<string, string>();
+        if (obj == null) return dict;
+        foreach (var kv in obj)
+        {
+            if (kv.Value != null) dict[kv.Key] = kv.Value.ToString();
+        }
+        return dict;
+    }
+
+    private static string FormatJsonNodeSummary(JsonNode node)
+    {
+        if (node is JsonValue val) return val.ToString();
+        if (node is JsonArray arr) return $"[{arr.Count} item(s)]";
+        return node.ToJsonString();
     }
 }

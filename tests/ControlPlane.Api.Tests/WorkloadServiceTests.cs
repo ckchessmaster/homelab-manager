@@ -637,4 +637,55 @@ public class WorkloadServiceTests
         Assert.Equal(175, nightlyPod.CpuUsageMillis);
         Assert.Equal(1, nightlyPod.ActivePodCount);
     }
+
+    [Fact]
+    public async Task DescribeResourceAsync_SetsClusterIdOnReturnedDto()
+    {
+        var configService = new FakeAdapterConfigService
+        {
+            Clusters = new List<KubernetesClusterDto>
+            {
+                new("k8s-main", "Main Cluster", "https://k8s.local:6443", "default", true, false, true, DateTimeOffset.UtcNow)
+            }
+        };
+
+        var factory = new FakeKubernetesClientFactory();
+        factory.Adapters["k8s-main"] = new FakeDescribeAdapter();
+
+        var service = new WorkloadService(configService, factory, NullLogger<WorkloadService>.Instance);
+        var result = await service.DescribeResourceAsync("k8s-main", "Pod", "web-1", "default");
+
+        Assert.NotNull(result);
+        Assert.Equal("k8s-main", result!.ClusterId);
+        Assert.Equal("web-1", result.Name);
+    }
+
+    private sealed class FakeDescribeAdapter : FakeKubernetesAdapter, IKubernetesAdapter
+    {
+        public Task<K8sResourceDescribeDto?> DescribeResourceAsync(string kind, string name, string? namespaceName = null, string? apiVersion = null, CancellationToken ct = default)
+        {
+            return Task.FromResult<K8sResourceDescribeDto?>(new K8sResourceDescribeDto(
+                ClusterId: "",
+                Kind: kind,
+                ApiVersion: apiVersion ?? "v1",
+                Name: name,
+                Namespace: namespaceName,
+                IsClusterScoped: string.IsNullOrWhiteSpace(namespaceName),
+                Uid: "uid-1",
+                CreationTimestamp: DateTime.UtcNow,
+                StatusSummary: "Running",
+                StatusSeverity: "Healthy",
+                Labels: new Dictionary<string, string>(),
+                Annotations: new Dictionary<string, string>(),
+                OwnerReferences: new List<K8sOwnerReferenceDto>(),
+                Conditions: new List<K8sResourceConditionDto>(),
+                Sections: new List<K8sResourceSectionDto>(),
+                ContainerStatuses: null,
+                InitContainerStatuses: null,
+                RelatedPods: null,
+                Events: new List<K8sEventDto>(),
+                LiveYaml: "kind: Pod"
+            ));
+        }
+    }
 }

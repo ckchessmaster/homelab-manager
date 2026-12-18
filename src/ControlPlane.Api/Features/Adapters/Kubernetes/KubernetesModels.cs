@@ -132,6 +132,33 @@ public record K8sOwnerReferenceDto(
     string Name
 );
 
+public record K8sPodConditionDto(
+    string Type,
+    string Status,
+    string? Reason = null,
+    string? Message = null,
+    DateTime? LastTransitionTime = null
+);
+
+public record K8sContainerStateDto(
+    string Name,
+    string? Image = null,
+    bool IsInitContainer = false,
+    bool Ready = false,
+    bool Started = false,
+    int RestartCount = 0,
+    string State = "Unknown",
+    string? Reason = null,
+    string? Message = null,
+    int? ExitCode = null,
+    DateTime? StartedAt = null,
+    DateTime? FinishedAt = null,
+    string? LastStateReason = null,
+    string? LastStateMessage = null,
+    int? LastExitCode = null,
+    DateTime? LastFinishedAt = null
+);
+
 public record K8sPodSummaryDto(
     string Name,
     string Namespace,
@@ -149,7 +176,14 @@ public record K8sPodSummaryDto(
     long? MemoryRequestBytes = null,
     long? MemoryLimitBytes = null,
     List<K8sContainerResourceUsageDto>? ContainerResources = null,
-    List<K8sOwnerReferenceDto>? OwnerReferences = null
+    List<K8sOwnerReferenceDto>? OwnerReferences = null,
+    string? EffectiveStatus = null,
+    string? StatusReason = null,
+    string? StatusMessage = null,
+    List<K8sContainerStateDto>? ContainerStatuses = null,
+    List<K8sContainerStateDto>? InitContainerStatuses = null,
+    List<K8sPodConditionDto>? Conditions = null,
+    bool IsTerminating = false
 );
 
 public record K8sScaleDeploymentRequest(
@@ -530,4 +564,56 @@ public record K8sEventDto(
     int? Count,
     DateTime? LastTimestamp,
     string? SourceComponent
+);
+
+public record K8sPodLogsResultDto(
+    string PodName,
+    string? Container,
+    string Logs,
+    bool Previous = false,
+    bool IsContainerUnavailable = false,
+    string? UnavailableReason = null,
+    string? UnavailableMessage = null
+);
+
+public record K8sKeyValueDto(
+    string Key,
+    string Value
+);
+
+public record K8sResourceSectionDto(
+    string Title,
+    List<K8sKeyValueDto> Items
+);
+
+public record K8sResourceConditionDto(
+    string Type,
+    string Status,
+    string? Reason = null,
+    string? Message = null,
+    DateTime? LastTransitionTime = null
+);
+
+public record K8sResourceDescribeDto(
+    string ClusterId,
+    string Kind,
+    string ApiVersion,
+    string Name,
+    string? Namespace,
+    bool IsClusterScoped,
+    string? Uid,
+    DateTime? CreationTimestamp,
+    string? StatusSummary,
+    string StatusSeverity,
+    Dictionary<string, string> Labels,
+    Dictionary<string, string> Annotations,
+    List<K8sOwnerReferenceDto> OwnerReferences,
+    List<K8sResourceConditionDto> Conditions,
+    List<K8sResourceSectionDto> Sections,
+    List<K8sContainerStateDto>? ContainerStatuses,
+    List<K8sContainerStateDto>? InitContainerStatuses,
+    List<K8sPodSummaryDto>? RelatedPods,
+    List<K8sEventDto> Events,
+    string LiveYaml,
+    bool SecretsMasked = false
 );

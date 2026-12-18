@@ -15,6 +15,7 @@ import {
   ArrowUpCircle,
   Server,
   Box,
+  Info,
 } from 'lucide-react'
 import { Button } from '../../components/ui/button'
 import { Badge } from '../../components/ui/badge'
@@ -28,6 +29,8 @@ import {
 } from '../../components/ui/dialog'
 import { useClusterVitals } from './useWorkloads'
 import { useAuthUser } from '../auth/useAuthUser'
+import { ResourceInfoDrawer } from './ResourceInfoDrawer'
+import type { ResourceInspectTarget } from '../../api/workloads'
 import {
   cordonClusterNode,
   uncordonClusterNode,
@@ -61,6 +64,7 @@ export function ClusterVitalsView({ clusterId }: ClusterVitalsViewProps) {
   const [isSubmittingAction, setIsSubmittingAction] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [actionSuccessToast, setActionSuccessToast] = useState<string | null>(null)
+  const [inspectTarget, setInspectTarget] = useState<ResourceInspectTarget | null>(null)
 
   const {
     data: vitals,
@@ -468,9 +472,28 @@ export function ClusterVitalsView({ clusterId }: ClusterVitalsViewProps) {
                   </div>
                 </div>
 
-                {/* Node Operations (Operator-only) */}
-                {isOperator && (
-                  <div className="pt-2.5 border-t border-zinc-800/60 flex items-center justify-end gap-1.5">
+                {/* Node Info (All roles) & Operations (Operator-only) */}
+                <div className="pt-2.5 border-t border-zinc-800/60 flex items-center justify-between gap-1.5 flex-wrap">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                      setInspectTarget({
+                        clusterId,
+                        kind: 'Node',
+                        name: node.nodeName,
+                        namespaceName: null,
+                      })
+                    }
+                    className="h-7 px-2 text-xs border-zinc-700 text-zinc-300 hover:bg-zinc-800 hover:text-sky-300 gap-1"
+                    title="Inspect node conditions, capacity, taints, and events"
+                  >
+                    <Info className="h-3 w-3 text-sky-400" />
+                    <span>Info</span>
+                  </Button>
+
+                  {isOperator && (
+                    <div className="flex items-center gap-1.5">
                     {node.unschedulable ? (
                       <Button
                         variant="outline"
@@ -515,8 +538,9 @@ export function ClusterVitalsView({ clusterId }: ClusterVitalsViewProps) {
                       <LogOut className="h-3 w-3" />
                       <span>Drain</span>
                     </Button>
-                  </div>
-                )}
+                    </div>
+                  )}
+                </div>
               </div>
             )
           })}
@@ -539,15 +563,47 @@ export function ClusterVitalsView({ clusterId }: ClusterVitalsViewProps) {
                   <th className="p-3">Namespace</th>
                   <th className="p-3">CPU Usage</th>
                   <th className="p-3">Memory Usage</th>
+                  <th className="p-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/60 font-mono">
                 {topPods.map((pod) => (
-                  <tr key={`${pod.namespace}-${pod.podName}`} className="hover:bg-zinc-800/40 transition-colors">
+                  <tr
+                    key={`${pod.namespace}-${pod.podName}`}
+                    onClick={() =>
+                      setInspectTarget({
+                        clusterId,
+                        kind: 'Pod',
+                        name: pod.podName,
+                        namespaceName: pod.namespace,
+                      })
+                    }
+                    className="hover:bg-zinc-800/40 transition-colors cursor-pointer"
+                  >
                     <td className="p-3 font-semibold text-zinc-100">{pod.podName}</td>
                     <td className="p-3 text-amber-300">{pod.namespace}</td>
                     <td className="p-3 text-sky-400">{pod.cpuUsageMillis}m</td>
                     <td className="p-3 text-emerald-400">{formatBytes(pod.memoryUsageBytes)}</td>
+                    <td className="p-3 text-right">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setInspectTarget({
+                            clusterId,
+                            kind: 'Pod',
+                            name: pod.podName,
+                            namespaceName: pod.namespace,
+                          })
+                        }}
+                        className="h-7 px-2 text-xs text-zinc-300 hover:text-sky-300 gap-1"
+                        title="Inspect pod state and events"
+                      >
+                        <Info className="h-3 w-3 text-sky-400" />
+                        <span>Info</span>
+                      </Button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -555,6 +611,12 @@ export function ClusterVitalsView({ clusterId }: ClusterVitalsViewProps) {
           </div>
         </div>
       )}
+
+      <ResourceInfoDrawer
+        target={inspectTarget}
+        isOpen={Boolean(inspectTarget)}
+        onClose={() => setInspectTarget(null)}
+      />
 
       {/* Node Operation Guarded Confirmation Modal */}
       {confirmAction && (

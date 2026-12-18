@@ -86,4 +86,26 @@ test.describe('Modern Grouped Inventory & Application Workloads Hub', () => {
     await page.getByRole('button', { name: /Apply Scale/i }).click()
     await expect(page.getByText(/Successfully requested/i)).toBeVisible()
   })
+
+  test('Inspects workload Info & Events and Storage PVC ResourceInfoDrawer', async ({ page }) => {
+    await page.goto('/workloads')
+    await expect(page.getByText('nginx-ingress-controller')).toBeVisible()
+
+    // Open Pods drawer and switch to Info & Events tab
+    await page.getByRole('button', { name: /Pods/i }).first().click()
+    await expect(page.getByText(/Total Pods/i)).toBeVisible()
+
+    await page.getByRole('button', { name: /Info & Events/i }).click()
+    await expect(page.getByRole('button', { name: /Events \(1\)/i })).toBeVisible()
+    await page.getByRole('button', { name: /Events \(1\)/i }).click()
+    await expect(page.getByText('FailedScheduling')).toBeVisible()
+
+    await page.getByTitle('Close drawer').click()
+
+    // Switch to Storage sub-tab and inspect PVC via ResourceInfoDrawer
+    await page.getByRole('button', { name: /Storage/i }).first().click()
+    await expect(page.getByText('data-pvc')).toBeVisible()
+    await page.getByRole('button', { name: /^Info$/i }).first().click()
+    await expect(page.getByText('Waiting for storage volume')).toBeVisible()
+  })
 })

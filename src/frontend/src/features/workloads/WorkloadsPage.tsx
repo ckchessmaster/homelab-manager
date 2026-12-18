@@ -26,6 +26,7 @@ import {
   ArrowUpCircle,
   ArrowUpDown,
   Sparkles,
+  Info,
 } from 'lucide-react'
 import { Select } from '../../components/ui/select'
 import { Button } from '../../components/ui/button'
@@ -50,6 +51,7 @@ import { WorkloadCard } from './WorkloadCard'
 import { ResourceUsageBar } from './ResourceUsageBar'
 import { ScaleWorkloadModal } from './ScaleWorkloadModal'
 import { PodDetailDrawer } from './PodDetailDrawer'
+import { ResourceInfoDrawer } from './ResourceInfoDrawer'
 import { AppEditorDrawer } from './AppEditorDrawer'
 import { DeleteAppModal } from './DeleteAppModal'
 import { DeleteNamespaceModal } from './DeleteNamespaceModal'
@@ -69,6 +71,7 @@ import {
   hasRunningWorkloadPods,
   isSystemCriticalNamespace,
   type PodDetailTab,
+  type ResourceInspectTarget,
   type WorkloadSummary,
 } from '../../api/workloads'
 
@@ -132,6 +135,7 @@ export function WorkloadsPage() {
   const [scalingWorkload, setScalingWorkload] = useState<WorkloadSummary | null>(null)
   const [inspectPodsWorkload, setInspectPodsWorkload] = useState<WorkloadSummary | null>(null)
   const [drawerInitialTab, setDrawerInitialTab] = useState<PodDetailTab>('pods')
+  const [inspectResourceTarget, setInspectResourceTarget] = useState<ResourceInspectTarget | null>(null)
   const [editorDrawerOpen, setEditorDrawerOpen] = useState(false)
   const [editingWorkload, setEditingWorkload] = useState<WorkloadSummary | null>(null)
   const [deletingWorkload, setDeletingWorkload] = useState<WorkloadSummary | null>(null)
@@ -886,9 +890,13 @@ export function WorkloadsPage() {
                                     if (isPodWorkload) {
                                       setInspectPodsWorkload(w)
                                       setDrawerInitialTab('pods')
-                                    } else if (isOperator) {
-                                      setEditingWorkload(w)
-                                      setEditorDrawerOpen(true)
+                                    } else {
+                                      setInspectResourceTarget({
+                                        clusterId: w.clusterId,
+                                        kind: k,
+                                        name: w.name,
+                                        namespaceName: w.namespace,
+                                      })
                                     }
                                   }}
                                   className="hover:bg-zinc-800/40 cursor-pointer transition-colors group"
@@ -1057,6 +1065,27 @@ export function WorkloadsPage() {
                                         </Button>
                                       )}
 
+                                      {!isPodWorkload && (
+                                        <Button
+                                          variant="outline"
+                                          size="sm"
+                                          onClick={(e) => {
+                                            e.stopPropagation()
+                                            setInspectResourceTarget({
+                                              clusterId: w.clusterId,
+                                              kind: k,
+                                              name: w.name,
+                                              namespaceName: w.namespace,
+                                            })
+                                          }}
+                                          className="h-7 text-xs px-2 text-zinc-300 hover:text-sky-300 hover:bg-sky-950/40 gap-1"
+                                          title="Inspect resource status, events, and YAML"
+                                        >
+                                          <Info className="h-3 w-3 text-sky-400" />
+                                          Info
+                                        </Button>
+                                      )}
+
                                       {canExecPods && hasRunningWorkloadPods(w) && (
                                         <Button
                                           variant="outline"
@@ -1121,6 +1150,25 @@ export function WorkloadsPage() {
                                           </Button>
                                         </DropdownMenuTrigger>
                                         <DropdownMenuContent align="right" className="w-48">
+                                          <DropdownMenuItem
+                                            onClick={() => {
+                                              if (isPodWorkload) {
+                                                setInspectPodsWorkload(w)
+                                                setDrawerInitialTab('describe')
+                                              } else {
+                                                setInspectResourceTarget({
+                                                  clusterId: w.clusterId,
+                                                  kind: k,
+                                                  name: w.name,
+                                                  namespaceName: w.namespace,
+                                                })
+                                              }
+                                            }}
+                                          >
+                                            <Info className="h-3.5 w-3.5 text-sky-400" />
+                                            <span>Info &amp; Events</span>
+                                          </DropdownMenuItem>
+
                                           {['Deployment', 'StatefulSet'].includes(k) && isOperator && (
                                             <DropdownMenuItem
                                               onClick={() => setScalingWorkload(w)}
@@ -1150,7 +1198,28 @@ export function WorkloadsPage() {
                                                 <Activity className="h-3.5 w-3.5 text-emerald-400" />
                                                 <span>View Pods & Revisions</span>
                                               </DropdownMenuItem>
-                                              {canExecPods && hasRunningWorkloadPods(w) && (
+                                              {!isPodWorkload && (
+                                        <Button
+                                          variant="outline"
+                                          size="sm"
+                                          onClick={(e) => {
+                                            e.stopPropagation()
+                                            setInspectResourceTarget({
+                                              clusterId: w.clusterId,
+                                              kind: k,
+                                              name: w.name,
+                                              namespaceName: w.namespace,
+                                            })
+                                          }}
+                                          className="h-7 text-xs px-2 text-zinc-300 hover:text-sky-300 hover:bg-sky-950/40 gap-1"
+                                          title="Inspect resource status, events, and YAML"
+                                        >
+                                          <Info className="h-3 w-3 text-sky-400" />
+                                          Info
+                                        </Button>
+                                      )}
+
+                                      {canExecPods && hasRunningWorkloadPods(w) && (
                                                 <DropdownMenuItem
                                                   onClick={() => {
                                                     setInspectPodsWorkload(w)
@@ -1236,6 +1305,20 @@ export function WorkloadsPage() {
                     setEditorDrawerOpen(true)
                   }}
                   onDelete={(w) => setDeletingWorkload(w)}
+                  onInspectInfo={(w) => {
+                    const k = w.kind || 'Deployment'
+                    if (['Deployment', 'StatefulSet', 'DaemonSet', 'CronJob', 'Job', 'Pod'].includes(k)) {
+                      setInspectPodsWorkload(w)
+                      setDrawerInitialTab('describe')
+                    } else {
+                      setInspectResourceTarget({
+                        clusterId: w.clusterId,
+                        kind: k,
+                        name: w.name,
+                        namespaceName: w.namespace,
+                      })
+                    }
+                  }}
                   isOperator={isOperator}
                   canExecPods={canExecPods}
                 />
@@ -1269,6 +1352,30 @@ export function WorkloadsPage() {
           setEditingWorkload(w)
           setEditorDrawerOpen(true)
         }}
+      />
+
+      {/* Universal Resource Info Drawer (Services, Ingresses, PVCs, ConfigMaps, Secrets, CRDs) */}
+      <ResourceInfoDrawer
+        target={inspectResourceTarget}
+        isOpen={Boolean(inspectResourceTarget)}
+        onClose={() => setInspectResourceTarget(null)}
+        onEdit={
+          isOperator
+            ? (target) => {
+                const match = items.find(
+                  (w) =>
+                    w.name === target.name &&
+                    (w.kind || 'Deployment').toLowerCase() === target.kind.toLowerCase() &&
+                    (!target.namespaceName || w.namespace === target.namespaceName)
+                )
+                if (match) {
+                  setInspectResourceTarget(null)
+                  setEditingWorkload(match)
+                  setEditorDrawerOpen(true)
+                }
+              }
+            : undefined
+        }
       />
 
       {/* Unified App Editor Drawer (Visual Form + Drop-Down YAML) */}
