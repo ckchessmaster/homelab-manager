@@ -10,6 +10,13 @@ public class AgentHeartbeatHandler
     private static readonly ConcurrentDictionary<(Guid HostId, string ReportedHostname), DateTimeOffset> LastMismatchWarning = new();
     private static readonly TimeSpan DefaultMismatchWarningInterval = TimeSpan.FromHours(1);
 
+    /// <summary>
+    /// CamelCase (web-default) JSON options matching the agent WebSocket hub wire format,
+    /// used to persist package snapshots for security audit enrichment.
+    /// </summary>
+    internal static readonly System.Text.Json.JsonSerializerOptions HeartbeatJsonOptions =
+        new(System.Text.Json.JsonSerializerDefaults.Web);
+
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly AgentConnectionManager _connectionManager;
     private readonly ILogger<AgentHeartbeatHandler> _logger;
@@ -49,6 +56,26 @@ public class AgentHeartbeatHandler
         if (message.PackageSummary != null)
         {
             host.Agent.UpgradablePackagesCount = message.PackageSummary.UpgradableCount;
+            host.Agent.SecurityPackagesCount = message.PackageSummary.SecurityCount;
+
+            if (!string.IsNullOrWhiteSpace(message.PackageSummary.OsDistro))
+            {
+                host.Agent.OsDistro = message.PackageSummary.OsDistro;
+            }
+            if (!string.IsNullOrWhiteSpace(message.PackageSummary.OsVersion))
+            {
+                host.Agent.OsVersion = message.PackageSummary.OsVersion;
+            }
+            if (!string.IsNullOrWhiteSpace(message.PackageSummary.OsCodename))
+            {
+                host.Agent.OsCodename = message.PackageSummary.OsCodename;
+            }
+            if (message.PackageSummary.SecurityPackages is { Count: > 0 })
+            {
+                host.Agent.SecurityPackagesJson = System.Text.Json.JsonSerializer.Serialize(
+                    message.PackageSummary.SecurityPackages,
+                    HeartbeatJsonOptions);
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(message.Hostname)

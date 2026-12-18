@@ -27,10 +27,13 @@ RUN dotnet publish src/ControlPlane.Api/ControlPlane.Api.csproj \
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 WORKDIR /app
 
-# Install minimal curl, ca-certificates, helm CLI, and ipmitool, then purge apt cache
+# Install minimal curl, ca-certificates, helm CLI, ipmitool, and the trivy CLI
+# (container image vulnerability scanning), then purge apt cache
 RUN apt-get update && \
     apt-get install -y --no-install-recommends curl ca-certificates ipmitool && \
     curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash && \
+    curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | \
+        sh -s -- -b /usr/local/bin v0.77.0 && \
     rm -rf /var/lib/apt/lists/*
 
 # Copy published binaries from build stage
@@ -38,7 +41,10 @@ COPY --from=build /app/publish .
 COPY src/agent/scripts/ /app/scripts/
 
 # Create writable agent distribution directory for dynamic binary downloads
-RUN mkdir -p /app/agent-dist && chown -R app:app /app/agent-dist
+# and the trivy vulnerability database cache (override via TRIVY_CACHE_DIR).
+RUN mkdir -p /app/agent-dist /app/trivy-cache && chown -R app:app /app/agent-dist /app/trivy-cache
+
+ENV TRIVY_CACHE_DIR=/app/trivy-cache
 
 # Enforce execution under unprivileged non-root user (app, UID 1654)
 USER app

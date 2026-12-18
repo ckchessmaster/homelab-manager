@@ -17,6 +17,7 @@ public interface IOPNsenseClient
     Task<OPNsenseHAProxyStatus> GetHAProxyStatusAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default);
     Task<OPNsenseAcmeStatus> GetAcmeStatusAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default);
     Task<OPNsenseSecurityStatus> GetSecurityAlertsAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default);
+    Task<OPNsenseFirmwareAudit> GetFirmwareAuditAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default);
     Task<OPNsenseFirewallStats> GetFirewallStatsAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default);
     Task<List<OPNsenseArpEntry>> GetArpTableAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default);
 }

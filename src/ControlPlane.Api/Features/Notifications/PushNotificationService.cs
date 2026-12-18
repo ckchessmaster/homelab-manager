@@ -104,6 +104,8 @@ public class PushNotificationService : IPushNotificationService
                 existing.NotifyHostOffline = request.NotifyHostOffline.Value;
             if (request.NotifyWorkflowCompleted.HasValue)
                 existing.NotifyWorkflowCompleted = request.NotifyWorkflowCompleted.Value;
+            if (request.NotifySecurityAlerts.HasValue)
+                existing.NotifySecurityAlerts = request.NotifySecurityAlerts.Value;
 
             await db.SaveChangesAsync(ct);
             return ToDto(existing);
@@ -122,6 +124,7 @@ public class PushNotificationService : IPushNotificationService
             NotifyWorkflowFailed = request.NotifyWorkflowFailed ?? true,
             NotifyHostOffline = request.NotifyHostOffline ?? true,
             NotifyWorkflowCompleted = request.NotifyWorkflowCompleted ?? false,
+            NotifySecurityAlerts = request.NotifySecurityAlerts ?? true,
             CreatedAt = DateTimeOffset.UtcNow,
             FailureCount = 0
         };
@@ -158,6 +161,7 @@ public class PushNotificationService : IPushNotificationService
         sub.NotifyWorkflowFailed = request.NotifyWorkflowFailed;
         sub.NotifyHostOffline = request.NotifyHostOffline;
         sub.NotifyWorkflowCompleted = request.NotifyWorkflowCompleted;
+        sub.NotifySecurityAlerts = request.NotifySecurityAlerts;
 
         await db.SaveChangesAsync(ct);
         return ToDto(sub);
@@ -238,6 +242,7 @@ public class PushNotificationService : IPushNotificationService
                 PushNotificationCategory.WorkflowFailed => query.Where(s => s.NotifyWorkflowFailed),
                 PushNotificationCategory.HostOffline => query.Where(s => s.NotifyHostOffline),
                 PushNotificationCategory.WorkflowCompleted => query.Where(s => s.NotifyWorkflowCompleted),
+                PushNotificationCategory.CriticalSecurityFinding => query.Where(s => s.NotifySecurityAlerts),
                 _ => query
             };
 
@@ -318,7 +323,7 @@ public class PushNotificationService : IPushNotificationService
             request.Headers.TryAddWithoutValidation("TTL", "86400");
             request.Headers.TryAddWithoutValidation(
                 "Urgency",
-                category is PushNotificationCategory.WorkflowApprovalRequired or PushNotificationCategory.WorkflowFailed or PushNotificationCategory.HostOffline
+                category is PushNotificationCategory.WorkflowApprovalRequired or PushNotificationCategory.WorkflowFailed or PushNotificationCategory.HostOffline or PushNotificationCategory.CriticalSecurityFinding
                     ? "high"
                     : "normal");
 
@@ -518,6 +523,7 @@ public class PushNotificationService : IPushNotificationService
         NotifyWorkflowFailed: s.NotifyWorkflowFailed,
         NotifyHostOffline: s.NotifyHostOffline,
         NotifyWorkflowCompleted: s.NotifyWorkflowCompleted,
+        NotifySecurityAlerts: s.NotifySecurityAlerts,
         CreatedAt: s.CreatedAt,
         LastUsedAt: s.LastUsedAt,
         FailureCount: s.FailureCount

@@ -11,6 +11,7 @@ import {
   Database,
   ExternalLink,
   Smartphone,
+  ShieldCheck,
 } from 'lucide-react'
 import { Sheet, SheetHeader, SheetTitle, SheetDescription, SheetBody } from '../ui/sheet'
 import { Badge } from '../ui/badge'
@@ -74,7 +75,7 @@ export function MobileBottomNav({
     setMoreOpen(false)
   }
 
-  const isMoreActive = activeTab === 'adapters' || activeTab === 'settings'
+  const isMoreActive = activeTab === 'adapters' || activeTab === 'security' || activeTab === 'settings'
 
   return (
     <>
@@ -169,6 +170,24 @@ export function MobileBottomNav({
                 </div>
               </div>
               <Badge variant="purple" className="text-[10px] shrink-0">Hub</Badge>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleSelectTab('security')}
+              className={`w-full flex items-center justify-between p-3 min-h-[44px] rounded-xl text-left transition-colors cursor-pointer border mt-2 ${
+                activeTab === 'security'
+                  ? 'bg-zinc-800 text-white border-zinc-700'
+                  : 'bg-zinc-900/60 text-zinc-300 border-zinc-800 hover:bg-zinc-800/60'
+              }`}
+            >
+              <div className="flex items-center gap-3">
+                <ShieldCheck className={`w-5 h-5 ${activeTab === 'security' ? 'text-sky-400' : 'text-zinc-400'}`} />
+                <div>
+                  <div className="text-xs font-semibold text-zinc-100">Security Audit</div>
+                  <div className="text-[11px] text-zinc-400">Vulnerability findings &amp; scan history</div>
+                </div>
+              </div>
             </button>
 
             <button

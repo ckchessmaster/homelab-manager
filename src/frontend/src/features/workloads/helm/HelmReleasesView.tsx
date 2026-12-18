@@ -28,6 +28,9 @@ import {
   type InstallHelmReleasePayload,
 } from '../../../api/helm'
 import { useAuthUser } from '../../auth/useAuthUser'
+import { useSecurityAssetSummaries } from '../../security/useSecurityAudit'
+import { AssetSecurityBadges } from '../../security/SecuritySeverityBadge'
+import { buildSecurityAssetIndex, lookupK8sAssetSummary } from '../../../api/security'
 
 interface HelmReleasesViewProps {
   activeClusterId: string
@@ -62,6 +65,14 @@ export function HelmReleasesView({
   const [uninstallRelease, setUninstallRelease] = useState<HelmReleaseSummary | null>(null)
 
   const { isOperator } = useAuthUser()
+
+  // Shared security asset summaries cache (single fetch, 60s staleTime) for
+  // inline Critical/High finding badges on Helm release rows.
+  const { data: securitySummaries } = useSecurityAssetSummaries()
+  const securityIndex = useMemo(
+    () => buildSecurityAssetIndex(securitySummaries?.assets),
+    [securitySummaries]
+  )
 
   const {
     data: releases = [],
@@ -406,6 +417,13 @@ export function HelmReleasesView({
                           <span className="font-semibold text-zinc-100 group-hover:text-indigo-400 transition-colors">
                             {r.name}
                           </span>
+                          <AssetSecurityBadges
+                            summary={lookupK8sAssetSummary(securityIndex, 'helm_release', {
+                              clusterId: activeClusterId,
+                              namespace: r.namespace,
+                              name: r.name,
+                            })}
+                          />
                         </div>
                       </td>
 

@@ -15,6 +15,7 @@ export interface PushSubscriptionDto {
   notifyWorkflowFailed: boolean
   notifyHostOffline: boolean
   notifyWorkflowCompleted: boolean
+  notifySecurityAlerts: boolean
   createdAt: string
   lastUsedAt?: string | null
   failureCount: number
@@ -29,6 +30,7 @@ export interface UpsertPushSubscriptionRequest {
   notifyWorkflowFailed?: boolean
   notifyHostOffline?: boolean
   notifyWorkflowCompleted?: boolean
+  notifySecurityAlerts?: boolean
 }
 
 export interface UpdatePushPreferencesRequest {
@@ -37,6 +39,7 @@ export interface UpdatePushPreferencesRequest {
   notifyWorkflowFailed: boolean
   notifyHostOffline: boolean
   notifyWorkflowCompleted: boolean
+  notifySecurityAlerts: boolean
 }
 
 export interface SendTestPushResponse {

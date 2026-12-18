@@ -24,6 +24,7 @@ import { CallbackPage } from './features/auth/CallbackPage'
 import { AuthGatePage } from './features/auth/AuthGatePage'
 import { useAuthUser } from './features/auth/useAuthUser'
 import { SystemSettingsView, type SettingsSubTab } from './features/settings/SystemSettingsView'
+import { SecurityAuditView } from './features/security/SecurityAuditView'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { usePwa } from './features/pwa/usePwa'
 
@@ -33,6 +34,7 @@ const VALID_NAV_TABS: readonly NavTab[] = [
   'discovery',
   'workflows',
   'adapters',
+  'security',
   'settings',
 ]
 
@@ -213,6 +215,12 @@ function AuthenticatedApp() {
       {activeTab === 'workflows' && (
         <ErrorBoundary fallbackTitle="Workflows & DAGs Encountered an Error">
           <WorkflowsView />
+        </ErrorBoundary>
+      )}
+
+      {activeTab === 'security' && (
+        <ErrorBoundary fallbackTitle="Security Audit Encountered an Error">
+          <SecurityAuditView onNavigateToTab={setActiveTab} />
         </ErrorBoundary>
       )}
 

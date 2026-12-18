@@ -222,6 +222,23 @@ auth:
 # If omitted, will be derived dynamically or from ingress host
 hubUrl: ""
 
+securityAudit:
+  # Security Audit & Critical Vulnerability Engine.
+  # Container image scanning uses the trivy CLI bundled in the API image.
+  trivyCache:
+    # Mount a volume for the trivy vulnerability database cache so scans
+    # do not re-download the DB on every run.
+    enabled: true
+    # Use an existing PersistentVolumeClaim instead of an emptyDir (optional).
+    existingClaim: ""
+    # Size limit applied when using an emptyDir volume.
+    sizeLimit: 2Gi
+    mountPath: /app/trivy-cache
+  # Scan interval hints are stored in system_settings ('security_audit');
+  # this section only covers infrastructure-level tuning.
+  maxImagesPerScan: 40
+  trivyTimeoutSeconds: 240
+
 mcp:
   # Model Context Protocol (MCP) Streamable HTTP Server for AI pair programmers
   # Disabled by default for production security

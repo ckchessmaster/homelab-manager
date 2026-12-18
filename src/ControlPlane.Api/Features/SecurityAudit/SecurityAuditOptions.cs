@@ -1,0 +1,48 @@
+namespace ControlPlane.Api.Features.SecurityAudit;
+
+/// <summary>
+/// Configuration for the security audit engine (appsettings section 'SecurityAudit').
+/// Most runtime-tunable values (schedule, enabled, alerting) live in the
+/// 'security_audit' SystemSetting; these options cover environment/binary-level concerns.
+/// </summary>
+public class SecurityAuditOptions
+{
+    public const string SectionName = "SecurityAudit";
+
+    /// <summary>
+    /// Path to the trivy CLI binary. When the binary is missing, container image
+    /// scanning degrades gracefully with a diagnostic message.
+    /// </summary>
+    public string TrivyPath { get; set; } = "trivy";
+
+    /// <summary>
+    /// Directory for the trivy vulnerability database cache (mounted volume in-cluster).
+    /// </summary>
+    public string TrivyCacheDir { get; set; } = "/app/trivy-cache";
+
+    /// <summary>
+    /// Per-image timeout for trivy scans in seconds.
+    /// </summary>
+    public int TrivyTimeoutSeconds { get; set; } = 240;
+
+    /// <summary>
+    /// Maximum unique container images scanned per run (bounds resource usage).
+    /// </summary>
+    public int MaxImagesPerScan { get; set; } = 40;
+
+    /// <summary>
+    /// Maximum concurrent trivy invocations.
+    /// </summary>
+    public int TrivyMaxParallelism { get; set; } = 2;
+
+    /// <summary>
+    /// Maximum helm releases enriched per run via Artifact Hub.
+    /// </summary>
+    public int MaxHelmReleasesPerScan { get; set; } = 25;
+
+    /// <summary>
+    /// Minimum severity persisted as a finding: 'Low', 'Medium', 'High', or 'Critical'.
+    /// Environment-level floor; the DB-backed setting can only raise it.
+    /// </summary>
+    public string MinSeverityToReport { get; set; } = "Low";
+}

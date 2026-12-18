@@ -83,7 +83,12 @@ function inferDeviceLabel(): string {
 }
 
 interface EventPrefMeta {
-  key: 'notifyWorkflowApproval' | 'notifyWorkflowFailed' | 'notifyHostOffline' | 'notifyWorkflowCompleted'
+  key:
+    | 'notifyWorkflowApproval'
+    | 'notifyWorkflowFailed'
+    | 'notifyHostOffline'
+    | 'notifyWorkflowCompleted'
+    | 'notifySecurityAlerts'
   label: string
   description: string
 }
@@ -108,6 +113,11 @@ const EVENT_PREFS: EventPrefMeta[] = [
     key: 'notifyWorkflowCompleted',
     label: 'Workflow Completions',
     description: 'Confirmation notification when an update workflow finishes cleanly.',
+  },
+  {
+    key: 'notifySecurityAlerts',
+    label: 'Critical Security Findings',
+    description: 'Push alert when the security audit engine detects a new Critical or High severity vulnerability.',
   },
 ]
 
@@ -267,6 +277,8 @@ export function NotificationsSettingsCard() {
           key === 'notifyHostOffline' ? nextValue : sub.notifyHostOffline,
         notifyWorkflowCompleted:
           key === 'notifyWorkflowCompleted' ? nextValue : sub.notifyWorkflowCompleted,
+        notifySecurityAlerts:
+          key === 'notifySecurityAlerts' ? nextValue : (sub.notifySecurityAlerts ?? true),
       })
     },
     onSuccess: () => {
@@ -486,7 +498,9 @@ export function NotificationsSettingsCard() {
             </h4>
             <div className="divide-y divide-zinc-800/80 rounded-xl bg-zinc-950/60 border border-zinc-800">
               {EVENT_PREFS.map((pref) => {
-                const enabled = activeDeviceSubscription[pref.key]
+                // notifySecurityAlerts may be absent on subscriptions created
+                // before the security audit engine shipped; default to enabled.
+                const enabled = activeDeviceSubscription[pref.key] ?? true
                 return (
                   <div
                     key={pref.key}

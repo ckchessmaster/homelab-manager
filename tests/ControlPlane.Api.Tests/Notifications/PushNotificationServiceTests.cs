@@ -126,7 +126,8 @@ public class PushNotificationServiceTests : IDisposable
             NotifyWorkflowApproval: true,
             NotifyWorkflowFailed: true,
             NotifyHostOffline: true,
-            NotifyWorkflowCompleted: false));
+            NotifyWorkflowCompleted: false,
+            NotifySecurityAlerts: true));
 
         // Auth must be encrypted in DB
         using (var scope = _provider.CreateScope())
@@ -140,14 +141,14 @@ public class PushNotificationServiceTests : IDisposable
         // Another non-admin user cannot mutate or delete
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
             service.UpdatePreferencesAsync(created.Id, "user-2", isAdmin: false,
-                new UpdatePushPreferencesRequest("Other", false, false, false, false)));
+                new UpdatePushPreferencesRequest("Other", false, false, false, false, false)));
 
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
             service.DeleteAsync(created.Id, "user-2", isAdmin: false));
 
         // Owner can update preferences
         var updated = await service.UpdatePreferencesAsync(created.Id, "user-1", isAdmin: false,
-            new UpdatePushPreferencesRequest("Alice iPhone", true, true, false, true));
+            new UpdatePushPreferencesRequest("Alice iPhone", true, true, false, true, true));
         Assert.NotNull(updated);
         Assert.Equal("Alice iPhone", updated.DeviceLabel);
         Assert.False(updated.NotifyHostOffline);
@@ -184,7 +185,8 @@ public class PushNotificationServiceTests : IDisposable
             NotifyWorkflowApproval: true,
             NotifyWorkflowFailed: true,
             NotifyHostOffline: true,
-            NotifyWorkflowCompleted: false));
+            NotifyWorkflowCompleted: false,
+            NotifySecurityAlerts: true));
 
         var expired = await service.UpsertAsync("user-1", "Alice", new UpsertPushSubscriptionRequest(
             Endpoint: "https://fcm.googleapis.com/fcm/send/expired-device",
@@ -194,7 +196,8 @@ public class PushNotificationServiceTests : IDisposable
             NotifyWorkflowApproval: true,
             NotifyWorkflowFailed: false,
             NotifyHostOffline: false,
-            NotifyWorkflowCompleted: false));
+            NotifyWorkflowCompleted: false,
+            NotifySecurityAlerts: true));
 
         // WorkflowCompleted is false on both -> 0 requests sent
         await service.NotifyAsync(PushNotificationCategory.WorkflowCompleted, new PushNotificationPayload(
@@ -236,7 +239,8 @@ public class PushNotificationServiceTests : IDisposable
             NotifyWorkflowApproval: true,
             NotifyWorkflowFailed: true,
             NotifyHostOffline: true,
-            NotifyWorkflowCompleted: false));
+            NotifyWorkflowCompleted: false,
+            NotifySecurityAlerts: true));
 
         var result = await service.SendTestAsync(sub.Id, "user-1", isAdmin: false);
         Assert.NotNull(result);

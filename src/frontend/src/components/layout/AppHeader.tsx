@@ -79,6 +79,10 @@ export function AppHeader({
       title: 'Infrastructure Adapters',
       desc: 'Agentless hypervisor, BMC Redfish, network switch, and Kubernetes cluster connectors.',
     },
+    security: {
+      title: 'Security Audit',
+      desc: 'Vulnerability findings across hosts, workloads, Helm releases, and appliances.',
+    },
     settings: {
       title: 'Settings & Security',
       desc: 'Authentication credentials, API keys, and standby synchronization.',

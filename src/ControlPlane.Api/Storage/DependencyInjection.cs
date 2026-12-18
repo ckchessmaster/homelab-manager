@@ -318,6 +318,84 @@ public static class DependencyInjection
             await context.Database.ExecuteSqlRawAsync(
                 "CREATE INDEX IF NOT EXISTS ix_push_subscriptions_user_id ON push_subscriptions (user_id);",
                 cancellationToken);
+            await context.Database.ExecuteSqlRawAsync(
+                @"CREATE TABLE IF NOT EXISTS security_scan_runs (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    started_at TEXT NOT NULL,
+                    completed_at TEXT,
+                    status TEXT NOT NULL,
+                    triggered_by TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    hosts_scanned INTEGER NOT NULL DEFAULT 0,
+                    workloads_scanned INTEGER NOT NULL DEFAULT 0,
+                    appliances_scanned INTEGER NOT NULL DEFAULT 0,
+                    findings_new INTEGER NOT NULL DEFAULT 0,
+                    findings_total INTEGER NOT NULL DEFAULT 0,
+                    duration_seconds REAL,
+                    error TEXT
+                );",
+                cancellationToken);
+            await context.Database.ExecuteSqlRawAsync(
+                "CREATE INDEX IF NOT EXISTS ix_security_scan_runs_started_at ON security_scan_runs (started_at);",
+                cancellationToken);
+            await context.Database.ExecuteSqlRawAsync(
+                @"CREATE TABLE IF NOT EXISTS security_findings (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    scan_run_id TEXT,
+                    asset_type TEXT NOT NULL,
+                    asset_id TEXT NOT NULL,
+                    asset_name TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    cvss_score REAL,
+                    cve_id TEXT,
+                    advisory_id TEXT,
+                    title TEXT NOT NULL,
+                    package_name TEXT NOT NULL,
+                    installed_version TEXT,
+                    fixed_version TEXT,
+                    fix_available INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    is_new INTEGER NOT NULL DEFAULT 0,
+                    first_detected_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    resolved_at TEXT,
+                    metadata_json TEXT
+                );",
+                cancellationToken);
+            await context.Database.ExecuteSqlRawAsync(
+                "CREATE INDEX IF NOT EXISTS ix_security_findings_fingerprint ON security_findings (fingerprint);",
+                cancellationToken);
+            await context.Database.ExecuteSqlRawAsync(
+                "CREATE INDEX IF NOT EXISTS ix_security_findings_asset_type_asset_id ON security_findings (asset_type, asset_id);",
+                cancellationToken);
+            await context.Database.ExecuteSqlRawAsync(
+                "CREATE INDEX IF NOT EXISTS ix_security_findings_severity ON security_findings (severity);",
+                cancellationToken);
+            await context.Database.ExecuteSqlRawAsync(
+                "CREATE INDEX IF NOT EXISTS ix_security_findings_status ON security_findings (status);",
+                cancellationToken);
+            foreach (var alter in new[]
+            {
+                "ALTER TABLE hosts ADD COLUMN security_packages_count INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE hosts ADD COLUMN os_distro TEXT;",
+                "ALTER TABLE hosts ADD COLUMN os_version TEXT;",
+                "ALTER TABLE hosts ADD COLUMN os_codename TEXT;",
+                "ALTER TABLE hosts ADD COLUMN security_packages_json TEXT;",
+                "ALTER TABLE hosts ADD COLUMN agent_last_security_scan_at TEXT;",
+                "ALTER TABLE push_subscriptions ADD COLUMN notify_security_alerts INTEGER NOT NULL DEFAULT 1;"
+            })
+            {
+                try
+                {
+                    await context.Database.ExecuteSqlRawAsync(alter, cancellationToken);
+                }
+                catch
+                {
+                    // Ignored if column already exists
+                }
+            }
             try
             {
                 await context.Database.ExecuteSqlRawAsync("ALTER TABLE hosts ADD COLUMN proxmox_instance_id TEXT;", cancellationToken);

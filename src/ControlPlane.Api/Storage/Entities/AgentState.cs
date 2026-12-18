@@ -14,4 +14,32 @@ public class AgentState
     public bool PendingReboot { get; set; }
 
     public int UpgradablePackagesCount { get; set; }
+
+    /// <summary>
+    /// Number of upgradable packages flagged as security updates by the agent's package manager.
+    /// </summary>
+    public int SecurityPackagesCount { get; set; }
+
+    /// <summary>
+    /// Operating system distribution reported by the agent, e.g. 'ubuntu', 'debian', 'fedora', 'windows'.
+    /// </summary>
+    public string? OsDistro { get; set; }
+
+    /// <summary>
+    /// Operating system version reported by the agent, e.g. '24.04', '40', '10.0.26100'.
+    /// </summary>
+    public string? OsVersion { get; set; }
+
+    /// <summary>
+    /// Operating system codename reported by the agent, e.g. 'noble', 'bookworm'.
+    /// </summary>
+    public string? OsCodename { get; set; }
+
+    /// <summary>
+    /// Serialized snapshot of the agent-reported security/upgradable package details
+    /// (List&lt;AgentSecurityPackage&gt; JSON) for backend CVE enrichment and offline viewing.
+    /// </summary>
+    public string? SecurityPackagesJson { get; set; }
+
+    public DateTimeOffset? LastSecurityScanAt { get; set; }
 }
