@@ -1118,6 +1118,94 @@ export async function setupMockApi(page: Page, options?: {
     })
   })
 
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/kubernetes\/[^/]+\/storage(\?.*)?$/, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        totalPvcs: 1,
+        boundPvcs: 0,
+        totalCapacityBytes: 10737418240,
+        pvcs: [
+          {
+            name: 'data-pvc',
+            namespace: 'default',
+            status: 'Pending',
+            capacity: '10Gi',
+            storageClass: 'longhorn',
+            accessModes: ['ReadWriteOnce'],
+            mountingPods: ['nginx-ingress-controller-784f9b8c6f-abcde'],
+          },
+        ],
+        storageClasses: [
+          {
+            name: 'longhorn',
+            provisioner: 'driver.longhorn.io',
+            reclaimPolicy: 'Delete',
+            volumeBindingMode: 'Immediate',
+            isDefault: true,
+          },
+        ],
+        longhornDetected: true,
+      }),
+    })
+  })
+
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/kubernetes\/[^/]+\/describe(\?.*)?$/, async (route) => {
+    const url = new URL(route.request().url())
+    const kind = url.searchParams.get('kind') || 'Deployment'
+    const name = url.searchParams.get('name') || 'nginx-ingress-controller'
+    const ns = url.searchParams.get('namespaceName') || 'default'
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        clusterId: 'k8s-cluster-01',
+        kind,
+        apiVersion: kind === 'Deployment' ? 'apps/v1' : 'v1',
+        name,
+        namespace: kind === 'Node' || kind === 'StorageClass' ? null : ns,
+        isClusterScoped: kind === 'Node' || kind === 'StorageClass',
+        uid: 'e2e-uid-1',
+        creationTimestamp: new Date().toISOString(),
+        statusSummary: kind === 'PersistentVolumeClaim' ? 'Pending' : 'Running',
+        statusSeverity: kind === 'PersistentVolumeClaim' ? 'Warning' : 'Healthy',
+        labels: { app: name },
+        annotations: {},
+        ownerReferences: [],
+        conditions: [
+          {
+            type: 'Ready',
+            status: kind === 'PersistentVolumeClaim' ? 'False' : 'True',
+            reason: kind === 'PersistentVolumeClaim' ? 'ProvisioningFailed' : 'Ready',
+            message: kind === 'PersistentVolumeClaim' ? 'Waiting for storage volume' : 'Resource is healthy',
+          },
+        ],
+        sections: [
+          {
+            title: 'Details',
+            items: [{ key: 'Name', value: name }],
+          },
+        ],
+        events: [
+          {
+            name: 'ev-e2e-1',
+            namespace: ns,
+            type: 'Warning',
+            reason: 'FailedScheduling',
+            message: '0/3 nodes are available: waiting for PVC',
+            involvedObjectKind: kind,
+            involvedObjectName: name,
+            count: 2,
+            lastTimestamp: new Date().toISOString(),
+          },
+        ],
+        liveYaml: `apiVersion: v1\nkind: ${kind}\nmetadata:\n  name: ${name}`,
+        secretsMasked: false,
+      }),
+    })
+  })
+
   await page.route(/^https?:\/\/[^/]+\/api\/v1\/kubernetes\/[^/]+\/image-updates/, async (route) => {
     await route.fulfill({
       status: 200,

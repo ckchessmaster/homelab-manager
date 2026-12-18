@@ -118,11 +118,12 @@ public static class WorkloadEndpoints
             string podName,
             [FromQuery] string? container,
             [FromQuery] int? tailLines,
+            [FromQuery] bool? previous,
             IWorkloadService workloadService,
             CancellationToken ct) =>
         {
-            var logs = await workloadService.GetPodLogsAsync(clusterId, namespaceName, podName, container, tailLines ?? 100, ct);
-            return Results.Ok(new { podName, container, logs });
+            var result = await workloadService.GetPodLogsDetailedAsync(clusterId, namespaceName, podName, container, tailLines ?? 100, previous ?? false, ct);
+            return Results.Ok(result);
         })
         .RequireAuthorization(AuthConstants.RequireViewer)
         .WithName("GetPodLogs");
@@ -412,6 +413,28 @@ public static class WorkloadEndpoints
         })
         .RequireAuthorization(AuthConstants.RequireViewer)
         .WithName("GetClusterVitals");
+
+        k8sGroup.MapGet("/{clusterId}/describe", async (
+            string clusterId,
+            [FromQuery] string? kind,
+            [FromQuery] string? name,
+            [FromQuery] string? namespaceName,
+            [FromQuery] string? apiVersion,
+            IWorkloadService workloadService,
+            CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(kind) || string.IsNullOrWhiteSpace(name))
+            {
+                return Results.BadRequest(new { error = "Both 'kind' and 'name' query parameters are required." });
+            }
+
+            var result = await workloadService.DescribeResourceAsync(clusterId, kind, name, namespaceName, apiVersion, ct);
+            return result is null
+                ? Results.NotFound(new { error = $"Resource {kind} '{name}' not found." })
+                : Results.Ok(result);
+        })
+        .RequireAuthorization(AuthConstants.RequireViewer)
+        .WithName("DescribeKubernetesResource");
 
         // --- Secrets ---
 

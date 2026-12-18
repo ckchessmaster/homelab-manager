@@ -2295,4 +2295,217 @@ status:
         Assert.Equal(50L, pod.CpuUsageMillis);
         Assert.Equal(64L * 1024L * 1024L, pod.MemoryUsageBytes);
     }
+
+    [Fact]
+    public async Task ListPodsAsync_MapsEffectiveStatuses_InitWaitingCrashLoopUnschedulableAndTerminating()
+    {
+        var podsJson = """
+        {
+          "items": [
+            {
+              "metadata": { "name": "pod-init", "namespace": "apps" },
+              "spec": { "containers": [{ "name": "app", "image": "nginx" }], "initContainers": [{ "name": "migrate", "image": "busybox" }] },
+              "status": {
+                "phase": "Pending",
+                "initContainerStatuses": [
+                  { "name": "migrate", "ready": false, "restartCount": 0, "state": { "waiting": { "reason": "PodInitializing" } } }
+                ]
+              }
+            },
+            {
+              "metadata": { "name": "pod-crash", "namespace": "apps" },
+              "spec": { "containers": [{ "name": "app", "image": "myimg:1" }] },
+              "status": {
+                "phase": "Running",
+                "containerStatuses": [
+                  {
+                    "name": "app",
+                    "ready": false,
+                    "restartCount": 4,
+                    "state": { "waiting": { "reason": "CrashLoopBackOff", "message": "back-off 5m0s restarting failed container" } },
+                    "lastState": { "terminated": { "reason": "Error", "message": "FATAL: database connection refused", "exitCode": 1 } }
+                  }
+                ]
+              }
+            },
+            {
+              "metadata": { "name": "pod-unsched", "namespace": "apps" },
+              "spec": { "containers": [{ "name": "app", "image": "nginx" }] },
+              "status": {
+                "phase": "Pending",
+                "conditions": [
+                  { "type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "0/3 nodes are available: Insufficient nvidia.com/gpu" }
+                ]
+              }
+            },
+            {
+              "metadata": { "name": "pod-term", "namespace": "apps", "deletionTimestamp": "2026-12-18T00:00:00Z" },
+              "spec": { "containers": [{ "name": "app", "image": "nginx" }] },
+              "status": { "phase": "Running" }
+            }
+          ]
+        }
+        """;
+
+        var (client, _) = CreateMockK8s(req =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/api/v1/pods"))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(podsJson, Encoding.UTF8, "application/json")
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var adapter = new KubernetesAdapter(client, NullLogger<KubernetesAdapter>.Instance);
+        var pods = await adapter.ListPodsAsync();
+
+        var initPod = pods.Single(p => p.Name == "pod-init");
+        Assert.Equal("Init:0/1", initPod.EffectiveStatus);
+        Assert.Single(initPod.InitContainerStatuses!);
+
+        var crashPod = pods.Single(p => p.Name == "pod-crash");
+        Assert.Equal("CrashLoopBackOff", crashPod.EffectiveStatus);
+        Assert.Equal("FATAL: database connection refused", crashPod.StatusMessage);
+        Assert.Equal(1, crashPod.ContainerStatuses!.Single().LastExitCode);
+
+        var unschedPod = pods.Single(p => p.Name == "pod-unsched");
+        Assert.Equal("Unschedulable", unschedPod.EffectiveStatus);
+        Assert.Contains("Insufficient nvidia.com/gpu", unschedPod.StatusMessage);
+
+        var termPod = pods.Single(p => p.Name == "pod-term");
+        Assert.True(termPod.IsTerminating);
+        Assert.Equal("Terminating", termPod.EffectiveStatus);
+    }
+
+    [Fact]
+    public async Task GetPodLogsDetailedAsync_ParsesBadRequestContainerCreatingAndPreviousUnavailable()
+    {
+        var (client, _) = CreateMockK8s(req =>
+        {
+            var q = req.RequestUri!.Query;
+            if (q.Contains("previous=true"))
+            {
+                return new HttpResponseMessage(HttpStatusCode.BadRequest)
+                {
+                    Content = new StringContent("""{"kind":"Status","status":"Failure","message":"previous terminated container \"app\" in pod \"web-1\" not found","code":400}""", Encoding.UTF8, "application/json")
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent("""{"kind":"Status","status":"Failure","message":"container \"app\" in pod \"web-1\" is waiting to start: ContainerCreating","code":400}""", Encoding.UTF8, "application/json")
+            };
+        });
+
+        var adapter = new KubernetesAdapter(client, NullLogger<KubernetesAdapter>.Instance);
+
+        var waiting = await adapter.GetPodLogsDetailedAsync("default", "web-1", "app", 100, previous: false);
+        Assert.True(waiting.IsContainerUnavailable);
+        Assert.Equal("ContainerCreating", waiting.UnavailableReason);
+        Assert.Contains("ContainerCreating", waiting.UnavailableMessage);
+        Assert.Equal(string.Empty, waiting.Logs);
+
+        var prev = await adapter.GetPodLogsDetailedAsync("default", "web-1", "app", 100, previous: true);
+        Assert.True(prev.IsContainerUnavailable);
+        Assert.Equal("NoPreviousLogs", prev.UnavailableReason);
+    }
+
+    [Fact]
+    public async Task DescribeResourceAsync_CoversDeploymentRollupNodePvcSecretRedactionAndCrd()
+    {
+        var (client, _) = CreateMockK8s(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            string? json = path switch
+            {
+                "/apis/apps/v1/namespaces/apps/deployments/web" => """
+                    {
+                      "apiVersion":"apps/v1","kind":"Deployment",
+                      "metadata":{"name":"web","namespace":"apps","uid":"dep-1"},
+                      "spec":{"replicas":2,"selector":{"matchLabels":{"app":"web"}},"template":{"spec":{"containers":[{"name":"web","image":"nginx:1.27"}]}}},
+                      "status":{"replicas":2,"readyReplicas":1,"availableReplicas":1,"conditions":[{"type":"Available","status":"False","reason":"MinimumReplicasUnavailable","message":"Deployment does not have minimum availability."}]}
+                    }
+                    """,
+                "/apis/apps/v1/namespaces/apps/replicasets" => """
+                    {"items":[{"metadata":{"name":"web-rs1","namespace":"apps","ownerReferences":[{"kind":"Deployment","name":"web"}]}}]}
+                    """,
+                "/api/v1/namespaces/apps/pods" => """
+                    {"items":[{"metadata":{"name":"web-rs1-pod1","namespace":"apps","ownerReferences":[{"kind":"ReplicaSet","name":"web-rs1"}]},"spec":{"containers":[{"name":"web","image":"nginx:1.27"}]},"status":{"phase":"Pending","containerStatuses":[{"name":"web","ready":false,"state":{"waiting":{"reason":"ImagePullBackOff","message":"Back-off pulling image"}}}]}}]}
+                    """,
+                "/api/v1/namespaces/apps/events" => """
+                    {"items":[
+                      {"metadata":{"name":"ev1","namespace":"apps"},"type":"Warning","reason":"Failed","message":"Failed to pull image","involvedObject":{"kind":"Pod","name":"web-rs1-pod1"}},
+                      {"metadata":{"name":"ev2","namespace":"apps"},"type":"Normal","reason":"ScalingReplicaSet","message":"Scaled up replica set web-rs1","involvedObject":{"kind":"Deployment","name":"web"}},
+                      {"metadata":{"name":"ev3","namespace":"apps"},"type":"Warning","reason":"ProvisioningFailed","message":"no storage","involvedObject":{"kind":"PersistentVolumeClaim","name":"data-pvc"}}
+                    ]}
+                    """,
+                "/api/v1/nodes/kube-host-07" => """
+                    {"apiVersion":"v1","kind":"Node","metadata":{"name":"kube-host-07"},"spec":{"taints":[{"key":"gpu","value":"true","effect":"NoSchedule"}]},"status":{"conditions":[{"type":"Ready","status":"True"}],"capacity":{"cpu":"8","nvidia.com/gpu":"1"},"allocatable":{"cpu":"8","nvidia.com/gpu":"1"}}}
+                    """,
+                "/api/v1/events" => """{"items":[]}""",
+                "/api/v1/namespaces/apps/persistentvolumeclaims/data-pvc" => """
+                    {"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"data-pvc","namespace":"apps"},"spec":{"storageClassName":"longhorn","accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"10Gi"}}},"status":{"phase":"Pending"}}
+                    """,
+                "/api/v1/namespaces/apps/secrets/db-creds" => """
+                    {
+                      "apiVersion":"v1","kind":"Secret",
+                      "metadata":{
+                        "name":"db-creds","namespace":"apps",
+                        "annotations":{
+                          "cert-manager.io/certificate-name":"db-cert",
+                          "kubectl.kubernetes.io/last-applied-configuration":"{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"data\":{\"password\":\"c3VwZXJzZWNyZXQ=\"}}"
+                        }
+                      },
+                      "type":"Opaque","data":{"password":"c3VwZXJzZWNyZXQ="}
+                    }
+                    """,
+                "/apis/apiextensions.k8s.io/v1/customresourcedefinitions" => """
+                    {"items":[{"metadata":{"name":"certificates.cert-manager.io"},"spec":{"group":"cert-manager.io","scope":"Namespaced","names":{"kind":"Certificate","plural":"certificates","singular":"certificate"},"versions":[{"name":"v1","served":true}]}}]}
+                    """,
+                "/apis/cert-manager.io/v1/namespaces/apps/certificates/tls-cert" => """
+                    {"apiVersion":"cert-manager.io/v1","kind":"Certificate","metadata":{"name":"tls-cert","namespace":"apps"},"spec":{"secretName":"tls-secret"},"status":{"conditions":[{"type":"Ready","status":"True","reason":"Ready","message":"Certificate is up to date"}]}}
+                    """,
+                _ => null
+            };
+
+            return json != null
+                ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") }
+                : new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var adapter = new KubernetesAdapter(client, NullLogger<KubernetesAdapter>.Instance);
+
+        var dep = await adapter.DescribeResourceAsync("Deployment", "web", "apps");
+        Assert.NotNull(dep);
+        Assert.Equal("Error", dep!.StatusSeverity);
+        Assert.Single(dep.RelatedPods!);
+        Assert.Equal("ImagePullBackOff", dep.RelatedPods![0].EffectiveStatus);
+        Assert.Equal(2, dep.Events.Count); // rolled up Deployment + Pod event, excluding unrelated PVC
+
+        var node = await adapter.DescribeResourceAsync("Node", "kube-host-07", "cluster-wide");
+        Assert.NotNull(node);
+        Assert.True(node!.IsClusterScoped);
+        Assert.Contains(node.Sections, s => s.Title == "Capacity & Allocatable" && s.Items.Any(i => i.Key == "nvidia.com/gpu"));
+
+        var pvc = await adapter.DescribeResourceAsync("PersistentVolumeClaim", "data-pvc", "apps");
+        Assert.NotNull(pvc);
+        Assert.Equal("Warning", pvc!.StatusSeverity);
+        Assert.Contains(pvc.Events, e => e.Reason == "ProvisioningFailed");
+
+        var secret = await adapter.DescribeResourceAsync("Secret", "db-creds", "apps");
+        Assert.NotNull(secret);
+        Assert.True(secret!.SecretsMasked);
+        Assert.DoesNotContain("c3VwZXJzZWNyZXQ=", secret.LiveYaml);
+        Assert.Contains("REDACTED", secret.LiveYaml);
+        Assert.Equal("db-cert", secret.Annotations["cert-manager.io/certificate-name"]);
+        Assert.StartsWith("<REDACTED:", secret.Annotations["kubectl.kubernetes.io/last-applied-configuration"]);
+        Assert.DoesNotContain("c3VwZXJzZWNyZXQ=", secret.Annotations["kubectl.kubernetes.io/last-applied-configuration"]);
+
+        var cert = await adapter.DescribeResourceAsync("Certificate", "tls-cert", "apps", "cert-manager.io/v1");
+        Assert.NotNull(cert);
+        Assert.Equal("Healthy", cert!.StatusSeverity);
+        Assert.Contains("Certificate is up to date", cert.Conditions.Single().Message);
+    }
 }

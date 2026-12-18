@@ -12,6 +12,7 @@ import {
   Copy,
   Check,
   FileCode,
+  Info,
 } from 'lucide-react'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
@@ -26,7 +27,8 @@ import { useIngresses, useCertificates, useServices } from './useWorkloads'
 import { EditIngressModal } from './EditIngressModal'
 import { EditServiceModal } from './EditServiceModal'
 import { CreateResourceModal } from './CreateResourceModal'
-import type { IngressSummary, ServiceSummary } from '../../api/workloads'
+import { ResourceInfoDrawer } from './ResourceInfoDrawer'
+import type { IngressSummary, ResourceInspectTarget, ServiceSummary } from '../../api/workloads'
 
 interface NetworkIngressViewProps {
   clusterId: string
@@ -50,6 +52,7 @@ export function NetworkIngressView({
   const [editingService, setEditingService] = useState<ServiceSummary | null>(null)
   const [isApplyManifestOpen, setIsApplyManifestOpen] = useState(false)
   const [copiedText, setCopiedText] = useState<string | null>(null)
+  const [inspectTarget, setInspectTarget] = useState<ResourceInspectTarget | null>(null)
 
   // Sync internal namespace state with parent prop when it changes
   useEffect(() => {
@@ -563,16 +566,35 @@ export function NetworkIngressView({
                         {formatAge(svc.creationTimestamp)}
                       </td>
                       <td className="p-3 text-right font-sans">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => setEditingService(svc)}
-                          className="h-7 px-2.5 text-xs border-zinc-700 bg-zinc-900/80 hover:bg-zinc-800 text-zinc-300 hover:text-sky-300 gap-1.5 cursor-pointer"
-                          title={`Edit Service ${svc.name}`}
-                        >
-                          <Pencil className="h-3 w-3 text-sky-400" />
-                          <span>Edit</span>
-                        </Button>
+                        <div className="inline-flex items-center gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              setInspectTarget({
+                                clusterId,
+                                kind: 'Service',
+                                name: svc.name,
+                                namespaceName: svc.namespace,
+                              })
+                            }
+                            className="h-7 px-2.5 text-xs border-zinc-700 bg-zinc-900/80 hover:bg-zinc-800 text-zinc-300 hover:text-sky-300 gap-1.5 cursor-pointer"
+                            title={`Inspect Service ${svc.name}`}
+                          >
+                            <Info className="h-3 w-3 text-sky-400" />
+                            <span>Info</span>
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setEditingService(svc)}
+                            className="h-7 px-2.5 text-xs border-zinc-700 bg-zinc-900/80 hover:bg-zinc-800 text-zinc-300 hover:text-sky-300 gap-1.5 cursor-pointer"
+                            title={`Edit Service ${svc.name}`}
+                          >
+                            <Pencil className="h-3 w-3 text-sky-400" />
+                            <span>Edit</span>
+                          </Button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -620,6 +642,7 @@ export function NetworkIngressView({
                     <th className="p-3">Issuer</th>
                     <th className="p-3">Validity / Expiry</th>
                     <th className="p-3">Status</th>
+                    <th className="p-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-800/60 font-mono">
@@ -632,7 +655,16 @@ export function NetworkIngressView({
                     return (
                       <tr
                         key={`${cert.namespace}-${cert.name}`}
-                        className="hover:bg-zinc-800/40 transition-colors"
+                        onClick={() =>
+                          setInspectTarget({
+                            clusterId,
+                            kind: 'Certificate',
+                            name: cert.name,
+                            namespaceName: cert.namespace,
+                            apiVersion: 'cert-manager.io/v1',
+                          })
+                        }
+                        className="hover:bg-zinc-800/40 transition-colors cursor-pointer"
                       >
                         <td className="p-3 font-semibold text-zinc-100 flex items-center gap-1.5">
                           <Lock className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
@@ -701,6 +733,27 @@ export function NetworkIngressView({
                           >
                             {cert.isReady ? 'Issued & Ready' : 'Pending / Verifying'}
                           </Badge>
+                        </td>
+                        <td className="p-3 text-right font-sans">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setInspectTarget({
+                                clusterId,
+                                kind: 'Certificate',
+                                name: cert.name,
+                                namespaceName: cert.namespace,
+                                apiVersion: 'cert-manager.io/v1',
+                              })
+                            }}
+                            className="h-7 px-2.5 text-xs border-zinc-700 bg-zinc-900/80 hover:bg-zinc-800 text-zinc-300 hover:text-sky-300 gap-1.5 cursor-pointer"
+                            title={`Inspect Certificate ${cert.name}`}
+                          >
+                            <Info className="h-3 w-3 text-sky-400" />
+                            <span>Info</span>
+                          </Button>
                         </td>
                       </tr>
                     )
@@ -825,16 +878,35 @@ export function NetworkIngressView({
                       </td>
                       <td className="p-3 text-zinc-400">{ing.ingressClass || 'nginx'}</td>
                       <td className="p-3 text-right font-sans">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => setEditingIngress(ing)}
-                          className="h-7 px-2.5 text-xs border-zinc-700 bg-zinc-900/80 hover:bg-zinc-800 text-zinc-300 hover:text-sky-300 gap-1.5 cursor-pointer"
-                          title={`Edit Ingress ${ing.name}`}
-                        >
-                          <Pencil className="h-3 w-3 text-sky-400" />
-                          <span>Edit</span>
-                        </Button>
+                        <div className="inline-flex items-center gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              setInspectTarget({
+                                clusterId,
+                                kind: 'Ingress',
+                                name: ing.name,
+                                namespaceName: ing.namespace,
+                              })
+                            }
+                            className="h-7 px-2.5 text-xs border-zinc-700 bg-zinc-900/80 hover:bg-zinc-800 text-zinc-300 hover:text-sky-300 gap-1.5 cursor-pointer"
+                            title={`Inspect Ingress ${ing.name}`}
+                          >
+                            <Info className="h-3 w-3 text-sky-400" />
+                            <span>Info</span>
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setEditingIngress(ing)}
+                            className="h-7 px-2.5 text-xs border-zinc-700 bg-zinc-900/80 hover:bg-zinc-800 text-zinc-300 hover:text-sky-300 gap-1.5 cursor-pointer"
+                            title={`Edit Ingress ${ing.name}`}
+                          >
+                            <Pencil className="h-3 w-3 text-sky-400" />
+                            <span>Edit</span>
+                          </Button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -844,6 +916,12 @@ export function NetworkIngressView({
           )}
         </div>
       )}
+
+      <ResourceInfoDrawer
+        target={inspectTarget}
+        isOpen={Boolean(inspectTarget)}
+        onClose={() => setInspectTarget(null)}
+      />
 
       {/* Edit Ingress Modal */}
       {editingIngress && (

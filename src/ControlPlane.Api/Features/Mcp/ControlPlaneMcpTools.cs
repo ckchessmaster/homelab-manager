@@ -1659,6 +1659,63 @@ public class ControlPlaneMcpTools
     }
 
     [McpServerTool]
+    [Description("Describe any Kubernetes resource (Pod, Deployment, StatefulSet, DaemonSet, Node, Service, Ingress, PVC, StorageClass, ConfigMap, Secret, or CRD) with live status, conditions, container states, related pods, and scoped events. Secret data is always redacted.")]
+    public async Task<object> describe_kubernetes_resource(
+        [Description("Kubernetes resource kind (e.g. Pod, Deployment, Node, PersistentVolumeClaim, Certificate)")] string kind,
+        [Description("Resource name")] string name,
+        [Description("Namespace name (omit or null for cluster-scoped resources)")] string? namespaceName = null,
+        [Description("Target cluster ID (or null/empty for first active cluster)")] string? clusterId = null,
+        [Description("Optional API version (e.g. cert-manager.io/v1) for disambiguating CRDs")] string? apiVersion = null,
+        [Description("Include full live YAML with .status intact (default false for concise output)")] bool includeLiveYaml = false,
+        CancellationToken cancellationToken = default)
+    {
+        if (_workloadService == null)
+        {
+            return new { error = "Workload service is not available." };
+        }
+
+        if (string.IsNullOrWhiteSpace(kind) || string.IsNullOrWhiteSpace(name))
+        {
+            return new { error = "Both 'kind' and 'name' are required." };
+        }
+
+        var result = await _workloadService.DescribeResourceAsync(clusterId ?? "", kind, name, namespaceName, apiVersion, cancellationToken);
+        if (result == null)
+        {
+            return new { error = $"Resource {kind} '{name}' not found." };
+        }
+
+        if (includeLiveYaml)
+        {
+            return result;
+        }
+
+        return new
+        {
+            result.ClusterId,
+            result.Kind,
+            result.ApiVersion,
+            result.Name,
+            result.Namespace,
+            result.IsClusterScoped,
+            result.Uid,
+            result.CreationTimestamp,
+            result.StatusSummary,
+            result.StatusSeverity,
+            result.Labels,
+            result.Annotations,
+            result.OwnerReferences,
+            result.Conditions,
+            result.Sections,
+            result.ContainerStatuses,
+            result.InitContainerStatuses,
+            result.RelatedPods,
+            result.Events,
+            result.SecretsMasked
+        };
+    }
+
+    [McpServerTool]
     [Description("Trigger on-demand synchronization and download of the latest compute node agent binaries from GitHub releases.")]
     public async Task<object> SyncAgentBinaries(
         [Description("Force re-download even if current version is already downloaded and up to date.")] bool force = false,

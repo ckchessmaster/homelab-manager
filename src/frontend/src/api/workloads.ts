@@ -55,7 +55,7 @@ export interface WorkloadAggregationResult {
   healthyDeployments: number
 }
 
-export type PodDetailTab = 'pods' | 'logs' | 'terminal' | 'revisions' | 'env'
+export type PodDetailTab = 'pods' | 'logs' | 'terminal' | 'revisions' | 'env' | 'describe'
 
 const POD_BEARING_KINDS = ['Deployment', 'StatefulSet', 'DaemonSet', 'CronJob', 'Job', 'Pod']
 
@@ -72,6 +72,33 @@ export function hasRunningWorkloadPods(workload: WorkloadSummary): boolean {
     (workload.availableReplicas ?? 0) > 0 ||
     (kind === 'Pod' && workload.status === 'Ready')
   )
+}
+
+export interface PodCondition {
+  type: string
+  status: string
+  reason?: string | null
+  message?: string | null
+  lastTransitionTime?: string | null
+}
+
+export interface ContainerState {
+  name: string
+  image?: string | null
+  isInitContainer: boolean
+  ready: boolean
+  started: boolean
+  restartCount: number
+  state: string
+  reason?: string | null
+  message?: string | null
+  exitCode?: number | null
+  startedAt?: string | null
+  finishedAt?: string | null
+  lastStateReason?: string | null
+  lastStateMessage?: string | null
+  lastExitCode?: number | null
+  lastFinishedAt?: string | null
 }
 
 export interface PodSummary {
@@ -91,6 +118,78 @@ export interface PodSummary {
   memoryRequestBytes?: number | null
   memoryLimitBytes?: number | null
   containerResources?: ContainerResourceUsage[] | null
+  effectiveStatus?: string | null
+  statusReason?: string | null
+  statusMessage?: string | null
+  containerStatuses?: ContainerState[] | null
+  initContainerStatuses?: ContainerState[] | null
+  conditions?: PodCondition[] | null
+  isTerminating?: boolean
+}
+
+export interface PodLogsResult {
+  podName: string
+  container?: string | null
+  logs: string
+  previous?: boolean
+  isContainerUnavailable?: boolean
+  unavailableReason?: string | null
+  unavailableMessage?: string | null
+}
+
+export interface ResourceKeyValue {
+  key: string
+  value: string
+}
+
+export interface ResourceSection {
+  title: string
+  items: ResourceKeyValue[]
+}
+
+export interface ResourceCondition {
+  type: string
+  status: string
+  reason?: string | null
+  message?: string | null
+  lastTransitionTime?: string | null
+}
+
+export interface ResourceOwnerReference {
+  kind: string
+  name: string
+}
+
+export interface ResourceDescribeResult {
+  clusterId: string
+  kind: string
+  apiVersion: string
+  name: string
+  namespace?: string | null
+  isClusterScoped: boolean
+  uid?: string | null
+  creationTimestamp?: string | null
+  statusSummary?: string | null
+  statusSeverity: 'Healthy' | 'Warning' | 'Error' | string
+  labels: Record<string, string>
+  annotations: Record<string, string>
+  ownerReferences: ResourceOwnerReference[]
+  conditions: ResourceCondition[]
+  sections: ResourceSection[]
+  containerStatuses?: ContainerState[] | null
+  initContainerStatuses?: ContainerState[] | null
+  relatedPods?: PodSummary[] | null
+  events: ClusterEvent[]
+  liveYaml: string
+  secretsMasked?: boolean
+}
+
+export interface ResourceInspectTarget {
+  clusterId: string
+  kind: string
+  name: string
+  namespaceName?: string | null
+  apiVersion?: string | null
 }
 
 export interface ScaleWorkloadPayload {
@@ -658,14 +757,37 @@ export async function getPodLogs(
   namespaceName: string,
   podName: string,
   container?: string,
-  tailLines = 100
-): Promise<{ podName: string; container?: string; logs: string }> {
+  tailLines = 100,
+  previous = false
+): Promise<PodLogsResult> {
   const params = new URLSearchParams()
   if (container) params.set('container', container)
   if (tailLines) params.set('tailLines', tailLines.toString())
+  if (previous) params.set('previous', 'true')
   const q = params.toString() ? `?${params.toString()}` : ''
-  return apiClient<{ podName: string; container?: string; logs: string }>(
+  return apiClient<PodLogsResult>(
     `/api/v1/workloads/${encodeURIComponent(clusterId)}/${encodeURIComponent(namespaceName)}/pods/${encodeURIComponent(podName)}/logs${q}`
+  )
+}
+
+export async function describeKubernetesResource(
+  clusterId: string,
+  kind: string,
+  name: string,
+  namespaceName?: string | null,
+  apiVersion?: string | null
+): Promise<ResourceDescribeResult> {
+  const params = new URLSearchParams()
+  params.set('kind', kind)
+  params.set('name', name)
+  if (namespaceName && namespaceName !== 'cluster-wide') {
+    params.set('namespaceName', namespaceName)
+  }
+  if (apiVersion) {
+    params.set('apiVersion', apiVersion)
+  }
+  return apiClient<ResourceDescribeResult>(
+    `/api/v1/kubernetes/${encodeURIComponent(clusterId)}/describe?${params.toString()}`
   )
 }
 
