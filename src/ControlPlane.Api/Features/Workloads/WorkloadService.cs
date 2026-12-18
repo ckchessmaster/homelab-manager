@@ -58,8 +58,15 @@ public interface IWorkloadService
         => Task.FromResult(new Dictionary<string, HelmChartUpdateInfoDto>());
     IReadOnlyList<HelmCatalogItemDto> GetHelmCatalog();
 
-    // Pod Logs, Revisions & Rollbacks, Events
+    // Pod Logs, Revisions & Rollbacks, Events, Describe
     Task<string> GetPodLogsAsync(string clusterId, string namespaceName, string podName, string? container = null, int? tailLines = 100, CancellationToken ct = default);
+    async Task<K8sPodLogsResultDto> GetPodLogsDetailedAsync(string clusterId, string namespaceName, string podName, string? container = null, int? tailLines = 100, bool previous = false, CancellationToken ct = default)
+    {
+        var logs = await GetPodLogsAsync(clusterId, namespaceName, podName, container, tailLines, ct);
+        return new K8sPodLogsResultDto(podName, container, logs, previous);
+    }
+    Task<K8sResourceDescribeDto?> DescribeResourceAsync(string clusterId, string kind, string name, string? namespaceName = null, string? apiVersion = null, CancellationToken ct = default)
+        => Task.FromResult<K8sResourceDescribeDto?>(null);
     Task<List<K8sDeploymentRevisionDto>> GetDeploymentRevisionsAsync(string clusterId, string namespaceName, string deploymentName, CancellationToken ct = default);
     Task<bool> RollbackDeploymentAsync(string clusterId, string namespaceName, string deploymentName, int revision, CancellationToken ct = default);
     Task<List<K8sEventDto>> GetClusterEventsAsync(string? clusterId, string? namespaceName = null, string? type = null, CancellationToken ct = default);
@@ -1520,6 +1527,38 @@ public class WorkloadService : IWorkloadService
         {
             _logger.LogError(ex, "Failed to get logs for pod {Namespace}/{Pod} in cluster {ClusterId}", namespaceName, podName, clusterId);
             return $"[ControlPlane] Error retrieving pod logs: {ex.Message}";
+        }
+    }
+
+    public async Task<K8sPodLogsResultDto> GetPodLogsDetailedAsync(string clusterId, string namespaceName, string podName, string? container = null, int? tailLines = 100, bool previous = false, CancellationToken ct = default)
+    {
+        try
+        {
+            var effectiveClusterId = string.IsNullOrWhiteSpace(clusterId) ? null : clusterId.Trim();
+            var adapter = await _clientFactory.CreateAdapterAsync(effectiveClusterId, ct);
+            return await adapter.GetPodLogsDetailedAsync(namespaceName, podName, container, tailLines, previous, ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to get detailed logs for pod {Namespace}/{Pod} in cluster {ClusterId}", namespaceName, podName, clusterId);
+            return new K8sPodLogsResultDto(podName, container, string.Empty, previous, true, "LogError", ex.Message);
+        }
+    }
+
+    public async Task<K8sResourceDescribeDto?> DescribeResourceAsync(string clusterId, string kind, string name, string? namespaceName = null, string? apiVersion = null, CancellationToken ct = default)
+    {
+        try
+        {
+            var effectiveClusterId = string.IsNullOrWhiteSpace(clusterId) ? null : clusterId.Trim();
+            var adapter = await _clientFactory.CreateAdapterAsync(effectiveClusterId, ct);
+            var dto = await adapter.DescribeResourceAsync(kind, name, namespaceName, apiVersion, ct);
+            if (dto == null) return null;
+            return dto with { ClusterId = effectiveClusterId ?? dto.ClusterId };
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to describe resource {Kind} {Namespace}/{Name} in cluster {ClusterId}", kind, namespaceName, name, clusterId);
+            return null;
         }
     }
 

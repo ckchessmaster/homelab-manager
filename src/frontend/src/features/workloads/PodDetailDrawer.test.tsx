@@ -17,6 +17,7 @@ vi.mock('../../api/workloads', async () => {
     getAppBundle: vi.fn(),
     getPodLogs: vi.fn(),
     getWorkloadRevisions: vi.fn(),
+    describeKubernetesResource: vi.fn(),
   }
 })
 
@@ -148,6 +149,23 @@ describe('PodDetailDrawer - Pod Exec Terminal & Expandable Width', { timeout: 15
       logs: '',
     })
     vi.mocked(workloadsApi.getWorkloadRevisions).mockResolvedValue([])
+    vi.mocked(workloadsApi.describeKubernetesResource).mockResolvedValue({
+      clusterId: 'cluster-1',
+      kind: 'Deployment',
+      apiVersion: 'apps/v1',
+      name: 'api-gateway',
+      namespace: 'apps',
+      isClusterScoped: false,
+      statusSummary: '1/2 Ready',
+      statusSeverity: 'Warning',
+      labels: {},
+      annotations: {},
+      ownerReferences: [],
+      conditions: [],
+      sections: [],
+      events: [],
+      liveYaml: 'kind: Deployment\nmetadata:\n  name: api-gateway',
+    })
   })
 
   function renderDrawer(
@@ -338,5 +356,114 @@ describe('PodDetailDrawer - Pod Exec Terminal & Expandable Width', { timeout: 15
     await screen.findByText('api-gateway-no-metrics', {}, { timeout: 5000 })
     expect(within(screen.getByTestId('drawer-total-cpu')).getByText('—')).toBeInTheDocument()
     expect(within(screen.getByTestId('drawer-total-memory')).getByText('—')).toBeInTheDocument()
+  })
+
+  it('displays inline pod diagnostics, Info & Events drill-down, clean unavailable logs, and Previous toggle', async () => {
+    vi.mocked(workloadsApi.getWorkloadPods).mockResolvedValue([
+      {
+        name: 'api-gateway-stuck',
+        namespace: 'apps',
+        phase: 'Pending',
+        effectiveStatus: 'ContainerCreating',
+        statusReason: 'ContainerCreating',
+        statusMessage: 'Unable to attach or mount volumes: timed out waiting for the condition',
+        restartCount: 2,
+        isReady: false,
+        containers: ['gateway'],
+        containerStatuses: [
+          {
+            name: 'gateway',
+            image: 'ghcr.io/homelab/api-gateway:1.2.0',
+            isInitContainer: false,
+            ready: false,
+            started: false,
+            restartCount: 2,
+            state: 'Waiting',
+            reason: 'ContainerCreating',
+            message: 'Unable to attach or mount volumes',
+          },
+        ],
+        conditions: [
+          {
+            type: 'PodScheduled',
+            status: 'True',
+          },
+          {
+            type: 'ContainersReady',
+            status: 'False',
+            reason: 'ContainersNotReady',
+            message: 'containers with unready status: [gateway]',
+          },
+        ],
+      },
+    ])
+
+    vi.mocked(workloadsApi.getPodLogs).mockResolvedValue({
+      podName: 'api-gateway-stuck',
+      container: 'gateway',
+      logs: '',
+      previous: false,
+      isContainerUnavailable: true,
+      unavailableReason: 'ContainerCreating',
+      unavailableMessage: 'container "gateway" in pod "api-gateway-stuck" is waiting to start: ContainerCreating',
+    })
+
+    vi.mocked(workloadsApi.describeKubernetesResource).mockResolvedValue({
+      clusterId: 'cluster-1',
+      kind: 'Pod',
+      apiVersion: 'v1',
+      name: 'api-gateway-stuck',
+      namespace: 'apps',
+      isClusterScoped: false,
+      statusSummary: 'ContainerCreating',
+      statusSeverity: 'Warning',
+      labels: {},
+      annotations: {},
+      ownerReferences: [],
+      conditions: [],
+      sections: [],
+      events: [
+        {
+          name: 'ev-1',
+          namespace: 'apps',
+          Type: 'Warning',
+          type: 'Warning',
+          reason: 'FailedMount',
+          message: 'MountVolume.SetUp failed for volume "cfg" : secret "missing" not found',
+          involvedObjectKind: 'Pod',
+          involvedObjectName: 'api-gateway-stuck',
+          count: 3,
+          lastTimestamp: new Date().toISOString(),
+        } as never,
+      ],
+      liveYaml: 'kind: Pod\nmetadata:\n  name: api-gateway-stuck',
+    })
+
+    renderDrawer()
+
+    await screen.findByText('api-gateway-stuck', {}, { timeout: 5000 })
+    expect(screen.getByText(/Unable to attach or mount volumes/i)).toBeInTheDocument()
+    expect(screen.getByText(/ContainersReady=False/i)).toBeInTheDocument()
+
+    // Switch to Live Logs tab -> clean unavailable state (no raw JSON 400) + Previous toggle
+    fireEvent.click(screen.getByRole('button', { name: /Live Logs/i }))
+    expect(await screen.findByText(/Container logs unavailable \(ContainerCreating\)/i)).toBeInTheDocument()
+    expect(await screen.findByText(/FailedMount:/i)).toBeInTheDocument()
+
+    const prevBtn = screen.getByRole('button', { name: /^Previous$/i })
+    fireEvent.click(prevBtn)
+    expect(workloadsApi.getPodLogs).toHaveBeenCalledWith(
+      'k3s-prod',
+      'apps',
+      'api-gateway-stuck',
+      'gateway',
+      100,
+      true
+    )
+
+    // Drill down via "View Pod Info & Events"
+    const viewInfoBtn = await screen.findByRole('button', { name: /View Pod Info & Events/i })
+    fireEvent.click(viewInfoBtn)
+    expect(await screen.findByText(/Events \(1\)/i)).toBeInTheDocument()
   })
 })

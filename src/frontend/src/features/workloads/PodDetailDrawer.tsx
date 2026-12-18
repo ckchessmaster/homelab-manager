@@ -31,6 +31,8 @@ import {
   Minimize2,
   ChevronDown,
   ChevronRight,
+  Info,
+  ArrowLeft,
 } from 'lucide-react'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
@@ -38,6 +40,7 @@ import { Input } from '../../components/ui/input'
 import { Select } from '../../components/ui/select'
 import { PodTerminal } from '../../components/terminal/PodTerminal'
 import { ResourceUsageBar } from './ResourceUsageBar'
+import { ResourceDescribeView, getPodStatusBadgeClass } from './ResourceDescribeView'
 import {
   formatCpuMillis,
   formatMemoryBytes,
@@ -49,10 +52,11 @@ import {
   useWorkloadRevisions,
   useRollbackWorkloadRevision,
   useAppBundle,
+  useResourceDescribe,
 } from './useWorkloads'
 import { useAuthUser } from '../auth/useAuthUser'
 import { canUserExecPods } from '../auth/roleUtils'
-import type { WorkloadSummary, RolloutRevision, PodDetailTab } from '../../api/workloads'
+import type { WorkloadSummary, RolloutRevision, PodDetailTab, ResourceInspectTarget } from '../../api/workloads'
 
 interface PodDetailDrawerProps {
   workload: WorkloadSummary | null
@@ -90,7 +94,10 @@ export function PodDetailDrawer({
   const [selectedPodName, setSelectedPodName] = useState<string>(initialPodName ?? '')
   const [selectedContainer, setSelectedContainer] = useState<string>(initialContainer ?? '')
   const [tailLines, setTailLines] = useState<number>(100)
+  const [previousLogs, setPreviousLogs] = useState<boolean>(false)
   const [logSearch, setLogSearch] = useState<string>('')
+  const [describeTarget, setDescribeTarget] = useState<ResourceInspectTarget | null>(null)
+  const [describeHistory, setDescribeHistory] = useState<ResourceInspectTarget[]>([])
   const [autoScroll, setAutoScroll] = useState<boolean>(true)
   const logContainerRef = useRef<HTMLDivElement>(null)
 
@@ -183,8 +190,52 @@ export function PodDetailDrawer({
     selectedPodName,
     selectedContainer || undefined,
     tailLines,
-    isOpen && effectiveTab === 'logs' && Boolean(selectedPodName)
+    isOpen && effectiveTab === 'logs' && Boolean(selectedPodName),
+    previousLogs
   )
+
+  const defaultWorkloadDescribeTarget: ResourceInspectTarget | null = useMemo(() => {
+    if (!workload) return null
+    return {
+      clusterId: workload.clusterId,
+      kind: workload.kind || 'Deployment',
+      name: workload.name,
+      namespaceName: workload.namespace,
+    }
+  }, [workload])
+
+  const effectiveDescribeTarget = describeTarget ?? defaultWorkloadDescribeTarget
+
+  const describeQuery = useResourceDescribe(
+    effectiveDescribeTarget,
+    isOpen && effectiveTab === 'describe' && Boolean(effectiveDescribeTarget)
+  )
+
+  const podLogsDescribeTarget: ResourceInspectTarget | null = useMemo(() => {
+    if (!workload || !selectedPodName) return null
+    return {
+      clusterId: workload.clusterId,
+      kind: 'Pod',
+      name: selectedPodName,
+      namespaceName: workload.namespace,
+    }
+  }, [workload, selectedPodName])
+
+  const isLogUnavailable = Boolean(
+    logResult?.isContainerUnavailable ||
+      (logResult?.logs && logResult.logs.startsWith('[ControlPlane] Error retrieving pod logs:'))
+  )
+
+  const podLogsDescribeQuery = useResourceDescribe(
+    podLogsDescribeTarget,
+    isOpen && effectiveTab === 'logs' && isLogUnavailable && Boolean(podLogsDescribeTarget)
+  )
+
+  useEffect(() => {
+    setDescribeTarget(null)
+    setDescribeHistory([])
+    setPreviousLogs(false)
+  }, [workload?.clusterId, workload?.namespace, workload?.name, isOpen])
 
   // Revisions query
   const {
@@ -517,30 +568,52 @@ export function PodDetailDrawer({
           ) : null}
 
           {/* Tab Navigation */}
-          <div className="flex items-center gap-1 mt-4 p-1 bg-zinc-950/80 border border-zinc-800 rounded-lg">
+          <div className="flex items-center gap-1 mt-4 p-1 bg-zinc-950/80 border border-zinc-800 rounded-lg overflow-x-auto">
             <button
               type="button"
               onClick={() => setActiveTab('pods')}
-              className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-semibold transition-all cursor-pointer ${
+              className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
                 effectiveTab === 'pods'
                   ? 'bg-zinc-800 text-white shadow-xs'
                   : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
               }`}
             >
-              <Boxes className="h-3.5 w-3.5 text-sky-400" />
+              <Boxes className="h-3.5 w-3.5 text-sky-400 shrink-0" />
               <span>Pods ({pods?.length ?? 0})</span>
             </button>
 
             <button
               type="button"
+              onClick={() => {
+                setDescribeTarget(null)
+                setDescribeHistory([])
+                setActiveTab('describe')
+              }}
+              className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                effectiveTab === 'describe'
+                  ? 'bg-zinc-800 text-white shadow-xs'
+                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
+              }`}
+            >
+              <Info className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+              <span>Info &amp; Events</span>
+              {(pods?.some((p) => !p.isReady || Boolean(p.statusReason)) ||
+                workload.status === 'Degraded' ||
+                workload.status === 'Progressing') && (
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-400 shrink-0" aria-hidden="true" />
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setActiveTab('logs')}
-              className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-semibold transition-all cursor-pointer ${
+              className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
                 effectiveTab === 'logs'
                   ? 'bg-zinc-800 text-white shadow-xs'
                   : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
               }`}
             >
-              <Terminal className="h-3.5 w-3.5 text-emerald-400" />
+              <Terminal className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
               <span>Live Logs</span>
             </button>
 
@@ -551,13 +624,13 @@ export function PodDetailDrawer({
                   setActiveTab('terminal')
                   setIsExpanded(true)
                 }}
-                className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-semibold transition-all cursor-pointer ${
+                className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
                   effectiveTab === 'terminal'
                     ? 'bg-zinc-800 text-white shadow-xs'
                     : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
                 }`}
               >
-                <SquareTerminal className="h-3.5 w-3.5 text-sky-400" />
+                <SquareTerminal className="h-3.5 w-3.5 text-sky-400 shrink-0" />
                 <span>Terminal</span>
               </button>
             )}
@@ -565,26 +638,26 @@ export function PodDetailDrawer({
             <button
               type="button"
               onClick={() => setActiveTab('env')}
-              className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-semibold transition-all cursor-pointer ${
+              className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
                 effectiveTab === 'env'
                   ? 'bg-zinc-800 text-white shadow-xs'
                   : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
               }`}
             >
-              <Key className="h-3.5 w-3.5 text-amber-400" />
+              <Key className="h-3.5 w-3.5 text-amber-400 shrink-0" />
               <span>Environment ({totalEnvCount})</span>
             </button>
 
             <button
               type="button"
               onClick={() => setActiveTab('revisions')}
-              className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-semibold transition-all cursor-pointer ${
+              className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
                 effectiveTab === 'revisions'
                   ? 'bg-zinc-800 text-white shadow-xs'
                   : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
               }`}
             >
-              <History className="h-3.5 w-3.5 text-purple-400" />
+              <History className="h-3.5 w-3.5 text-purple-400 shrink-0" />
               <span>Rollout Revisions</span>
             </button>
           </div>
@@ -684,18 +757,35 @@ export function PodDetailDrawer({
 
                         <div className="flex items-center gap-1.5 shrink-0">
                           <Badge
-                            variant={
-                              isRunning
-                                ? 'success'
-                                : pod.phase === 'Pending'
-                                ? 'warning'
-                                : 'destructive'
-                            }
-                            dot
-                            className="text-[11px]"
+                            className={`text-[11px] ${getPodStatusBadgeClass(
+                              pod.effectiveStatus || pod.phase,
+                              pod.isReady
+                            )}`}
                           >
-                            {pod.phase}
+                            {pod.effectiveStatus || pod.phase}
                           </Badge>
+
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => {
+                              setSelectedPodName(pod.name)
+                              setDescribeHistory([])
+                              setDescribeTarget({
+                                clusterId: workload.clusterId,
+                                kind: 'Pod',
+                                name: pod.name,
+                                namespaceName: pod.namespace,
+                              })
+                              setActiveTab('describe')
+                            }}
+                            className="h-6 px-2 text-[11px] text-zinc-400 hover:text-sky-300 hover:bg-sky-950/40 gap-1"
+                            title="Inspect pod state, containers, and events"
+                          >
+                            <Info className="h-3 w-3 text-sky-400" />
+                            <span>Info</span>
+                          </Button>
 
                           <Button
                             type="button"
@@ -727,6 +817,63 @@ export function PodDetailDrawer({
                           )}
                         </div>
                       </div>
+
+                      {/* Inline State Diagnostic Banner when pod is not ready or has waiting/failing conditions */}
+                      {(!pod.isReady ||
+                        Boolean(pod.statusReason) ||
+                        Boolean(pod.statusMessage) ||
+                        pod.conditions?.some((c) => c.status === 'False')) && (
+                        <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 p-2.5 space-y-1.5 text-xs">
+                          {(pod.statusReason || pod.statusMessage) && (
+                            <div className="flex items-start gap-2 text-amber-200">
+                              <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
+                              <div className="min-w-0">
+                                {pod.statusReason && (
+                                  <span className="font-semibold mr-1.5">{pod.statusReason}:</span>
+                                )}
+                                <span className="text-amber-200/90 break-words">
+                                  {pod.statusMessage || 'Waiting for container or scheduler'}
+                                </span>
+                              </div>
+                            </div>
+                          )}
+
+                          {(pod.initContainerStatuses?.length || pod.containerStatuses?.length) ? (
+                            <div className="flex flex-wrap gap-1.5">
+                              {(pod.initContainerStatuses || []).map((cs) => (
+                                <span
+                                  key={`init-${cs.name}`}
+                                  title={cs.message || cs.reason || cs.state}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-950/70 border border-zinc-800 text-[10px] font-mono text-zinc-300"
+                                >
+                                  init:{cs.name} → {cs.reason || cs.state}
+                                </span>
+                              ))}
+                              {(pod.containerStatuses || []).map((cs) => (
+                                <span
+                                  key={`c-${cs.name}`}
+                                  title={cs.message || cs.lastStateMessage || cs.reason || cs.state}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-950/70 border border-zinc-800 text-[10px] font-mono text-zinc-300"
+                                >
+                                  {cs.name} → {cs.reason || cs.state}
+                                  {cs.lastExitCode !== null && cs.lastExitCode !== undefined
+                                    ? ` (exit ${cs.lastExitCode})`
+                                    : ''}
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
+
+                          {pod.conditions
+                            ?.filter((c) => c.status === 'False' && (c.reason || c.message))
+                            .map((c) => (
+                              <div key={c.type} className="text-[11px] text-amber-300/90 break-words">
+                                <span className="font-mono font-semibold">{c.type}=False</span>
+                                {c.reason ? ` (${c.reason})` : ''}: {c.message}
+                              </div>
+                            ))}
+                        </div>
+                      )}
 
                       {/* Pod Attributes */}
                       <div className="grid grid-cols-2 gap-2 text-[11px] text-zinc-400 pt-1 border-t border-zinc-800/60 font-mono">
@@ -929,6 +1076,23 @@ export function PodDetailDrawer({
                   </Select>
                 </div>
 
+                {/* Previous container toggle */}
+                <Button
+                  type="button"
+                  variant={previousLogs ? 'primary' : 'outline'}
+                  size="sm"
+                  onClick={() => setPreviousLogs((v) => !v)}
+                  className={`h-8 text-xs gap-1 ${
+                    previousLogs
+                      ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                      : 'border-zinc-700 text-zinc-300'
+                  }`}
+                  title="Show logs from previous terminated container (--previous)"
+                >
+                  <History className="h-3 w-3" />
+                  <span>Previous</span>
+                </Button>
+
                 {/* Follow / Auto-scroll toggle */}
                 <Button
                   variant={autoScroll ? 'primary' : 'outline'}
@@ -983,6 +1147,87 @@ export function PodDetailDrawer({
                 <div className="p-12 text-center text-zinc-500 space-y-2">
                   <Loader2 className="h-6 w-6 animate-spin mx-auto text-sky-400" />
                   <p className="text-xs">Streaming logs from {selectedPodName}...</p>
+                </div>
+              ) : isLogUnavailable ? (
+                <div className="p-5 font-sans">
+                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 space-y-3">
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
+                      <div className="space-y-1 min-w-0">
+                        <h4 className="text-sm font-semibold text-amber-200">
+                          {logResult?.unavailableReason === 'NoPreviousLogs'
+                            ? 'No previous container logs available'
+                            : `Container logs unavailable${logResult?.unavailableReason ? ` (${logResult.unavailableReason})` : ''}`}
+                        </h4>
+                        <p className="text-xs text-amber-200/90 break-words">
+                          {logResult?.unavailableMessage ||
+                            logResult?.logs?.replace('[ControlPlane] Error retrieving pod logs: ', '') ||
+                            'The container has not started yet.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    {currentPod?.statusMessage && (
+                      <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-xs text-zinc-300">
+                        <span className="font-semibold text-zinc-200">Pod state: </span>
+                        {currentPod.effectiveStatus || currentPod.phase} — {currentPod.statusMessage}
+                      </div>
+                    )}
+
+                    {podLogsDescribeQuery.data?.events && podLogsDescribeQuery.data.events.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                          Recent Pod Events
+                        </div>
+                        <div className="space-y-1">
+                          {podLogsDescribeQuery.data.events.slice(0, 4).map((ev, idx) => (
+                            <div
+                              key={`${ev.name}-${idx}`}
+                              className="text-xs px-2.5 py-1.5 rounded bg-zinc-950/80 border border-zinc-800 text-zinc-300"
+                            >
+                              <span className="font-semibold text-amber-300 mr-1.5">{ev.reason}:</span>
+                              <span>{ev.message}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          setDescribeHistory([])
+                          setDescribeTarget({
+                            clusterId: workload.clusterId,
+                            kind: 'Pod',
+                            name: selectedPodName,
+                            namespaceName: workload.namespace,
+                          })
+                          setActiveTab('describe')
+                        }}
+                        className="h-8 text-xs border-zinc-700 text-zinc-200"
+                      >
+                        <Info className="h-3.5 w-3.5 mr-1.5 text-sky-400" />
+                        View Pod Info &amp; Events
+                      </Button>
+
+                      {(currentPod?.restartCount ?? 0) > 0 && !previousLogs && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setPreviousLogs(true)}
+                          className="h-8 text-xs border-amber-500/40 text-amber-300 hover:bg-amber-500/10"
+                        >
+                          <History className="h-3.5 w-3.5 mr-1.5" />
+                          View Previous Container Logs
+                        </Button>
+                      )}
+                    </div>
+                  </div>
                 </div>
               ) : !logResult?.logs ? (
                 <div className="p-12 text-center text-zinc-500 space-y-2">
@@ -1559,6 +1804,85 @@ export function PodDetailDrawer({
                 )
               })
             )}
+          </div>
+        )}
+
+        {/* TAB: INFO & EVENTS (UNIVERSAL DESCRIBE) */}
+        {effectiveTab === 'describe' && (
+          <div className="flex-1 min-h-0 flex flex-col p-4 overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3 pb-2.5 border-b border-zinc-800 shrink-0">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {describeHistory.length > 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      const prev = describeHistory[describeHistory.length - 1]
+                      setDescribeHistory((h) => h.slice(0, -1))
+                      setDescribeTarget(prev)
+                    }}
+                    className="h-7 px-2 text-xs text-zinc-300"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5 mr-1" />
+                    Back
+                  </Button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDescribeHistory([])
+                    setDescribeTarget(null)
+                  }}
+                  className={`px-2.5 py-1 rounded text-xs font-medium cursor-pointer transition-colors ${
+                    !describeTarget ||
+                    (describeTarget.kind === (workload.kind || 'Deployment') &&
+                      describeTarget.name === workload.name)
+                      ? 'bg-sky-500/15 text-sky-400 border border-sky-500/30'
+                      : 'bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-zinc-200'
+                  }`}
+                >
+                  {workload.kind || 'Deployment'}: {workload.name}
+                </button>
+                {selectedPodName && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDescribeHistory([])
+                      setDescribeTarget({
+                        clusterId: workload.clusterId,
+                        kind: 'Pod',
+                        name: selectedPodName,
+                        namespaceName: workload.namespace,
+                      })
+                    }}
+                    className={`px-2.5 py-1 rounded text-xs font-medium cursor-pointer transition-colors ${
+                      describeTarget?.kind === 'Pod' && describeTarget?.name === selectedPodName
+                        ? 'bg-sky-500/15 text-sky-400 border border-sky-500/30'
+                        : 'bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-zinc-200'
+                    }`}
+                  >
+                    Pod: {selectedPodName}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <ResourceDescribeView
+                data={describeQuery.data}
+                isLoading={describeQuery.isLoading || describeQuery.isFetching}
+                isError={describeQuery.isError}
+                error={describeQuery.error}
+                onRefresh={() => describeQuery.refetch()}
+                onNavigateTarget={(next) => {
+                  if (effectiveDescribeTarget) {
+                    setDescribeHistory((h) => [...h, effectiveDescribeTarget])
+                  }
+                  setDescribeTarget(next)
+                }}
+              />
+            </div>
           </div>
         )}
 
