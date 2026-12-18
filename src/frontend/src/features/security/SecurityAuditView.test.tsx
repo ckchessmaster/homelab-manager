@@ -5,6 +5,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { AuthContext } from '../auth/AuthContext'
 import type { AuthState } from '../auth/AuthTypes'
 import { SecurityAuditView } from './SecurityAuditView'
+import { SecurityAuditSettingsCard } from './SecurityAuditSettingsCard'
 import * as securityApi from '../../api/security'
 import type {
   SecurityFindingDto,
@@ -22,6 +23,8 @@ vi.mock('../../api/security', async () => {
     fetchSecurityScans: vi.fn(),
     triggerSecurityScan: vi.fn(),
     updateSecurityFindingStatus: vi.fn(),
+    fetchSecurityAuditSettings: vi.fn(),
+    updateSecurityAuditSettings: vi.fn(),
   }
 })
 
@@ -247,5 +250,118 @@ describe('SecurityAuditView', () => {
     // RoleGate mode="disable" keeps the button in the DOM but inert & wrapped.
     const scanButton = screen.getByRole('button', { name: /Scan Now/i })
     expect(scanButton.closest('[title*="Requires Operator"]')).toBeInTheDocument()
+  })
+
+  it('clears the Scanning indicator and invalidates summary/findings when a running scan finishes', async () => {
+    const runningScan: SecurityScanRunDto = {
+      ...SCAN_RUN,
+      id: 'scan-running',
+      status: 'Running',
+      completedAt: null,
+    }
+    const completedScan: SecurityScanRunDto = {
+      ...runningScan,
+      status: 'Completed',
+      completedAt: new Date().toISOString(),
+    }
+
+    vi.mocked(securityApi.fetchSecuritySummary)
+      .mockResolvedValueOnce({ ...SUMMARY, lastScan: runningScan })
+      .mockResolvedValue({ ...SUMMARY, criticalCount: 0, lastScan: completedScan })
+    vi.mocked(securityApi.fetchSecurityScans)
+      .mockResolvedValueOnce([runningScan])
+      .mockResolvedValue([completedScan])
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    })
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider value={createMockAuth(['Admin'])}>
+          <SecurityAuditView />
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    )
+
+    // Initially shows Scanning... while the scan is Running
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Scanning/i })).toBeInTheDocument()
+    )
+
+    // Simulate the scans query poll observing scan completion
+    await queryClient.refetchQueries({ queryKey: ['security', 'scans'] })
+
+    // Summary & findings should be invalidated and the button should return to Scan Now
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Scan Now/i })).toBeInTheDocument()
+    )
+    expect(vi.mocked(securityApi.fetchSecuritySummary).mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(vi.mocked(securityApi.fetchSecurityFindings).mock.calls.length).toBeGreaterThanOrEqual(2)
+  })
+})
+
+describe('SecurityAuditSettingsCard', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(securityApi.fetchSecurityAuditSettings).mockResolvedValue({
+      enabled: true,
+      intervalHours: 24,
+      notifyCriticalHigh: true,
+      minSeverityToReport: 'Low',
+    })
+    vi.mocked(securityApi.updateSecurityAuditSettings).mockResolvedValue({
+      enabled: false,
+      intervalHours: 24,
+      notifyCriticalHigh: true,
+      minSeverityToReport: 'Low',
+    })
+  })
+
+  it('disables toggles and Save Settings for Operator role (requires Admin)', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider value={createMockAuth(['Operator'])}>
+          <SecurityAuditSettingsCard />
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    )
+
+    const enabledSwitch = await screen.findByRole('switch', {
+      name: /Enable scheduled security audits/i,
+    })
+    const pushSwitch = screen.getByRole('switch', {
+      name: /Push notify on critical and high findings/i,
+    })
+    const saveButton = screen.getByRole('button', { name: /Save Settings/i })
+
+    expect(enabledSwitch.closest('[title*="Requires Admin"]')).toBeInTheDocument()
+    expect(pushSwitch.closest('[title*="Requires Admin"]')).toBeInTheDocument()
+    expect(saveButton.closest('[title*="Requires Admin"]')).toBeInTheDocument()
+  })
+
+  it('allows Admin role to toggle and save security audit settings', async () => {
+    renderWithProviders(<SecurityAuditSettingsCard />)
+
+    const enabledSwitch = await screen.findByRole('switch', {
+      name: /Enable scheduled security audits/i,
+    })
+    expect(enabledSwitch.closest('[title*="Requires Admin"]')).toBeNull()
+
+    fireEvent.click(enabledSwitch)
+    fireEvent.click(screen.getByRole('button', { name: /Save Settings/i }))
+
+    await waitFor(() =>
+      expect(securityApi.updateSecurityAuditSettings).toHaveBeenCalledWith({
+        enabled: false,
+        intervalHours: 24,
+        notifyCriticalHigh: true,
+        minSeverityToReport: 'Low',
+      })
+    )
+    expect(await screen.findByText('Security audit settings saved.')).toBeInTheDocument()
   })
 })

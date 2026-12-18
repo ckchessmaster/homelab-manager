@@ -15,6 +15,8 @@ import {
   type FindingStatus,
   type ScanScope,
   type SecurityAuditSettingsDto,
+  type SecurityScanRunDto,
+  type SecuritySummaryDto,
 } from '../../api/security'
 
 export const SECURITY_QUERY_KEY = ['security']
@@ -22,11 +24,17 @@ export const SECURITY_ASSET_SUMMARIES_QUERY_KEY = [...SECURITY_QUERY_KEY, 'asset
 export const SECURITY_SUMMARY_QUERY_KEY = [...SECURITY_QUERY_KEY, 'summary']
 export const SECURITY_SCANS_QUERY_KEY = [...SECURITY_QUERY_KEY, 'scans']
 
-export function useSecuritySummary(options?: { refetchInterval?: number | false }) {
+export function useSecuritySummary(options?: {
+  refetchInterval?: number | false | ((data: SecuritySummaryDto | undefined) => number | false)
+}) {
+  const interval = options?.refetchInterval
   return useQuery({
     queryKey: SECURITY_SUMMARY_QUERY_KEY,
     queryFn: fetchSecuritySummary,
-    refetchInterval: options?.refetchInterval ?? false,
+    refetchInterval:
+      typeof interval === 'function'
+        ? (query) => interval(query.state.data)
+        : (interval ?? false),
     retry: false,
   })
 }
@@ -54,11 +62,20 @@ export function useSecurityAssetSummaries(assetType?: SecurityAssetType) {
   })
 }
 
-export function useSecurityScans(take = 10, options?: { refetchInterval?: number | false }) {
+export function useSecurityScans(
+  take = 10,
+  options?: {
+    refetchInterval?: number | false | ((data: SecurityScanRunDto[] | undefined) => number | false)
+  }
+) {
+  const interval = options?.refetchInterval
   return useQuery({
     queryKey: [...SECURITY_SCANS_QUERY_KEY, take],
     queryFn: () => fetchSecurityScans(take),
-    refetchInterval: options?.refetchInterval ?? false,
+    refetchInterval:
+      typeof interval === 'function'
+        ? (query) => interval(query.state.data)
+        : (interval ?? false),
     retry: false,
   })
 }

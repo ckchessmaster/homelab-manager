@@ -11,7 +11,7 @@ import { SECURITY_SEVERITIES, type SecuritySeverity } from '../../api/security'
 /**
  * Minimal "Security audit" settings section: enable/disable the audit engine,
  * scan interval, critical/high push notifications, and minimum reported severity.
- * Persisted via PUT /api/v1/security/settings (Operator+).
+ * Persisted via PUT /api/v1/security/settings (Admin).
  */
 export function SecurityAuditSettingsCard() {
   const { data: settings, isLoading } = useSecurityAuditSettings()
@@ -103,7 +103,7 @@ export function SecurityAuditSettingsCard() {
       </div>
 
       <div className="flex flex-wrap items-center gap-3 pt-1">
-        <RoleGate requiredRole="Operator" mode="disable">
+        <RoleGate requiredRole="Admin" mode="disable">
           <button
             type="button"
             role="switch"
@@ -128,7 +128,7 @@ export function SecurityAuditSettingsCard() {
           <span className="text-xs text-zinc-300 -ml-1">Scheduled audits enabled</span>
         </RoleGate>
 
-        <RoleGate requiredRole="Operator" mode="disable">
+        <RoleGate requiredRole="Admin" mode="disable">
           <button
             type="button"
             role="switch"
@@ -155,7 +155,7 @@ export function SecurityAuditSettingsCard() {
       </div>
 
       <div className="flex items-center gap-3 pt-2 border-t border-zinc-800">
-        <RoleGate requiredRole="Operator" mode="disable">
+        <RoleGate requiredRole="Admin" mode="disable">
           <Button
             type="button"
             size="sm"

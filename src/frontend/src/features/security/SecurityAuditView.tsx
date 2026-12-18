@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import {
   ShieldAlert,
   ShieldCheck,
@@ -40,6 +41,9 @@ import { useIsMobile } from '../../hooks/useMediaQuery'
 import { SecuritySeverityBadge } from './SecuritySeverityBadge'
 import { VulnerabilityInspectorSheet } from './VulnerabilityInspectorSheet'
 import {
+  SECURITY_ASSET_SUMMARIES_QUERY_KEY,
+  SECURITY_QUERY_KEY,
+  SECURITY_SUMMARY_QUERY_KEY,
   useSecuritySummary,
   useSecurityFindings,
   useSecurityScans,
@@ -137,20 +141,51 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
     pageSize,
   })
 
-  const summaryQuery = useSecuritySummary()
+  const queryClient = useQueryClient()
   const triggerScanMutation = useTriggerSecurityScan()
   const [scanNotice, setScanNotice] = useState<string | null>(null)
 
-  const summaryScanRunning = summaryQuery.data?.lastScan?.status === 'Running'
-
-  const scansQuery = useSecurityScans(10, {
-    refetchInterval: summaryScanRunning || triggerScanMutation.isPending ? 10000 : false,
+  const summaryQuery = useSecuritySummary({
+    refetchInterval: (data) => (data?.lastScan?.status === 'Running' ? 10000 : false),
   })
 
+  const summaryLastScan = summaryQuery.data?.lastScan
+  const summaryScanRunning = summaryLastScan?.status === 'Running'
+
+  const scansQuery = useSecurityScans(10, {
+    refetchInterval: (data) =>
+      summaryScanRunning ||
+      triggerScanMutation.isPending ||
+      (data ?? []).some((scan) => scan.status === 'Running')
+        ? 10000
+        : false,
+  })
+
+  const scansHasRunning = (scansQuery.data ?? []).some((scan) => scan.status === 'Running')
+  const matchingSummaryScan = summaryLastScan
+    ? scansQuery.data?.find((scan) => scan.id === summaryLastScan.id)
+    : undefined
+  const summaryScanKnownFinished =
+    summaryScanRunning &&
+    matchingSummaryScan !== undefined &&
+    matchingSummaryScan.status !== 'Running'
+
+  const wasScanRunningRef = useRef(false)
+  useEffect(() => {
+    const transitionedToDone = wasScanRunningRef.current && !scansHasRunning
+    wasScanRunningRef.current = scansHasRunning
+
+    if (transitionedToDone || summaryScanKnownFinished) {
+      void queryClient.invalidateQueries({ queryKey: SECURITY_SUMMARY_QUERY_KEY })
+      void queryClient.invalidateQueries({ queryKey: [...SECURITY_QUERY_KEY, 'findings'] })
+      void queryClient.invalidateQueries({ queryKey: SECURITY_ASSET_SUMMARIES_QUERY_KEY })
+    }
+  }, [scansHasRunning, summaryScanKnownFinished, queryClient])
+
   const isScanRunning =
-    summaryScanRunning ||
+    (summaryScanRunning && !summaryScanKnownFinished) ||
     triggerScanMutation.isPending ||
-    (scansQuery.data || []).some((scan) => scan.status === 'Running')
+    scansHasRunning
 
   const [inspectedFinding, setInspectedFinding] = useState<SecurityFindingDto | null>(null)
   const isMobile = useIsMobile()
