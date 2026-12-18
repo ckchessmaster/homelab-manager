@@ -513,6 +513,7 @@ public class SecurityAuditTests
 
     private sealed class AuditTestFixture : IDisposable
     {
+        private readonly string _connectionString;
         public SqliteConnection Connection { get; }
         public ServiceProvider Provider { get; }
         public RecordingPushService PushService { get; } = new();
@@ -525,13 +526,17 @@ public class SecurityAuditTests
 
         public AuditTestFixture(SecurityAuditOptions? auditOptions = null)
         {
-            Connection = new SqliteConnection("Data Source=:memory:");
+            // Use a named shared-cache in-memory database with an anchor connection so each
+            // DbContext gets its own SqliteConnection handle (avoiding SQLite Error 5 when
+            // StartScanAsync's background Task.Run overlaps with test queries).
+            _connectionString = $"Data Source=cp-audit-{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
+            Connection = new SqliteConnection(_connectionString);
             Connection.Open();
 
             var services = new ServiceCollection();
             services.AddLogging();
             services.AddDbContext<ControlPlaneDbContext>(opts =>
-                opts.UseSqlite(Connection).UseSnakeCaseNamingConvention());
+                opts.UseSqlite(_connectionString).UseSnakeCaseNamingConvention());
 
             if (auditOptions is not null)
             {
@@ -1039,12 +1044,28 @@ public class SecurityAuditTests
             staleRunId = staleRun.Id;
         }
 
+        Guid newRunId;
         using (var scope = fixture.Provider.CreateScope())
         {
             var service = scope.ServiceProvider.GetRequiredService<ISecurityAuditService>();
             var started = await service.StartScanAsync("hosts", "Manual");
             Assert.NotNull(started);
             Assert.NotEqual(staleRunId, started!.Run.Id);
+            newRunId = started.Run.Id;
+        }
+
+        // Wait for the background scan spawned by StartScanAsync to finish before disposing the fixture.
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            using var pollScope = fixture.Provider.CreateScope();
+            var pollDb = pollScope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var current = await pollDb.SecurityScanRuns.AsNoTracking().SingleAsync(r => r.Id == newRunId);
+            if (current.Status != "Running")
+            {
+                break;
+            }
+            await Task.Delay(25);
         }
 
         using (var scope = fixture.Provider.CreateScope())
@@ -1110,6 +1131,20 @@ public class SecurityAuditTests
         }
 
         await worker.TryRunScheduledScanAsync(CancellationToken.None);
+
+        // Wait for any scheduled background scan spawned by TryRunScheduledScanAsync to finish before disposing.
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            using var pollScope = fixture.Provider.CreateScope();
+            var pollDb = pollScope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var anyRunning = await pollDb.SecurityScanRuns.AsNoTracking().AnyAsync(r => r.Status == "Running");
+            if (!anyRunning)
+            {
+                break;
+            }
+            await Task.Delay(25);
+        }
 
         using (var scope = fixture.Provider.CreateScope())
         {
