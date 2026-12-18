@@ -44,7 +44,7 @@ test.describe('Modern Grouped Inventory & Application Workloads Hub', () => {
     // Header and metrics should appear
     await expect(page.getByRole('heading', { name: 'Applications & Workloads', exact: true })).toBeVisible()
     await expect(page.getByText(/Total (Workloads|Deployments)/i)).toBeVisible()
-    await expect(page.getByText('nginx-ingress-controller')).toBeVisible()
+    await expect(page.getByText('nginx-ingress-controller', { exact: true })).toBeVisible()
     await expect(page.getByText('prometheus-server')).toBeVisible()
     await expect(page.getByText('plex-media-server')).toBeVisible()
 
@@ -52,11 +52,11 @@ test.describe('Modern Grouped Inventory & Application Workloads Hub', () => {
     const searchInput = page.getByPlaceholder(/Search deployment or image/i)
     await searchInput.fill('prometheus')
     await expect(page.getByText('prometheus-server')).toBeVisible()
-    await expect(page.getByText('nginx-ingress-controller')).not.toBeVisible()
+    await expect(page.getByText('nginx-ingress-controller', { exact: true })).not.toBeVisible()
 
     // Clear search
     await searchInput.fill('')
-    await expect(page.getByText('nginx-ingress-controller')).toBeVisible()
+    await expect(page.getByText('nginx-ingress-controller', { exact: true })).toBeVisible()
 
     // Open Pods drawer for nginx-ingress-controller
     const podsBtn = page.getByRole('button', { name: /Pods/i }).first()
@@ -64,13 +64,13 @@ test.describe('Modern Grouped Inventory & Application Workloads Hub', () => {
 
     // Pod drawer should slide in
     await expect(page.getByText(/Total Pods/i)).toBeVisible()
-    await expect(page.getByText('nginx-ingress-controller-784f9b8c6f-abcde')).toBeVisible()
+    await expect(page.getByTestId('pod-detail-drawer').getByText('nginx-ingress-controller-784f9b8c6f-abcde')).toBeVisible()
     await expect(page.getByText('k8s-worker-01')).toBeVisible()
     await expect(page.getByText('10.244.1.20')).toBeVisible()
 
     // Close pod drawer
     await page.getByTitle('Close drawer').click()
-    await expect(page.getByText('nginx-ingress-controller-784f9b8c6f-abcde')).not.toBeVisible()
+    await expect(page.getByTestId('pod-detail-drawer').getByText('nginx-ingress-controller-784f9b8c6f-abcde')).not.toBeVisible()
 
     // Open Scale modal
     const scaleBtn = page.getByRole('button', { name: 'Scale', exact: true }).first()
@@ -88,8 +88,8 @@ test.describe('Modern Grouped Inventory & Application Workloads Hub', () => {
   })
 
   test('Inspects workload Info & Events and Storage PVC ResourceInfoDrawer', async ({ page }) => {
-    await page.goto('/workloads')
-    await expect(page.getByText('nginx-ingress-controller')).toBeVisible()
+    await page.getByRole('button', { name: /Applications & Workloads/i }).click()
+    await expect(page.getByText('nginx-ingress-controller', { exact: true })).toBeVisible()
 
     // Open Pods drawer and switch to Info & Events tab
     await page.getByRole('button', { name: /Pods/i }).first().click()
