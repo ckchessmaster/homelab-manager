@@ -254,20 +254,23 @@ public class WorkloadServiceTests
     {
         private readonly Dictionary<string, string> _store = new(StringComparer.OrdinalIgnoreCase);
 
-        public Task SaveReleaseRepoAsync(string clusterId, string namespaceName, string releaseName, string chartName, string repoUrl, CancellationToken ct = default)
+        public Task SaveReleaseRepoAsync(string clusterId, string namespaceName, string releaseName, string repoUrl, CancellationToken ct = default)
         {
             _store[HelmRepoStore.BuildReleaseKey(clusterId, namespaceName, releaseName)] = repoUrl;
-            _store[HelmRepoStore.BuildChartKey(chartName)] = repoUrl;
             return Task.CompletedTask;
         }
 
-        public Task<string?> GetReleaseRepoAsync(string clusterId, string namespaceName, string releaseName, string? chartName = null, CancellationToken ct = default)
+        public Task<string?> GetReleaseRepoAsync(string clusterId, string namespaceName, string releaseName, CancellationToken ct = default)
         {
             if (_store.TryGetValue(HelmRepoStore.BuildReleaseKey(clusterId, namespaceName, releaseName), out var r))
                 return Task.FromResult<string?>(r);
-            if (!string.IsNullOrWhiteSpace(chartName) && _store.TryGetValue(HelmRepoStore.BuildChartKey(chartName), out var c))
-                return Task.FromResult<string?>(c);
             return Task.FromResult<string?>(null);
+        }
+
+        public Task RemoveReleaseRepoAsync(string clusterId, string namespaceName, string releaseName, CancellationToken ct = default)
+        {
+            _store.Remove(HelmRepoStore.BuildReleaseKey(clusterId, namespaceName, releaseName));
+            return Task.CompletedTask;
         }
 
         public Task<IReadOnlyDictionary<string, string>> GetAllMappingsAsync(CancellationToken ct = default)
@@ -321,14 +324,14 @@ public class WorkloadServiceTests
                 string? hint = null;
                 repoHints?.TryGetValue($"{r.Namespace}/{r.Name}", out hint);
                 var dto = new HelmChartUpdateInfoDto(r.ChartName, r.ChartVersion, "2.0.0", r.AppVersion, "2.0.0", true, "major", hint, "Major update available");
-                _cache[$"{r.ChartName}:{r.ChartVersion}"] = dto;
+                _cache[$"{r.ChartName}:{r.ChartVersion}:{hint ?? ""}"] = dto;
                 dict[$"{r.Namespace}/{r.Name}"] = dto;
             }
             return Task.FromResult(dict);
         }
 
-        public HelmChartUpdateInfoDto? GetCached(string chartName, string currentVersion)
-            => _cache.TryGetValue($"{chartName}:{currentVersion}", out var dto) ? dto : null;
+        public HelmChartUpdateInfoDto? GetCached(string chartName, string currentVersion, string? repoUrl = null)
+            => _cache.TryGetValue($"{chartName}:{currentVersion}:{repoUrl ?? ""}", out var dto) ? dto : null;
 
         public IReadOnlyDictionary<string, HelmChartUpdateInfoDto> GetAllCached() => _cache;
 
@@ -739,5 +742,65 @@ public class WorkloadServiceTests
                 LiveYaml: "kind: Pod"
             ));
         }
+    }
+
+    [Fact]
+    public async Task SetHelmReleaseRepositoryAsync_ValidatesPersistsClearsAndRechecks()
+    {
+        var configService = new FakeAdapterConfigService();
+        var factory = new FakeKubernetesClientFactory();
+        var repoStore = new InMemoryHelmRepoStore();
+        var helmClient = new FakeHelmClient
+        {
+            Releases = new List<HelmReleaseSummaryDto>
+            {
+                new("promtail", "monitoring", 1, DateTimeOffset.UtcNow, "deployed", "promtail-6.16.6", "promtail", "6.16.6", "2.9.3")
+            }
+        };
+        var updateService = new FakeHelmUpdateService();
+
+        var service = new WorkloadService(
+            configService,
+            factory,
+            NullLogger<WorkloadService>.Instance,
+            helmClient: helmClient,
+            helmUpdateService: updateService,
+            helmRepoStore: repoStore);
+
+        var invalid = await service.SetHelmReleaseRepositoryAsync("cluster-1", "monitoring", "promtail", "not-a-url");
+        Assert.False(invalid.Success);
+
+        var saved = await service.SetHelmReleaseRepositoryAsync("cluster-1", "monitoring", "promtail", "https://grafana.github.io/helm-charts");
+        Assert.True(saved.Success);
+        Assert.Equal("https://grafana.github.io/helm-charts", saved.RepoUrl);
+        Assert.NotNull(saved.UpdateInfo);
+        Assert.Equal("https://grafana.github.io/helm-charts", await repoStore.GetReleaseRepoAsync("cluster-1", "monitoring", "promtail"));
+
+        var cleared = await service.SetHelmReleaseRepositoryAsync("cluster-1", "monitoring", "promtail", null);
+        Assert.True(cleared.Success);
+        Assert.Null(cleared.RepoUrl);
+        Assert.Null(await repoStore.GetReleaseRepoAsync("cluster-1", "monitoring", "promtail"));
+    }
+
+    [Fact]
+    public async Task UninstallHelmReleaseAsync_RemovesPinnedRepositoryMapping()
+    {
+        var configService = new FakeAdapterConfigService();
+        var factory = new FakeKubernetesClientFactory();
+        var repoStore = new InMemoryHelmRepoStore();
+        await repoStore.SaveReleaseRepoAsync("cluster-1", "monitoring", "promtail", "https://grafana.github.io/helm-charts");
+
+        var helmClient = new FakeHelmClient();
+        var service = new WorkloadService(
+            configService,
+            factory,
+            NullLogger<WorkloadService>.Instance,
+            helmClient: helmClient,
+            helmRepoStore: repoStore);
+
+        var result = await service.UninstallHelmReleaseAsync("cluster-1", "monitoring", "promtail");
+
+        Assert.True(result.Success);
+        Assert.Null(await repoStore.GetReleaseRepoAsync("cluster-1", "monitoring", "promtail"));
     }
 }

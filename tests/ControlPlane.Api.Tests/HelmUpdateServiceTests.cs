@@ -227,31 +227,23 @@ public class HelmUpdateServiceTests
         var handler = new MockHttpMessageHandler(req =>
         {
             Interlocked.Increment(ref networkCalls);
-            var responseJson = JsonSerializer.Serialize(new
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+            if (uri.Contains("index.yaml"))
             {
-                packages = new[]
+                const string indexYaml = """
+                    entries:
+                      pihole:
+                      - apiVersion: v2
+                        appVersion: "2024.10.0"
+                        version: "2.30.0"
+                    """;
+                return new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    new
-                    {
-                        name = "pihole",
-                        version = "2.30.0",
-                        app_version = "2024.10.0",
-                        official = false,
-                        stars = 50,
-                        repository = new
-                        {
-                            name = "mojo2600",
-                            url = "https://mojo2600.github.io/pihole-kubernetes",
-                            verified_publisher = true
-                        }
-                    }
-                }
-            });
+                    Content = new StringContent(indexYaml, Encoding.UTF8, "text/yaml")
+                };
+            }
 
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(responseJson, Encoding.UTF8, "application/json")
-            };
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
 
         var cache = new MemoryCache(new MemoryCacheOptions());
@@ -263,19 +255,24 @@ public class HelmUpdateServiceTests
             new("pihole-primary", "pihole", 1, DateTimeOffset.UtcNow, "deployed", "pihole-2.28.0", "pihole", "2.28.0", "2024.07.0"),
             new("pihole-secondary", "pihole-sec", 2, DateTimeOffset.UtcNow, "deployed", "pihole-2.28.0", "pihole", "2.28.0", "2024.07.0")
         };
+        var hints = new Dictionary<string, string>
+        {
+            ["pihole/pihole-primary"] = "https://mojo2600.github.io/pihole-kubernetes",
+            ["pihole-sec/pihole-secondary"] = "https://mojo2600.github.io/pihole-kubernetes"
+        };
 
-        var results = await service.CheckReleasesAsync(releases);
+        var results = await service.CheckReleasesAsync(releases, hints);
 
         Assert.Equal(2, results.Count);
         Assert.True(results["pihole/pihole-primary"].IsOutdated);
         Assert.Equal("2.30.0", results["pihole/pihole-primary"].LatestVersion);
         Assert.True(results["pihole-sec/pihole-secondary"].IsOutdated);
 
-        // Due to grouping by ChartName + Version, only 1 network call should have occurred
+        // Due to grouping by ChartName + Version + RepoUrl, only 1 network call should have occurred
         Assert.Equal(1, networkCalls);
 
-        // Cached lookup immediately returns the item
-        var cached = service.GetCached("pihole", "2.28.0");
+        // Cached lookup immediately returns the item when scoped to the same repo
+        var cached = service.GetCached("pihole", "2.28.0", "https://mojo2600.github.io/pihole-kubernetes");
         Assert.NotNull(cached);
         Assert.Equal("2.30.0", cached.LatestVersion);
     }
@@ -537,7 +534,7 @@ public class HelmUpdateServiceTests
         var factory = new FakeHttpClientFactory(handler);
         var service = new HelmUpdateService(factory, cache, NullLogger<HelmUpdateService>.Instance);
 
-        var result = await service.CheckChartUpdateAsync("cilium", "1.19.0", "1.19.0");
+        var result = await service.CheckChartUpdateAsync("cilium", "1.19.0", "1.19.0", repoUrl: "https://helm.cilium.io/");
 
         Assert.True(result.IsOutdated);
         Assert.Equal("1.20.4", result.LatestVersion);
@@ -688,5 +685,252 @@ public class HelmUpdateServiceTests
         Assert.Equal("1.5.0", results["ns-a/rel-a"].LatestVersion);
         Assert.False(results["ns-b/rel-b"].IsOutdated);
         Assert.Equal("1.2.0", results["ns-b/rel-b"].LatestVersion);
+    }
+
+    [Fact]
+    public async Task CheckChartUpdateAsync_UnpinnedNonCatalogChart_MakesZeroHttpCallsAndReturnsUnverified()
+    {
+        int networkCalls = 0;
+        var handler = new MockHttpMessageHandler(_ =>
+        {
+            Interlocked.Increment(ref networkCalls);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"packages\":[]}", Encoding.UTF8, "application/json")
+            };
+        });
+
+        var service = new HelmUpdateService(new FakeHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<HelmUpdateService>.Instance);
+
+        var result = await service.CheckChartUpdateAsync("promtail", "6.16.6", "2.9.3", repoUrl: null);
+
+        Assert.Equal(0, networkCalls);
+        Assert.False(result.IsOutdated);
+        Assert.Null(result.LatestVersion);
+        Assert.Null(result.RepoUrl);
+        Assert.Contains("No repository URL configured", result.Message);
+    }
+
+    [Fact]
+    public async Task CheckChartUpdateAsync_PinnedRepo_UsesIndexYamlDirectlyAndNeverFlagsCollidingArtifactHubVersion()
+    {
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+            if (uri.Contains("utkuozdemir.org/helm-charts/index.yaml"))
+            {
+                const string indexYaml = """
+                    apiVersion: v1
+                    entries:
+                      nvidia-gpu-exporter:
+                      - apiVersion: v2
+                        appVersion: 1.4.1
+                        version: 1.0.2
+                    """;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(indexYaml, Encoding.UTF8, "text/yaml")
+                };
+            }
+
+            if (uri.Contains("artifacthub.io"))
+            {
+                var hubJson = JsonSerializer.Serialize(new
+                {
+                    packages = new[]
+                    {
+                        new
+                        {
+                            name = "nvidia-gpu-exporter",
+                            version = "3.2.0",
+                            app_version = "3.2.0",
+                            official = false,
+                            deprecated = false,
+                            stars = 99,
+                            repository = new { name = "other-repo", url = "https://other.example.com/charts", verified_publisher = true }
+                        }
+                    }
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(hubJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var service = new HelmUpdateService(new FakeHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<HelmUpdateService>.Instance);
+
+        var result = await service.CheckChartUpdateAsync("nvidia-gpu-exporter", "1.0.2", "1.4.1", "https://utkuozdemir.org/helm-charts");
+
+        Assert.False(result.IsOutdated);
+        Assert.Equal("1.0.2", result.LatestVersion);
+        Assert.Equal("https://utkuozdemir.org/helm-charts", result.RepoUrl);
+    }
+
+    [Fact]
+    public async Task CheckChartUpdateAsync_PinnedRepoIndexFailsAndNoExactArtifactHubMatch_ReturnsUnverified()
+    {
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+            if (uri.Contains("artifacthub.io"))
+            {
+                var hubJson = JsonSerializer.Serialize(new
+                {
+                    packages = new[]
+                    {
+                        new
+                        {
+                            name = "nvidia-gpu-exporter",
+                            version = "3.2.0",
+                            app_version = "3.2.0",
+                            official = true,
+                            deprecated = false,
+                            stars = 500,
+                            repository = new { name = "unrelated", url = "https://unrelated.example.com/charts", verified_publisher = true }
+                        }
+                    }
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(hubJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var service = new HelmUpdateService(new FakeHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<HelmUpdateService>.Instance);
+
+        var result = await service.CheckChartUpdateAsync("nvidia-gpu-exporter", "1.0.2", "1.4.1", "https://utkuozdemir.org/helm-charts");
+
+        Assert.False(result.IsOutdated);
+        Assert.Null(result.LatestVersion);
+        Assert.Equal("https://utkuozdemir.org/helm-charts", result.RepoUrl);
+        Assert.Contains("not found in repository", result.Message);
+    }
+
+    [Fact]
+    public async Task GetCached_IsolatesSameChartAndVersionByRepoUrlAndUnpinnedState()
+    {
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+            if (uri.Contains("repo-a.local/index.yaml"))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("entries:\n  shared:\n  - version: 2.0.0\n", Encoding.UTF8, "text/yaml")
+                };
+            }
+            if (uri.Contains("repo-b.local/index.yaml"))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("entries:\n  shared:\n  - version: 1.0.0\n", Encoding.UTF8, "text/yaml")
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var service = new HelmUpdateService(new FakeHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<HelmUpdateService>.Instance);
+
+        await service.CheckChartUpdateAsync("shared", "1.0.0", "1.0.0", "https://repo-a.local");
+        await service.CheckChartUpdateAsync("shared", "1.0.0", "1.0.0", "https://repo-b.local");
+        await service.CheckChartUpdateAsync("shared", "1.0.0", "1.0.0", null);
+
+        var cachedA = service.GetCached("shared", "1.0.0", "https://repo-a.local/");
+        var cachedB = service.GetCached("shared", "1.0.0", "https://repo-b.local");
+        var cachedUnpinned = service.GetCached("shared", "1.0.0", null);
+
+        Assert.NotNull(cachedA);
+        Assert.True(cachedA!.IsOutdated);
+        Assert.Equal("2.0.0", cachedA.LatestVersion);
+
+        Assert.NotNull(cachedB);
+        Assert.False(cachedB!.IsOutdated);
+        Assert.Equal("1.0.0", cachedB.LatestVersion);
+
+        Assert.NotNull(cachedUnpinned);
+        Assert.Null(cachedUnpinned!.LatestVersion);
+        Assert.Null(cachedUnpinned.RepoUrl);
+    }
+
+    [Fact]
+    public async Task CheckChartUpdateAsync_IndexYamlIgnoresNestedDependencyVersionsInCompactGoYaml()
+    {
+        const string indexYaml = """
+            apiVersion: v1
+            entries:
+              promtail:
+              - apiVersion: v2
+                appVersion: 2.9.3
+                dependencies:
+                - name: loki
+                  version: 99.0.0
+                version: 6.16.6
+              - apiVersion: v2
+                appVersion: 2.9.2
+                version: 6.16.5
+            generated: "2026-10-01T00:00:00Z"
+            """;
+
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+            if (uri.Contains("index.yaml"))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(indexYaml, Encoding.UTF8, "text/yaml")
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var service = new HelmUpdateService(new FakeHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<HelmUpdateService>.Instance);
+
+        var result = await service.CheckChartUpdateAsync("promtail", "6.16.6", "2.9.3", "https://grafana.github.io/helm-charts");
+
+        Assert.False(result.IsOutdated);
+        Assert.Equal("6.16.6", result.LatestVersion);
+        Assert.DoesNotContain("99.0.0", result.AvailableVersions!);
+    }
+
+    [Fact]
+    public async Task GetChartVersionsAsync_ReturnsEmptyWhenUnpinned_AndQueriesIndexYamlFirstWhenPinned()
+    {
+        int networkCalls = 0;
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            Interlocked.Increment(ref networkCalls);
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+            if (uri.Contains("grafana.github.io/helm-charts/index.yaml"))
+            {
+                const string indexYaml = """
+                    entries:
+                      promtail:
+                      - version: 6.16.6
+                      - version: 6.15.0
+                    """;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(indexYaml, Encoding.UTF8, "text/yaml")
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var service = new HelmUpdateService(new FakeHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<HelmUpdateService>.Instance);
+
+        var unpinned = await service.GetChartVersionsAsync("promtail", null);
+        Assert.Empty(unpinned);
+        Assert.Equal(0, networkCalls);
+
+        var pinned = await service.GetChartVersionsAsync("promtail", "https://grafana.github.io/helm-charts");
+        Assert.Equal(new[] { "6.16.6", "6.15.0" }, pinned);
+        Assert.Equal(1, networkCalls);
     }
 }

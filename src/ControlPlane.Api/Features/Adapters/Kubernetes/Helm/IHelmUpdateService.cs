@@ -22,7 +22,7 @@ public interface IHelmUpdateService
         CancellationToken ct = default)
         => CheckReleasesAsync(releases, forceRefresh, ct);
 
-    HelmChartUpdateInfoDto? GetCached(string chartName, string currentVersion);
+    HelmChartUpdateInfoDto? GetCached(string chartName, string currentVersion, string? repoUrl = null);
 
     IReadOnlyDictionary<string, HelmChartUpdateInfoDto> GetAllCached();
 

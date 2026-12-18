@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { AuthContext } from '../../auth/AuthContext'
@@ -11,12 +11,20 @@ vi.mock('../../../api/helm', async () => {
   return {
     ...actual,
     getHelmReleases: vi.fn(),
+    getHelmReleaseDetail: vi.fn(),
     getHelmCatalog: vi.fn().mockResolvedValue([]),
   }
 })
 
+let latestInstallModalProps: any = null
+
 vi.mock('./HelmCatalogModal', () => ({ HelmCatalogModal: () => null }))
-vi.mock('./InstallHelmModal', () => ({ InstallHelmModal: () => null }))
+vi.mock('./InstallHelmModal', () => ({
+  InstallHelmModal: (props: any) => {
+    latestInstallModalProps = props
+    return props.open ? <div data-testid="install-helm-modal-mock" /> : null
+  },
+}))
 vi.mock('./HelmReleaseDetailDrawer', () => ({ HelmReleaseDetailDrawer: () => null }))
 vi.mock('./RollbackHelmModal', () => ({ RollbackHelmModal: () => null }))
 vi.mock('./UninstallHelmModal', () => ({ UninstallHelmModal: () => null }))
@@ -124,5 +132,69 @@ describe('HelmReleasesView', () => {
     expect(await screen.findByText('Update: 1.20.4')).toBeInTheDocument()
     expect(screen.getByText('Up to date')).toBeInTheDocument()
     expect(screen.getByText('Unverified')).toBeInTheDocument()
+  })
+
+  it('opens Upgrade modal with blank repoUrl for unpinned release even when legacy helm_chart_repo_ exists', async () => {
+    localStorage.setItem('helm_chart_repo_promtail', 'https://kube-ops.gitlab.io/helm/repository')
+    localStorage.removeItem('helm_repo_cluster-1_monitoring_promtail')
+
+    vi.mocked(helmApi.getHelmReleases).mockResolvedValue([
+      {
+        name: 'promtail',
+        namespace: 'monitoring',
+        revision: 1,
+        updated: '2026-10-03T00:00:00Z',
+        status: 'deployed',
+        chart: 'promtail-6.16.6',
+        chartName: 'promtail',
+        chartVersion: '6.16.6',
+        appVersion: '2.9.3',
+        repoUrl: null,
+        updateInfo: {
+          chartName: 'promtail',
+          currentVersion: '6.16.6',
+          latestVersion: null,
+          isOutdated: false,
+          repoUrl: null,
+          message: 'No repository URL configured for this release. Set a repository URL to check for updates.',
+        },
+      },
+    ])
+    vi.mocked(helmApi.getHelmReleaseDetail).mockResolvedValue({
+      name: 'promtail',
+      namespace: 'monitoring',
+      revision: 1,
+      updated: '2026-10-03T00:00:00Z',
+      status: 'deployed',
+      chart: 'promtail-6.16.6',
+      chartName: 'promtail',
+      chartVersion: '6.16.6',
+      appVersion: '2.9.3',
+      repoUrl: null,
+      valuesYaml: '',
+    })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider value={createMockAuth()}>
+          <HelmReleasesView activeClusterId="cluster-1" />
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    )
+
+    const upgradeButton = await screen.findByTitle('Upgrade / Reconfigure Release')
+    fireEvent.click(upgradeButton)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('install-helm-modal-mock')).toBeInTheDocument()
+    })
+
+    expect(latestInstallModalProps?.initialData?.repoUrl).toBe('')
+    expect(latestInstallModalProps?.initialData?.version).toBe('6.16.6')
+    localStorage.removeItem('helm_chart_repo_promtail')
   })
 })

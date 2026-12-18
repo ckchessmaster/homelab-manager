@@ -1028,6 +1028,28 @@ export async function setupMockApi(page: Page, options?: {
     })
   })
 
+  await page.route(
+    /^https?:\/\/[^/]+\/api\/v1\/kubernetes\/[^/]+\/helm\/releases\/[^/]+\/[^/]+\/repository/,
+    async (route) => {
+      if (route.request().method() === 'PUT') {
+        const body = route.request().postDataJSON() as { repoUrl?: string | null } | null
+        const repoUrl = body?.repoUrl?.trim() || null
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            success: true,
+            message: repoUrl ? `Repository URL updated to ${repoUrl}.` : 'Repository URL cleared.',
+            repoUrl,
+            updateInfo: null,
+          }),
+        })
+        return
+      }
+      await route.fallback()
+    }
+  )
+
   await page.route(/^https?:\/\/[^/]+\/api\/v1\/kubernetes\/[^/]+\/helm\/updates/, async (route) => {
     await route.fulfill({
       status: 200,

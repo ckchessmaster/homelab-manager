@@ -12,7 +12,6 @@ public interface IHelmRepoStore
         string clusterId,
         string namespaceName,
         string releaseName,
-        string chartName,
         string repoUrl,
         CancellationToken ct = default);
 
@@ -20,7 +19,12 @@ public interface IHelmRepoStore
         string clusterId,
         string namespaceName,
         string releaseName,
-        string? chartName = null,
+        CancellationToken ct = default);
+
+    Task RemoveReleaseRepoAsync(
+        string clusterId,
+        string namespaceName,
+        string releaseName,
         CancellationToken ct = default);
 
     Task<IReadOnlyDictionary<string, string>> GetAllMappingsAsync(CancellationToken ct = default);
@@ -46,7 +50,6 @@ public class HelmRepoStore : IHelmRepoStore
         string clusterId,
         string namespaceName,
         string releaseName,
-        string chartName,
         string repoUrl,
         CancellationToken ct = default)
     {
@@ -58,11 +61,6 @@ public class HelmRepoStore : IHelmRepoStore
         var relKey = BuildReleaseKey(clusterId, namespaceName, releaseName);
         _mappings[relKey] = cleanUrl;
 
-        if (!string.IsNullOrWhiteSpace(chartName) && !chartName.StartsWith("oci://", StringComparison.OrdinalIgnoreCase))
-        {
-            _mappings[BuildChartKey(chartName)] = cleanUrl;
-        }
-
         await PersistAsync(ct);
     }
 
@@ -70,7 +68,6 @@ public class HelmRepoStore : IHelmRepoStore
         string clusterId,
         string namespaceName,
         string releaseName,
-        string? chartName = null,
         CancellationToken ct = default)
     {
         await EnsureHydratedAsync(ct);
@@ -81,16 +78,22 @@ public class HelmRepoStore : IHelmRepoStore
             return relRepo;
         }
 
-        if (!string.IsNullOrWhiteSpace(chartName))
-        {
-            var chartKey = BuildChartKey(chartName);
-            if (_mappings.TryGetValue(chartKey, out var chartRepo) && !string.IsNullOrWhiteSpace(chartRepo))
-            {
-                return chartRepo;
-            }
-        }
-
         return null;
+    }
+
+    public async Task RemoveReleaseRepoAsync(
+        string clusterId,
+        string namespaceName,
+        string releaseName,
+        CancellationToken ct = default)
+    {
+        await EnsureHydratedAsync(ct);
+
+        var relKey = BuildReleaseKey(clusterId, namespaceName, releaseName);
+        if (_mappings.TryRemove(relKey, out _))
+        {
+            await PersistAsync(ct);
+        }
     }
 
     public async Task<IReadOnlyDictionary<string, string>> GetAllMappingsAsync(CancellationToken ct = default)
@@ -101,9 +104,6 @@ public class HelmRepoStore : IHelmRepoStore
 
     public static string BuildReleaseKey(string clusterId, string namespaceName, string releaseName) =>
         $"rel:{(clusterId ?? "").Trim().ToLowerInvariant()}:{(namespaceName ?? "").Trim().ToLowerInvariant()}:{(releaseName ?? "").Trim().ToLowerInvariant()}";
-
-    public static string BuildChartKey(string chartName) =>
-        $"chart:{(chartName ?? "").Trim().ToLowerInvariant()}";
 
     private async Task EnsureHydratedAsync(CancellationToken ct)
     {
@@ -133,7 +133,9 @@ public class HelmRepoStore : IHelmRepoStore
                 {
                     foreach (var kv in parsed)
                     {
-                        if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                        if (!string.IsNullOrWhiteSpace(kv.Key)
+                            && kv.Key.StartsWith("rel:", StringComparison.OrdinalIgnoreCase)
+                            && !string.IsNullOrWhiteSpace(kv.Value))
                         {
                             _mappings[kv.Key] = kv.Value;
                         }

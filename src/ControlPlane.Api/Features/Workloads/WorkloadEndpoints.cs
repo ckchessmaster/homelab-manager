@@ -919,6 +919,22 @@ public static class WorkloadEndpoints
         .RequireAuthorization(AuthConstants.RequireOperator)
         .WithName("RollbackHelmRelease");
 
+        helmGroup.MapPut("/{clusterId}/helm/releases/{namespaceName}/{name}/repository", async (
+            string clusterId,
+            string namespaceName,
+            string name,
+            [FromBody] SetHelmReleaseRepositoryRequestDto request,
+            IWorkloadService workloadService,
+            CancellationToken ct) =>
+        {
+            var result = await workloadService.SetHelmReleaseRepositoryAsync(clusterId, namespaceName, name, request.RepoUrl, ct);
+            return result.Success
+                ? Results.Ok(result)
+                : Results.BadRequest(result);
+        })
+        .RequireAuthorization(AuthConstants.RequireOperator)
+        .WithName("SetHelmReleaseRepository");
+
         helmGroup.MapDelete("/{clusterId}/helm/releases/{namespaceName}/{name}", async (
             string clusterId,
             string namespaceName,
