@@ -22,12 +22,14 @@ public record RawSecurityFinding(
 
 /// <summary>
 /// Aggregated result of one scanner pass: raw findings, the assets actually scanned
-/// (used to auto-resolve stale findings), and non-fatal diagnostics.
+/// (used to auto-resolve stale findings), non-fatal diagnostics, and optional per-asset-type
+/// scanned ID sets for scanners that cover multiple asset types (e.g. workloads + Helm releases).
 /// </summary>
 public record ScannerOutput(
     IReadOnlyList<RawSecurityFinding> Findings,
     IReadOnlySet<string> ScannedAssetIds,
-    IReadOnlyList<string> Diagnostics
+    IReadOnlyList<string> Diagnostics,
+    IReadOnlyDictionary<string, IReadOnlySet<string>>? ScannedAssetsByType = null
 )
 {
     public static ScannerOutput Empty { get; } = new(Array.Empty<RawSecurityFinding>(), new HashSet<string>(), Array.Empty<string>());

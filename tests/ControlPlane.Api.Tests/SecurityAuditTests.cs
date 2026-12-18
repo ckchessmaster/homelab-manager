@@ -1,9 +1,11 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using ControlPlane.Api.Features.Agents;
 using ControlPlane.Api.Features.Agents.Models;
 using ControlPlane.Api.Features.Notifications;
 using ControlPlane.Api.Features.SecurityAudit;
+using ControlPlane.Api.Features.Workloads;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using EFCore.NamingConventions;
@@ -13,6 +15,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using HostEntity = ControlPlane.Api.Storage.Entities.Host;
 
 namespace ControlPlane.Api.Tests;
@@ -474,10 +477,13 @@ public class SecurityAuditTests
             => Task.FromResult(new ScannerOutput(findings, scannedIds, []));
     }
 
-    private sealed class FakeK8sScanner(IReadOnlyList<RawSecurityFinding> findings, IReadOnlySet<string> scannedIds) : IKubernetesVulnerabilityScanner
+    private sealed class FakeK8sScanner(
+        IReadOnlyList<RawSecurityFinding> findings,
+        IReadOnlySet<string> scannedIds,
+        IReadOnlyDictionary<string, IReadOnlySet<string>>? scannedByType = null) : IKubernetesVulnerabilityScanner
     {
         public Task<ScannerOutput> ScanAsync(SecurityScanRun run, SecurityAuditSettings settings, CancellationToken cancellationToken = default)
-            => Task.FromResult(new ScannerOutput(findings, scannedIds, []));
+            => Task.FromResult(new ScannerOutput(findings, scannedIds, [], scannedByType));
     }
 
     private sealed class FakeOpnScanner : IOpnsenseVulnerabilityScanner
@@ -513,8 +519,11 @@ public class SecurityAuditTests
 
         public List<RawSecurityFinding> HostFindings { get; set; } = new();
         public HashSet<string> HostScannedIds { get; set; } = new();
+        public List<RawSecurityFinding> K8sFindings { get; set; } = new();
+        public HashSet<string> K8sScannedIds { get; set; } = new();
+        public Dictionary<string, IReadOnlySet<string>>? K8sScannedByType { get; set; }
 
-        public AuditTestFixture()
+        public AuditTestFixture(SecurityAuditOptions? auditOptions = null)
         {
             Connection = new SqliteConnection("Data Source=:memory:");
             Connection.Open();
@@ -524,11 +533,16 @@ public class SecurityAuditTests
             services.AddDbContext<ControlPlaneDbContext>(opts =>
                 opts.UseSqlite(Connection).UseSnakeCaseNamingConvention());
 
+            if (auditOptions is not null)
+            {
+                services.AddSingleton<IOptions<SecurityAuditOptions>>(Options.Create(auditOptions));
+            }
+
             var self = this;
             services.AddScoped<IHostVulnerabilityScanner>(_ =>
                 new FakeHostScanner(self.HostFindings, self.HostScannedIds));
             services.AddScoped<IKubernetesVulnerabilityScanner>(_ =>
-                new FakeK8sScanner([], new HashSet<string>()));
+                new FakeK8sScanner(self.K8sFindings, self.K8sScannedIds, self.K8sScannedByType));
             services.AddScoped<IOpnsenseVulnerabilityScanner>(_ => new FakeOpnScanner());
             services.AddScoped<IPushNotificationService>(_ => self.PushService);
             services.AddScoped<ISecurityAuditService, SecurityAuditService>();
@@ -845,6 +859,265 @@ public class SecurityAuditTests
         var service = serviceScope.ServiceProvider.GetRequiredService<ISecurityAuditService>();
         var result = await service.StartScanAsync("all", "Manual");
         Assert.Null(result);
+    }
+
+    [Fact]
+    public async Task AgentHeartbeatHandler_ClearsStaleSecurityPackagesJson_WhenHostIsPatched()
+    {
+        using var fixture = new AuditTestFixture();
+        var connectionManager = new AgentConnectionManager(NullLogger<AgentConnectionManager>.Instance);
+        var handler = new AgentHeartbeatHandler(
+            fixture.Provider.GetRequiredService<IServiceScopeFactory>(),
+            connectionManager,
+            NullLogger<AgentHeartbeatHandler>.Instance);
+
+        // First heartbeat reports an upgradable security package.
+        await handler.HandleHeartbeatAsync(fixture.HostAId, new AgentHeartbeatMessage
+        {
+            Hostname = "host-a",
+            PackageSummary = new AgentPackageSummary
+            {
+                PackageManager = "apt",
+                UpgradableCount = 1,
+                SecurityCount = 1,
+                SecurityPackages =
+                [
+                    new AgentSecurityPackage
+                    {
+                        Name = "openssl",
+                        InstalledVersion = "3.0.2-0ubuntu1.10",
+                        CandidateVersion = "3.0.2-0ubuntu1.15",
+                        IsSecurity = true,
+                        Severity = "Critical",
+                        CveIds = ["CVE-2024-9999"]
+                    }
+                ]
+            }
+        });
+
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var host = await db.Hosts.SingleAsync(h => h.Id == fixture.HostAId);
+            Assert.Equal(1, host.Agent.SecurityPackagesCount);
+            Assert.False(string.IsNullOrWhiteSpace(host.Agent.SecurityPackagesJson));
+        }
+
+        // Subsequent heartbeat after patching reports 0 upgradable packages and empty SecurityPackages.
+        await handler.HandleHeartbeatAsync(fixture.HostAId, new AgentHeartbeatMessage
+        {
+            Hostname = "host-a",
+            PackageSummary = new AgentPackageSummary
+            {
+                PackageManager = "apt",
+                UpgradableCount = 0,
+                SecurityCount = 0,
+                SecurityPackages = []
+            }
+        });
+
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var host = await db.Hosts.SingleAsync(h => h.Id == fixture.HostAId);
+            Assert.Equal(0, host.Agent.UpgradablePackagesCount);
+            Assert.Equal(0, host.Agent.SecurityPackagesCount);
+            Assert.Null(host.Agent.SecurityPackagesJson);
+        }
+    }
+
+    private sealed class StubbedTrivyK8sScanner(string? trivyJson) : KubernetesVulnerabilityScanner(
+        kubernetesClientFactory: null!,
+        workloadService: null!,
+        adapterConfigService: null!,
+        credentialStore: null!,
+        httpClientFactory: null!,
+        options: Options.Create(new SecurityAuditOptions()),
+        logger: NullLogger<KubernetesVulnerabilityScanner>.Instance)
+    {
+        internal override bool IsTrivyAvailable(string trivyPath) => true;
+
+        internal override Task<(string? Json, string? Error)> RunTrivyImageAsync(string trivyPath, string image, CancellationToken ct)
+            => Task.FromResult<(string? Json, string? Error)>((trivyJson, null));
+    }
+
+    [Fact]
+    public async Task KubernetesScanner_ScanImagesWithTrivy_RecordsScannedWorkloads_WhenZeroFindings()
+    {
+        var scanner = new StubbedTrivyK8sScanner("""{"Results":[]}""");
+        var workloads = new List<WorkloadSummaryDto>
+        {
+            new(
+                ClusterId: "prod-k8s",
+                ClusterName: "Prod K8s",
+                Namespace: "default",
+                Name: "web",
+                DesiredReplicas: 2,
+                ReadyReplicas: 2,
+                AvailableReplicas: 2,
+                Images: ["nginx:1.27.0"],
+                CreationTimestamp: DateTime.UtcNow,
+                Status: "Healthy",
+                Kind: "Deployment")
+        };
+
+        var scannedAssets = new HashSet<string>(StringComparer.Ordinal);
+        var diagnostics = new List<string>();
+
+        var findings = await scanner.ScanImagesWithTrivyAsync(
+            "prod-k8s",
+            workloads,
+            ["nginx:1.27.0"],
+            scannedAssets,
+            diagnostics,
+            CancellationToken.None);
+
+        Assert.Empty(findings);
+        Assert.Contains("prod-k8s/default/web", scannedAssets);
+    }
+
+    [Fact]
+    public async Task RunScan_AutoResolvesPatchedWorkloadsAndHelmReleases()
+    {
+        using var fixture = new AuditTestFixture();
+        const string workloadId = "prod-k8s/default/api";
+        const string helmId = "prod-k8s/default/helm/ingress-nginx";
+
+        fixture.K8sFindings =
+        [
+            new(SecurityAssetTypes.Workload, workloadId, "api", "Critical", 9.8, "CVE-2025-1001", null,
+                "Critical image CVE", "openssl", "3.0.1", "3.0.2", true, "trivy-cli"),
+            new(SecurityAssetTypes.HelmRelease, helmId, "ingress-nginx", "High", null, null, "ARTIFACTHUB-HIGH",
+                "Helm chart has High vulnerabilities", "ingress-nginx", "4.10.0", "4.11.0", true, "artifacthub")
+        ];
+        fixture.K8sScannedIds = [workloadId, helmId];
+        fixture.K8sScannedByType = new Dictionary<string, IReadOnlySet<string>>(StringComparer.Ordinal)
+        {
+            [SecurityAssetTypes.Workload] = new HashSet<string>(StringComparer.Ordinal) { workloadId },
+            [SecurityAssetTypes.HelmRelease] = new HashSet<string>(StringComparer.Ordinal) { helmId }
+        };
+
+        var run1 = await fixture.CreateRunAsync("kubernetes");
+        await fixture.RunScanAsync(run1.Id);
+
+        var openFindings = await fixture.GetFindingsAsync();
+        Assert.Equal(2, openFindings.Count);
+        Assert.All(openFindings, f => Assert.Equal("Open", f.Status));
+
+        // Second scan: both workload and Helm release are patched -> 0 findings, both scanned.
+        fixture.K8sFindings = [];
+        var run2 = await fixture.CreateRunAsync("kubernetes");
+        await fixture.RunScanAsync(run2.Id);
+
+        var afterPatch = await fixture.GetFindingsAsync();
+        Assert.Equal(2, afterPatch.Count);
+        Assert.All(afterPatch, f =>
+        {
+            Assert.Equal("Resolved", f.Status);
+            Assert.NotNull(f.ResolvedAt);
+        });
+    }
+
+    [Fact]
+    public async Task StartScan_ReapsStaleRunningRun_AfterTimeout()
+    {
+        using var fixture = new AuditTestFixture(new SecurityAuditOptions { StaleRunTimeoutMinutes = 10 });
+
+        Guid staleRunId;
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var staleRun = new SecurityScanRun
+            {
+                Status = "Running",
+                StartedAt = DateTimeOffset.UtcNow.AddMinutes(-25),
+                Scope = "all",
+                TriggeredBy = "Manual"
+            };
+            db.SecurityScanRuns.Add(staleRun);
+            await db.SaveChangesAsync();
+            staleRunId = staleRun.Id;
+        }
+
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var service = scope.ServiceProvider.GetRequiredService<ISecurityAuditService>();
+            var started = await service.StartScanAsync("hosts", "Manual");
+            Assert.NotNull(started);
+            Assert.NotEqual(staleRunId, started!.Run.Id);
+        }
+
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var reaped = await db.SecurityScanRuns.SingleAsync(r => r.Id == staleRunId);
+            Assert.Equal("Failed", reaped.Status);
+            Assert.NotNull(reaped.CompletedAt);
+            Assert.Contains("timed out", reaped.Error, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task SecurityAuditWorker_RecoversOrphanedRunsOnStartup_AndReapsStaleRuns()
+    {
+        using var fixture = new AuditTestFixture(new SecurityAuditOptions { StaleRunTimeoutMinutes = 15 });
+        var worker = new SecurityAuditWorker(
+            fixture.Provider.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<SecurityAuditWorker>.Instance);
+
+        Guid orphanedRunId;
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var orphanedRun = new SecurityScanRun
+            {
+                Status = "Running",
+                StartedAt = DateTimeOffset.UtcNow.AddMinutes(-2),
+                Scope = "all",
+                TriggeredBy = "Scheduled"
+            };
+            db.SecurityScanRuns.Add(orphanedRun);
+            await db.SaveChangesAsync();
+            orphanedRunId = orphanedRun.Id;
+        }
+
+        // Startup recovery should mark leftover 'Running' runs as Failed in single-process SQLite mode.
+        await worker.RecoverOrphanedRunsOnStartupAsync(CancellationToken.None);
+
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var recovered = await db.SecurityScanRuns.SingleAsync(r => r.Id == orphanedRunId);
+            Assert.Equal("Failed", recovered.Status);
+            Assert.Contains("restart", recovered.Error, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Now insert a stale 'Running' run older than StaleRunTimeoutMinutes and verify scheduled tick reaps it.
+        Guid staleRunId;
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var staleRun = new SecurityScanRun
+            {
+                Status = "Running",
+                StartedAt = DateTimeOffset.UtcNow.AddMinutes(-45),
+                Scope = "all",
+                TriggeredBy = "Scheduled"
+            };
+            db.SecurityScanRuns.Add(staleRun);
+            await db.SaveChangesAsync();
+            staleRunId = staleRun.Id;
+        }
+
+        await worker.TryRunScheduledScanAsync(CancellationToken.None);
+
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var stale = await db.SecurityScanRuns.SingleAsync(r => r.Id == staleRunId);
+            Assert.Equal("Failed", stale.Status);
+            Assert.Contains("timed out", stale.Error, StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     [Fact]

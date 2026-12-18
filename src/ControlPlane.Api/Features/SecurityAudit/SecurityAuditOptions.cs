@@ -45,4 +45,10 @@ public class SecurityAuditOptions
     /// Environment-level floor; the DB-backed setting can only raise it.
     /// </summary>
     public string MinSeverityToReport { get; set; } = "Low";
+
+    /// <summary>
+    /// Maximum age in minutes before a 'Running' SecurityScanRun is considered stale/orphaned
+    /// (e.g. after an unexpected pod restart) and automatically marked 'Failed'.
+    /// </summary>
+    public int StaleRunTimeoutMinutes { get; set; } = 30;
 }

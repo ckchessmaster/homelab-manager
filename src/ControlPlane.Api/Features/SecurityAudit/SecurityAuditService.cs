@@ -5,6 +5,7 @@ using ControlPlane.Api.Features.Notifications;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace ControlPlane.Api.Features.SecurityAudit;
 
@@ -37,19 +38,22 @@ public interface ISecurityAuditService
 public class SecurityAuditService : ISecurityAuditService
 {
     internal const string ScanLockLeaseKey = "SECURITY_AUDIT_SCAN_LOCK";
-    private static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(30);
+    internal static readonly string HolderIdentifier = $"{Environment.MachineName}:{Environment.ProcessId}";
 
     private static readonly JsonSerializerOptions SettingsJsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly IServiceScopeFactory _scopeFactory;
+    private readonly SecurityAuditOptions _options;
     private readonly ILogger<SecurityAuditService> _logger;
 
     public SecurityAuditService(
         IServiceScopeFactory scopeFactory,
-        ILogger<SecurityAuditService> logger)
+        ILogger<SecurityAuditService> logger,
+        IOptions<SecurityAuditOptions>? options = null)
     {
         _scopeFactory = scopeFactory;
         _logger = logger;
+        _options = options?.Value ?? new SecurityAuditOptions();
     }
 
     // ---------------------------------------------------------------------
@@ -373,6 +377,9 @@ public class SecurityAuditService : ISecurityAuditService
         using var checkScope = _scopeFactory.CreateScope();
         var db = checkScope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
 
+        var now = DateTimeOffset.UtcNow;
+        await ReapStaleRunningScansAsync(db, now, recoverOrphanedOnStartup: false, ct);
+
         var alreadyRunning = await db.SecurityScanRuns.AnyAsync(r => r.Status == "Running", ct);
         if (alreadyRunning)
         {
@@ -381,13 +388,14 @@ public class SecurityAuditService : ISecurityAuditService
 
         var run = new SecurityScanRun
         {
-            StartedAt = DateTimeOffset.UtcNow,
+            StartedAt = now,
             Status = "Running",
             TriggeredBy = triggeredBy,
             Scope = normalizedScope
         };
 
         db.SecurityScanRuns.Add(run);
+        await UpsertScanLeaseAsync(db, now, ct);
         await db.SaveChangesAsync(ct);
 
         _logger.LogInformation("Security audit scan {RunId} started (scope={Scope}, trigger={Trigger}).",
@@ -408,6 +416,108 @@ public class SecurityAuditService : ISecurityAuditService
         });
 
         return new StartSecurityScanResponse(ToDto(run), $"Security scan started (scope: {normalizedScope}).");
+    }
+
+    /// <summary>
+    /// Transitions any stale or orphaned 'Running' SecurityScanRuns to 'Failed' so an
+    /// unexpected process restart or hang never deadlocks future scans.
+    /// </summary>
+    internal async Task<int> ReapStaleRunningScansAsync(
+        ControlPlaneDbContext db,
+        DateTimeOffset now,
+        bool recoverOrphanedOnStartup = false,
+        CancellationToken ct = default)
+    {
+        var runningRuns = await db.SecurityScanRuns
+            .Where(r => r.Status == "Running")
+            .ToListAsync(ct);
+
+        if (runningRuns.Count == 0)
+        {
+            return 0;
+        }
+
+        var staleTimeout = TimeSpan.FromMinutes(Math.Max(1, _options.StaleRunTimeoutMinutes));
+        var staleCutoff = now - staleTimeout;
+
+        var lease = await db.ClusterLeases
+            .FirstOrDefaultAsync(l => l.LeaseKey == ScanLockLeaseKey, ct);
+
+        // On startup, treat leftover 'Running' runs as orphaned if we are in single-process
+        // SQLite standby mode, if no valid lease exists, or if the lease belonged to a prior
+        // process on this same host (avoiding killing an active scan on another K8s replica).
+        var canRecoverOrphans = recoverOrphanedOnStartup && (
+            db.Database.IsSqlite()
+            || lease is null
+            || lease.ExpiresAt <= now
+            || (lease.HolderIdentifier.StartsWith($"{Environment.MachineName}:", StringComparison.Ordinal)
+                && !string.Equals(lease.HolderIdentifier, HolderIdentifier, StringComparison.Ordinal)));
+
+        var reaped = 0;
+        foreach (var run in runningRuns)
+        {
+            var isStale = run.StartedAt <= staleCutoff;
+            if (!isStale && !canRecoverOrphans)
+            {
+                continue;
+            }
+
+            run.Status = "Failed";
+            run.CompletedAt = now;
+            run.DurationSeconds = Math.Max(0, (now - run.StartedAt).TotalSeconds);
+            run.Error = isStale
+                ? $"Scan timed out after {_options.StaleRunTimeoutMinutes} minutes without completing."
+                : "Scan interrupted by process restart.";
+            reaped++;
+        }
+
+        if (reaped > 0)
+        {
+            if (lease is not null && (lease.ExpiresAt <= now || canRecoverOrphans))
+            {
+                db.ClusterLeases.Remove(lease);
+            }
+
+            await db.SaveChangesAsync(ct);
+            _logger.LogWarning("Reaped {Count} stale/orphaned 'Running' security scan run(s).", reaped);
+        }
+
+        return reaped;
+    }
+
+    private async Task UpsertScanLeaseAsync(ControlPlaneDbContext db, DateTimeOffset now, CancellationToken ct)
+    {
+        var lease = await db.ClusterLeases
+            .FirstOrDefaultAsync(l => l.LeaseKey == ScanLockLeaseKey, ct);
+
+        if (lease is null)
+        {
+            lease = new ClusterLease { LeaseKey = ScanLockLeaseKey };
+            db.ClusterLeases.Add(lease);
+        }
+
+        lease.HolderIdentifier = HolderIdentifier;
+        lease.AcquiredAt = now;
+        lease.ExpiresAt = now.AddMinutes(Math.Max(1, _options.StaleRunTimeoutMinutes));
+    }
+
+    private async Task ReleaseScanLeaseAsync(ControlPlaneDbContext db)
+    {
+        try
+        {
+            var lease = await db.ClusterLeases
+                .FirstOrDefaultAsync(l => l.LeaseKey == ScanLockLeaseKey, CancellationToken.None);
+
+            if (lease is not null && string.Equals(lease.HolderIdentifier, HolderIdentifier, StringComparison.Ordinal))
+            {
+                db.ClusterLeases.Remove(lease);
+                await db.SaveChangesAsync(CancellationToken.None);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Best-effort release of security scan lease failed.");
+        }
     }
 
     /// <summary>
@@ -434,113 +544,144 @@ public class SecurityAuditService : ISecurityAuditService
         var rawFindings = new List<RawSecurityFinding>();
         var scannedByType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
 
-        void Merge(ScannerOutput output, string assetType, ref int scannedCount)
+        void Merge(ScannerOutput output, string defaultAssetType, ref int scannedCount)
         {
             rawFindings.AddRange(output.Findings);
-            if (!scannedByType.TryGetValue(assetType, out var set))
+            diagnostics.AddRange(output.Diagnostics);
+
+            if (output.ScannedAssetsByType is { Count: > 0 })
             {
-                set = new HashSet<string>(StringComparer.Ordinal);
-                scannedByType[assetType] = set;
+                var uniqueCount = 0;
+                foreach (var (assetType, ids) in output.ScannedAssetsByType)
+                {
+                    if (!scannedByType.TryGetValue(assetType, out var set))
+                    {
+                        set = new HashSet<string>(StringComparer.Ordinal);
+                        scannedByType[assetType] = set;
+                    }
+
+                    foreach (var assetId in ids)
+                    {
+                        set.Add(assetId);
+                    }
+
+                    uniqueCount += ids.Count;
+                }
+
+                scannedCount += uniqueCount;
+                return;
+            }
+
+            if (!scannedByType.TryGetValue(defaultAssetType, out var defaultSet))
+            {
+                defaultSet = new HashSet<string>(StringComparer.Ordinal);
+                scannedByType[defaultAssetType] = defaultSet;
             }
 
             foreach (var assetId in output.ScannedAssetIds)
             {
-                set.Add(assetId);
+                defaultSet.Add(assetId);
             }
 
             scannedCount += output.ScannedAssetIds.Count;
-            diagnostics.AddRange(output.Diagnostics);
         }
 
         try
         {
-            var includeHosts = run.Scope is "all" or "hosts";
-            var includeK8s = run.Scope is "all" or "kubernetes";
-            var includeAppliances = run.Scope is "all" or "appliances";
-
-            if (includeHosts)
+            try
             {
-                var scanner = scope.ServiceProvider.GetRequiredService<IHostVulnerabilityScanner>();
-                var hostsScanned = 0;
-                Merge(await scanner.ScanAsync(run, settings, ct), SecurityAssetTypes.Host, ref hostsScanned);
-                run.HostsScanned = hostsScanned;
-            }
+                var includeHosts = run.Scope is "all" or "hosts";
+                var includeK8s = run.Scope is "all" or "kubernetes";
+                var includeAppliances = run.Scope is "all" or "appliances";
 
-            if (includeK8s)
-            {
-                var scanner = scope.ServiceProvider.GetRequiredService<IKubernetesVulnerabilityScanner>();
-                var workloadsScanned = 0;
-                Merge(await scanner.ScanAsync(run, settings, ct), SecurityAssetTypes.Workload, ref workloadsScanned);
-                run.WorkloadsScanned = workloadsScanned;
-            }
-
-            if (includeAppliances)
-            {
-                var scanner = scope.ServiceProvider.GetRequiredService<IOpnsenseVulnerabilityScanner>();
-                var appliancesScanned = 0;
-                Merge(await scanner.ScanAsync(run, settings, ct), SecurityAssetTypes.Appliance, ref appliancesScanned);
-                run.AppliancesScanned = appliancesScanned;
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            run.Status = "Failed";
-            run.Error = "Scan cancelled.";
-            run.CompletedAt = DateTimeOffset.UtcNow;
-            run.DurationSeconds = (DateTime.UtcNow - started).TotalSeconds;
-            await db.SaveChangesAsync(CancellationToken.None);
-            return;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Security scan {RunId} failed during scanner execution.", runId);
-            run.Status = "Failed";
-            run.Error = Truncate(ex.Message, 2000);
-            run.CompletedAt = DateTimeOffset.UtcNow;
-            run.DurationSeconds = (DateTime.UtcNow - started).TotalSeconds;
-            await db.SaveChangesAsync(CancellationToken.None);
-            return;
-        }
-
-        if (diagnostics.Count > 0)
-        {
-            _logger.LogInformation("Security scan {RunId} diagnostics: {Diagnostics}", runId, string.Join(" | ", diagnostics.Take(10)));
-        }
-
-        var (newFindings, upserted, autoResolved) = await PersistFindingsAsync(db, run, rawFindings, scannedByType, settings, ct);
-
-        // Stamp hosts that were actively scanned this run.
-        if (scannedByType.TryGetValue(SecurityAssetTypes.Host, out var scannedHostIds) && scannedHostIds.Count > 0)
-        {
-            var hostGuids = scannedHostIds
-                .Select(id => Guid.TryParse(id, out var g) ? g : (Guid?)null)
-                .Where(g => g.HasValue)
-                .Select(g => g!.Value)
-                .ToList();
-
-            if (hostGuids.Count > 0)
-            {
-                var hosts = await db.Hosts.Where(h => hostGuids.Contains(h.Id)).ToListAsync(ct);
-                foreach (var host in hosts)
+                if (includeHosts)
                 {
-                    host.Agent.LastSecurityScanAt = DateTimeOffset.UtcNow;
+                    var scanner = scope.ServiceProvider.GetRequiredService<IHostVulnerabilityScanner>();
+                    var hostsScanned = 0;
+                    Merge(await scanner.ScanAsync(run, settings, ct), SecurityAssetTypes.Host, ref hostsScanned);
+                    run.HostsScanned = hostsScanned;
+                }
+
+                if (includeK8s)
+                {
+                    var scanner = scope.ServiceProvider.GetRequiredService<IKubernetesVulnerabilityScanner>();
+                    var workloadsScanned = 0;
+                    Merge(await scanner.ScanAsync(run, settings, ct), SecurityAssetTypes.Workload, ref workloadsScanned);
+                    run.WorkloadsScanned = workloadsScanned;
+                }
+
+                if (includeAppliances)
+                {
+                    var scanner = scope.ServiceProvider.GetRequiredService<IOpnsenseVulnerabilityScanner>();
+                    var appliancesScanned = 0;
+                    Merge(await scanner.ScanAsync(run, settings, ct), SecurityAssetTypes.Appliance, ref appliancesScanned);
+                    run.AppliancesScanned = appliancesScanned;
                 }
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                run.Status = "Failed";
+                run.Error = "Scan cancelled.";
+                run.CompletedAt = DateTimeOffset.UtcNow;
+                run.DurationSeconds = (DateTime.UtcNow - started).TotalSeconds;
+                await db.SaveChangesAsync(CancellationToken.None);
+                return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Security scan {RunId} failed during scanner execution.", runId);
+                run.Status = "Failed";
+                run.Error = Truncate(ex.Message, 2000);
+                run.CompletedAt = DateTimeOffset.UtcNow;
+                run.DurationSeconds = (DateTime.UtcNow - started).TotalSeconds;
+                await db.SaveChangesAsync(CancellationToken.None);
+                return;
+            }
+
+            if (diagnostics.Count > 0)
+            {
+                _logger.LogInformation("Security scan {RunId} diagnostics: {Diagnostics}", runId, string.Join(" | ", diagnostics.Take(10)));
+            }
+
+            var (newFindings, upserted, autoResolved) = await PersistFindingsAsync(db, run, rawFindings, scannedByType, settings, ct);
+
+            // Stamp hosts that were actively scanned this run.
+            if (scannedByType.TryGetValue(SecurityAssetTypes.Host, out var scannedHostIds) && scannedHostIds.Count > 0)
+            {
+                var hostGuids = scannedHostIds
+                    .Select(id => Guid.TryParse(id, out var g) ? g : (Guid?)null)
+                    .Where(g => g.HasValue)
+                    .Select(g => g!.Value)
+                    .ToList();
+
+                if (hostGuids.Count > 0)
+                {
+                    var hosts = await db.Hosts.Where(h => hostGuids.Contains(h.Id)).ToListAsync(ct);
+                    foreach (var host in hosts)
+                    {
+                        host.Agent.LastSecurityScanAt = DateTimeOffset.UtcNow;
+                    }
+                }
+            }
+
+            run.Status = "Completed";
+            run.CompletedAt = DateTimeOffset.UtcNow;
+            run.DurationSeconds = (DateTime.UtcNow - started).TotalSeconds;
+            run.FindingsNew = newFindings;
+            run.FindingsTotal = upserted;
+
+            await db.SaveChangesAsync(ct);
+
+            _logger.LogInformation(
+                "Security scan {RunId} completed in {Duration:F1}s: {Total} findings upserted, {New} new, {Resolved} auto-resolved.",
+                runId, run.DurationSeconds ?? 0, upserted, newFindings, autoResolved);
+
+            await NotifyNewCriticalFindingsAsync(db, run, settings, ct);
         }
-
-        run.Status = "Completed";
-        run.CompletedAt = DateTimeOffset.UtcNow;
-        run.DurationSeconds = (DateTime.UtcNow - started).TotalSeconds;
-        run.FindingsNew = newFindings;
-        run.FindingsTotal = upserted;
-
-        await db.SaveChangesAsync(ct);
-
-        _logger.LogInformation(
-            "Security scan {RunId} completed in {Duration:F1}s: {Total} findings upserted, {New} new, {Resolved} auto-resolved.",
-            runId, run.DurationSeconds ?? 0, upserted, newFindings, autoResolved);
-
-        await NotifyNewCriticalFindingsAsync(db, run, settings, ct);
+        finally
+        {
+            await ReleaseScanLeaseAsync(db);
+        }
     }
 
     private async Task<(int NewFindings, int Upserted, int AutoResolved)> PersistFindingsAsync(

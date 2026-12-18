@@ -31,6 +31,19 @@ public class SecurityAuditWorker : BackgroundService
         _logger.LogInformation("Security audit background worker started (tick: {Tick}m, lease holder: {Holder}).",
             TickInterval.TotalMinutes, HolderIdentifier);
 
+        try
+        {
+            await RecoverOrphanedRunsOnStartupAsync(stoppingToken);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Unhandled error recovering orphaned security scan runs on startup");
+        }
+
         using var timer = new PeriodicTimer(TickInterval);
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -60,6 +73,18 @@ public class SecurityAuditWorker : BackgroundService
         _logger.LogInformation("Security audit background worker stopped.");
     }
 
+    internal async Task RecoverOrphanedRunsOnStartupAsync(CancellationToken ct)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+        var auditService = scope.ServiceProvider.GetRequiredService<ISecurityAuditService>();
+
+        if (auditService is SecurityAuditService concrete)
+        {
+            await concrete.ReapStaleRunningScansAsync(db, DateTimeOffset.UtcNow, recoverOrphanedOnStartup: true, ct);
+        }
+    }
+
     internal async Task TryRunScheduledScanAsync(CancellationToken ct)
     {
         using var scope = _scopeFactory.CreateScope();
@@ -74,6 +99,11 @@ public class SecurityAuditWorker : BackgroundService
         }
 
         var now = DateTimeOffset.UtcNow;
+
+        if (auditService is SecurityAuditService concrete)
+        {
+            await concrete.ReapStaleRunningScansAsync(db, now, recoverOrphanedOnStartup: false, ct);
+        }
 
         // Skip if another replica (or this one) already has a scan running.
         var running = await db.SecurityScanRuns.AnyAsync(r => r.Status == "Running", ct);

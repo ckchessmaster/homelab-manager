@@ -76,6 +76,14 @@ public class AgentHeartbeatHandler
                     message.PackageSummary.SecurityPackages,
                     HeartbeatJsonOptions);
             }
+            else if (message.PackageSummary.SecurityPackages is not null
+                     || message.PackageSummary.UpgradableCount == 0
+                     || message.PackageSummary.SecurityCount == 0)
+            {
+                // Clear stale package snapshots when a patched host reports zero
+                // upgradable/security packages or an explicit empty list.
+                host.Agent.SecurityPackagesJson = null;
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(message.Hostname)
