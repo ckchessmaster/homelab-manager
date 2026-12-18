@@ -119,6 +119,31 @@ public record OPNsenseSecurityStatus(
     List<OPNsenseSecurityAlert> Alerts
 );
 
+/// <summary>
+/// A single FreeBSD/OPNsense VuXML vulnerability reported by the firmware audit API.
+/// </summary>
+public record OPNsenseVuxmlVulnerability(
+    string? Identifier,
+    string? Title,
+    string? Description,
+    List<string>? CveIds,
+    List<string>? References,
+    string? Severity,
+    string? Publisher,
+    string? PackageVersion,
+    string? Range
+);
+
+/// <summary>
+/// Result of GET /api/core/firmware/audit on an OPNsense appliance.
+/// </summary>
+public record OPNsenseFirmwareAudit(
+    bool Success,
+    string? Version,
+    List<OPNsenseVuxmlVulnerability> Vulnerabilities,
+    string? Error = null
+);
+
 public record OPNsenseFirewallStats(
     int TotalFilterRules,
     int TotalAliases,

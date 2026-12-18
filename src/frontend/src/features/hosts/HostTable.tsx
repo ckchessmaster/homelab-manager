@@ -37,6 +37,9 @@ import { MassAdoptHostsModal } from './MassAdoptHostsModal'
 import { HostFilterPills, type PlatformFilter, type HealthFilter, type ViewMode } from './HostFilterPills'
 import { GroupedHostView } from './GroupedHostView'
 import { useDeleteHost, useHosts, useSyncHostCorrelations } from './useHosts'
+import { useSecurityAssetSummaries } from '../security/useSecurityAudit'
+import { AssetSecurityBadges } from '../security/SecuritySeverityBadge'
+import { buildSecurityAssetIndex } from '../../api/security'
 import { useAgentVersionInfo } from './useAgentUpdates'
 import { useAuthUser } from '../auth/useAuthUser'
 import { RoleGate } from '../auth/RoleGate'
@@ -110,6 +113,11 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
   const { isAdmin, isOperator } = useAuthUser()
   const activeJobsByHost = useActiveJobsByHost()
   const isMobile = useIsMobile()
+
+  // Shared security asset summaries cache (single fetch, 60s staleTime) used
+  // for inline Critical/High finding badges on host rows.
+  const { data: securitySummaries } = useSecurityAssetSummaries()
+  const securityByAsset = useMemo(() => buildSecurityAssetIndex(securitySummaries?.assets), [securitySummaries])
 
   // Selection & Reboot state
   const [selectedHostIds, setSelectedHostIds] = useState<Set<string>>(new Set())
@@ -622,6 +630,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
               onCopyIp={(ip, e) => handleCopyIp(ip, e)}
               isAdmin={isAdmin}
               isOperator={isOperator}
+              securityByHost={securityByAsset}
             />
           ) : (
             /* Desktop DataTable (>=md) */
@@ -676,6 +685,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="font-semibold text-zinc-100">{host.hostname}</span>
                         <TargetTypeBadge type={host.targetType} />
+                        <AssetSecurityBadges summary={securityByAsset.get(host.id)} />
                         {activeJob && (
                           isJobAwaitingApproval(activeJob) ? (
                             <span

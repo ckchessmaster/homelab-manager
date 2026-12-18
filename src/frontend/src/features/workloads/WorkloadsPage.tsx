@@ -47,6 +47,9 @@ import {
   TableToolbarSegment,
 } from '../../components/ui/table-toolbar'
 import { useWorkloads, useRestartWorkload, useCheckImageUpdates } from './useWorkloads'
+import { useSecurityAssetSummaries } from '../security/useSecurityAudit'
+import { AssetSecurityBadges } from '../security/SecuritySeverityBadge'
+import { buildSecurityAssetIndex, lookupK8sAssetSummary } from '../../api/security'
 import { WorkloadCard } from './WorkloadCard'
 import { ResourceUsageBar } from './ResourceUsageBar'
 import { ScaleWorkloadModal } from './ScaleWorkloadModal'
@@ -171,6 +174,14 @@ export function WorkloadsPage() {
   const namespaces = useMemo(() => result?.namespaces ?? [], [result?.namespaces])
 
   const activeClusterId = selectedCluster || clusters[0] || ''
+
+  // Shared security asset summaries cache (single fetch, 60s staleTime) for
+  // inline Critical/High finding badges on workload rows & cards.
+  const { data: securitySummaries } = useSecurityAssetSummaries()
+  const securityIndex = useMemo(
+    () => buildSecurityAssetIndex(securitySummaries?.assets),
+    [securitySummaries]
+  )
 
   // Discover dynamic custom resource kinds returned by the cluster
   const customKinds = useMemo(() => {
@@ -917,6 +928,9 @@ export function WorkloadsPage() {
                                           Protected
                                         </span>
                                       )}
+                                      <AssetSecurityBadges
+                                        summary={lookupK8sAssetSummary(securityIndex, 'workload', w)}
+                                      />
                                     </div>
                                   </td>
 
@@ -1300,6 +1314,7 @@ export function WorkloadsPage() {
                   }}
                   isOperator={isOperator}
                   canExecPods={canExecPods}
+                  securitySummary={lookupK8sAssetSummary(securityIndex, 'workload', workload)}
                 />
               ))}
             </div>

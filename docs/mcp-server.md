@@ -108,6 +108,14 @@ The workspace is pre-configured via `.agents/mcp_config.json`:
 | `get_hardware_sensors` | BMC / Hardware | Queries Dell iDRAC / DMTF Redfish power state, temperature sensors, and fan telemetry via direct BMC IP or in-band host agent IPMI (`hostId`). |
 | `execute_hardware_power_action` | BMC / Hardware | Dispatches hardware power actions (`On`, `GracefulShutdown`, `ForceRestart`, `PowerCycle`, `ForceOff`) via out-of-band BMC or in-band baremetal host agent (`hostId`). |
 
+### Security Audit & Vulnerability Management
+| Tool Name | Category | Description |
+| :--- | :--- | :--- |
+| `get_security_summary` | Security | Returns open Critical/High/Medium/Low vulnerability counts, affected assets, fix-available counts, newly detected findings, and the latest scan run status. |
+| `list_vulnerabilities` | Security | Lists security vulnerability findings (CVEs/advisories) with filters for asset type (`host`, `workload`, `helm_release`, `appliance`), severity, status (`Open`, `Resolved`, `Ignored`), search, and fix availability. |
+| `trigger_security_scan` | Security | Triggers an on-demand security audit scan across hosts, Kubernetes workloads/images, Helm releases, and OPNsense appliances (`scope`: `all`, `hosts`, `kubernetes`, `appliances`). |
+| `update_vulnerability_status` | Security | Updates a security finding's lifecycle status (`Ignored`, `Resolved`, or `Open`) for triage and snoozing. |
+
 ---
 
 ## 5. AI Agent Operational Guidelines & Best Practices

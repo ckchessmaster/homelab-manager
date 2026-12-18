@@ -25,6 +25,10 @@ public class ControlPlaneDbContext : DbContext
 
     public DbSet<PushSubscription> PushSubscriptions => Set<PushSubscription>();
 
+    public DbSet<SecurityScanRun> SecurityScanRuns => Set<SecurityScanRun>();
+
+    public DbSet<SecurityFinding> SecurityFindings => Set<SecurityFinding>();
+
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
     {
         base.OnConfiguring(optionsBuilder);

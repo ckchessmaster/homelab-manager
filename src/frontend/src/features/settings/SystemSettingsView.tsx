@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import { SystemLogsView } from '../system/SystemLogsView'
 import { PersonalAccessTokensCard } from '../auth/PersonalAccessTokensCard'
+import { SecurityAuditSettingsCard } from '../security/SecurityAuditSettingsCard'
 import { AgentBinariesCard } from './AgentBinariesCard'
 import { HardwareThresholdsCard } from './HardwareThresholdsCard'
 import { NotificationsSettingsCard } from './NotificationsSettingsCard'
@@ -180,6 +181,8 @@ export function SystemSettingsView({ initialSubTab }: { initialSubTab?: Settings
           </div>
 
           <PersonalAccessTokensCard />
+
+          <SecurityAuditSettingsCard />
         </div>
       )}
 

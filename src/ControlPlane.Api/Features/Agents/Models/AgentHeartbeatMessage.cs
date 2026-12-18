@@ -64,6 +64,53 @@ public class AgentPackageSummary
     public string PackageManager { get; set; } = string.Empty;
     public int UpgradableCount { get; set; }
     public int SecurityCount { get; set; }
+
+    /// <summary>
+    /// OS distribution reported by the agent, e.g. 'ubuntu', 'debian', 'fedora', 'windows'.
+    /// </summary>
+    public string? OsDistro { get; set; }
+
+    /// <summary>
+    /// OS version, e.g. '24.04', '40', '10.0.26100'.
+    /// </summary>
+    public string? OsVersion { get; set; }
+
+    /// <summary>
+    /// OS codename, e.g. 'noble', 'bookworm'.
+    /// </summary>
+    public string? OsCodename { get; set; }
+
+    /// <summary>
+    /// Upgradable/security package details with native CVE and advisory data where the
+    /// platform provides it. Bounded by the agent (max ~200 entries per heartbeat).
+    /// </summary>
+    public List<AgentSecurityPackage>? SecurityPackages { get; set; }
+}
+
+/// <summary>
+/// A single upgradable package entry reported by the node agent's package inspector.
+/// </summary>
+public class AgentSecurityPackage
+{
+    public string Name { get; set; } = string.Empty;
+    public string? InstalledVersion { get; set; }
+    public string? CandidateVersion { get; set; }
+    public bool IsSecurity { get; set; }
+
+    /// <summary>
+    /// Native severity when provided (Critical/Important/Moderate/Low for MSRC & dnf;
+    /// free-form otherwise). Normalized later by the security audit engine.
+    /// </summary>
+    public string? Severity { get; set; }
+
+    /// <summary>
+    /// Native advisory id (USN-*, RHSA-*, FEDORA-*, KB*, ELBA-*, DSA-*).
+    /// </summary>
+    public string? AdvisoryId { get; set; }
+
+    public List<string>? CveIds { get; set; }
+
+    public string? Title { get; set; }
 }
 
 public class AgentHardwareSummary

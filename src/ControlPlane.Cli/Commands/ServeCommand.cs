@@ -20,6 +20,7 @@ using ControlPlane.Api.Features.Orchestration.Pipelines;
 using ControlPlane.Api.Features.Orchestration.Temporal;
 using ControlPlane.Api.Features.Orchestration.Temporal.Endpoints;
 using ControlPlane.Api.Features.Security;
+using ControlPlane.Api.Features.SecurityAudit;
 using ControlPlane.Api.Features.Workloads;
 using ControlPlane.Api.Features.Workloads.ImageUpdates;
 using ControlPlane.Api.Hubs;
@@ -242,6 +243,7 @@ public static class ServeCommand
         builder.Services.AddScoped<IKubernetesClientFactory, KubernetesClientFactory>();
         builder.Services.AddScoped<IWorkloadService, WorkloadService>();
         builder.Services.AddScoped<IDiscoveryService, DiscoveryService>();
+        builder.Services.AddSecurityAuditServices(builder.Configuration);
 
         builder.Services.Configure<KubernetesConfigOptions>(builder.Configuration.GetSection(KubernetesConfigOptions.SectionName));
         builder.Services.AddSingleton<IKubernetes>(sp =>
@@ -406,6 +408,7 @@ public static class ServeCommand
         app.MapWorkloadEndpoints();
         app.MapDiscoveryEndpoints();
         app.MapSecurityEndpoints();
+        app.MapSecurityAuditEndpoints();
         app.MapPushNotificationEndpoints();
         app.MapTemporalWorkflowEndpoints();
         app.MapHub<JobLogHub>("/hubs/jobs");

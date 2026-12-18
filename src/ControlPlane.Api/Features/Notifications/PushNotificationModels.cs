@@ -6,6 +6,7 @@ public enum PushNotificationCategory
     WorkflowFailed,
     HostOffline,
     WorkflowCompleted,
+    CriticalSecurityFinding,
     Test
 }
 
@@ -33,6 +34,7 @@ public record PushSubscriptionDto(
     bool NotifyWorkflowFailed,
     bool NotifyHostOffline,
     bool NotifyWorkflowCompleted,
+    bool NotifySecurityAlerts,
     DateTimeOffset CreatedAt,
     DateTimeOffset? LastUsedAt,
     int FailureCount
@@ -46,7 +48,8 @@ public record UpsertPushSubscriptionRequest(
     bool? NotifyWorkflowApproval,
     bool? NotifyWorkflowFailed,
     bool? NotifyHostOffline,
-    bool? NotifyWorkflowCompleted
+    bool? NotifyWorkflowCompleted,
+    bool? NotifySecurityAlerts
 );
 
 public record UpdatePushPreferencesRequest(
@@ -54,7 +57,8 @@ public record UpdatePushPreferencesRequest(
     bool NotifyWorkflowApproval,
     bool NotifyWorkflowFailed,
     bool NotifyHostOffline,
-    bool NotifyWorkflowCompleted
+    bool NotifyWorkflowCompleted,
+    bool NotifySecurityAlerts
 );
 
 public record SendTestPushResponse(

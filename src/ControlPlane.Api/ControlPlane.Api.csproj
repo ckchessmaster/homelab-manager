@@ -30,4 +30,8 @@
     <Version>1.13.1</Version>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="ControlPlane.Api.Tests" />
+  </ItemGroup>
+
 </Project>

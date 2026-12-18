@@ -96,6 +96,27 @@ public class HostConfiguration : IEntityTypeConfiguration<HostEntity>
 
             a.Property(x => x.UpgradablePackagesCount)
                 .HasColumnName("upgradable_packages_count");
+
+            a.Property(x => x.SecurityPackagesCount)
+                .HasColumnName("security_packages_count");
+
+            a.Property(x => x.OsDistro)
+                .HasColumnName("os_distro")
+                .HasMaxLength(50);
+
+            a.Property(x => x.OsVersion)
+                .HasColumnName("os_version")
+                .HasMaxLength(50);
+
+            a.Property(x => x.OsCodename)
+                .HasColumnName("os_codename")
+                .HasMaxLength(50);
+
+            a.Property(x => x.SecurityPackagesJson)
+                .HasColumnName("security_packages_json");
+
+            a.Property(x => x.LastSecurityScanAt)
+                .HasColumnName("agent_last_security_scan_at");
         });
 
         builder.Property(h => h.HardwareInventoryJson)

@@ -1,6 +1,8 @@
 import React from 'react'
 import type { Host } from '../../api/hosts'
 import type { JobSummary } from '../../api/jobs'
+import type { SecurityAssetSummaryDto } from '../../api/security'
+import { AssetSecurityBadges } from '../security/SecuritySeverityBadge'
 import {
   OsBadge,
   TargetTypeBadge,
@@ -53,6 +55,8 @@ interface HostMobileCardListProps {
   onCopyIp: (ip: string, e: React.MouseEvent) => void
   isAdmin: boolean
   isOperator: boolean
+  /** Optional shared security asset summaries index (keyed by host id). */
+  securityByHost?: Map<string, SecurityAssetSummaryDto>
 }
 
 export function HostMobileCardList({
@@ -72,6 +76,7 @@ export function HostMobileCardList({
   onCopyIp,
   isAdmin,
   isOperator,
+  securityByHost,
 }: HostMobileCardListProps) {
   return (
     <div className="space-y-3 md:hidden" data-testid="host-mobile-cards">
@@ -219,6 +224,7 @@ export function HostMobileCardList({
                   )}
                 </button>
                 <OsBadge osFamily={host.osFamily} />
+                <AssetSecurityBadges summary={securityByHost?.get(host.id)} />
               </div>
 
               <AgentStatusBadge agent={host.agent} />

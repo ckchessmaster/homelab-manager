@@ -65,6 +65,7 @@ public class DemoDataSeeder
         }
 
         await SeedAdapterConfigsAsync(ct);
+        await SeedSecurityFindingsAsync(ct);
         RegisterSimulatedAgentSessions();
         _logger.LogInformation("Demo data seeding completed successfully.");
     }
@@ -247,7 +248,11 @@ public class DemoDataSeeder
                     Version = "1.3.0",
                     LastSeenAt = DateTimeOffset.UtcNow,
                     PendingReboot = false,
-                    UpgradablePackagesCount = 3
+                    UpgradablePackagesCount = 3,
+                    SecurityPackagesCount = 1,
+                    OsDistro = "ubuntu",
+                    OsVersion = "24.04",
+                    OsCodename = "noble"
                 }
             },
             new()
@@ -286,7 +291,11 @@ public class DemoDataSeeder
                     Version = "1.3.0",
                     LastSeenAt = DateTimeOffset.UtcNow,
                     PendingReboot = true,
-                    UpgradablePackagesCount = 12
+                    UpgradablePackagesCount = 12,
+                    SecurityPackagesCount = 3,
+                    OsDistro = "ubuntu",
+                    OsVersion = "24.04",
+                    OsCodename = "noble"
                 },
                 HardwareInventoryJson = JsonSerializer.Serialize(worker02HwInventory, JsonOptions)
             },
@@ -325,7 +334,10 @@ public class DemoDataSeeder
                     Version = "1.8.1",
                     LastSeenAt = DateTimeOffset.UtcNow,
                     PendingReboot = false,
-                    UpgradablePackagesCount = 2
+                    UpgradablePackagesCount = 2,
+                    SecurityPackagesCount = 5,
+                    OsDistro = "windows",
+                    OsVersion = "20348"
                 },
                 WindowsLicenseJson = JsonSerializer.Serialize(new WindowsLicenseSummaryDto(
                     IsEvaluation: true,
@@ -447,5 +459,250 @@ public class DemoDataSeeder
         {
             _logger.LogWarning(ex, "Failed to seed some adapter settings (may already exist).");
         }
+    }
+
+    private static readonly Guid DemoScanRunId = Guid.Parse("99999999-9999-9999-9999-999999999999");
+
+    private async Task SeedSecurityFindingsAsync(CancellationToken ct)
+    {
+        if (await _db.SecurityFindings.AnyAsync(ct))
+        {
+            return;
+        }
+
+        _logger.LogInformation("Seeding demo security audit findings...");
+
+        var now = DateTimeOffset.UtcNow;
+
+        if (!await _db.SecurityScanRuns.AnyAsync(r => r.Id == DemoScanRunId, ct))
+        {
+            _db.SecurityScanRuns.Add(new SecurityScanRun
+            {
+                Id = DemoScanRunId,
+                StartedAt = now.AddHours(-1),
+                CompletedAt = now.AddHours(-1).AddMinutes(3),
+                Status = "Completed",
+                TriggeredBy = "Demo",
+                Scope = "all",
+                HostsScanned = 6,
+                WorkloadsScanned = 14,
+                AppliancesScanned = 1,
+                FindingsNew = 4,
+                FindingsTotal = 9,
+                DurationSeconds = 178.4
+            });
+        }
+
+        var findings = new List<SecurityFinding>
+        {
+            // --- Compute hosts (agent native Windows Update data) ---
+            new()
+            {
+                ScanRunId = DemoScanRunId,
+                AssetType = "host",
+                AssetId = HostWinSrv01Id.ToString(),
+                AssetName = "win-srv-01",
+                Severity = "Critical",
+                CvssScore = 9.8,
+                CveId = "CVE-2024-38106",
+                AdvisoryId = "KB5044284",
+                Title = "Windows Kernel Elevation of Privilege Vulnerability",
+                PackageName = "KB5044284",
+                InstalledVersion = "10.0.20348.2322",
+                FixedVersion = "10.0.20348.2697",
+                FixAvailable = true,
+                Status = "Open",
+                Source = "agent_native",
+                Fingerprint = $"host|{HostWinSrv01Id}|CVE-2024-38106|KB5044284",
+                FirstDetectedAt = now.AddHours(-25),
+                LastSeenAt = now.AddHours(-1)
+            },
+            new()
+            {
+                ScanRunId = DemoScanRunId,
+                AssetType = "host",
+                AssetId = HostWinSrv01Id.ToString(),
+                AssetName = "win-srv-01",
+                Severity = "High",
+                CvssScore = 7.5,
+                CveId = "CVE-2024-38063",
+                AdvisoryId = "KB5044278",
+                Title = "Windows Server Remote Desktop Services Remote Code Execution Vulnerability",
+                PackageName = "KB5044278",
+                InstalledVersion = "10.0.20348.2322",
+                FixedVersion = "10.0.20348.2697",
+                FixAvailable = true,
+                Status = "Open",
+                Source = "agent_native",
+                Fingerprint = $"host|{HostWinSrv01Id}|CVE-2024-38063|KB5044278",
+                FirstDetectedAt = now.AddHours(-25),
+                LastSeenAt = now.AddHours(-1)
+            },
+            // --- Compute hosts (OSV.dev enrichment of agent-reported apt packages) ---
+            new()
+            {
+                ScanRunId = DemoScanRunId,
+                AssetType = "host",
+                AssetId = HostK8sWorker02Id.ToString(),
+                AssetName = "k8s-worker-02",
+                Severity = "High",
+                CvssScore = 7.4,
+                CveId = "CVE-2024-9143",
+                AdvisoryId = "GHSA-m425-6qph-2wv2",
+                Title = "OPENSSL: low-level overflow in GF(2^n) field calculation",
+                PackageName = "openssl",
+                InstalledVersion = "3.0.13-0ubuntu3.4",
+                FixedVersion = "3.0.13-0ubuntu3.5",
+                FixAvailable = true,
+                Status = "Open",
+                Source = "osv",
+                Fingerprint = $"host|{HostK8sWorker02Id}|CVE-2024-9143|openssl",
+                FirstDetectedAt = now.AddHours(-26),
+                LastSeenAt = now.AddHours(-1)
+            },
+            new()
+            {
+                ScanRunId = DemoScanRunId,
+                AssetType = "host",
+                AssetId = HostK8sWorker02Id.ToString(),
+                AssetName = "k8s-worker-02",
+                Severity = "Medium",
+                CveId = "CVE-2024-8098",
+                AdvisoryId = "GHSA-5drr-cfhq-8g93",
+                Title = "curl: OCA using TLS client certificate with wrong subject",
+                PackageName = "curl",
+                InstalledVersion = "8.5.0-2ubuntu10.2",
+                FixedVersion = "8.5.0-2ubuntu10.4",
+                FixAvailable = true,
+                Status = "Open",
+                Source = "osv",
+                Fingerprint = $"host|{HostK8sWorker02Id}|CVE-2024-8098|curl",
+                FirstDetectedAt = now.AddHours(-26),
+                LastSeenAt = now.AddHours(-1)
+            },
+            // --- Kubernetes workloads (Trivy image scans) ---
+            new()
+            {
+                ScanRunId = DemoScanRunId,
+                AssetType = "workload",
+                AssetId = "k8s-default/kube-system/coredns",
+                AssetName = "kube-system/coredns",
+                Severity = "Critical",
+                CveId = "CVE-2023-39325",
+                Title = "golang.org/x/net: HTTP/2 rapid stream reset denial of service",
+                PackageName = "golang.org/x/net",
+                InstalledVersion = "v0.17.0",
+                FixedVersion = "v0.17.0-hotfix",
+                FixAvailable = true,
+                Status = "Open",
+                Source = "trivy",
+                Fingerprint = "workload|k8s-default/kube-system/coredns|CVE-2023-39325|golang.org/x/net",
+                FirstDetectedAt = now.AddHours(-24),
+                LastSeenAt = now.AddHours(-1)
+            },
+            new()
+            {
+                ScanRunId = DemoScanRunId,
+                AssetType = "workload",
+                AssetId = "k8s-default/default/nextcloud",
+                AssetName = "default/nextcloud",
+                Severity = "High",
+                CveId = "CVE-2024-45491",
+                Title = "libexpat: integer overflow leading to heap corruption",
+                PackageName = "expat",
+                InstalledVersion = "2.5.0",
+                FixedVersion = "2.6.3",
+                FixAvailable = true,
+                Status = "Open",
+                Source = "trivy",
+                Fingerprint = "workload|k8s-default/default/nextcloud|CVE-2024-45491|expat",
+                FirstDetectedAt = now.AddHours(-24),
+                LastSeenAt = now.AddHours(-1)
+            },
+            // --- Helm release (Artifact Hub aggregated security summary) ---
+            new()
+            {
+                ScanRunId = DemoScanRunId,
+                AssetType = "helm_release",
+                AssetId = "k8s-default/monitoring/kube-prometheus-stack",
+                AssetName = "monitoring/kube-prometheus-stack",
+                Severity = "High",
+                Title = "2 high container vulnerabilities reported for chart kube-prometheus-stack@58.4.0 (Artifact Hub)",
+                PackageName = "helm:kube-prometheus-stack",
+                InstalledVersion = "58.4.0",
+                FixAvailable = true,
+                Status = "Open",
+                Source = "artifact_hub",
+                MetadataJson = """{"mediumCount":5,"lowCount":2,"totalCount":7}""",
+                Fingerprint = "helm_release|k8s-default/monitoring/kube-prometheus-stack|Helm release 'kube-prometheus-stack' chart 'kube-prometheus-stack@58.4.0' has 2 high container image vulnerabilities (Artifact Hub)|helm:kube-prometheus-stack",
+                FirstDetectedAt = now.AddHours(-24),
+                LastSeenAt = now.AddHours(-1)
+            },
+            // --- OPNsense appliance (VuXML firmware audit) ---
+            new()
+            {
+                ScanRunId = DemoScanRunId,
+                AssetType = "appliance",
+                AssetId = "opnsense-default",
+                AssetName = "Homelab Core Gateway",
+                Severity = "High",
+                CveId = "CVE-2024-6119",
+                AdvisoryId = "OpenSSL -- Multiple vulnerabilities",
+                Title = "OpenSSL: possible denial of service by an attacker using maliciously crafted certificate chains",
+                PackageName = "OpenSSL Project",
+                InstalledVersion = "openssl-3.0.14",
+                FixAvailable = true,
+                Status = "Open",
+                Source = "opnsense_vuxml",
+                MetadataJson = """{"range":"< 3.0.15","firmwareVersion":"24.7_1"}""",
+                Fingerprint = "appliance|opnsense-default|CVE-2024-6119|OpenSSL Project",
+                FirstDetectedAt = now.AddHours(-24),
+                LastSeenAt = now.AddHours(-1)
+            },
+            // --- Triage examples ---
+            new()
+            {
+                ScanRunId = DemoScanRunId,
+                AssetType = "workload",
+                AssetId = "k8s-default/default/home-assistant",
+                AssetName = "default/home-assistant",
+                Severity = "Low",
+                CveId = "CVE-2024-42284",
+                Title = "aiohttp: request smuggling via malformed transfer encoding",
+                PackageName = "aiohttp",
+                InstalledVersion = "3.9.5",
+                FixedVersion = "3.10.2",
+                FixAvailable = true,
+                Status = "Ignored",
+                Source = "trivy",
+                Fingerprint = "workload|k8s-default/default/home-assistant|CVE-2024-42284|aiohttp",
+                FirstDetectedAt = now.AddHours(-48),
+                LastSeenAt = now.AddHours(-2),
+                ResolvedAt = now.AddHours(-2)
+            },
+            new()
+            {
+                ScanRunId = DemoScanRunId,
+                AssetType = "host",
+                AssetId = HostK8sCp01Id.ToString(),
+                AssetName = "k8s-cp-01",
+                Severity = "Medium",
+                CveId = "CVE-2024-45492",
+                Title = "libexpat: parsing hang on malformed input",
+                PackageName = "expat",
+                InstalledVersion = "2.6.2",
+                FixedVersion = "2.6.3",
+                FixAvailable = true,
+                Status = "Resolved",
+                Source = "osv",
+                Fingerprint = $"host|{HostK8sCp01Id}|CVE-2024-45492|expat",
+                FirstDetectedAt = now.AddHours(-72),
+                LastSeenAt = now.AddHours(-30),
+                ResolvedAt = now.AddHours(-28)
+            }
+        };
+
+        _db.SecurityFindings.AddRange(findings);
+        await _db.SaveChangesAsync(ct);
     }
 }

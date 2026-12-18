@@ -6,11 +6,12 @@ import {
   Settings,
   Layers,
   Database,
+  ShieldCheck,
 } from 'lucide-react'
 import { Badge } from '../ui/badge'
 import { useAppVersion } from '../../hooks/useAppVersion'
 
-export type NavTab = 'hosts' | 'workloads' | 'discovery' | 'workflows' | 'adapters' | 'settings'
+export type NavTab = 'hosts' | 'workloads' | 'discovery' | 'workflows' | 'adapters' | 'security' | 'settings'
 
 interface AppSidebarProps {
   activeTab: NavTab
@@ -73,6 +74,11 @@ export function AppSidebar({
       icon: Radio,
       badge: 'Hub',
       badgeVariant: 'purple',
+    },
+    {
+      id: 'security',
+      label: 'Security Audit',
+      icon: ShieldCheck,
     },
     {
       id: 'settings',

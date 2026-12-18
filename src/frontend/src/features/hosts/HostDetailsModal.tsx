@@ -19,6 +19,8 @@ import {
 import { HostVitalsBadge } from './HostVitalsBadge'
 import { useHostVitals } from './useHosts'
 import { HardwareInventoryTab } from './HardwareInventoryTab'
+import { useSecurityAssetSummaries } from '../security/useSecurityAudit'
+import { buildSecurityAssetIndex } from '../../api/security'
 import { RearmLicenseModal } from './RearmLicenseModal'
 import {
   Server,
@@ -86,6 +88,11 @@ export function HostDetailsModal({
   const bmcIdentifyMutation = useIdracIdentifyByIp()
   const { data: idracInstances } = useIdracInstances()
   const { data: liveVitals } = useHostVitals(host?.id)
+
+  // Shared security asset summaries (single cached fetch) for the security section.
+  const { data: securitySummaries } = useSecurityAssetSummaries()
+  const securityByAsset = buildSecurityAssetIndex(securitySummaries?.assets)
+  const hostSecurity = host ? securityByAsset.get(host.id) : undefined
 
   if (!host) return null
 
@@ -227,6 +234,46 @@ export function HostDetailsModal({
 
           {/* Live Resource Vitals */}
           <HostVitalsBadge vitals={liveVitals || host.vitals} mode="detailed" />
+
+          {/* Security Posture (vulnerability audit) */}
+          {hostSecurity && hostSecurity.totalOpen > 0 && (
+            <div className="p-3.5 bg-zinc-950/60 border border-zinc-800 rounded-xl space-y-2.5">
+              <h4 className="text-xs font-semibold text-zinc-400 uppercase tracking-wider flex items-center gap-1.5">
+                <Shield className="h-3.5 w-3.5 text-rose-400" />
+                Security Posture
+              </h4>
+              <div className="flex items-center gap-2 flex-wrap text-xs">
+                {hostSecurity.criticalCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-950/60 text-rose-300 border border-rose-800/60">
+                    {hostSecurity.criticalCount} Critical
+                  </span>
+                )}
+                {hostSecurity.highCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-orange-950/60 text-orange-300 border border-orange-800/60">
+                    {hostSecurity.highCount} High
+                  </span>
+                )}
+                {hostSecurity.mediumCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-yellow-950/60 text-yellow-300 border border-yellow-800/60">
+                    {hostSecurity.mediumCount} Medium
+                  </span>
+                )}
+                {hostSecurity.lowCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-950/60 text-sky-300 border border-sky-800/60">
+                    {hostSecurity.lowCount} Low
+                  </span>
+                )}
+                {hostSecurity.fixAvailableCount > 0 && (
+                  <span className="text-[11px] text-emerald-400">
+                    {hostSecurity.fixAvailableCount} fix{hostSecurity.fixAvailableCount === 1 ? '' : 'es'} available
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-zinc-500">
+                Review details in the Security Audit tab.
+              </p>
+            </div>
+          )}
 
           {/* Windows Evaluation License Management Card */}
           {(host.osFamily?.toLowerCase().includes('windows') || Boolean(host.windowsLicense)) && (

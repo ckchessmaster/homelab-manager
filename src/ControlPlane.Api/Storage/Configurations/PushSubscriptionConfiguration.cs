@@ -54,6 +54,9 @@ public class PushSubscriptionConfiguration : IEntityTypeConfiguration<PushSubscr
         builder.Property(s => s.NotifyWorkflowCompleted)
             .IsRequired();
 
+        builder.Property(s => s.NotifySecurityAlerts)
+            .IsRequired();
+
         builder.Property(s => s.CreatedAt)
             .IsRequired();
 

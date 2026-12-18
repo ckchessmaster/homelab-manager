@@ -592,6 +592,7 @@ public class DiscoveryTests
         public Task<OPNsenseHAProxyStatus> GetHAProxyStatusAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default) => Task.FromResult(new OPNsenseHAProxyStatus(false, false, [], []));
         public Task<OPNsenseAcmeStatus> GetAcmeStatusAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default) => Task.FromResult(new OPNsenseAcmeStatus(false, []));
         public Task<OPNsenseSecurityStatus> GetSecurityAlertsAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default) => Task.FromResult(new OPNsenseSecurityStatus(false, false, null, 0, []));
+        public Task<OPNsenseFirmwareAudit> GetFirmwareAuditAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default) => Task.FromResult(new OPNsenseFirmwareAudit(true, "1.0", new List<OPNsenseVuxmlVulnerability>()));
         public Task<OPNsenseFirewallStats> GetFirewallStatsAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default) => Task.FromResult(new OPNsenseFirewallStats(0, 0, 0, 0, 0, 0));
         public Task<List<OPNsenseArpEntry>> GetArpTableAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default) => Task.FromResult(new List<OPNsenseArpEntry>());
     }

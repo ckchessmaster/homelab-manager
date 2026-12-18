@@ -173,4 +173,44 @@ public class MockOpnsenseClient : IOPNsenseClient
             new("10.10.40.121", "dd:ee:ff:44:55:67", "vlan0.40", "hue-bridge", "Signify Netherlands B.V.", false)
         });
     }
+
+    public Task<OPNsenseFirmwareAudit> GetFirmwareAuditAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default)
+    {
+        return Task.FromResult(new OPNsenseFirmwareAudit(
+            Success: true,
+            Version: "24.7_1",
+            Vulnerabilities:
+            [
+                new(
+                    Identifier: "OpenSSL -- Multiple vulnerabilities",
+                    Title: "OpenSSL -- Multiple vulnerabilities",
+                    Description: "It was discovered that OpenSSL incorrectly handled certain X.509 certificate validations, possibly resulting in denial of service or information disclosure.",
+                    CveIds: ["CVE-2024-6119", "CVE-2024-5535"],
+                    References: ["https://vuxml.freebsd.org/freebsd/2e0c8ba8-4a52-11ef-9e1a-001fd3e29b1c.html"],
+                    Severity: "High",
+                    Publisher: "OpenSSL Project",
+                    PackageVersion: "openssl-3.0.14",
+                    Range: "< 3.0.15"),
+                new(
+                    Identifier: "FreeBSD -- Kernel TCP SACK panic",
+                    Title: "FreeBSD -- Kernel TCP SACK panic",
+                    Description: "A remote attacker can panic the kernel by sending crafted TCP packets with selective acknowledgment options.",
+                    CveIds: ["CVE-2024-30387"],
+                    References: ["https://vuxml.freebsd.org/freebsd/6f0d006c-3a27-11ef-b0a8-001fd3e29b1c.html"],
+                    Severity: "Medium",
+                    Publisher: "The FreeBSD Foundation",
+                    PackageVersion: "13.3-RELEASE-p3",
+                    Range: "< 13.3-RELEASE-p5"),
+                new(
+                    Identifier: "bind9 -- RRL denial of service",
+                    Title: "bind9 -- Denial of service",
+                    Description: "ISC BIND can be made to consume excessive resources when responding to highly parallel query floods despite response rate limiting.",
+                    CveIds: ["CVE-2024-1737"],
+                    References: ["https://vuxml.freebsd.org/freebsd/8d18a4b6-2f4a-11ef-9d6e-001fd3e29b1c.html"],
+                    Severity: "Low",
+                    Publisher: "ISC",
+                    PackageVersion: "9.19.24",
+                    Range: "< 9.19.24_1")
+            ]));
+    }
 }

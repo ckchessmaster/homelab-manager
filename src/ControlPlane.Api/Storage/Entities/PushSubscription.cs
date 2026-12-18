@@ -30,6 +30,11 @@ public class PushSubscription
 
     public bool NotifyWorkflowCompleted { get; set; }
 
+    /// <summary>
+    /// Opt-in for Web Push alerts when newly detected Critical/High security findings appear.
+    /// </summary>
+    public bool NotifySecurityAlerts { get; set; } = true;
+
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 
     public DateTimeOffset? LastUsedAt { get; set; }

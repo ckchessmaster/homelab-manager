@@ -63,7 +63,22 @@ describe('MobileBottomNav', () => {
     fireEvent.click(screen.getByRole('button', { name: /More views and options/i }))
     expect(screen.getByText('ControlPlane Navigation')).toBeInTheDocument()
     expect(screen.getByText('Infrastructure Adapters')).toBeInTheDocument()
+    expect(screen.getByText('Security Audit')).toBeInTheDocument()
     expect(screen.getByText('System & Settings')).toBeInTheDocument()
+  })
+
+  it('navigates to the security audit view from the More sheet', () => {
+    const onSelectTab = vi.fn()
+    renderWithProviders(
+      <MobileBottomNav
+        activeTab="hosts"
+        onSelectTab={onSelectTab}
+      />
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /More views and options/i }))
+    fireEvent.click(screen.getByText('Security Audit'))
+    expect(onSelectTab).toHaveBeenCalledWith('security')
   })
 
   it('navigates to adapters from More sheet and closes it', () => {

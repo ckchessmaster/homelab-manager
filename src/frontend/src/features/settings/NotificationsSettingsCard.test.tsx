@@ -138,6 +138,7 @@ describe('NotificationsSettingsCard', () => {
       notifyWorkflowFailed: true,
       notifyHostOffline: true,
       notifyWorkflowCompleted: false,
+      notifySecurityAlerts: true,
       createdAt: '2026-12-04T00:00:00Z',
       lastUsedAt: null,
       failureCount: 0,
@@ -173,6 +174,18 @@ describe('NotificationsSettingsCard', () => {
       expect(pushApi.updatePushSubscriptionPreferences).toHaveBeenCalledWith(
         'sub-guid-1',
         expect.objectContaining({ notifyWorkflowCompleted: true })
+      )
+    })
+
+    const securitySwitch = await screen.findByRole('switch', {
+      name: /Critical Security Findings/i,
+    })
+    fireEvent.click(securitySwitch)
+
+    await waitFor(() => {
+      expect(pushApi.updatePushSubscriptionPreferences).toHaveBeenCalledWith(
+        'sub-guid-1',
+        expect.objectContaining({ notifySecurityAlerts: false })
       )
     })
 

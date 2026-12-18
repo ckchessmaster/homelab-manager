@@ -1022,6 +1022,131 @@ public class OPNsenseClient : IOPNsenseClient
         }
     }
 
+    public async Task<OPNsenseFirmwareAudit> GetFirmwareAuditAsync(
+        string baseUrl,
+        string apiKey,
+        string apiSecret,
+        bool allowSelfSigned = true,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            var client = CreateClient(allowSelfSigned);
+            var url = FormatUrl(baseUrl, "/api/core/firmware/audit");
+            using var req = CreateRequest(HttpMethod.Get, url, apiKey, apiSecret);
+            using var resp = await client.SendAsync(req, ct);
+
+            if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                return new OPNsenseFirmwareAudit(false, null, [], "Firmware audit endpoint not available on this OPNsense version.");
+            }
+
+            if (!resp.IsSuccessStatusCode)
+            {
+                return new OPNsenseFirmwareAudit(false, null, [], $"OPNsense firmware audit returned HTTP {(int)resp.StatusCode}.");
+            }
+
+            var vulnerabilities = new List<OPNsenseVuxmlVulnerability>();
+            using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+            var root = doc.RootElement;
+
+            JsonElement vuxmlArray = default;
+            if (root.TryGetProperty("vulnerabilities", out var vulnsProp) &&
+                vulnsProp.ValueKind == JsonValueKind.Object &&
+                vulnsProp.TryGetProperty("vuxml", out var vuxmlProp) &&
+                vuxmlProp.ValueKind == JsonValueKind.Array)
+            {
+                vuxmlArray = vuxmlProp;
+            }
+            else if (root.ValueKind == JsonValueKind.Array)
+            {
+                // Some OPNsense releases return the audit array at the root.
+                vuxmlArray = root;
+            }
+
+            if (vuxmlArray.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var entry in vuxmlArray.EnumerateArray())
+                {
+                    if (entry.ValueKind != JsonValueKind.Object) continue;
+
+                    var identifier = ReadString(entry, "id", "identifier");
+                    var title = ReadString(entry, "title", "name");
+                    var description = ReadString(entry, "description");
+                    var severity = ReadString(entry, "severity");
+                    var publisher = ReadString(entry, "publisher");
+                    var packageVersion = ReadString(entry, "version");
+                    var range = ReadString(entry, "range");
+
+                    var cveIds = ReadStringList(entry, "cve", "cve_ids", "cveIds");
+                    var references = ReadStringList(entry, "references", "reference", "refs");
+
+                    if (string.IsNullOrWhiteSpace(identifier) &&
+                        string.IsNullOrWhiteSpace(title) &&
+                        cveIds.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    vulnerabilities.Add(new OPNsenseVuxmlVulnerability(
+                        Identifier: identifier,
+                        Title: title,
+                        Description: description,
+                        CveIds: cveIds.Count > 0 ? cveIds : null,
+                        References: references.Count > 0 ? references : null,
+                        Severity: severity,
+                        Publisher: publisher,
+                        PackageVersion: packageVersion,
+                        Range: range));
+                }
+            }
+
+            var version = ReadString(root, "version");
+            return new OPNsenseFirmwareAudit(true, version, vulnerabilities);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Could not fetch firmware audit (VuXML) on {BaseUrl}", baseUrl);
+            return new OPNsenseFirmwareAudit(false, null, [], ex.Message);
+        }
+    }
+
+    private static string? ReadString(JsonElement element, params string[] propertyNames)
+    {
+        foreach (var name in propertyNames)
+        {
+            if (element.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String)
+            {
+                return prop.GetString();
+            }
+        }
+
+        return null;
+    }
+
+    private static List<string> ReadStringList(JsonElement element, params string[] propertyNames)
+    {
+        foreach (var name in propertyNames)
+        {
+            if (!element.TryGetProperty(name, out var prop)) continue;
+
+            switch (prop.ValueKind)
+            {
+                case JsonValueKind.String:
+                    var single = prop.GetString();
+                    return string.IsNullOrWhiteSpace(single) ? [] : [single];
+                case JsonValueKind.Array:
+                    return prop.EnumerateArray()
+                        .Select(x => x.ValueKind == JsonValueKind.String ? x.GetString() : null)
+                        .Where(x => !string.IsNullOrWhiteSpace(x))
+                        .Select(x => x!)
+                        .ToList();
+            }
+        }
+
+        return [];
+    }
+
     public async Task<OPNsenseFirewallStats> GetFirewallStatsAsync(
         string baseUrl,
         string apiKey,

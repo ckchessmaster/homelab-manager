@@ -47,6 +47,7 @@ public class ControlPlaneMcpTools
     private readonly ISystemLogBuffer? _systemLogBuffer;
     private readonly Features.Hosts.Hardware.IHostHardwareService? _hostHardwareService;
     private readonly Features.Hosts.WindowsLicense.IWindowsLicenseService? _windowsLicenseService;
+    private readonly Features.SecurityAudit.ISecurityAuditService? _securityAuditService;
 
     public ControlPlaneMcpTools(
         ControlPlaneDbContext db,
@@ -68,7 +69,8 @@ public class ControlPlaneMcpTools
         IAgentBinarySyncService? agentBinarySyncService = null,
         ISystemLogBuffer? systemLogBuffer = null,
         Features.Hosts.Hardware.IHostHardwareService? hostHardwareService = null,
-        Features.Hosts.WindowsLicense.IWindowsLicenseService? windowsLicenseService = null)
+        Features.Hosts.WindowsLicense.IWindowsLicenseService? windowsLicenseService = null,
+        Features.SecurityAudit.ISecurityAuditService? securityAuditService = null)
     {
         _db = db;
         _hostService = hostService;
@@ -90,6 +92,7 @@ public class ControlPlaneMcpTools
         _systemLogBuffer = systemLogBuffer;
         _hostHardwareService = hostHardwareService;
         _windowsLicenseService = windowsLicenseService;
+        _securityAuditService = securityAuditService;
     }
 
     [McpServerTool]
@@ -1765,6 +1768,119 @@ public class ControlPlaneMcpTools
             return new { success = true, hostId = hostId.Value, hardware = result };
         }
         catch (Exception ex)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    // --- Security Audit Engine tools ---
+
+    [McpServerTool]
+    [Description("Get a security posture summary: open Critical/High/Medium/Low vulnerability counts, affected assets, fix-available count, newly detected findings, and the latest security scan run status.")]
+    public async Task<object> GetSecuritySummary(CancellationToken ct = default)
+    {
+        if (_securityAuditService is null)
+            return new { error = "Security audit service is not available." };
+
+        var summary = await _securityAuditService.GetSummaryAsync(ct);
+        var assets = await _securityAuditService.GetAssetSummariesAsync(assetType: null, ct);
+
+        return new
+        {
+            summary.CriticalCount,
+            summary.HighCount,
+            summary.MediumCount,
+            summary.LowCount,
+            summary.UnknownCount,
+            summary.TotalOpen,
+            summary.NewSinceLastScan,
+            summary.AffectedAssets,
+            summary.FixAvailableCount,
+            LastScan = summary.LastScan,
+            TopAffectedAssets = assets.Take(10)
+        };
+    }
+
+    [McpServerTool]
+    [Description("List security vulnerability findings (CVEs) with filters by asset type ('host', 'workload', 'helm_release', 'appliance'), severity, status ('Open', 'Resolved', 'Ignored'), free-text search, and fix availability.")]
+    public async Task<object> ListVulnerabilities(
+        [Description("Filter by asset type: host, workload, helm_release, or appliance.")] string? assetType = null,
+        [Description("Filter by severity: Critical, High, Medium, Low, or Unknown (comma-separated for multiple).")] string? severity = null,
+        [Description("Filter by lifecycle status: Open (default), Resolved, or Ignored.")] string? status = null,
+        [Description("Free-text search across title, package, asset name, CVE id, and advisory id.")] string? search = null,
+        [Description("Only return findings where a fixed version / upgrade is available.")] bool? fixAvailable = null,
+        [Description("Maximum number of findings to return (default 25, max 200).")] int limit = 25,
+        CancellationToken ct = default)
+    {
+        if (_securityAuditService is null)
+            return new { error = "Security audit service is not available." };
+
+        var result = await _securityAuditService.QueryFindingsAsync(
+            assetType: assetType,
+            severity: severity,
+            status: status,
+            search: search,
+            fixAvailable: fixAvailable,
+            page: 1,
+            pageSize: Math.Clamp(limit, 1, 200),
+            ct: ct);
+
+        return new
+        {
+            result.TotalCount,
+            Findings = result.Items
+        };
+    }
+
+    [McpServerTool]
+    [Description("Trigger an on-demand security audit scan across hosts, Kubernetes workloads/images, Helm releases, and OPNsense appliances. Returns the scan run details; poll with get_security_summary for completion.")]
+    public async Task<object> TriggerSecurityScan(
+        [Description("Scan scope: 'all' (default), 'hosts', 'kubernetes', or 'appliances'.")] string? scope = null,
+        CancellationToken ct = default)
+    {
+        if (_securityAuditService is null)
+            return new { error = "Security audit service is not available." };
+
+        try
+        {
+            var response = await _securityAuditService.StartScanAsync(scope, triggeredBy: "Manual", ct: ct);
+            if (response is null)
+            {
+                return new { success = false, error = "A security scan is already running." };
+            }
+
+            return new
+            {
+                success = true,
+                initiatedBy = "AI Agent via MCP",
+                message = response.Message,
+                run = response.Run
+            };
+        }
+        catch (Exception ex)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    [McpServerTool]
+    [Description("Update the lifecycle status of a security finding: 'Ignored' (triage/snooze), 'Resolved' (acknowledge remediated), or 'Open' (reopen).")]
+    public async Task<object> UpdateVulnerabilityStatus(
+        [Description("Unique GUID of the security finding to update.")] Guid findingId,
+        [Description("New status: Open, Resolved, or Ignored.")] string status = "Ignored",
+        CancellationToken ct = default)
+    {
+        if (_securityAuditService is null)
+            return new { error = "Security audit service is not available." };
+
+        try
+        {
+            var finding = await _securityAuditService.UpdateFindingStatusAsync(findingId, status, ct);
+            return finding is null
+                ? new { success = false, error = $"Security finding '{findingId}' not found." }
+                : new { success = true, statusUpdatedBy = "AI Agent via MCP", finding };
+        }
+        catch (ArgumentException ex)
         {
             return new { success = false, error = ex.Message };
         }

@@ -34,6 +34,8 @@ import {
   type PodDetailTab,
   type WorkloadSummary,
 } from '../../api/workloads'
+import type { SecurityAssetSummaryDto } from '../../api/security'
+import { AssetSecurityBadges } from '../security/SecuritySeverityBadge'
 import { ResourceUsageBar } from './ResourceUsageBar'
 import { hasAnyResourceData } from './resourceUsageUtils'
 
@@ -75,6 +77,8 @@ interface WorkloadCardProps {
   onInspectInfo?: (workload: WorkloadSummary) => void
   isOperator: boolean
   canExecPods?: boolean
+  /** Optional open security findings summary for inline badges. */
+  securitySummary?: SecurityAssetSummaryDto
 }
 
 export function WorkloadCard({
@@ -86,6 +90,7 @@ export function WorkloadCard({
   onInspectInfo,
   isOperator,
   canExecPods,
+  securitySummary,
 }: WorkloadCardProps) {
   const restartMutation = useRestartWorkload()
   const recreateMutation = useRecreateWorkloadPods()
@@ -191,6 +196,7 @@ export function WorkloadCard({
                     Protected
                   </span>
                 )}
+                <AssetSecurityBadges summary={securitySummary} />
               </div>
               <div className="flex items-center gap-1.5 text-xs text-zinc-400 mt-0.5">
                 <span className="font-mono text-zinc-300">{workload.namespace}</span>
