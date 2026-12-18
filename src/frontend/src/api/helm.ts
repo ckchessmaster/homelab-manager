@@ -27,6 +27,7 @@ export interface HelmReleaseSummary {
   description?: string | null
   notes?: string | null
   updateInfo?: HelmChartUpdateInfo | null
+  repoUrl?: string | null
 }
 
 export interface HelmReleaseDetail {
@@ -198,6 +199,32 @@ export async function uninstallHelmRelease(
     `/api/v1/kubernetes/${encodeURIComponent(clusterId)}/helm/releases/${encodeURIComponent(namespaceName)}/${encodeURIComponent(name)}`,
     {
       method: 'DELETE',
+    }
+  )
+}
+
+export interface SetHelmReleaseRepositoryPayload {
+  repoUrl?: string | null
+}
+
+export interface SetHelmReleaseRepositoryResult {
+  success: boolean
+  message: string
+  repoUrl?: string | null
+  updateInfo?: HelmChartUpdateInfo | null
+}
+
+export async function setHelmReleaseRepository(
+  clusterId: string,
+  namespaceName: string,
+  name: string,
+  repoUrl?: string | null
+): Promise<SetHelmReleaseRepositoryResult> {
+  return apiClient<SetHelmReleaseRepositoryResult>(
+    `/api/v1/kubernetes/${encodeURIComponent(clusterId)}/helm/releases/${encodeURIComponent(namespaceName)}/${encodeURIComponent(name)}/repository`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ repoUrl: repoUrl ?? null }),
     }
   )
 }

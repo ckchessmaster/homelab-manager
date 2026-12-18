@@ -31,7 +31,8 @@ public record HelmReleaseSummaryDto(
     string AppVersion,
     string? Description = null,
     string? Notes = null,
-    HelmChartUpdateInfoDto? UpdateInfo = null
+    HelmChartUpdateInfoDto? UpdateInfo = null,
+    string? RepoUrl = null
 );
 
 public record HelmReleaseDetailDto(
@@ -126,4 +127,13 @@ public record HelmCatalogItemDto(
 public record HelmRepositoryDto(
     string Name,
     string Url
+);
+
+public record SetHelmReleaseRepositoryRequestDto(string? RepoUrl);
+
+public record SetHelmReleaseRepositoryResultDto(
+    bool Success,
+    string Message,
+    string? RepoUrl = null,
+    HelmChartUpdateInfoDto? UpdateInfo = null
 );

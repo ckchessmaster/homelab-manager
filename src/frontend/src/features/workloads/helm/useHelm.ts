@@ -9,6 +9,7 @@ import {
   installOrUpgradeHelmRelease,
   rollbackHelmRelease,
   uninstallHelmRelease,
+  setHelmReleaseRepository,
   getChartVersions,
   type InstallHelmReleasePayload,
   type HelmReleaseSummary,
@@ -75,6 +76,8 @@ export function useInstallHelmRelease(clusterId: string) {
       installOrUpgradeHelmRelease(clusterId, payload),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['helm-releases', clusterId] })
+      queryClient.invalidateQueries({ queryKey: ['helm-release-detail'] })
+      queryClient.invalidateQueries({ queryKey: ['helm-release-history'] })
       queryClient.invalidateQueries({ queryKey: ['workloads'] })
     },
   })
@@ -108,6 +111,8 @@ export function useUninstallHelmRelease(clusterId: string) {
       uninstallHelmRelease(clusterId, namespaceName, name),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['helm-releases', clusterId] })
+      queryClient.invalidateQueries({ queryKey: ['helm-release-detail'] })
+      queryClient.invalidateQueries({ queryKey: ['helm-release-history'] })
       queryClient.invalidateQueries({ queryKey: ['workloads'] })
     },
   })
@@ -131,6 +136,27 @@ export function useCachedHelmUpdates(clusterId: string) {
     queryFn: () => getHelmUpdates(clusterId),
     enabled: Boolean(clusterId),
     staleTime: 1000 * 60 * 5, // 5 minutes
+  })
+}
+
+export function useSetHelmReleaseRepository(clusterId: string) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({
+      namespaceName,
+      name,
+      repoUrl,
+    }: {
+      namespaceName: string
+      name: string
+      repoUrl?: string | null
+    }) => setHelmReleaseRepository(clusterId, namespaceName, name, repoUrl),
+    onSuccess: (_data, variables) => {
+      queryClient.invalidateQueries({ queryKey: ['helm-releases', clusterId] })
+      queryClient.invalidateQueries({
+        queryKey: ['helm-release-detail', clusterId, variables.namespaceName, variables.name],
+      })
+    },
   })
 }
 

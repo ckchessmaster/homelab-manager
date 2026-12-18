@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import {
   X,
   Package,
@@ -12,17 +12,21 @@ import {
   Sliders,
   Sparkles,
   Loader2,
+  Globe,
 } from 'lucide-react'
 import { Button } from '../../../components/ui/button'
+import { Input } from '../../../components/ui/input'
 import {
   useHelmReleaseDetail,
   useHelmReleaseHistory,
+  useSetHelmReleaseRepository,
 } from './useHelm'
 import {
   getHelmReleaseDetail,
   type HelmReleaseSummary,
   type HelmReleaseDetail,
 } from '../../../api/helm'
+import { useAuthUser } from '../../auth/useAuthUser'
 
 interface HelmReleaseDetailDrawerProps {
   open: boolean
@@ -49,6 +53,11 @@ export function HelmReleaseDetailDrawer({
   const [copiedText, setCopiedText] = useState<string | null>(null)
   const [valuesView, setValuesView] = useState<'custom' | 'computed'>('custom')
   const [loadingRevisionValues, setLoadingRevisionValues] = useState<number | null>(null)
+  const [isEditingRepo, setIsEditingRepo] = useState(false)
+  const [repoInput, setRepoInput] = useState('')
+  const [repoFeedback, setRepoFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
+
+  const { isOperator } = useAuthUser()
 
   const { data: detail, isLoading: isDetailLoading } = useHelmReleaseDetail(
     clusterId,
@@ -61,6 +70,15 @@ export function HelmReleaseDetailDrawer({
     release?.namespace || '',
     release?.name || ''
   )
+
+  const setRepoMutation = useSetHelmReleaseRepository(clusterId)
+  const effectiveRepoUrl = detail?.repoUrl ?? release?.repoUrl ?? null
+
+  useEffect(() => {
+    setIsEditingRepo(false)
+    setRepoInput(effectiveRepoUrl || '')
+    setRepoFeedback(null)
+  }, [open, release?.namespace, release?.name, effectiveRepoUrl])
 
   if (!open || !release) return null
 
@@ -85,6 +103,45 @@ export function HelmReleaseDetailDrawer({
       console.error('Failed to load revision detail', err)
     } finally {
       setLoadingRevisionValues(null)
+    }
+  }
+
+  const handleSaveRepo = async (targetRepoUrl: string | null) => {
+    if (setRepoMutation.isPending) return
+    setRepoFeedback(null)
+    try {
+      const result = await setRepoMutation.mutateAsync({
+        namespaceName: release.namespace,
+        name: release.name,
+        repoUrl: targetRepoUrl,
+      })
+      if (result.success) {
+        const storageKey = `helm_repo_${clusterId}_${release.namespace}_${release.name}`
+        try {
+          if (result.repoUrl) {
+            localStorage.setItem(storageKey, result.repoUrl)
+          } else {
+            localStorage.removeItem(storageKey)
+          }
+        } catch {
+          // ignore storage errors
+        }
+        setIsEditingRepo(false)
+        setRepoFeedback({
+          type: 'success',
+          message: result.updateInfo?.message || result.message,
+        })
+      } else {
+        setRepoFeedback({
+          type: 'error',
+          message: result.message || 'Failed to update repository URL.',
+        })
+      }
+    } catch (err: any) {
+      setRepoFeedback({
+        type: 'error',
+        message: err?.message || 'Failed to update repository URL.',
+      })
     }
   }
 
@@ -163,6 +220,108 @@ export function HelmReleaseDetailDrawer({
         </button>
       </div>
 
+      {/* Source Repository Strip */}
+      <div className="px-4 py-2.5 border-b border-zinc-800 bg-zinc-900/60 space-y-2">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0 text-xs">
+            <Globe className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+            <span className="text-zinc-400 shrink-0">Source Repository:</span>
+            {effectiveRepoUrl ? (
+              <span className="font-mono text-zinc-200 truncate" title={effectiveRepoUrl}>
+                {effectiveRepoUrl}
+              </span>
+            ) : (
+              <span className="text-zinc-500 italic">
+                Not configured — set a repository URL to enable update checks
+              </span>
+            )}
+          </div>
+
+          {isOperator && !isEditingRepo && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setRepoInput(effectiveRepoUrl || '')
+                setRepoFeedback(null)
+                setIsEditingRepo(true)
+              }}
+              className="min-h-11 sm:min-h-7 sm:h-7 px-3 text-xs border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-zinc-200 shrink-0 self-start sm:self-auto"
+            >
+              {effectiveRepoUrl ? 'Edit' : 'Set Repository URL'}
+            </Button>
+          )}
+        </div>
+
+        {isOperator && isEditingRepo && (
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            <Input
+              value={repoInput}
+              onChange={(e) => setRepoInput(e.target.value)}
+              placeholder="https://charts.example.com or oci://ghcr.io/org/charts"
+              aria-label="Source Repository URL"
+              className="min-h-11 sm:min-h-8 sm:h-8 text-xs font-mono bg-zinc-900 border-zinc-700 text-zinc-100 flex-1 focus-visible:ring-sky-500"
+            />
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                disabled={setRepoMutation.isPending || !repoInput.trim()}
+                onClick={() => handleSaveRepo(repoInput.trim())}
+                className="min-h-11 sm:min-h-8 sm:h-8 px-3 text-xs bg-sky-600 hover:bg-sky-500 text-white"
+              >
+                {setRepoMutation.isPending ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" />
+                    Saving...
+                  </>
+                ) : (
+                  'Save'
+                )}
+              </Button>
+              {effectiveRepoUrl && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={setRepoMutation.isPending}
+                  onClick={() => handleSaveRepo(null)}
+                  className="min-h-11 sm:min-h-8 sm:h-8 px-3 text-xs border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                >
+                  Clear
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={setRepoMutation.isPending}
+                onClick={() => {
+                  setIsEditingRepo(false)
+                  setRepoInput(effectiveRepoUrl || '')
+                }}
+                className="min-h-11 sm:min-h-8 sm:h-8 px-3 text-xs text-zinc-400 hover:text-zinc-200"
+              >
+                Cancel
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {repoFeedback && (
+          <div
+            className={`text-[11px] px-2.5 py-1.5 rounded border ${
+              repoFeedback.type === 'error'
+                ? 'bg-red-950/40 border-red-800/60 text-red-300'
+                : 'bg-sky-950/30 border-sky-800/50 text-sky-300'
+            }`}
+          >
+            {repoFeedback.message}
+          </div>
+        )}
+      </div>
+
       {/* Outdated Chart Callout Banner */}
       {updateInfo?.isOutdated && (
         <div className="mx-4 mt-3 p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -203,7 +362,7 @@ export function HelmReleaseDetailDrawer({
           {onUpgrade && (
             <Button
               size="sm"
-              onClick={() => onUpgrade(release)}
+              onClick={() => onUpgrade(release, detail)}
               className="h-7 text-xs bg-amber-600 hover:bg-amber-500 text-white font-medium shrink-0 flex items-center gap-1.5 self-end sm:self-auto shadow-sm"
             >
               <Sparkles className="w-3.5 h-3.5" />

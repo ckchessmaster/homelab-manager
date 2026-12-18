@@ -110,6 +110,15 @@ export function HelmReleasesView({
     })
   }, [releaseList, statusFilter, searchQuery])
 
+  const activeDetailRelease = useMemo(() => {
+    if (!detailRelease) return null
+    return (
+      releaseList.find(
+        (r) => r.namespace === detailRelease.namespace && r.name === detailRelease.name
+      ) ?? detailRelease
+    )
+  }, [detailRelease, releaseList])
+
   const deployedCount = releaseList.filter((r) => r.status.toLowerCase() === 'deployed').length
   const failedCount = releaseList.filter((r) => r.status.toLowerCase() === 'failed').length
 
@@ -146,13 +155,12 @@ export function HelmReleasesView({
 
       const storedRepo =
         detail?.repoUrl ||
-        rel.updateInfo?.repoUrl ||
+        rel.repoUrl ||
         localStorage.getItem(`helm_repo_${activeClusterId}_${rel.namespace}_${rel.name}`) ||
-        localStorage.getItem(`helm_chart_repo_${rel.chartName}`) ||
         ''
 
       const targetVersion =
-        rel.updateInfo?.isOutdated && rel.updateInfo.latestVersion
+        storedRepo && rel.updateInfo?.isOutdated && rel.updateInfo.latestVersion
           ? rel.updateInfo.latestVersion
           : rel.chartVersion
 
@@ -277,7 +285,7 @@ export function HelmReleasesView({
             onClick={() => checkUpdates({ force: true })}
             disabled={isLoading || isRefetching || isCheckingUpdates}
             className="h-8 text-xs border-zinc-700 hover:bg-zinc-800 text-zinc-300 flex items-center gap-1.5"
-            title="Check remote Helm repositories and Artifact Hub for chart updates"
+            title="Check pinned Helm repositories for chart updates"
           >
             <Sparkles className={`w-3.5 h-3.5 text-amber-400 ${isCheckingUpdates ? 'animate-spin' : ''}`} />
             <span>{isCheckingUpdates ? 'Checking...' : 'Check Updates'}</span>
@@ -566,10 +574,10 @@ export function HelmReleasesView({
 
       {/* Release Detail Drawer */}
       <HelmReleaseDetailDrawer
-        open={Boolean(detailRelease)}
+        open={Boolean(activeDetailRelease)}
         onClose={() => setDetailRelease(null)}
         clusterId={activeClusterId}
-        release={detailRelease}
+        release={activeDetailRelease}
         onUpgrade={handleUpgradeRelease}
         onRollback={(rel) => {
           setDetailRelease(null)

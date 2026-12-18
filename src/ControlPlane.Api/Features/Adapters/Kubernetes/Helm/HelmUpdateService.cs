@@ -22,6 +22,7 @@ public class HelmUpdateService : IHelmUpdateService
     private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan NegativeCacheDuration = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan IndexYamlTimeout = TimeSpan.FromSeconds(15);
 
     private static readonly Regex SemVerRegex = new(
         @"^v?(?<major>\d+)(?:\.(?<minor>\d+))?(?:\.(?<patch>\d+))?(?:\.(?<build>\d+))?(?<flavor>[-_].*)?$",
@@ -43,10 +44,11 @@ public class HelmUpdateService : IHelmUpdateService
         _credentialStore = credentialStore;
     }
 
-    public HelmChartUpdateInfoDto? GetCached(string chartName, string currentVersion)
+    public HelmChartUpdateInfoDto? GetCached(string chartName, string currentVersion, string? repoUrl = null)
     {
         if (string.IsNullOrWhiteSpace(chartName) || string.IsNullOrWhiteSpace(currentVersion)) return null;
-        var key = BuildKey(chartName, currentVersion);
+        var effectiveRepoUrl = ResolveEffectiveRepoUrl(chartName.Trim(), repoUrl);
+        var key = BuildKey(chartName, currentVersion, effectiveRepoUrl);
 
         if (_latestResults.TryGetValue(key, out var cached))
         {
@@ -90,16 +92,13 @@ public class HelmUpdateService : IHelmUpdateService
     {
         if (string.IsNullOrWhiteSpace(chartName)) return new List<string>();
         var clean = chartName.Trim();
-        var effectiveRepo = repoUrl;
+        var effectiveRepo = ResolveEffectiveRepoUrl(clean, repoUrl);
         if (string.IsNullOrWhiteSpace(effectiveRepo))
         {
-            var catalogItem = HelmCatalogService.CuratedCatalog.FirstOrDefault(c =>
-                c.ChartName.Equals(clean, StringComparison.OrdinalIgnoreCase) ||
-                c.Id.Equals(clean, StringComparison.OrdinalIgnoreCase));
-            if (catalogItem != null) effectiveRepo = catalogItem.RepoUrl;
+            return new List<string>();
         }
 
-        var cacheKey = $"helm-versions:{clean.ToLowerInvariant()}:{effectiveRepo ?? ""}";
+        var cacheKey = $"helm-versions:{clean.ToLowerInvariant()}:{NormalizeRepoUrlForCache(effectiveRepo)}";
         if (_cache.TryGetValue<List<string>>(cacheKey, out var memCached) && memCached != null && memCached.Count > 0)
         {
             return memCached;
@@ -107,36 +106,36 @@ public class HelmUpdateService : IHelmUpdateService
 
         var versions = new List<string>();
 
-        // 1. Try Artifact Hub package detail
-        try
+        // 1. Primary (authoritative): query the pinned repository directly
+        if (effectiveRepo.StartsWith("oci://", StringComparison.OrdinalIgnoreCase))
         {
-            var (hubVersion, _, _, repoName) = await QueryArtifactHubAsync(clean, effectiveRepo, ct);
-            if (!string.IsNullOrWhiteSpace(repoName))
-            {
-                versions.AddRange(await QueryArtifactHubPackageVersionsAsync(repoName, clean, ct));
-            }
-            if (versions.Count == 0 && !string.IsNullOrWhiteSpace(hubVersion))
-            {
-                versions.Add(hubVersion);
-            }
+            var (_, _, ociVersions) = await QueryOciTagsAsync(clean, effectiveRepo, allowPreRelease: true, ct);
+            versions.AddRange(ociVersions);
         }
-        catch (Exception ex)
+        else
         {
-            _logger.LogDebug(ex, "Failed to get Artifact Hub versions for chart {Chart}", clean);
+            var (_, _, yamlVersions) = await QueryIndexYamlAsync(clean, effectiveRepo, allowPreRelease: true, ct);
+            versions.AddRange(yamlVersions);
         }
 
-        // 2. If still empty, try index.yaml or OCI tags
-        if (versions.Count == 0 && !string.IsNullOrWhiteSpace(effectiveRepo))
+        // 2. Secondary (strictly repo-matched fallback): Artifact Hub only on exact repository URL match
+        if (versions.Count == 0)
         {
-            if (effectiveRepo.StartsWith("oci://", StringComparison.OrdinalIgnoreCase))
+            try
             {
-                var (_, _, ociVersions) = await QueryOciTagsAsync(clean, effectiveRepo, allowPreRelease: true, ct);
-                versions.AddRange(ociVersions);
+                var (hubVersion, _, _, repoName) = await QueryArtifactHubAsync(clean, effectiveRepo, ct);
+                if (!string.IsNullOrWhiteSpace(repoName))
+                {
+                    versions.AddRange(await QueryArtifactHubPackageVersionsAsync(repoName, clean, ct));
+                }
+                if (versions.Count == 0 && !string.IsNullOrWhiteSpace(hubVersion))
+                {
+                    versions.Add(hubVersion);
+                }
             }
-            else
+            catch (Exception ex)
             {
-                var (_, _, yamlVersions) = await QueryIndexYamlAsync(clean, effectiveRepo, allowPreRelease: true, ct);
-                versions.AddRange(yamlVersions);
+                _logger.LogDebug(ex, "Failed to get Artifact Hub versions for chart {Chart} in {Repo}", clean, effectiveRepo);
             }
         }
 
@@ -180,8 +179,6 @@ public class HelmUpdateService : IHelmUpdateService
             var relKey = $"{r.Namespace}/{r.Name}";
             if (hints.TryGetValue(relKey, out var relUrl) && !string.IsNullOrWhiteSpace(relUrl))
                 return relUrl;
-            if (!string.IsNullOrWhiteSpace(r.ChartName) && hints.TryGetValue(r.ChartName.Trim(), out var chartUrl) && !string.IsNullOrWhiteSpace(chartUrl))
-                return chartUrl;
             return null;
         }
 
@@ -233,7 +230,7 @@ public class HelmUpdateService : IHelmUpdateService
             else
             {
                 // Fallback to cache lookup
-                var cached = GetCached(r.ChartName, r.ChartVersion);
+                var cached = GetCached(r.ChartName, r.ChartVersion, string.IsNullOrWhiteSpace(hint) ? null : hint);
                 if (cached != null)
                 {
                     results[relKey] = cached;
@@ -259,104 +256,96 @@ public class HelmUpdateService : IHelmUpdateService
 
         var cleanChart = chartName.Trim();
         var cleanVer = (currentVersion ?? "").Trim();
-        var key = BuildKey(cleanChart, cleanVer);
+        var effectiveRepoUrl = ResolveEffectiveRepoUrl(cleanChart, repoUrl);
+        var key = BuildKey(cleanChart, cleanVer, effectiveRepoUrl);
         var cacheKey = $"helm-upd:{key}";
 
-        if (!forceRefresh && GetCached(cleanChart, cleanVer) is { } existing)
+        if (!forceRefresh && GetCached(cleanChart, cleanVer, effectiveRepoUrl) is { } existing)
         {
-            // Re-check if caller supplied a repoUrl that wasn't used for the cached negative/different result
-            var hasNewRepoHint = !string.IsNullOrWhiteSpace(repoUrl) &&
-                !string.Equals(existing.RepoUrl?.TrimEnd('/'), repoUrl.Trim().TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
-            if (!hasNewRepoHint)
-            {
-                return existing;
-            }
+            return existing;
+        }
+
+        if (string.IsNullOrWhiteSpace(effectiveRepoUrl))
+        {
+            var unverified = new HelmChartUpdateInfoDto(
+                ChartName: cleanChart,
+                CurrentVersion: cleanVer,
+                LatestVersion: null,
+                CurrentAppVersion: currentAppVersion,
+                LatestAppVersion: null,
+                IsOutdated: false,
+                UpdateType: null,
+                RepoUrl: null,
+                Message: "No repository URL configured for this release. Set a repository URL to check for updates.",
+                CheckedAt: DateTimeOffset.UtcNow,
+                AvailableVersions: string.IsNullOrWhiteSpace(cleanVer) ? new List<string>() : new List<string> { cleanVer }
+            );
+            SaveToCache(key, cacheKey, unverified);
+            return unverified;
         }
 
         try
         {
-            // Resolve repository URL from catalog if not provided
-            var effectiveRepoUrl = repoUrl;
-            if (string.IsNullOrWhiteSpace(effectiveRepoUrl))
-            {
-                var catalogItem = HelmCatalogService.CuratedCatalog.FirstOrDefault(c =>
-                    c.ChartName.Equals(cleanChart, StringComparison.OrdinalIgnoreCase) ||
-                    c.Id.Equals(cleanChart, StringComparison.OrdinalIgnoreCase));
-                if (catalogItem != null)
-                {
-                    effectiveRepoUrl = catalogItem.RepoUrl;
-                }
-            }
-
             bool isCurrentPreRelease = PreReleaseRegex.IsMatch(cleanVer);
-
-            // Step 1: Query Artifact Hub
-            var (hubVersion, hubAppVersion, hubRepoUrl, hubRepoName) = await QueryArtifactHubAsync(cleanChart, effectiveRepoUrl, ct);
-
-            string? candidateVersion = hubVersion;
-            string? candidateAppVersion = hubAppVersion;
-            var resolvedRepoUrl = hubRepoUrl ?? effectiveRepoUrl;
-
-            var availableVersionsCacheKey = $"helm-versions:{cleanChart.ToLowerInvariant()}:{resolvedRepoUrl ?? ""}";
-
-            // Step 1b: If Artifact Hub's latest version is a pre-release while installed chart is stable,
-            // inspect available_versions from the package detail endpoint to find the latest stable release.
-            if (!string.IsNullOrWhiteSpace(candidateVersion) &&
-                !isCurrentPreRelease &&
-                PreReleaseRegex.IsMatch(candidateVersion) &&
-                !string.IsNullOrWhiteSpace(hubRepoName))
+            var resolvedRepoUrl = effectiveRepoUrl;
+            var availableVersionsCacheKey = $"helm-versions:{cleanChart.ToLowerInvariant()}:{NormalizeRepoUrlForCache(resolvedRepoUrl)}";
+            if (forceRefresh)
             {
-                var hubVersions = await QueryArtifactHubPackageVersionsAsync(hubRepoName, cleanChart, ct);
-                if (hubVersions.Count > 0)
-                {
-                    var sortedHubVersions = SortVersionsDescending(hubVersions);
-                    _cache.Set(availableVersionsCacheKey, sortedHubVersions.Take(50).ToList(), CacheDuration);
+                _cache.Remove(availableVersionsCacheKey);
+            }
 
-                    var bestStable = sortedHubVersions.FirstOrDefault(v => !PreReleaseRegex.IsMatch(v));
-                    if (!string.IsNullOrWhiteSpace(bestStable))
-                    {
-                        candidateVersion = bestStable;
-                        // AppVersion from search belonged to the pre-release; clear if version changed unless equal
-                        if (!string.Equals(bestStable, hubVersion, StringComparison.OrdinalIgnoreCase))
-                        {
-                            candidateAppVersion = null;
-                        }
-                    }
+            string? candidateVersion = null;
+            string? candidateAppVersion = null;
+
+            // Step 1: Primary (authoritative) — query the pinned repository directly
+            if (resolvedRepoUrl.StartsWith("oci://", StringComparison.OrdinalIgnoreCase))
+            {
+                var (ociVersion, ociAppVersion, ociVersions) = await QueryOciTagsAsync(cleanChart, resolvedRepoUrl, isCurrentPreRelease, ct);
+                candidateVersion = ociVersion;
+                candidateAppVersion = ociAppVersion;
+                if (ociVersions.Count > 0)
+                {
+                    _cache.Set(availableVersionsCacheKey, ociVersions.Take(50).ToList(), CacheDuration);
+                }
+            }
+            else
+            {
+                var (yamlVersion, yamlAppVersion, yamlVersions) = await QueryIndexYamlAsync(cleanChart, resolvedRepoUrl, isCurrentPreRelease, ct);
+                candidateVersion = yamlVersion;
+                candidateAppVersion = yamlAppVersion;
+                if (yamlVersions.Count > 0)
+                {
+                    _cache.Set(availableVersionsCacheKey, yamlVersions.Take(50).ToList(), CacheDuration);
                 }
             }
 
-            // Step 2: Fallback to direct index.yaml or OCI tags if Artifact Hub yielded nothing (or only a pre-release for an HTTP/OCI repo)
-            bool needsFallback = string.IsNullOrWhiteSpace(candidateVersion) ||
-                (!isCurrentPreRelease && PreReleaseRegex.IsMatch(candidateVersion) && !string.IsNullOrWhiteSpace(resolvedRepoUrl));
-
-            if (needsFallback && !string.IsNullOrWhiteSpace(resolvedRepoUrl))
+            // Step 2: Secondary (strictly repo-matched fallback) — Artifact Hub only on exact repository URL match
+            if (string.IsNullOrWhiteSpace(candidateVersion))
             {
-                if (resolvedRepoUrl.StartsWith("oci://", StringComparison.OrdinalIgnoreCase))
+                var (hubVersion, hubAppVersion, _, hubRepoName) = await QueryArtifactHubAsync(cleanChart, resolvedRepoUrl, ct);
+                candidateVersion = hubVersion;
+                candidateAppVersion = hubAppVersion;
+
+                if (!string.IsNullOrWhiteSpace(candidateVersion) &&
+                    !isCurrentPreRelease &&
+                    PreReleaseRegex.IsMatch(candidateVersion) &&
+                    !string.IsNullOrWhiteSpace(hubRepoName))
                 {
-                    var (ociVersion, ociAppVersion, ociVersions) = await QueryOciTagsAsync(cleanChart, resolvedRepoUrl, isCurrentPreRelease, ct);
-                    if (!string.IsNullOrWhiteSpace(ociVersion) &&
-                        (string.IsNullOrWhiteSpace(candidateVersion) || (!isCurrentPreRelease && !PreReleaseRegex.IsMatch(ociVersion))))
+                    var hubVersions = await QueryArtifactHubPackageVersionsAsync(hubRepoName, cleanChart, ct);
+                    if (hubVersions.Count > 0)
                     {
-                        candidateVersion = ociVersion;
-                        candidateAppVersion = ociAppVersion;
-                    }
-                    if (ociVersions.Count > 0)
-                    {
-                        _cache.Set(availableVersionsCacheKey, ociVersions.Take(50).ToList(), CacheDuration);
-                    }
-                }
-                else
-                {
-                    var (yamlVersion, yamlAppVersion, yamlVersions) = await QueryIndexYamlAsync(cleanChart, resolvedRepoUrl, isCurrentPreRelease, ct);
-                    if (!string.IsNullOrWhiteSpace(yamlVersion) &&
-                        (string.IsNullOrWhiteSpace(candidateVersion) || (!isCurrentPreRelease && !PreReleaseRegex.IsMatch(yamlVersion))))
-                    {
-                        candidateVersion = yamlVersion;
-                        candidateAppVersion = yamlAppVersion;
-                    }
-                    if (yamlVersions.Count > 0)
-                    {
-                        _cache.Set(availableVersionsCacheKey, yamlVersions.Take(50).ToList(), CacheDuration);
+                        var sortedHubVersions = SortVersionsDescending(hubVersions);
+                        _cache.Set(availableVersionsCacheKey, sortedHubVersions.Take(50).ToList(), CacheDuration);
+
+                        var bestStable = sortedHubVersions.FirstOrDefault(v => !PreReleaseRegex.IsMatch(v));
+                        if (!string.IsNullOrWhiteSpace(bestStable))
+                        {
+                            candidateVersion = bestStable;
+                            if (!string.Equals(bestStable, hubVersion, StringComparison.OrdinalIgnoreCase))
+                            {
+                                candidateAppVersion = null;
+                            }
+                        }
                     }
                 }
             }
@@ -387,7 +376,7 @@ public class HelmUpdateService : IHelmUpdateService
                     IsOutdated: false,
                     UpdateType: null,
                     RepoUrl: resolvedRepoUrl,
-                    Message: "No remote repository or version found for chart",
+                    Message: $"Chart '{cleanChart}' not found in repository {resolvedRepoUrl}",
                     CheckedAt: DateTimeOffset.UtcNow,
                     AvailableVersions: availableVersions
                 );
@@ -499,7 +488,7 @@ public class HelmUpdateService : IHelmUpdateService
                 LatestAppVersion: null,
                 IsOutdated: false,
                 UpdateType: null,
-                RepoUrl: repoUrl,
+                RepoUrl: effectiveRepoUrl,
                 Message: $"Check failed: {ex.Message}",
                 CheckedAt: DateTimeOffset.UtcNow,
                 AvailableVersions: new List<string> { cleanVer }
@@ -511,9 +500,14 @@ public class HelmUpdateService : IHelmUpdateService
 
     private async Task<(string? Version, string? AppVersion, string? RepoUrl, string? RepoName)> QueryArtifactHubAsync(
         string chartName,
-        string? preferredRepoUrl,
+        string? requiredRepoUrl,
         CancellationToken ct)
     {
+        if (string.IsNullOrWhiteSpace(requiredRepoUrl))
+        {
+            return (null, null, null, null);
+        }
+
         try
         {
             var client = _httpClientFactory.CreateClient(HttpClientName);
@@ -591,25 +585,15 @@ public class HelmUpdateService : IHelmUpdateService
             var activePackages = matchingPackages.Where(p => !p.Deprecated).ToList();
             var candidates = activePackages.Count > 0 ? activePackages : matchingPackages;
 
-            ArtifactHubCandidate? chosen = null;
+            var cleanRequired = NormalizeRepoUrlForComparison(requiredRepoUrl);
+            var chosen = candidates.FirstOrDefault(p =>
+                !string.IsNullOrWhiteSpace(p.RepoUrl) &&
+                NormalizeRepoUrlForComparison(p.RepoUrl) == cleanRequired);
 
-            // Prioritize package matching preferredRepoUrl if known
-            if (!string.IsNullOrWhiteSpace(preferredRepoUrl))
+            if (chosen == null)
             {
-                var cleanPref = NormalizeRepoUrlForComparison(preferredRepoUrl);
-                chosen = candidates.FirstOrDefault(p =>
-                    !string.IsNullOrWhiteSpace(p.RepoUrl) &&
-                    (NormalizeRepoUrlForComparison(p.RepoUrl) == cleanPref ||
-                     cleanPref.Contains(NormalizeRepoUrlForComparison(p.RepoUrl), StringComparison.OrdinalIgnoreCase)));
+                return (null, null, null, null);
             }
-
-            // Otherwise pick highest authority: official > stars > production orgs > verified publisher
-            chosen ??= candidates
-                .OrderByDescending(p => p.Official)
-                .ThenByDescending(p => p.Stars)
-                .ThenByDescending(p => p.ProductionOrganizationsCount)
-                .ThenByDescending(p => p.VerifiedPublisher)
-                .First();
 
             return (chosen.Version, chosen.AppVersion, chosen.RepoUrl, chosen.RepoName);
         }
@@ -673,7 +657,7 @@ public class HelmUpdateService : IHelmUpdateService
         try
         {
             var client = _httpClientFactory.CreateClient(HttpClientName);
-            client.Timeout = RequestTimeout;
+            client.Timeout = IndexYamlTimeout;
 
             var indexUrl = $"{repoUrl.TrimEnd('/')}/index.yaml";
             using var request = new HttpRequestMessage(HttpMethod.Get, indexUrl);
@@ -697,10 +681,14 @@ public class HelmUpdateService : IHelmUpdateService
             using var reader = new StreamReader(stream);
 
             string? line;
+            bool inEntriesSection = false;
+            int? entriesChildIndent = null;
             bool inChartBlock = false;
             int? chartIndent = null;
+            int? itemIndent = null;
+            int? itemFieldIndent = null;
             int linesRead = 0;
-            const int MaxIndexLines = 300_000;
+            const int MaxIndexLines = 2_000_000;
 
             var entriesList = new List<(string Version, string? AppVersion)>();
             string? currentItemVersion = null;
@@ -716,48 +704,95 @@ public class HelmUpdateService : IHelmUpdateService
                 currentItemAppVersion = null;
             }
 
-            var chartHeaderRegex = new Regex($@"^\s*{Regex.Escape(chartName)}:\s*$", RegexOptions.IgnoreCase);
-            var listItemStartRegex = new Regex(@"^\s*-\s+(.*)$");
-            var versionRegex = new Regex(@"^\s*(?:-\s*)?version:\s*[""']?([^""'\s]+)[""']?", RegexOptions.IgnoreCase);
-            var appVersionRegex = new Regex(@"^\s*(?:-\s*)?appVersion:\s*[""']?([^""'\s]+)[""']?", RegexOptions.IgnoreCase);
+            var chartHeaderRegex = new Regex($@"^\s*[""']?{Regex.Escape(chartName)}[""']?:\s*$", RegexOptions.IgnoreCase);
+            var versionRegex = new Regex(@"^\s*(?:-\s*)?version:\s*[""']?([^""'\s#]+)[""']?", RegexOptions.IgnoreCase);
+            var appVersionRegex = new Regex(@"^\s*(?:-\s*)?appVersion:\s*[""']?([^""'\s#]+)[""']?", RegexOptions.IgnoreCase);
 
             while ((line = await reader.ReadLineAsync(ct)) != null && linesRead++ < MaxIndexLines)
             {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                var trimmed = line.TrimStart();
+                if (trimmed.StartsWith('#')) continue;
+
+                var indent = line.Length - trimmed.Length;
+
+                if (!inEntriesSection)
+                {
+                    if (indent == 0 && trimmed.StartsWith("entries:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        inEntriesSection = true;
+                    }
+                    continue;
+                }
+
+                if (indent == 0)
+                {
+                    // Exited top-level entries: section (e.g., generated:)
+                    break;
+                }
+
                 if (!inChartBlock)
                 {
-                    if (chartHeaderRegex.IsMatch(line))
+                    entriesChildIndent ??= indent;
+                    if (indent == entriesChildIndent && chartHeaderRegex.IsMatch(line))
                     {
                         inChartBlock = true;
-                        chartIndent = line.Length - line.TrimStart().Length;
+                        chartIndent = indent;
                     }
+                    continue;
                 }
-                else
-                {
-                    if (!string.IsNullOrWhiteSpace(line) && !line.TrimStart().StartsWith('#'))
-                    {
-                        var indent = line.Length - line.TrimStart().Length;
-                        var trimmed = line.TrimStart();
-                        if (indent <= chartIndent && !trimmed.StartsWith('-'))
-                        {
-                            break;
-                        }
-                    }
 
-                    if (listItemStartRegex.IsMatch(line))
+                // Inside the target chart's block
+                if (indent <= chartIndent && !trimmed.StartsWith('-'))
+                {
+                    break;
+                }
+
+                bool isListDash = trimmed.StartsWith("- ", StringComparison.Ordinal) || trimmed == "-";
+                if (isListDash)
+                {
+                    itemIndent ??= indent;
+                    if (indent == itemIndent)
                     {
                         FlushCurrentItem();
-                    }
+                        itemFieldIndent = null;
 
-                    var vm = versionRegex.Match(line);
-                    if (vm.Success)
-                    {
-                        currentItemVersion = vm.Groups[1].Value.Trim();
-                    }
+                        var vm = versionRegex.Match(line);
+                        if (vm.Success)
+                        {
+                            currentItemVersion = vm.Groups[1].Value.Trim();
+                        }
 
-                    var avm = appVersionRegex.Match(line);
-                    if (avm.Success)
+                        var avm = appVersionRegex.Match(line);
+                        if (avm.Success)
+                        {
+                            currentItemAppVersion = avm.Groups[1].Value.Trim();
+                        }
+                    }
+                    continue;
+                }
+
+                if (itemIndent.HasValue && indent <= itemIndent && !isListDash)
+                {
+                    break;
+                }
+
+                if (itemIndent.HasValue && indent > itemIndent)
+                {
+                    itemFieldIndent ??= indent;
+                    if (indent == itemFieldIndent)
                     {
-                        currentItemAppVersion = avm.Groups[1].Value.Trim();
+                        var vm = versionRegex.Match(line);
+                        if (vm.Success)
+                        {
+                            currentItemVersion = vm.Groups[1].Value.Trim();
+                        }
+
+                        var avm = appVersionRegex.Match(line);
+                        if (avm.Success)
+                        {
+                            currentItemAppVersion = avm.Groups[1].Value.Trim();
+                        }
                     }
                 }
             }
@@ -1019,6 +1054,22 @@ public class HelmUpdateService : IHelmUpdateService
             .ToList();
     }
 
+    private static string? ResolveEffectiveRepoUrl(string chartName, string? repoUrl)
+    {
+        if (!string.IsNullOrWhiteSpace(repoUrl))
+        {
+            return repoUrl.Trim();
+        }
+
+        var catalogItem = HelmCatalogService.CuratedCatalog.FirstOrDefault(c =>
+            c.ChartName.Equals(chartName, StringComparison.OrdinalIgnoreCase) ||
+            c.Id.Equals(chartName, StringComparison.OrdinalIgnoreCase));
+        return catalogItem?.RepoUrl;
+    }
+
+    private static string NormalizeRepoUrlForCache(string? url) =>
+        string.IsNullOrWhiteSpace(url) ? "" : url.Trim().TrimEnd('/').ToLowerInvariant();
+
     private static string NormalizeRepoUrlForComparison(string url)
     {
         var trimmed = url.Trim().TrimEnd('/');
@@ -1036,8 +1087,8 @@ public class HelmUpdateService : IHelmUpdateService
         _cache.Set(cacheKey, result, ttl);
     }
 
-    private static string BuildKey(string chartName, string version) =>
-        $"{chartName.Trim().ToLowerInvariant()}:{version.Trim().ToLowerInvariant()}";
+    private static string BuildKey(string chartName, string version, string? effectiveRepoUrl) =>
+        $"{chartName.Trim().ToLowerInvariant()}:{version.Trim().ToLowerInvariant()}:{NormalizeRepoUrlForCache(effectiveRepoUrl)}";
 
     private static (int Major, int Minor, int Patch, int Build) ParseSemVer(Match m)
     {

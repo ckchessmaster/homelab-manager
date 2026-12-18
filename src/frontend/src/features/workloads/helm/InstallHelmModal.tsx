@@ -39,11 +39,13 @@ interface InstallHelmModalProps {
   onSuccess?: (releaseName: string) => void
 }
 
+const EMPTY_NAMESPACES: string[] = []
+
 export function InstallHelmModal({
   open,
   onClose,
   clusterId,
-  availableNamespaces = [],
+  availableNamespaces = EMPTY_NAMESPACES,
   initialData,
   onSuccess,
 }: InstallHelmModalProps) {
@@ -81,8 +83,9 @@ export function InstallHelmModal({
       const initChart = initialData?.chartName || ''
       const fallbackRepo =
         initialData?.repoUrl ||
-        localStorage.getItem(`helm_repo_${clusterId}_${initNs}_${initRel}`) ||
-        localStorage.getItem(`helm_chart_repo_${initChart}`) ||
+        (initRel && initNs
+          ? localStorage.getItem(`helm_repo_${clusterId}_${initNs}_${initRel}`)
+          : null) ||
         ''
 
       setReleaseName(initRel)
@@ -147,12 +150,21 @@ export function InstallHelmModal({
   const hasLocalBackup = Boolean(trimmedRelease && trimmedNs && localStorage.getItem(localBackupKey))
 
   const catalogList = Array.isArray(catalog) ? catalog : []
-  const matchingCatalogItem = catalogList.find(
-    (c) =>
+  const trimmedRepo = repoUrl.trim().replace(/\/+$/, '').toLowerCase()
+  const matchingCatalogItem = catalogList.find((c) => {
+    const catalogRepo = (c.repoUrl || '').trim().replace(/\/+$/, '').toLowerCase()
+    if (trimmedRepo) {
+      return (
+        catalogRepo === trimmedRepo &&
+        (c.chartName.toLowerCase() === trimmedChart.toLowerCase() ||
+          c.id.toLowerCase() === trimmedChart.toLowerCase())
+      )
+    }
+    return (
       c.chartName.toLowerCase() === trimmedChart.toLowerCase() ||
-      c.id.toLowerCase() === trimmedChart.toLowerCase() ||
-      (c.repoUrl && repoUrl.trim() && c.repoUrl.toLowerCase() === repoUrl.trim().toLowerCase())
-  )
+      c.id.toLowerCase() === trimmedChart.toLowerCase()
+    )
+  })
 
   const handleReloadLiveValues = async () => {
     if (!trimmedRelease || !trimmedNs) return
@@ -218,7 +230,6 @@ export function InstallHelmModal({
       if (result.success) {
         if (repoUrl.trim()) {
           localStorage.setItem(`helm_repo_${clusterId}_${trimmedNs}_${trimmedRelease}`, repoUrl.trim())
-          localStorage.setItem(`helm_chart_repo_${trimmedChart}`, repoUrl.trim())
         }
         if (valuesYaml.trim()) {
           localStorage.setItem(localBackupKey, valuesYaml.trim())

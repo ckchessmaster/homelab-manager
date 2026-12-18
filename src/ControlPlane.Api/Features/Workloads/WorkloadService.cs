@@ -54,6 +54,13 @@ public interface IWorkloadService
     Task<HelmOperationResultDto> InstallOrUpgradeHelmReleaseAsync(string clusterId, InstallHelmReleaseRequestDto request, CancellationToken ct = default);
     Task<HelmOperationResultDto> RollbackHelmReleaseAsync(string clusterId, string namespaceName, string releaseName, int revision, CancellationToken ct = default);
     Task<HelmOperationResultDto> UninstallHelmReleaseAsync(string clusterId, string namespaceName, string releaseName, CancellationToken ct = default);
+    Task<SetHelmReleaseRepositoryResultDto> SetHelmReleaseRepositoryAsync(
+        string clusterId,
+        string namespaceName,
+        string releaseName,
+        string? repoUrl,
+        CancellationToken ct = default)
+        => Task.FromResult(new SetHelmReleaseRepositoryResultDto(false, "Not supported"));
     Task<Dictionary<string, HelmChartUpdateInfoDto>> CheckHelmUpdatesAsync(string clusterId, bool force = false, IEnumerable<string>? releaseNames = null, CancellationToken ct = default)
         => Task.FromResult(new Dictionary<string, HelmChartUpdateInfoDto>());
     IReadOnlyList<HelmCatalogItemDto> GetHelmCatalog();
@@ -971,14 +978,6 @@ public class WorkloadService : IWorkloadService
                 {
                     resolved = relUrl;
                 }
-                else if (!string.IsNullOrWhiteSpace(r.ChartName))
-                {
-                    var chartKey = HelmRepoStore.BuildChartKey(r.ChartName);
-                    if (storedMappings.TryGetValue(chartKey, out var chartUrl) && !string.IsNullOrWhiteSpace(chartUrl))
-                    {
-                        resolved = chartUrl;
-                    }
-                }
             }
 
             if (string.IsNullOrWhiteSpace(resolved) && localRepos != null)
@@ -993,6 +992,17 @@ public class WorkloadService : IWorkloadService
                 }
             }
 
+            if (string.IsNullOrWhiteSpace(resolved) && !string.IsNullOrWhiteSpace(r.ChartName))
+            {
+                var catalogItem = HelmCatalogService.CuratedCatalog.FirstOrDefault(c =>
+                    c.ChartName.Equals(r.ChartName.Trim(), StringComparison.OrdinalIgnoreCase) ||
+                    c.Id.Equals(r.ChartName.Trim(), StringComparison.OrdinalIgnoreCase));
+                if (catalogItem != null)
+                {
+                    resolved = catalogItem.RepoUrl;
+                }
+            }
+
             if (!string.IsNullOrWhiteSpace(resolved))
             {
                 hints[hintKey] = resolved;
@@ -1000,6 +1010,69 @@ public class WorkloadService : IWorkloadService
         }
 
         return hints;
+    }
+
+    private async Task<string?> ResolveSingleReleaseRepoUrlAsync(
+        string clusterId,
+        string namespaceName,
+        string releaseName,
+        string chartName,
+        string? clientRepoUrl,
+        CancellationToken ct)
+    {
+        if (_helmRepoStore != null)
+        {
+            try
+            {
+                var storedRepo = await _helmRepoStore.GetReleaseRepoAsync(clusterId, namespaceName, releaseName, ct);
+                if (!string.IsNullOrWhiteSpace(storedRepo))
+                {
+                    return storedRepo;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed to read saved Helm repo mapping for {Namespace}/{Release}", namespaceName, releaseName);
+            }
+        }
+
+        if (_helmClient != null)
+        {
+            try
+            {
+                var repoList = await _helmClient.ListRepositoriesAsync(ct);
+                var match = repoList.FirstOrDefault(r =>
+                    !string.IsNullOrWhiteSpace(r.Url) &&
+                    ((!string.IsNullOrWhiteSpace(chartName) && r.Name.Equals(chartName.Trim(), StringComparison.OrdinalIgnoreCase)) ||
+                     (!string.IsNullOrWhiteSpace(releaseName) && r.Name.Equals(releaseName.Trim(), StringComparison.OrdinalIgnoreCase))));
+                if (match != null)
+                {
+                    return match.Url.Trim();
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed to read local Helm repositories");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(clientRepoUrl))
+        {
+            return clientRepoUrl.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(chartName))
+        {
+            var catalogItem = HelmCatalogService.CuratedCatalog.FirstOrDefault(c =>
+                c.ChartName.Equals(chartName.Trim(), StringComparison.OrdinalIgnoreCase) ||
+                c.Id.Equals(chartName.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (catalogItem != null)
+            {
+                return catalogItem.RepoUrl;
+            }
+        }
+
+        return null;
     }
 
     public async Task<List<HelmReleaseSummaryDto>> ListHelmReleasesAsync(
@@ -1011,13 +1084,21 @@ public class WorkloadService : IWorkloadService
         {
             var releases = await ListRawHelmReleasesAsync(clusterId, namespaceName, ct);
 
-            if (_helmUpdateService != null && releases.Count > 0)
+            if (releases.Count == 0)
+            {
+                return releases;
+            }
+
+            var repoHints = await ResolveHelmRepoHintsAsync(clusterId, releases, ct);
+
+            if (_helmUpdateService != null)
             {
                 var uncachedReleases = new List<HelmReleaseSummaryDto>();
 
                 foreach (var rel in releases)
                 {
-                    var update = _helmUpdateService.GetCached(rel.ChartName, rel.ChartVersion);
+                    var repoHint = repoHints.GetValueOrDefault($"{rel.Namespace}/{rel.Name}");
+                    var update = _helmUpdateService.GetCached(rel.ChartName, rel.ChartVersion, repoHint);
                     if (update == null)
                     {
                         uncachedReleases.Add(rel);
@@ -1026,7 +1107,6 @@ public class WorkloadService : IWorkloadService
 
                 if (uncachedReleases.Count > 0)
                 {
-                    var repoHints = await ResolveHelmRepoHintsAsync(clusterId, uncachedReleases, ct);
                     var checkTask = Task.Run(async () =>
                     {
                         try
@@ -1053,14 +1133,17 @@ public class WorkloadService : IWorkloadService
                 var enriched = new List<HelmReleaseSummaryDto>(releases.Count);
                 foreach (var rel in releases)
                 {
-                    var update = _helmUpdateService.GetCached(rel.ChartName, rel.ChartVersion);
-                    enriched.Add(rel with { UpdateInfo = update });
+                    var repoHint = repoHints.GetValueOrDefault($"{rel.Namespace}/{rel.Name}");
+                    var update = _helmUpdateService.GetCached(rel.ChartName, rel.ChartVersion, repoHint);
+                    enriched.Add(rel with { RepoUrl = repoHint, UpdateInfo = update });
                 }
 
                 return enriched;
             }
 
-            return releases;
+            return releases
+                .Select(rel => rel with { RepoUrl = repoHints.GetValueOrDefault($"{rel.Namespace}/{rel.Name}") })
+                .ToList();
         }
         catch (Exception ex)
         {
@@ -1137,18 +1220,19 @@ public class WorkloadService : IWorkloadService
 
             if (detail != null)
             {
-                string? storedRepo = null;
-                if (_helmRepoStore != null)
-                {
-                    storedRepo = await _helmRepoStore.GetReleaseRepoAsync(clusterId, namespaceName, releaseName, detail.ChartName, ct);
-                }
-                var resolvedRepo = !string.IsNullOrWhiteSpace(storedRepo) ? storedRepo : detail.RepoUrl;
+                var resolvedRepo = await ResolveSingleReleaseRepoUrlAsync(
+                    clusterId,
+                    namespaceName,
+                    releaseName,
+                    detail.ChartName,
+                    detail.RepoUrl,
+                    ct);
 
                 HelmChartUpdateInfoDto? update = null;
                 if (_helmUpdateService != null)
                 {
-                    update = _helmUpdateService.GetCached(detail.ChartName, detail.ChartVersion);
-                    if (update == null || (!string.IsNullOrWhiteSpace(resolvedRepo) && string.IsNullOrWhiteSpace(update.LatestVersion)))
+                    update = _helmUpdateService.GetCached(detail.ChartName, detail.ChartVersion, resolvedRepo);
+                    if (update == null)
                     {
                         update = await _helmUpdateService.CheckChartUpdateAsync(
                             detail.ChartName,
@@ -1162,7 +1246,7 @@ public class WorkloadService : IWorkloadService
 
                 detail = detail with
                 {
-                    RepoUrl = detail.RepoUrl ?? resolvedRepo ?? update?.RepoUrl,
+                    RepoUrl = resolvedRepo,
                     UpdateInfo = update
                 };
             }
@@ -1279,15 +1363,10 @@ public class WorkloadService : IWorkloadService
 
                 if (!string.IsNullOrWhiteSpace(repoToPersist))
                 {
-                    var cleanChartName = request.ChartName.StartsWith("oci://", StringComparison.OrdinalIgnoreCase)
-                        ? request.ChartName.TrimEnd('/').Split('/').LastOrDefault() ?? request.ChartName
-                        : request.ChartName;
-
                     await _helmRepoStore.SaveReleaseRepoAsync(
                         clusterId,
                         request.Namespace,
                         request.ReleaseName,
-                        cleanChartName,
                         repoToPersist,
                         ct);
                 }
@@ -1348,13 +1427,23 @@ public class WorkloadService : IWorkloadService
             var token = rawCluster?.EncryptedToken;
             var skipTls = rawCluster?.SkipTlsVerify ?? true;
 
+            HelmOperationResultDto result;
             if (_helmClient != null)
             {
-                return await _helmClient.UninstallReleaseAsync(kubeconfig, url, token, skipTls, namespaceName, releaseName, ct);
+                result = await _helmClient.UninstallReleaseAsync(kubeconfig, url, token, skipTls, namespaceName, releaseName, ct);
+            }
+            else
+            {
+                var adapter = await _clientFactory.CreateAdapterAsync(clusterId, ct);
+                result = await adapter.UninstallHelmReleaseAsync(namespaceName, releaseName, ct);
             }
 
-            var adapter = await _clientFactory.CreateAdapterAsync(clusterId, ct);
-            return await adapter.UninstallHelmReleaseAsync(namespaceName, releaseName, ct);
+            if (result.Success && _helmRepoStore != null)
+            {
+                await _helmRepoStore.RemoveReleaseRepoAsync(clusterId, namespaceName, releaseName, ct);
+            }
+
+            return result;
         }
         catch (Exception ex)
         {
@@ -1362,6 +1451,82 @@ public class WorkloadService : IWorkloadService
                 releaseName, clusterId);
             return new HelmOperationResultDto(false, $"Error uninstalling release: {ex.Message}", releaseName);
         }
+    }
+
+    public async Task<SetHelmReleaseRepositoryResultDto> SetHelmReleaseRepositoryAsync(
+        string clusterId,
+        string namespaceName,
+        string releaseName,
+        string? repoUrl,
+        CancellationToken ct = default)
+    {
+        var trimmed = string.IsNullOrWhiteSpace(repoUrl) ? null : repoUrl.Trim();
+        if (trimmed != null)
+        {
+            if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) ||
+                (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+                 !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+                 !string.Equals(uri.Scheme, "oci", StringComparison.OrdinalIgnoreCase)) ||
+                string.IsNullOrWhiteSpace(uri.Host))
+            {
+                return new SetHelmReleaseRepositoryResultDto(
+                    false,
+                    "Invalid repository URL. Must be an absolute http://, https://, or oci:// URL.");
+            }
+
+            if (_helmRepoStore != null)
+            {
+                await _helmRepoStore.SaveReleaseRepoAsync(clusterId, namespaceName, releaseName, trimmed, ct);
+            }
+        }
+        else if (_helmRepoStore != null)
+        {
+            await _helmRepoStore.RemoveReleaseRepoAsync(clusterId, namespaceName, releaseName, ct);
+        }
+
+        string? effectiveRepo = trimmed;
+        HelmChartUpdateInfoDto? updateInfo = null;
+
+        try
+        {
+            var releases = await ListRawHelmReleasesAsync(clusterId, namespaceName, ct);
+            var release = releases.FirstOrDefault(r =>
+                r.Name.Equals(releaseName, StringComparison.OrdinalIgnoreCase) &&
+                r.Namespace.Equals(namespaceName, StringComparison.OrdinalIgnoreCase));
+
+            if (release != null)
+            {
+                effectiveRepo ??= await ResolveSingleReleaseRepoUrlAsync(
+                    clusterId,
+                    namespaceName,
+                    releaseName,
+                    release.ChartName,
+                    release.RepoUrl,
+                    ct);
+
+                if (_helmUpdateService != null)
+                {
+                    updateInfo = await _helmUpdateService.CheckChartUpdateAsync(
+                        release.ChartName,
+                        release.ChartVersion,
+                        release.AppVersion,
+                        effectiveRepo,
+                        forceRefresh: true,
+                        ct);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Saved repository URL for '{Namespace}/{Release}', but failed to re-check updates",
+                namespaceName, releaseName);
+        }
+
+        var message = trimmed != null
+            ? $"Repository URL updated to {trimmed}."
+            : "Repository URL cleared.";
+
+        return new SetHelmReleaseRepositoryResultDto(true, message, effectiveRepo, updateInfo);
     }
 
     public IReadOnlyList<HelmCatalogItemDto> GetHelmCatalog()
