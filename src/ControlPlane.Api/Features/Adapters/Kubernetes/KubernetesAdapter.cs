@@ -5866,11 +5866,12 @@ public class KubernetesAdapter : IKubernetesAdapter
             }
         }
 
+        var redactedMeta = CloneMetadataWithoutManagedFields(secret.Metadata, redactSecretAnnotations: true);
         var redactedObj = new
         {
             apiVersion = secret.ApiVersion ?? "v1",
             kind = "Secret",
-            metadata = CloneMetadataWithoutManagedFields(secret.Metadata),
+            metadata = redactedMeta,
             type = secret.Type ?? "Opaque",
             data = redactedData
         };
@@ -5885,7 +5886,7 @@ public class KubernetesAdapter : IKubernetesAdapter
             clusterId: string.Empty,
             kind: "Secret",
             apiVersion: secret.ApiVersion ?? "v1",
-            meta: secret.Metadata,
+            meta: redactedMeta,
             isClusterScoped: false,
             statusSummary: secret.Type ?? "Opaque",
             statusSeverity: "Healthy",
@@ -6194,9 +6195,27 @@ public class KubernetesAdapter : IKubernetesAdapter
         }
     }
 
-    private static V1ObjectMeta? CloneMetadataWithoutManagedFields(V1ObjectMeta? meta)
+    private static V1ObjectMeta? CloneMetadataWithoutManagedFields(V1ObjectMeta? meta, bool redactSecretAnnotations = false)
     {
         if (meta == null) return null;
+
+        Dictionary<string, string>? annotations = null;
+        if (meta.Annotations != null)
+        {
+            annotations = new Dictionary<string, string>(meta.Annotations);
+            if (redactSecretAnnotations)
+            {
+                foreach (var key in annotations.Keys.ToList())
+                {
+                    if (string.Equals(key, "kubectl.kubernetes.io/last-applied-configuration", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var len = Encoding.UTF8.GetByteCount(annotations[key] ?? string.Empty);
+                        annotations[key] = $"<REDACTED: {len} bytes>";
+                    }
+                }
+            }
+        }
+
         return new V1ObjectMeta
         {
             Name = meta.Name,
@@ -6205,7 +6224,7 @@ public class KubernetesAdapter : IKubernetesAdapter
             ResourceVersion = meta.ResourceVersion,
             CreationTimestamp = meta.CreationTimestamp,
             Labels = meta.Labels != null ? new Dictionary<string, string>(meta.Labels) : null,
-            Annotations = meta.Annotations != null ? new Dictionary<string, string>(meta.Annotations) : null,
+            Annotations = annotations,
             OwnerReferences = meta.OwnerReferences
         };
     }

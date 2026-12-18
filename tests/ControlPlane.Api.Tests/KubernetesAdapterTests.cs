@@ -2375,7 +2375,17 @@ status:
                     {"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"data-pvc","namespace":"apps"},"spec":{"storageClassName":"longhorn","accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"10Gi"}}},"status":{"phase":"Pending"}}
                     """,
                 "/api/v1/namespaces/apps/secrets/db-creds" => """
-                    {"apiVersion":"v1","kind":"Secret","metadata":{"name":"db-creds","namespace":"apps"},"type":"Opaque","data":{"password":"c3VwZXJzZWNyZXQ="}}
+                    {
+                      "apiVersion":"v1","kind":"Secret",
+                      "metadata":{
+                        "name":"db-creds","namespace":"apps",
+                        "annotations":{
+                          "cert-manager.io/certificate-name":"db-cert",
+                          "kubectl.kubernetes.io/last-applied-configuration":"{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"data\":{\"password\":\"c3VwZXJzZWNyZXQ=\"}}"
+                        }
+                      },
+                      "type":"Opaque","data":{"password":"c3VwZXJzZWNyZXQ="}
+                    }
                     """,
                 "/apis/apiextensions.k8s.io/v1/customresourcedefinitions" => """
                     {"items":[{"metadata":{"name":"certificates.cert-manager.io"},"spec":{"group":"cert-manager.io","scope":"Namespaced","names":{"kind":"Certificate","plural":"certificates","singular":"certificate"},"versions":[{"name":"v1","served":true}]}}]}
@@ -2415,6 +2425,9 @@ status:
         Assert.True(secret!.SecretsMasked);
         Assert.DoesNotContain("c3VwZXJzZWNyZXQ=", secret.LiveYaml);
         Assert.Contains("REDACTED", secret.LiveYaml);
+        Assert.Equal("db-cert", secret.Annotations["cert-manager.io/certificate-name"]);
+        Assert.StartsWith("<REDACTED:", secret.Annotations["kubectl.kubernetes.io/last-applied-configuration"]);
+        Assert.DoesNotContain("c3VwZXJzZWNyZXQ=", secret.Annotations["kubectl.kubernetes.io/last-applied-configuration"]);
 
         var cert = await adapter.DescribeResourceAsync("Certificate", "tls-cert", "apps", "cert-manager.io/v1");
         Assert.NotNull(cert);

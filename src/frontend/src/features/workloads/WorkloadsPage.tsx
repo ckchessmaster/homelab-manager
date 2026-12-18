@@ -1198,28 +1198,7 @@ export function WorkloadsPage() {
                                                 <Activity className="h-3.5 w-3.5 text-emerald-400" />
                                                 <span>View Pods & Revisions</span>
                                               </DropdownMenuItem>
-                                              {!isPodWorkload && (
-                                        <Button
-                                          variant="outline"
-                                          size="sm"
-                                          onClick={(e) => {
-                                            e.stopPropagation()
-                                            setInspectResourceTarget({
-                                              clusterId: w.clusterId,
-                                              kind: k,
-                                              name: w.name,
-                                              namespaceName: w.namespace,
-                                            })
-                                          }}
-                                          className="h-7 text-xs px-2 text-zinc-300 hover:text-sky-300 hover:bg-sky-950/40 gap-1"
-                                          title="Inspect resource status, events, and YAML"
-                                        >
-                                          <Info className="h-3 w-3 text-sky-400" />
-                                          Info
-                                        </Button>
-                                      )}
-
-                                      {canExecPods && hasRunningWorkloadPods(w) && (
+                                              {canExecPods && hasRunningWorkloadPods(w) && (
                                                 <DropdownMenuItem
                                                   onClick={() => {
                                                     setInspectPodsWorkload(w)
