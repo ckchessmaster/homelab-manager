@@ -465,6 +465,58 @@ public class WorkloadServiceTests
         Assert.Equal(1, web.ActivePodCount);
     }
 
+    [Fact]
+    public async Task GetAggregatedWorkloadsAsync_LimitsAreNull_WhenAnyActivePodIsUnbounded()
+    {
+        var configService = new FakeAdapterConfigService
+        {
+            Clusters = new List<KubernetesClusterDto>
+            {
+                new("cluster-1", "Prod Cluster", "https://10.0.0.1:6443", "default", true, false, true, DateTimeOffset.UtcNow)
+            }
+        };
+
+        var factory = new FakeKubernetesClientFactory();
+        factory.Adapters["cluster-1"] = new FakeKubernetesAdapter
+        {
+            Namespaces = new List<string> { "monitoring", "apps" },
+            Deployments = new List<K8sDeploymentSummaryDto>
+            {
+                new("prometheus-k8s", "monitoring", 2, 2, 2, new List<string> { "prom:v2" }, DateTime.UtcNow),
+                new("api", "apps", 1, 1, 1, new List<string> { "api:1.0" }, DateTime.UtcNow)
+            },
+            Pods = new List<K8sPodSummaryDto>
+            {
+                // prometheus-k8s: one fully bounded pod + one unbounded pod (rollout or
+                // mixed container limits) → aggregate limits must be null.
+                new("prometheus-k8s-0", "monitoring", "Running", "node-1", "10.0.0.30", 0, true, DateTime.UtcNow, new List<string> { "prometheus" },
+                    CpuUsageMillis: 238, MemoryUsageBytes: 1_280_000_000, CpuRequestMillis: 400, CpuLimitMillis: 500, MemoryRequestBytes: 400_000_000, MemoryLimitBytes: 512_000_000),
+                new("prometheus-k8s-1", "monitoring", "Running", "node-2", "10.0.0.31", 0, true, DateTime.UtcNow, new List<string> { "prometheus" },
+                    CpuUsageMillis: 120, MemoryUsageBytes: 900_000_000, CpuRequestMillis: 400, CpuLimitMillis: null, MemoryRequestBytes: 400_000_000, MemoryLimitBytes: null),
+                // api: all pods bounded → sums unchanged.
+                new("api-7d9c8-aaa", "apps", "Running", "node-1", "10.0.0.32", 0, true, DateTime.UtcNow, new List<string> { "api" },
+                    CpuUsageMillis: 50, MemoryUsageBytes: 64_000_000, CpuRequestMillis: 100, CpuLimitMillis: 500, MemoryRequestBytes: 128_000_000, MemoryLimitBytes: 512_000_000)
+            }
+        };
+
+        var service = new WorkloadService(configService, factory, NullLogger<WorkloadService>.Instance);
+        var result = await service.GetAggregatedWorkloadsAsync();
+
+        var prom = result.Items.Single(w => w.Name == "prometheus-k8s");
+        Assert.Null(prom.CpuLimitMillis);
+        Assert.Null(prom.MemoryLimitBytes);
+        // Usage and requests remain additive.
+        Assert.Equal(358, prom.CpuUsageMillis);
+        Assert.Equal(2_180_000_000, prom.MemoryUsageBytes);
+        Assert.Equal(800, prom.CpuRequestMillis);
+        Assert.Equal(800_000_000, prom.MemoryRequestBytes);
+        Assert.Equal(2, prom.ActivePodCount);
+
+        var api = result.Items.Single(w => w.Name == "api");
+        Assert.Equal(500, api.CpuLimitMillis);
+        Assert.Equal(512_000_000, api.MemoryLimitBytes);
+    }
+
     [Theory]
     [InlineData("250m", 250)]
     [InlineData("15000000n", 15)]

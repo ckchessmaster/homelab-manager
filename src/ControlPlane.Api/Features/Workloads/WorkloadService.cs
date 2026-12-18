@@ -212,6 +212,10 @@ public class WorkloadService : IWorkloadService
                     long? memoryRequestBytes = null;
                     long? memoryLimitBytes = null;
                     int? activePodCount = null;
+                    // Aggregate limits are only meaningful when EVERY active pod defines them
+                    // (e.g. during a rollout an old pod may have limits while a new one does not).
+                    bool cpuLimitsComplete = true;
+                    bool memLimitsComplete = true;
 
                     if (podsByWorkloadKey.TryGetValue(GetWorkloadKey(w.Namespace, w.Kind, w.Name), out var matchedPods) && matchedPods.Count > 0)
                     {
@@ -222,8 +226,10 @@ public class WorkloadService : IWorkloadService
                             if (pod.MemoryUsageBytes.HasValue) memoryUsageBytes = (memoryUsageBytes ?? 0) + pod.MemoryUsageBytes.Value;
                             if (pod.CpuRequestMillis.HasValue) cpuRequestMillis = (cpuRequestMillis ?? 0) + pod.CpuRequestMillis.Value;
                             if (pod.CpuLimitMillis.HasValue) cpuLimitMillis = (cpuLimitMillis ?? 0) + pod.CpuLimitMillis.Value;
+                            else cpuLimitsComplete = false;
                             if (pod.MemoryRequestBytes.HasValue) memoryRequestBytes = (memoryRequestBytes ?? 0) + pod.MemoryRequestBytes.Value;
                             if (pod.MemoryLimitBytes.HasValue) memoryLimitBytes = (memoryLimitBytes ?? 0) + pod.MemoryLimitBytes.Value;
+                            else memLimitsComplete = false;
                         }
                     }
 
@@ -246,9 +252,9 @@ public class WorkloadService : IWorkloadService
                         CpuUsageMillis: cpuUsageMillis,
                         MemoryUsageBytes: memoryUsageBytes,
                         CpuRequestMillis: cpuRequestMillis,
-                        CpuLimitMillis: cpuLimitMillis,
+                        CpuLimitMillis: cpuLimitsComplete ? cpuLimitMillis : null,
                         MemoryRequestBytes: memoryRequestBytes,
-                        MemoryLimitBytes: memoryLimitBytes,
+                        MemoryLimitBytes: memLimitsComplete ? memoryLimitBytes : null,
                         ActivePodCount: activePodCount
                     ));
                 }
