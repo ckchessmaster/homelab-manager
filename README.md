@@ -220,8 +220,6 @@ homelab-manager/
 │   └── skills/                 # Operational skills (controlplane, aspire, etc.)
 ├── charts/
 │   └── controlplane/           # Production Kubernetes Helm chart
-├── deploy/
-│   └── k8s/                    # Base Kubernetes manifests and Kustomize environment overlays
 ├── docs/                       # Architectural design docs, plans, and roadmap
 ├── src/
 │   ├── Aspire/

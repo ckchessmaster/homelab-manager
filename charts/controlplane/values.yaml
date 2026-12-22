@@ -28,6 +28,8 @@ api:
   podSecurityContext:
     runAsNonRoot: true
     fsGroup: 1654
+    seccompProfile:
+      type: RuntimeDefault
 
   securityContext:
     runAsNonRoot: true
@@ -36,7 +38,7 @@ api:
     capabilities:
       drop:
         - ALL
-    readOnlyRootFilesystem: false
+    readOnlyRootFilesystem: true
 
   livenessProbe:
     httpGet:
@@ -110,6 +112,8 @@ frontend:
   podSecurityContext:
     runAsNonRoot: true
     fsGroup: 101
+    seccompProfile:
+      type: RuntimeDefault
 
   securityContext:
     runAsNonRoot: true
@@ -118,7 +122,7 @@ frontend:
     capabilities:
       drop:
         - ALL
-    readOnlyRootFilesystem: false
+    readOnlyRootFilesystem: true
 
   livenessProbe:
     httpGet:

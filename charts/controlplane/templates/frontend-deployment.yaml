@@ -50,10 +50,17 @@ spec:
               mountPath: /etc/nginx/nginx.conf
               subPath: nginx.conf
               readOnly: true
+            # Writable scratch space for nginx.pid and temp paths,
+            # required by readOnlyRootFilesystem: true.
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: nginx-config
           configMap:
             name: {{ include "controlplane.fullname" . }}-frontend-nginx
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
       {{- with .Values.frontend.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

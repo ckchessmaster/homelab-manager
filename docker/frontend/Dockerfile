@@ -24,6 +24,11 @@ COPY docker/frontend/40-configure-csp.sh /docker-entrypoint.d/40-configure-csp.s
 # Copy compiled static distribution into Nginx document root
 COPY --from=build /app/dist /usr/share/nginx/html
 
+# Explicitly declare the non-root runtime user (nginxinc/nginx-unprivileged
+# nginx UID). The numeric UID satisfies image scanners and Kubernetes
+# runAsNonRoot admission checks.
+USER 101
+
 EXPOSE 8080
 
 # Health check probe against local Nginx endpoint
