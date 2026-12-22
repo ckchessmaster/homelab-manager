@@ -47,7 +47,7 @@ ControlPlane is an asynchronous, resilient homelab orchestration platform. It is
 | **Authentication & RBAC** | Generic OIDC (Authentik, Dex) / JWT Bearer | OIDC PKCE for Frontend; ASP.NET Core JWT Bearer validation; composite RBAC (`Viewer`, `Operator`, `Admin`); `AUTH_BYPASS=true` for local development. |
 | **Infrastructure Adapters** | Proxmox, K8s, UniFi, OPNsense, Redfish/iDRAC, Home Assistant | Modular adapters in `Features/Adapters/` with unified config management (`IAdapterConfigService`). |
 | **System Observability** | In-Memory Circular Buffer (2,500) | `Features/SystemLogs/` with live streaming API, multi-level filtering, and UI viewer. |
-| **Packaging & CI/CD** | Docker, Helm, GitHub Actions | Multi-stage OCI Dockerfiles, Helm chart (`charts/controlplane`), Kustomize overlays (`deploy/k8s`), and GitHub Actions workflows (`.github/workflows/`). |
+| **Packaging & CI/CD** | Docker, Helm, GitHub Actions | Multi-stage OCI Dockerfiles, Helm chart (`charts/controlplane`), and GitHub Actions workflows (`.github/workflows/`). |
 | **AI Integration (MCP)** | Model Context Protocol | Built-in streamable HTTP MCP server in `Features/Mcp/` registered at `/mcp` (40+ operational tools). |
 
 ---
@@ -64,8 +64,6 @@ homelab-manager/
 │   └── workflows/              # GitHub Actions CI/CD, image publishing, and security scans
 ├── charts/
 │   └── controlplane/           # Production Kubernetes Helm chart
-├── deploy/
-│   └── k8s/                    # Base Kubernetes manifests and Kustomize environment overlays
 ├── docs/
 │   ├── initial-overview.md     # Technical Design Document (system specifications)
 │   ├── mcp-server.md           # Model Context Protocol server documentation
