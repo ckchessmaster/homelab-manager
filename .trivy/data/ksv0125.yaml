@@ -1,0 +1,14 @@
+# Rego config data for the KSV-0125 "Restrict container images to trusted registries"
+# misconfiguration check (builtin.kubernetes.KSV0125 / uses_untrusted_registry.rego).
+#
+# This chart's container images are published to GitHub Container Registry by
+# .github/workflows/release.yml (ghcr.io/ckchessmaster/controlplane-api and
+# ghcr.io/ckchessmaster/controlplane-frontend), which is NOT in Trivy's built-in
+# trusted-registry defaults (azurecr.io, AWS ECR, gcr.io/us.gcr.io/eu.gcr.io/asia.gcr.io).
+#
+# NOTE: Providing a non-empty `ksv0125.trusted_registries` list OVERRIDES (not
+# extends) the built-in defaults. If chart images are ever mirrored to ACR/ECR/GCR
+# (e.g. via `global.imageRegistry`), add those domains to this list as well.
+ksv0125:
+  trusted_registries:
+    - ghcr.io
