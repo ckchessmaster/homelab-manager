@@ -1,0 +1,25 @@
+# Trivy repository configuration.
+#
+# Trivy auto-detects this file (default `config: trivy.yaml`) when scans run from
+# the repository root, so `trivy config charts/controlplane` picks up the Rego
+# config data and ignore rules below without extra flags.
+#
+# IMPORTANT: the relative paths below resolve against the CURRENT WORKING
+# DIRECTORY, and a missing ignore file is a fatal error (verified against
+# Trivy 0.69.3). Always run scans from the repository root. When scanning from
+# elsewhere, pass every setting explicitly with cwd-resolvable paths, e.g.:
+#   trivy config --config-data <repo>/.trivy/data --ignorefile <repo>/.trivyignore.yaml ...
+#
+# Schema verified against Trivy 0.69.3 `trivy config --generate-default-config`
+# (note: the Rego data key is top-level `rego.data`; there is no
+# `misconfiguration.config-data` key in this version).
+
+# Rego config data, loaded recursively for misconfiguration checks.
+# See .trivy/data/ksv0125.yaml for the KSV-0125 trusted-registry override.
+rego:
+  data:
+    - .trivy/data
+
+# Ignore rules (see .trivyignore.yaml for the documented, path-scoped
+# AVD-KSV-01010 exception for charts/controlplane/templates/configmap.yaml).
+ignorefile: .trivyignore.yaml

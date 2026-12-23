@@ -1,0 +1,52 @@
+# Trivy ignore rules for this repository.
+#
+# Loaded automatically when Trivy runs from the repository root, because the
+# repo-root `trivy.yaml` sets `ignorefile: .trivyignore.yaml`.
+#
+# Schema (verified against Trivy 0.69.3, pkg/result/ignore.go — IgnoreConfig):
+#   .yaml ignore files are MAPPINGS with top-level keys `vulnerabilities`,
+#   `misconfigurations`, `secrets`, `licenses`; each entry supports:
+#     id         exact match against the finding's ID / AVD ID / aliases
+#     paths      doublestar globs matched against the finding's target path
+#                (omit = applies to ALL files — do NOT do that here)
+#     expired_at optional expiration date
+#     statement  human-readable reason (surfaced in "modified findings")
+#
+# NOTE: `paths` are matched against the scan target as reported by Trivy. For
+# `trivy config charts/controlplane` the helm targets are chart-relative
+# (`templates/configmap.yaml`); repo-wide scans (`trivy fs .`, `trivy config .`)
+# report repo-relative paths (`charts/controlplane/templates/configmap.yaml`).
+# Both spellings are therefore listed so the exception stays path-scoped under
+# either invocation style.
+
+misconfigurations:
+  # AVD-KSV-01010 "ConfigMap with sensitive content" [MEDIUM]
+  # (the finding is reported under its bare id KSV-01010; both spellings are
+  # listed so the exception survives ID-normalization changes across Trivy
+  # versions).
+  - id: AVD-KSV-01010
+    paths:
+      - charts/controlplane/templates/configmap.yaml
+      - templates/configmap.yaml
+    statement: >-
+      Non-secret runtime configuration in the controlplane-config ConfigMap.
+      Database__Username is the database login name (the password stays in
+      templates/secret.yaml as Database__Password, or is supplied via
+      database.existingSecret), and Push__VapidSubject defaults to
+      mailto:admin@controlplane.local (the VAPID keys are secrets and stay in
+      templates/secret.yaml). ASPNETCORE_HTTP_PORTS ("8080") and
+      Database__Port ("5432") are false positives that match Trivy's
+      passport-number regex ^[A-Z0-9<]{3,20}$ purely for being short numeric
+      strings. Relocating these values into templates/secret.yaml would not
+      clear the check (the port false positives would still match) and would
+      risk dropping env vars for deployments that set auth.existingSecret
+      (secret.yaml is skipped entirely in that mode).
+  - id: KSV-01010
+    paths:
+      - charts/controlplane/templates/configmap.yaml
+      - templates/configmap.yaml
+    statement: >-
+      Same exception as the AVD-KSV-01010 entry above, listed under the bare
+      finding id: non-secret runtime configuration plus passport-regex false
+      positives in charts/controlplane/templates/configmap.yaml. Real secrets
+      remain exclusively in templates/secret.yaml / existingSecret references.
