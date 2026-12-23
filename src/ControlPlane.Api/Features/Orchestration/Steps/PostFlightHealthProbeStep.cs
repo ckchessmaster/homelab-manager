@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using ControlPlane.Api.Features.Agents;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -143,32 +144,37 @@ public class PostFlightHealthProbeStep : IJobStep
                                 throw new TimeoutException($"HTTP probe to '{rawUrl}' timed out after {_probeTimeout.TotalSeconds:0.#}s.");
                             }
 
-                            if (!response.IsSuccessStatusCode)
+                            // Dispose promptly so retried/failed responses don't hold sockets open
+                            // until finalizer/GC pressure.
+                            using (response)
                             {
-                                var httpMsg = $"Endpoint '{rawUrl}' returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase})";
-
-                                if (IsRetryableProbeStatusCode(response.StatusCode))
+                                if (!response.IsSuccessStatusCode)
                                 {
-                                    if (isLastAttempt)
+                                    var httpMsg = $"Endpoint '{rawUrl}' returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase})";
+
+                                    if (IsRetryableProbeStatusCode(response.StatusCode))
                                     {
-                                        await context.EmitLogAsync("system", $"[HEALTH] Error: {httpMsg}", ct);
-                                        return JobStepResult.Failed($"Synthetic health probe failed: {httpMsg}");
+                                        if (isLastAttempt)
+                                        {
+                                            await context.EmitLogAsync("system", $"[HEALTH] Error: {httpMsg}", ct);
+                                            return JobStepResult.Failed($"Synthetic health probe failed: {httpMsg}");
+                                        }
+
+                                        await context.EmitLogAsync(
+                                            "system",
+                                            $"[HEALTH] Warning: Probe to '{rawUrl}' failed transiently (attempt {attempt}/{_maxProbeAttempts}): {httpMsg}. Retrying in {_probeRetryDelay.TotalSeconds:0}s...",
+                                            ct);
+                                        await Task.Delay(_probeRetryDelay, ct);
+                                        continue;
                                     }
 
-                                    await context.EmitLogAsync(
-                                        "system",
-                                        $"[HEALTH] Warning: Probe to '{rawUrl}' failed transiently (attempt {attempt}/{_maxProbeAttempts}): {httpMsg}. Retrying in {_probeRetryDelay.TotalSeconds:0}s...",
-                                        ct);
-                                    await Task.Delay(_probeRetryDelay, ct);
-                                    continue;
+                                    // Deterministic 4xx (401/403/404...): fail fast without wasting retries.
+                                    await context.EmitLogAsync("system", $"[HEALTH] Error: {httpMsg}", ct);
+                                    return JobStepResult.Failed($"Synthetic health probe failed: {httpMsg}");
                                 }
 
-                                // Deterministic 4xx (401/403/404...): fail fast without wasting retries.
-                                await context.EmitLogAsync("system", $"[HEALTH] Error: {httpMsg}", ct);
-                                return JobStepResult.Failed($"Synthetic health probe failed: {httpMsg}");
+                                await context.EmitLogAsync("system", $"[HEALTH] HTTP probe to '{rawUrl}' returned {(int)response.StatusCode} OK.", ct);
                             }
-
-                            await context.EmitLogAsync("system", $"[HEALTH] HTTP probe to '{rawUrl}' returned {(int)response.StatusCode} OK.", ct);
                         }
 
                         break; // Probe succeeded
@@ -208,7 +214,27 @@ public class PostFlightHealthProbeStep : IJobStep
     }
 
     private static bool IsTransientProbeException(Exception ex) =>
-        ex is TimeoutException or SocketException or HttpRequestException;
+        ex is TimeoutException or SocketException
+        || (ex is HttpRequestException httpEx && !IsPermanentTlsFailure(httpEx));
+
+    private static bool IsPermanentTlsFailure(HttpRequestException ex)
+    {
+        // A TLS handshake/authentication failure (self-signed, expired, or untrusted certificate)
+        // is a deterministic configuration problem, not a transient post-reboot condition:
+        // retrying will never fix it.
+        var inner = ex.InnerException;
+        for (var depth = 0; inner is not null && depth < 10; depth++)
+        {
+            if (inner is AuthenticationException)
+            {
+                return true;
+            }
+
+            inner = inner.InnerException;
+        }
+
+        return false;
+    }
 
     private static bool IsRetryableProbeStatusCode(HttpStatusCode statusCode) =>
         statusCode == HttpStatusCode.TooManyRequests

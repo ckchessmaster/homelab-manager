@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Text;
 using ControlPlane.Api.Features.Adapters.Kubernetes;
 using ControlPlane.Api.Features.Adapters.Proxmox;
@@ -1294,7 +1295,7 @@ public class TemporalWorkflowTests : IDisposable
         var logEmitter = new TestWorkflowLogEmitter();
         var activities = CreateHealthProbeActivities(new TestCommandExecutor(), logEmitter);
 
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        var ex = await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
             activities.RunHealthProbesAsync(new HealthProbeInput(
                 Guid.NewGuid(),
                 Guid.NewGuid(),
@@ -1349,7 +1350,7 @@ public class TemporalWorkflowTests : IDisposable
         var logEmitter = new TestWorkflowLogEmitter();
         var activities = CreateHealthProbeActivities(new TestCommandExecutor(), logEmitter);
 
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        var ex = await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
             activities.RunHealthProbesAsync(new HealthProbeInput(
                 Guid.NewGuid(),
                 Guid.NewGuid(),
@@ -1422,5 +1423,124 @@ public class TemporalWorkflowTests : IDisposable
         {
             tcpListener.Stop();
         }
+    }
+
+    [Theory]
+    [InlineData("192.168.1.50:8080")]      // missing scheme
+    [InlineData("not a url at all")]      // garbage input
+    [InlineData("tcp://192.168.1.50")]    // tcp:// without an explicit port
+    [InlineData("ftp://192.168.1.50:21")] // unsupported scheme
+    [InlineData("tcp://")]                // empty host
+    public async Task HealthProbeActivities_MalformedProbeUrl_FailsFastWithoutRetry(string malformedUrl)
+    {
+        // Free-text probe URL entry in the launcher means operators can typo a URL. Malformed
+        // URLs are deterministic configuration errors: the activity must fail fast with a clear
+        // message instead of throwing retryable errors that burn the 5-attempt (~2.5 min) retry
+        // budget before triggering a Proxmox snapshot rollback.
+        var logEmitter = new TestWorkflowLogEmitter();
+        var activities = CreateHealthProbeActivities(new TestCommandExecutor(), logEmitter);
+
+        var result = await activities.RunHealthProbesAsync(new HealthProbeInput(
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            "node-01",
+            "ubuntu",
+            ProbeUrls: new List<string> { malformedUrl },
+            ProbeTimeoutSeconds: 1));
+
+        Assert.False(result.Success);
+        Assert.Contains("Synthetic health probe error", result.Message);
+        Assert.Contains(malformedUrl, result.Message);
+        Assert.DoesNotContain("transiently", result.Message, StringComparison.OrdinalIgnoreCase);
+        // No retry scheduling: fail-fast must not emit any "Retrying" log lines.
+        Assert.DoesNotContain(logEmitter.Logs, l => l.Line.Contains("Retrying"));
+        Assert.Contains(logEmitter.Logs, l => l.Line.Contains("Error") && l.Line.Contains(malformedUrl));
+    }
+
+    [Fact]
+    public async Task HealthProbeActivities_MalformedUrl_FailsFast_BeforeValidProbesInSameList()
+    {
+        // A malformed URL later in the list still fails fast even when an earlier probe would
+        // have succeeded — deterministic errors never consume retry attempts.
+        var tcpListener = new TcpListener(IPAddress.Loopback, 0);
+        tcpListener.Start();
+        var tcpPort = ((IPEndPoint)tcpListener.LocalEndpoint).Port;
+
+        try
+        {
+            var logEmitter = new TestWorkflowLogEmitter();
+            var activities = CreateHealthProbeActivities(new TestCommandExecutor(), logEmitter);
+
+            var result = await activities.RunHealthProbesAsync(new HealthProbeInput(
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                "node-01",
+                "ubuntu",
+                ProbeUrls: new List<string> { $"tcp://127.0.0.1:{tcpPort}", "missing-scheme:8080" },
+                ProbeTimeoutSeconds: 1));
+
+            Assert.False(result.Success);
+            Assert.Contains("Synthetic health probe error", result.Message);
+            Assert.DoesNotContain(logEmitter.Logs, l => l.Line.Contains("Retrying"));
+        }
+        finally
+        {
+            tcpListener.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task HealthProbeActivities_PermanentTlsFailure_FailsFastWithoutRetry()
+    {
+        // A TLS certificate validation failure is deterministic: it must not be retried as if it
+        // were a transient post-reboot connectivity issue.
+        var logEmitter = new TestWorkflowLogEmitter();
+
+        // Build an HttpRequestException carrying a TLS AuthenticationException in its inner chain,
+        // the shape SocketsHttpHandler produces for certificate validation failures.
+        var tlsFailure = new HttpRequestException(
+            "SSL handshake failed",
+            new IOException("AuthenticationException", new AuthenticationException("The remote certificate is invalid.")));
+
+        var services = new ServiceCollection();
+        services.AddHttpClient();
+        var sp = services.BuildServiceProvider();
+        var activities = new HealthProbeActivities(
+            new TestCommandExecutor(),
+            new ThrowingHttpClientFactory(tlsFailure),
+            logEmitter,
+            NullLogger<HealthProbeActivities>.Instance);
+
+        var result = await activities.RunHealthProbesAsync(new HealthProbeInput(
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            "node-01",
+            "ubuntu",
+            ProbeUrls: new List<string> { "https://127.0.0.1:8443/healthz" },
+            ProbeTimeoutSeconds: 5));
+
+        Assert.False(result.Success);
+        Assert.Contains("Synthetic health probe error", result.Message);
+        Assert.DoesNotContain("transiently", result.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(logEmitter.Logs, l => l.Line.Contains("Retrying"));
+    }
+
+    private sealed class ThrowingHttpClientFactory : IHttpClientFactory
+    {
+        private readonly Exception _exception;
+
+        public ThrowingHttpClientFactory(Exception exception) => _exception = exception;
+
+        public HttpClient CreateClient(string? name = null) => new HttpClient(new ThrowingHandler(_exception));
+    }
+
+    private sealed class ThrowingHandler : HttpMessageHandler
+    {
+        private readonly Exception _exception;
+
+        public ThrowingHandler(Exception exception) => _exception = exception;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => throw _exception;
     }
 }

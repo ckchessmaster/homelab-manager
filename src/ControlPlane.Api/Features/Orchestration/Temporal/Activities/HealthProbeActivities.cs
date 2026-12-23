@@ -1,4 +1,5 @@
 using System.Net.Sockets;
+using System.Security.Authentication;
 using ControlPlane.Api.Features.Agents;
 using ControlPlane.Api.Features.Orchestration.Temporal.Activities.Models;
 using Temporalio.Activities;
@@ -101,6 +102,19 @@ public class HealthProbeActivities : IHealthProbeActivities
 
             foreach (var rawUrl in effectiveUrls.Distinct())
             {
+                // Validate the probe URL up front so deterministic configuration mistakes (missing
+                // scheme, unsupported scheme, tcp:// without an explicit port, ...) fail fast with a
+                // clear message instead of burning the full Temporal retry budget (~2.5 min) before
+                // triggering a Saga rollback. Validation happens before any network I/O, so it is
+                // also safe for tests and offline operators.
+                var validationError = ValidateProbeUrl(rawUrl);
+                if (validationError is not null)
+                {
+                    var msg = $"Probe to '{rawUrl}' failed: {validationError}";
+                    await _logEmitter.EmitLogAsync(input.JobId, "system", $"[HEALTH] Error: {msg}", activityCt);
+                    return new HealthProbeResult(false, $"Synthetic health probe error: {msg}", probeDetails);
+                }
+
                 try
                 {
                     if (rawUrl.StartsWith("tcp://", StringComparison.OrdinalIgnoreCase))
@@ -115,7 +129,7 @@ public class HealthProbeActivities : IHealthProbeActivities
                         using var cts = CancellationTokenSource.CreateLinkedTokenSource(activityCt);
                         cts.CancelAfter(timeout);
 
-                        var response = await httpClient.GetAsync(rawUrl, cts.Token);
+                        using var response = await httpClient.GetAsync(rawUrl, cts.Token);
                         if (!response.IsSuccessStatusCode)
                         {
                             var statusCode = (int)response.StatusCode;
@@ -135,7 +149,7 @@ public class HealthProbeActivities : IHealthProbeActivities
                                     "system",
                                     $"[HEALTH] Warning (attempt {attempt}): {transientMsg} Retrying...",
                                     activityCt);
-                                throw new InvalidOperationException(transientMsg);
+                                throw new TransientProbeException(transientMsg);
                             }
 
                             // Deterministic 4xx (401/403/404...): fail fast without wasting retries.
@@ -182,7 +196,7 @@ public class HealthProbeActivities : IHealthProbeActivities
                         activityCt);
                     throw;
                 }
-                catch (Exception ex) when (ex is SocketException or HttpRequestException)
+                catch (Exception ex) when (ex is SocketException || (ex is HttpRequestException httpEx && !IsPermanentTlsFailure(httpEx)))
                 {
                     // Transient network error (connection refused/reset while the host is still
                     // settling post-reboot): throw so the Temporal RetryPolicy re-attempts.
@@ -196,11 +210,13 @@ public class HealthProbeActivities : IHealthProbeActivities
                         "system",
                         $"[HEALTH] Warning (attempt {attempt}): {transientMsg} Retrying...",
                         activityCt);
-                    throw new InvalidOperationException(transientMsg, ex);
+                    throw new TransientProbeException(transientMsg, ex);
                 }
-                catch (UriFormatException ex)
+                catch (Exception ex) when (ex is not TransientProbeException and not TimeoutException)
                 {
-                    // Deterministic configuration error (malformed probe URL): fail fast.
+                    // Deterministic failure (malformed URL, unsupported scheme, invalid port,
+                    // permanent TLS validation failure, ...): fail fast with the underlying error
+                    // instead of consuming the retry budget and triggering a rollback.
                     var msg = $"Probe to '{rawUrl}' failed: {ex.Message}";
                     await _logEmitter.EmitLogAsync(input.JobId, "system", $"[HEALTH] Error: {msg}", activityCt);
                     return new HealthProbeResult(false, $"Synthetic health probe error: {msg}", probeDetails);
@@ -242,5 +258,86 @@ public class HealthProbeActivities : IHealthProbeActivities
             // timeout, not a cancellation. Report it explicitly so logs and retry messages are accurate.
             throw new TimeoutException($"TCP probe to '{tcpUrl}' timed out after {timeout.TotalSeconds:0.#}s.");
         }
+    }
+
+    /// <summary>
+    /// Signals a transient synthetic probe failure that the Temporal RetryPolicy should re-attempt.
+    /// Derives from <see cref="InvalidOperationException"/> so existing error handling and tests
+    /// remain compatible, but is a distinct type so the fail-fast catch-all in
+    /// <see cref="RunHealthProbesAsync"/> never mistakes an intentional retry signal for a
+    /// deterministic configuration error.
+    /// </summary>
+    private sealed class TransientProbeException : InvalidOperationException
+    {
+        public TransientProbeException(string message, Exception? innerException = null)
+            : base(message, innerException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// Deterministically validates a synthetic probe URL before any network I/O is attempted.
+    /// Returns null when the URL is well-formed, otherwise a human-readable error explaining why.
+    /// </summary>
+    private static string? ValidateProbeUrl(string rawUrl)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl))
+        {
+            return "URL is empty.";
+        }
+
+        Uri uri;
+        try
+        {
+            uri = new Uri(rawUrl);
+        }
+        catch (Exception ex) when (ex is UriFormatException or InvalidOperationException)
+        {
+            return $"invalid URL ({ex.Message})";
+        }
+
+        if (string.IsNullOrEmpty(uri.Host))
+        {
+            return "URL is missing a host.";
+        }
+
+        if (rawUrl.StartsWith("tcp://", StringComparison.OrdinalIgnoreCase))
+        {
+            // The tcp scheme has no well-known default port: require an explicit one. A missing
+            // port otherwise surfaces as ArgumentOutOfRangeException deep inside ConnectAsync.
+            if (uri.Port < 1 || uri.Port > 65535)
+            {
+                return "tcp:// probes must include an explicit port (e.g. tcp://192.168.1.50:22).";
+            }
+
+            return null;
+        }
+
+        if (!uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase)
+            && !uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"unsupported scheme '{uri.Scheme}' (expected http, https, or tcp).";
+        }
+
+        return null;
+    }
+
+    private static bool IsPermanentTlsFailure(HttpRequestException ex)
+    {
+        // A TLS handshake/authentication failure (self-signed, expired, or untrusted certificate)
+        // is a deterministic configuration problem, not a transient post-reboot condition:
+        // retrying will never fix it, so it must not consume the retry budget.
+        var inner = ex.InnerException;
+        for (var depth = 0; inner is not null && depth < 10; depth++)
+        {
+            if (inner is AuthenticationException)
+            {
+                return true;
+            }
+
+            inner = inner.InnerException;
+        }
+
+        return false;
     }
 }
