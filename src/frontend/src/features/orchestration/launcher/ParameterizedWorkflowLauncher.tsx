@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   Sparkles,
   Play,
@@ -14,6 +14,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { HostSelectorSection } from './sections/HostSelectorSection'
+import { HealthProbesSection } from './sections/HealthProbesSection'
 import { LiveDagPreview } from './LiveDagPreview'
 import { startTemporalWorkflow } from '../../../api/temporal'
 import { createJob } from '../../../api/jobs'
@@ -65,7 +66,30 @@ export function ParameterizedWorkflowLauncher({
   const snapshotName = effectiveHost ? `pre-upgrade-${effectiveHost.hostname}` : ''
   const k8sNodeName = effectiveHost?.hostname || ''
   const alwaysReboot = false
-  const probeUrls = effectiveHost?.ipAddress ? [`tcp://${effectiveHost.ipAddress}:22`] : []
+
+  // Synthetic health probes: seeded with an SSH probe for the selected host, but fully
+  // editable/removable by the operator via HealthProbesSection.
+  const [probeUrls, setProbeUrls] = useState<string[]>(() =>
+    initialHost?.ipAddress ? [`tcp://${initialHost.ipAddress}:22`] : []
+  )
+
+  // Re-seed probes when the selected host changes so the SSH probe tracks the target.
+  const seededHostKey = effectiveHost?.ipAddress ?? ''
+  const [lastSeededHostKey, setLastSeededHostKey] = useState(seededHostKey)
+  useEffect(() => {
+    if (seededHostKey !== lastSeededHostKey) {
+      setLastSeededHostKey(seededHostKey)
+      setProbeUrls(seededHostKey ? [`tcp://${seededHostKey}:22`] : [])
+    }
+  }, [seededHostKey, lastSeededHostKey])
+
+  const handleAddProbe = (url: string) => {
+    setProbeUrls((prev) => (prev.includes(url) ? prev : [...prev, url]))
+  }
+
+  const handleRemoveProbe = (index: number) => {
+    setProbeUrls((prev) => prev.filter((_, i) => i !== index))
+  }
 
   const activeJobsByHost = useActiveJobsByHost()
   const activeJobForTarget = effectiveHost ? activeJobsByHost.get(effectiveHost.id) : null
@@ -330,10 +354,18 @@ export function ParameterizedWorkflowLauncher({
                   </div>
                   <div className="flex items-center gap-2">
                     <Activity className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span>Synthetic health probes auto-configured</span>
+                    <span>Synthetic health probes seeded (editable below)</span>
                   </div>
                 </div>
               </div>
+
+              {/* Editable Synthetic Health Probes */}
+              <HealthProbesSection
+                probeUrls={probeUrls}
+                onAddProbe={handleAddProbe}
+                onRemoveProbe={handleRemoveProbe}
+                hostIp={effectiveHost?.ipAddress}
+              />
             </div>
           </div>
 

@@ -12,7 +12,8 @@ public record HostUpgradeWorkflowInput(
     List<string>? ProbeUrls = null,
     string? SnapshotName = null,
     string? K8sNodeName = null,
-    int PostDrainReadyTimeoutSeconds = 90);
+    int PostDrainReadyTimeoutSeconds = 90,
+    int ProbeTimeoutSeconds = 15);
 
 public record HostUpgradeWorkflowResult(
     bool Success,

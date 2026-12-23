@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text.Json;
 using ControlPlane.Api.Features.Adapters.Proxmox;
@@ -539,6 +540,186 @@ public class DeterministicRebootTests
 
         Assert.False(result.Success);
         Assert.Contains("Failed units: containerd.service", result.Message);
+    }
+
+    /// <summary>
+    /// Lightweight DI harness for PostFlightHealthProbeStep tests that does not require the
+    /// full WebApplicationFactory host (keeps these tests fast and sandbox-friendly).
+    /// </summary>
+    private sealed class ProbeStepHarness : IDisposable
+    {
+        private readonly string _dbFile;
+        private readonly ServiceProvider _serviceProvider;
+
+        public JobExecutionContext Context { get; }
+
+        public ProbeStepHarness(HostEntity host, UpdateJob job, IAgentCommandExecutor executor)
+        {
+            _dbFile = Path.Combine(Path.GetTempPath(), $"cp-test-probe-{Guid.NewGuid():N}.db");
+
+            var seedOptions = new DbContextOptionsBuilder<ControlPlaneDbContext>()
+                .UseSqlite($"Data Source={_dbFile}")
+                .UseSnakeCaseNamingConvention()
+                .Options;
+            using (var db = new ControlPlaneDbContext(seedOptions))
+            {
+                db.Database.EnsureCreated();
+                db.Hosts.Add(host);
+                db.UpdateJobs.Add(job);
+                db.SaveChanges();
+            }
+
+            var services = new ServiceCollection();
+            services.AddSignalR();
+            services.AddHttpClient();
+            services.AddDbContext<ControlPlaneDbContext>(options =>
+                options.UseSqlite($"Data Source={_dbFile}").UseSnakeCaseNamingConvention());
+            _serviceProvider = services.BuildServiceProvider();
+
+            Context = new JobExecutionContext(
+                job,
+                host,
+                _serviceProvider.GetRequiredService<IServiceScopeFactory>(),
+                _serviceProvider.GetRequiredService<IHubContext<JobLogHub, IJobClient>>(),
+                executor,
+                new AgentConnectionManager(NullLogger<AgentConnectionManager>.Instance),
+                NullLogger.Instance);
+        }
+
+        public void Dispose()
+        {
+            _serviceProvider.Dispose();
+            if (File.Exists(_dbFile))
+            {
+                try { File.Delete(_dbFile); } catch { }
+            }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "RebootIntegration")]
+    public async Task PostFlightHealthProbeStep_RetriesTransientTcpRefusal_AndSucceedsOnLaterAttempt()
+    {
+        var hostId = Guid.NewGuid();
+        var jobId = Guid.NewGuid();
+        var host = new HostEntity { Id = hostId, Hostname = "settling-probe-node", IpAddress = "192.168.1.150", OsFamily = "linux_debian", TargetType = "baremetal" };
+        var job = new UpdateJob { Id = jobId, TargetHostId = hostId, Status = UpdateJobState.Verifying };
+        var mockExecutor = new MockCommandExecutor
+        {
+            OnExecute = (hId, jId, cmd, args) => new AgentCommandResult(true, 0, null)
+        };
+
+        using var harness = new ProbeStepHarness(host, job, mockExecutor);
+
+        // Reserve a port then release it: the first probe attempt is refused while the
+        // (simulated) host is still settling post-reboot. A listener started mid-retry
+        // window must let a later attempt succeed instead of failing the pipeline.
+        int port;
+        {
+            var tmp = new TcpListener(IPAddress.Loopback, 0);
+            tmp.Start();
+            port = ((IPEndPoint)tmp.LocalEndpoint).Port;
+            tmp.Stop();
+        }
+
+        using var lateListener = new TcpListener(IPAddress.Loopback, port);
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(100);
+            try { lateListener.Start(); } catch { }
+        });
+
+        var step = new PostFlightHealthProbeStep(
+            probeUrls: new[] { $"tcp://127.0.0.1:{port}" },
+            probeTimeout: TimeSpan.FromSeconds(2),
+            maxProbeAttempts: 3,
+            probeRetryDelay: TimeSpan.FromMilliseconds(300));
+
+        var result = await step.ExecuteAsync(harness.Context, CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.Equal(UpdateJobState.Completed, result.TargetState);
+    }
+
+    [Fact]
+    [Trait("Category", "RebootIntegration")]
+    public async Task PostFlightHealthProbeStep_PersistentProbeTimeout_FailsWithClearTimeoutMessage()
+    {
+        var hostId = Guid.NewGuid();
+        var jobId = Guid.NewGuid();
+        var host = new HostEntity { Id = hostId, Hostname = "hung-probe-node", IpAddress = "192.168.1.151", OsFamily = "linux_debian", TargetType = "baremetal" };
+        var job = new UpdateJob { Id = jobId, TargetHostId = hostId, Status = UpdateJobState.Verifying };
+        var mockExecutor = new MockCommandExecutor
+        {
+            OnExecute = (hId, jId, cmd, args) => new AgentCommandResult(true, 0, null)
+        };
+
+        using var harness = new ProbeStepHarness(host, job, mockExecutor);
+
+        // Silent server: accepts the TCP connection but never responds, so every probe
+        // attempt hits the local per-probe timeout.
+        var silentListener = new TcpListener(IPAddress.Loopback, 0);
+        silentListener.Start();
+        var port = ((IPEndPoint)silentListener.LocalEndpoint).Port;
+
+        try
+        {
+            var step = new PostFlightHealthProbeStep(
+                probeUrls: new[] { $"http://127.0.0.1:{port}/healthz" },
+                probeTimeout: TimeSpan.FromSeconds(1),
+                maxProbeAttempts: 2,
+                probeRetryDelay: TimeSpan.FromMilliseconds(50));
+
+            var result = await step.ExecuteAsync(harness.Context, CancellationToken.None);
+
+            Assert.False(result.Success);
+            Assert.Contains("timed out after", result.Message);
+            Assert.DoesNotContain("The operation was canceled", result.Message, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            silentListener.Stop();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "RebootIntegration")]
+    public async Task PostFlightHealthProbeStep_PropagatesCallerCancellation()
+    {
+        var hostId = Guid.NewGuid();
+        var jobId = Guid.NewGuid();
+        var host = new HostEntity { Id = hostId, Hostname = "cancelled-probe-node", IpAddress = "192.168.1.152", OsFamily = "linux_debian", TargetType = "baremetal" };
+        var job = new UpdateJob { Id = jobId, TargetHostId = hostId, Status = UpdateJobState.Verifying };
+        var mockExecutor = new MockCommandExecutor
+        {
+            OnExecute = (hId, jId, cmd, args) => new AgentCommandResult(true, 0, null)
+        };
+
+        using var harness = new ProbeStepHarness(host, job, mockExecutor);
+
+        // Silent server keeps the HTTP probe blocked until the caller cancels.
+        var silentListener = new TcpListener(IPAddress.Loopback, 0);
+        silentListener.Start();
+        var port = ((IPEndPoint)silentListener.LocalEndpoint).Port;
+
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+            var step = new PostFlightHealthProbeStep(
+                probeUrls: new[] { $"http://127.0.0.1:{port}/healthz" },
+                probeTimeout: TimeSpan.FromSeconds(30),
+                maxProbeAttempts: 5,
+                probeRetryDelay: TimeSpan.FromMilliseconds(50));
+
+            // Caller cancellation must propagate cleanly (TaskCanceledException is an
+            // OperationCanceledException) instead of being swallowed or mislabeled.
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                step.ExecuteAsync(harness.Context, cts.Token));
+        }
+        finally
+        {
+            silentListener.Stop();
+        }
     }
 
     // =========================================================================

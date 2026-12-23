@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Net.Sockets;
+using System.Text;
 using ControlPlane.Api.Features.Adapters.Kubernetes;
 using ControlPlane.Api.Features.Adapters.Proxmox;
 using ControlPlane.Api.Features.Agents;
@@ -257,6 +259,114 @@ public class TemporalWorkflowTests : IDisposable
             Task.FromResult(new System.Net.WebSockets.WebSocketReceiveResult(0, System.Net.WebSockets.WebSocketMessageType.Text, true));
         public override Task SendAsync(ArraySegment<byte> buffer, System.Net.WebSockets.WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken) =>
             Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Minimal loopback TCP server that accepts connections and replies with a fixed raw HTTP response.
+    /// Used to exercise synthetic HTTP health probes deterministically (200/404/503) without real endpoints.
+    /// </summary>
+    private sealed class StatusStubServer : IDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Task _acceptLoop;
+
+        public int Port { get; }
+
+        public StatusStubServer(string rawHttpResponse)
+        {
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _acceptLoop = Task.Run(() => AcceptAndServeAsync(rawHttpResponse));
+        }
+
+        private async Task AcceptAndServeAsync(string rawHttpResponse)
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync();
+                }
+                catch
+                {
+                    break; // Listener stopped/disposed
+                }
+
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await client.GetStream().WriteAsync(Encoding.ASCII.GetBytes(rawHttpResponse), CancellationToken.None);
+                    }
+                    catch
+                    {
+                        // Client disconnected before the response was fully written
+                    }
+                    finally
+                    {
+                        try { client.Dispose(); } catch { }
+                    }
+                });
+            }
+        }
+
+        public void Dispose()
+        {
+            _cts.Cancel();
+            try { _listener.Stop(); } catch { }
+            try { _acceptLoop.Wait(TimeSpan.FromSeconds(2)); } catch { }
+            _cts.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Saturates the accept queue of a minimal-backlog listening socket so subsequent TCP connects
+    /// hang (SYNs silently dropped) instead of being refused — simulating a host whose network stack
+    /// is not yet accepting connections shortly after a reboot.
+    /// </summary>
+    private sealed class SaturatedBacklogListener : IDisposable
+    {
+        private readonly Socket _listenSocket;
+        private readonly List<TcpClient> _fillers = new();
+
+        public int Port { get; }
+
+        public SaturatedBacklogListener(int fillerAttempts = 8, int fillerTimeoutMs = 400)
+        {
+            _listenSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            _listenSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            _listenSocket.Listen(1);
+            Port = ((IPEndPoint)_listenSocket.LocalEndPoint).Port;
+
+            // Fill the accept queue until a connect attempt hangs (queue saturated).
+            for (var i = 0; i < fillerAttempts; i++)
+            {
+                var filler = new TcpClient();
+                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(fillerTimeoutMs));
+                try
+                {
+                    filler.ConnectAsync(IPAddress.Loopback, Port, cts.Token).GetAwaiter().GetResult();
+                    _fillers.Add(filler);
+                }
+                catch
+                {
+                    try { filler.Dispose(); } catch { }
+                    break;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            foreach (var filler in _fillers)
+            {
+                try { filler.Dispose(); } catch { }
+            }
+            try { _listenSocket.Close(); } catch { }
+        }
     }
 
     [Fact]
@@ -1128,5 +1238,189 @@ public class TemporalWorkflowTests : IDisposable
             activities.RunHealthProbesAsync(new HealthProbeInput(Guid.NewGuid(), Guid.NewGuid(), "node-01", "ubuntu")));
 
         Assert.Contains("Transient agent connectivity issue", ex.Message);
+    }
+
+    private static HealthProbeActivities CreateHealthProbeActivities(
+        TestCommandExecutor cmdExec,
+        TestWorkflowLogEmitter logEmitter)
+    {
+        var services = new ServiceCollection();
+        services.AddHttpClient();
+        var sp = services.BuildServiceProvider();
+        return new HealthProbeActivities(
+            cmdExec,
+            sp.GetRequiredService<IHttpClientFactory>(),
+            logEmitter,
+            NullLogger<HealthProbeActivities>.Instance);
+    }
+
+    [Fact]
+    public async Task HealthProbeActivities_TcpProbeTimeout_ThrowsClearTimeoutExceptionNotCancellation()
+    {
+        // A host whose network stack is still settling post-reboot drops SYNs instead of
+        // refusing: the probe must report an explicit timeout (retryable), never
+        // "The operation was canceled." which previously aborted the workflow on attempt 1.
+        using var saturated = new SaturatedBacklogListener();
+        var logEmitter = new TestWorkflowLogEmitter();
+        var activities = CreateHealthProbeActivities(new TestCommandExecutor(), logEmitter);
+
+        var ex = await Assert.ThrowsAsync<TimeoutException>(() =>
+            activities.RunHealthProbesAsync(new HealthProbeInput(
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                "node-01",
+                "ubuntu",
+                ProbeUrls: new List<string> { $"tcp://127.0.0.1:{saturated.Port}" },
+                ProbeTimeoutSeconds: 1)));
+
+        Assert.Contains("timed out after", ex.Message);
+        Assert.DoesNotContain("operation was canceled", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(logEmitter.Logs, l => l.Line.Contains("timed out after") && l.Line.Contains("Retrying"));
+    }
+
+    [Fact]
+    public async Task HealthProbeActivities_TcpProbeConnectionRefused_ThrowsRetryableInvalidOperationException()
+    {
+        // Connection refused while the host is still booting is transient: the activity must
+        // throw (so the Temporal RetryPolicy re-attempts) instead of returning a failed result.
+        int closedPort;
+        {
+            var tmp = new TcpListener(IPAddress.Loopback, 0);
+            tmp.Start();
+            closedPort = ((IPEndPoint)tmp.LocalEndpoint).Port;
+            tmp.Stop();
+        }
+
+        var logEmitter = new TestWorkflowLogEmitter();
+        var activities = CreateHealthProbeActivities(new TestCommandExecutor(), logEmitter);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            activities.RunHealthProbesAsync(new HealthProbeInput(
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                "node-01",
+                "ubuntu",
+                ProbeUrls: new List<string> { $"tcp://127.0.0.1:{closedPort}" },
+                ProbeTimeoutSeconds: 5)));
+
+        Assert.Contains("failed transiently", ex.Message);
+        Assert.Contains($"tcp://127.0.0.1:{closedPort}", ex.Message);
+        Assert.Contains(logEmitter.Logs, l => l.Line.Contains("Retrying"));
+    }
+
+    [Fact]
+    public async Task HealthProbeActivities_HttpProbeTimeout_ThrowsClearTimeoutExceptionNotCancellation()
+    {
+        // Server accepts the TCP connection but never responds: the HTTP probe must surface
+        // an explicit per-probe timeout rather than a mislabeled cancellation.
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        try
+        {
+            var logEmitter = new TestWorkflowLogEmitter();
+            var activities = CreateHealthProbeActivities(new TestCommandExecutor(), logEmitter);
+
+            var ex = await Assert.ThrowsAsync<TimeoutException>(() =>
+                activities.RunHealthProbesAsync(new HealthProbeInput(
+                    Guid.NewGuid(),
+                    Guid.NewGuid(),
+                    "node-01",
+                    "ubuntu",
+                    ProbeUrls: new List<string> { $"http://127.0.0.1:{port}/healthz" },
+                    ProbeTimeoutSeconds: 1)));
+
+            Assert.Contains("timed out after", ex.Message);
+            Assert.DoesNotContain("operation was canceled", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(logEmitter.Logs, l => l.Line.Contains("timed out after") && l.Line.Contains("Retrying"));
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task HealthProbeActivities_HttpProbe503_ThrowsRetryableInvalidOperationException()
+    {
+        // 503 while a service is still settling after reboot is retryable.
+        using var server = new StatusStubServer("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        var logEmitter = new TestWorkflowLogEmitter();
+        var activities = CreateHealthProbeActivities(new TestCommandExecutor(), logEmitter);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            activities.RunHealthProbesAsync(new HealthProbeInput(
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                "node-01",
+                "ubuntu",
+                ProbeUrls: new List<string> { $"http://127.0.0.1:{server.Port}/healthz" },
+                ProbeTimeoutSeconds: 5)));
+
+        Assert.Contains("failed transiently", ex.Message);
+        Assert.Contains("503", ex.Message);
+        Assert.Contains(logEmitter.Logs, l => l.Line.Contains("Retrying"));
+    }
+
+    [Fact]
+    public async Task HealthProbeActivities_HttpProbe404_FailsFastWithoutRetry()
+    {
+        // A deterministic 4xx is a real configuration/deployment problem: fail fast
+        // with HealthProbeResult(false) instead of burning the retry budget.
+        using var server = new StatusStubServer("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        var logEmitter = new TestWorkflowLogEmitter();
+        var activities = CreateHealthProbeActivities(new TestCommandExecutor(), logEmitter);
+
+        var result = await activities.RunHealthProbesAsync(new HealthProbeInput(
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            "node-01",
+            "ubuntu",
+            ProbeUrls: new List<string> { $"http://127.0.0.1:{server.Port}/healthz" },
+            ProbeTimeoutSeconds: 5));
+
+        Assert.False(result.Success);
+        Assert.Contains("404", result.Message);
+        Assert.DoesNotContain("transiently", result.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(logEmitter.Logs, l => l.Line.Contains("Error") && l.Line.Contains("404"));
+    }
+
+    [Fact]
+    public async Task HealthProbeActivities_SyntheticProbes_Succeed_OnHappyPath()
+    {
+        var tcpListener = new TcpListener(IPAddress.Loopback, 0);
+        tcpListener.Start();
+        var tcpPort = ((IPEndPoint)tcpListener.LocalEndpoint).Port;
+
+        using var httpServer = new StatusStubServer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+
+        try
+        {
+            var logEmitter = new TestWorkflowLogEmitter();
+            var activities = CreateHealthProbeActivities(new TestCommandExecutor(), logEmitter);
+
+            var result = await activities.RunHealthProbesAsync(new HealthProbeInput(
+                Guid.NewGuid(),
+                Guid.NewGuid(),
+                "node-01",
+                "ubuntu",
+                ProbeUrls: new List<string>
+                {
+                    $"tcp://127.0.0.1:{tcpPort}",
+                    $"http://127.0.0.1:{httpServer.Port}/healthz"
+                },
+                ProbeTimeoutSeconds: 5));
+
+            Assert.True(result.Success);
+            Assert.Contains("All post-flight health verifications passed", result.Message);
+            Assert.Contains(result.ProbeDetails, d => d.Contains($"TCP probe to 'tcp://127.0.0.1:{tcpPort}' succeeded"));
+            Assert.Contains(result.ProbeDetails, d => d.Contains("HTTP probe to") && d.Contains("200 OK"));
+            Assert.Contains(logEmitter.Logs, l => l.Line.Contains("Systemd health verified"));
+        }
+        finally
+        {
+            tcpListener.Stop();
+        }
     }
 }

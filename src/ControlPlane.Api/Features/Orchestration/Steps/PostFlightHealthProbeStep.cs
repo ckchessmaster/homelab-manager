@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Sockets;
 using ControlPlane.Api.Features.Agents;
 using Microsoft.Extensions.DependencyInjection;
@@ -13,6 +14,8 @@ public class PostFlightHealthProbeStep : IJobStep
     private readonly bool _failOnFailedServices;
     private readonly TimeSpan _probeTimeout;
     private readonly IHttpClientFactory? _httpClientFactory;
+    private readonly int _maxProbeAttempts;
+    private readonly TimeSpan _probeRetryDelay;
 
     public string StepName => "Post-Flight Health Probes";
 
@@ -20,12 +23,16 @@ public class PostFlightHealthProbeStep : IJobStep
         IEnumerable<string>? probeUrls = null,
         bool failOnFailedServices = true,
         TimeSpan? probeTimeout = null,
-        IHttpClientFactory? httpClientFactory = null)
+        IHttpClientFactory? httpClientFactory = null,
+        int maxProbeAttempts = 4,
+        TimeSpan? probeRetryDelay = null)
     {
         _probeUrls = probeUrls?.ToList() ?? new List<string>();
         _failOnFailedServices = failOnFailedServices;
-        _probeTimeout = probeTimeout ?? TimeSpan.FromSeconds(10);
+        _probeTimeout = probeTimeout ?? TimeSpan.FromSeconds(15);
         _httpClientFactory = httpClientFactory;
+        _maxProbeAttempts = Math.Max(1, maxProbeAttempts);
+        _probeRetryDelay = probeRetryDelay ?? TimeSpan.FromSeconds(10);
     }
 
     public async Task<JobStepResult> ExecuteAsync(JobExecutionContext context, CancellationToken ct)
@@ -105,34 +112,88 @@ public class PostFlightHealthProbeStep : IJobStep
 
             foreach (var rawUrl in effectiveUrls.Distinct())
             {
-                try
+                // Post-reboot hosts can transiently refuse/drop inbound connections while the
+                // kernel, firewall and datapath settle. Retry transient probe failures within a
+                // bounded window instead of failing the whole pipeline on attempt 1.
+                for (var attempt = 1; ; attempt++)
                 {
-                    if (rawUrl.StartsWith("tcp://", StringComparison.OrdinalIgnoreCase))
-                    {
-                        await ProbeTcpAsync(rawUrl, _probeTimeout, ct);
-                        await context.EmitLogAsync("system", $"[HEALTH] TCP probe to '{rawUrl}' succeeded.", ct);
-                    }
-                    else
-                    {
-                        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        cts.CancelAfter(_probeTimeout);
+                    var isLastAttempt = attempt >= _maxProbeAttempts;
 
-                        var response = await httpClient.GetAsync(rawUrl, cts.Token);
-                        if (!response.IsSuccessStatusCode)
+                    try
+                    {
+                        if (rawUrl.StartsWith("tcp://", StringComparison.OrdinalIgnoreCase))
                         {
-                            var msg = $"Endpoint '{rawUrl}' returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase})";
-                            await context.EmitLogAsync("system", $"[HEALTH] Error: {msg}", ct);
-                            return JobStepResult.Failed($"Synthetic health probe failed: {msg}");
+                            await ProbeTcpAsync(rawUrl, _probeTimeout, ct);
+                            await context.EmitLogAsync("system", $"[HEALTH] TCP probe to '{rawUrl}' succeeded.", ct);
+                        }
+                        else
+                        {
+                            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            cts.CancelAfter(_probeTimeout);
+
+                            HttpResponseMessage response;
+                            try
+                            {
+                                response = await httpClient.GetAsync(rawUrl, cts.Token);
+                            }
+                            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                            {
+                                // Local per-probe timeout expired: report the actual timeout instead
+                                // of the misleading "The operation was canceled."
+                                throw new TimeoutException($"HTTP probe to '{rawUrl}' timed out after {_probeTimeout.TotalSeconds:0.#}s.");
+                            }
+
+                            if (!response.IsSuccessStatusCode)
+                            {
+                                var httpMsg = $"Endpoint '{rawUrl}' returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase})";
+
+                                if (IsRetryableProbeStatusCode(response.StatusCode))
+                                {
+                                    if (isLastAttempt)
+                                    {
+                                        await context.EmitLogAsync("system", $"[HEALTH] Error: {httpMsg}", ct);
+                                        return JobStepResult.Failed($"Synthetic health probe failed: {httpMsg}");
+                                    }
+
+                                    await context.EmitLogAsync(
+                                        "system",
+                                        $"[HEALTH] Warning: Probe to '{rawUrl}' failed transiently (attempt {attempt}/{_maxProbeAttempts}): {httpMsg}. Retrying in {_probeRetryDelay.TotalSeconds:0}s...",
+                                        ct);
+                                    await Task.Delay(_probeRetryDelay, ct);
+                                    continue;
+                                }
+
+                                // Deterministic 4xx (401/403/404...): fail fast without wasting retries.
+                                await context.EmitLogAsync("system", $"[HEALTH] Error: {httpMsg}", ct);
+                                return JobStepResult.Failed($"Synthetic health probe failed: {httpMsg}");
+                            }
+
+                            await context.EmitLogAsync("system", $"[HEALTH] HTTP probe to '{rawUrl}' returned {(int)response.StatusCode} OK.", ct);
                         }
 
-                        await context.EmitLogAsync("system", $"[HEALTH] HTTP probe to '{rawUrl}' returned {(int)response.StatusCode} OK.", ct);
+                        break; // Probe succeeded
                     }
-                }
-                catch (Exception ex)
-                {
-                    var msg = $"Probe to '{rawUrl}' failed: {ex.Message}";
-                    await context.EmitLogAsync("system", $"[HEALTH] Error: {msg}", ct);
-                    return JobStepResult.Failed($"Synthetic health probe error: {msg}", ex);
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        // Caller cancelled the workflow: propagate without mislabeling it.
+                        throw;
+                    }
+                    catch (Exception ex) when (IsTransientProbeException(ex) && !isLastAttempt)
+                    {
+                        await context.EmitLogAsync(
+                            "system",
+                            $"[HEALTH] Warning: Probe to '{rawUrl}' failed transiently (attempt {attempt}/{_maxProbeAttempts}): {ex.Message}. Retrying in {_probeRetryDelay.TotalSeconds:0}s...",
+                            ct);
+                        await Task.Delay(_probeRetryDelay, ct);
+                    }
+                    catch (Exception ex)
+                    {
+                        // Final attempt exhausted, or a deterministic failure (e.g. malformed URL):
+                        // surface the underlying probe error rather than a generic message.
+                        var msg = $"Probe to '{rawUrl}' failed: {ex.Message}";
+                        await context.EmitLogAsync("system", $"[HEALTH] Error: {msg}", ct);
+                        return JobStepResult.Failed($"Synthetic health probe error: {msg}", ex);
+                    }
                 }
             }
         }
@@ -146,6 +207,15 @@ public class PostFlightHealthProbeStep : IJobStep
         return Task.CompletedTask;
     }
 
+    private static bool IsTransientProbeException(Exception ex) =>
+        ex is TimeoutException or SocketException or HttpRequestException;
+
+    private static bool IsRetryableProbeStatusCode(HttpStatusCode statusCode) =>
+        statusCode == HttpStatusCode.TooManyRequests
+        || statusCode == HttpStatusCode.BadGateway
+        || statusCode == HttpStatusCode.ServiceUnavailable
+        || statusCode == HttpStatusCode.GatewayTimeout;
+
     private static async Task ProbeTcpAsync(string tcpUrl, TimeSpan timeout, CancellationToken ct)
     {
         var uri = new Uri(tcpUrl);
@@ -153,7 +223,16 @@ public class PostFlightHealthProbeStep : IJobStep
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         linkedCts.CancelAfter(timeout);
 
-        await tcpClient.ConnectAsync(uri.Host, uri.Port, linkedCts.Token);
+        try
+        {
+            await tcpClient.ConnectAsync(uri.Host, uri.Port, linkedCts.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // Local timeout fired while the caller is still running: this is a probe timeout, not
+            // a cancellation. Report it explicitly for accurate logs and retry messages.
+            throw new TimeoutException($"TCP probe to '{tcpUrl}' timed out after {timeout.TotalSeconds:0.#}s.");
+        }
     }
 
     private static IHttpClientFactory? ResolveHttpClientFactory(JobExecutionContext context)

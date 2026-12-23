@@ -69,7 +69,7 @@ public record HealthProbeInput(
     string? OsFamily = null,
     List<string>? ProbeUrls = null,
     bool FailOnFailedServices = true,
-    int ProbeTimeoutSeconds = 10);
+    int ProbeTimeoutSeconds = 15);
 public record HealthProbeResult(bool Success, string Message, List<string> ProbeDetails);
 
 // Job State Lifecycle Models
