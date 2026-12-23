@@ -173,15 +173,19 @@ public class HostUpgradeWorkflow : IHostUpgradeWorkflow
                 MaximumAttempts = 10
             }
         };
+        // Post-reboot settling window: hosts can take a couple of minutes to fully accept inbound
+        // connections after a kernel upgrade (datapath/firewall settling). 5 attempts with
+        // 10s -> 15s -> 22.5s -> 30s backoff (~77.5s of waits + up to 75s of probe time ~= 2.5 min)
+        // absorbs transient unreachability without masking a genuine regression.
         var healthOptions = new ActivityOptions
         {
-            StartToCloseTimeout = TimeSpan.FromMinutes(2),
+            StartToCloseTimeout = TimeSpan.FromMinutes(3),
             RetryPolicy = new RetryPolicy
             {
                 InitialInterval = TimeSpan.FromSeconds(10),
                 BackoffCoefficient = 1.5f,
                 MaximumInterval = TimeSpan.FromSeconds(30),
-                MaximumAttempts = 4
+                MaximumAttempts = 5
             }
         };
         var compensationRetryPolicy = new RetryPolicy
@@ -617,7 +621,14 @@ public class HostUpgradeWorkflow : IHostUpgradeWorkflow
                 defaultOptions
             );
             var healthResult = await Workflow.ExecuteActivityAsync(
-                (IHealthProbeActivities a) => a.RunHealthProbesAsync(new HealthProbeInput(input.JobId, input.HostId, input.Hostname, input.OsFamily, input.ProbeUrls)),
+                (IHealthProbeActivities a) => a.RunHealthProbesAsync(new HealthProbeInput(
+                    input.JobId,
+                    input.HostId,
+                    input.Hostname,
+                    input.OsFamily,
+                    input.ProbeUrls,
+                    true,
+                    input.ProbeTimeoutSeconds)),
                 healthOptions
             );
             if (!healthResult.Success)
@@ -680,7 +691,12 @@ public class HostUpgradeWorkflow : IHostUpgradeWorkflow
         catch (Exception ex)
         {
             Workflow.Logger.LogError(ex, "Host upgrade workflow execution failed during step: {ActiveStep}", _state.ActiveStep);
-            var failureMsg = ex.Message;
+
+            // Unwrap activity failures so the persisted FailureReason (and the DAG UI) surfaces the
+            // concrete probe/error message instead of a generic "Activity task failed" wrapper.
+            var failureMsg = ex is ActivityFailureException afe && afe.InnerException != null
+                ? afe.InnerException.Message
+                : ex.Message;
             _state.FailureReason = failureMsg;
 
             // Execute Saga compensations in reverse order

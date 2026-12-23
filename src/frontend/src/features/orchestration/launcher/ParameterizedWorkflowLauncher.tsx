@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   Sparkles,
   Play,
@@ -14,6 +14,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { HostSelectorSection } from './sections/HostSelectorSection'
+import { HealthProbesSection } from './sections/HealthProbesSection'
 import { LiveDagPreview } from './LiveDagPreview'
 import { startTemporalWorkflow } from '../../../api/temporal'
 import { createJob } from '../../../api/jobs'
@@ -65,7 +66,30 @@ export function ParameterizedWorkflowLauncher({
   const snapshotName = effectiveHost ? `pre-upgrade-${effectiveHost.hostname}` : ''
   const k8sNodeName = effectiveHost?.hostname || ''
   const alwaysReboot = false
-  const probeUrls = effectiveHost?.ipAddress ? [`tcp://${effectiveHost.ipAddress}:22`] : []
+
+  // Synthetic health probes: seeded with an SSH probe for the selected host, but fully
+  // editable/removable by the operator via HealthProbesSection.
+  const [probeUrls, setProbeUrls] = useState<string[]>(() =>
+    initialHost?.ipAddress ? [`tcp://${initialHost.ipAddress}:22`] : []
+  )
+
+  // Re-seed probes when the selected host changes so the SSH probe tracks the target.
+  const seededHostKey = effectiveHost?.ipAddress ?? ''
+  const [lastSeededHostKey, setLastSeededHostKey] = useState(seededHostKey)
+  useEffect(() => {
+    if (seededHostKey !== lastSeededHostKey) {
+      setLastSeededHostKey(seededHostKey)
+      setProbeUrls(seededHostKey ? [`tcp://${seededHostKey}:22`] : [])
+    }
+  }, [seededHostKey, lastSeededHostKey])
+
+  const handleAddProbe = (url: string) => {
+    setProbeUrls((prev) => (prev.includes(url) ? prev : [...prev, url]))
+  }
+
+  const handleRemoveProbe = (index: number) => {
+    setProbeUrls((prev) => prev.filter((_, i) => i !== index))
+  }
 
   const activeJobsByHost = useActiveJobsByHost()
   const activeJobForTarget = effectiveHost ? activeJobsByHost.get(effectiveHost.id) : null
@@ -330,10 +354,41 @@ export function ParameterizedWorkflowLauncher({
                   </div>
                   <div className="flex items-center gap-2">
                     <Activity className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span>Synthetic health probes auto-configured</span>
+                    <span>
+                      {workflowMode === 'reboot'
+                        ? 'Safe Reboot uses built-in pipeline health checks'
+                        : 'Synthetic health probes seeded (editable below)'}
+                    </span>
                   </div>
                 </div>
               </div>
+
+              {/* Editable Synthetic Health Probes.
+                  Upgrade mode only: the legacy Safe Reboot pipeline (createJob) does not accept
+                  launcher-supplied probe URLs, so showing the editor in reboot mode would let
+                  operators configure probes that are silently ignored on launch. */}
+              {workflowMode === 'upgrade' ? (
+                <>
+                  <HealthProbesSection
+                    probeUrls={probeUrls}
+                    onAddProbe={handleAddProbe}
+                    onRemoveProbe={handleRemoveProbe}
+                    hostIp={effectiveHost?.ipAddress}
+                  />
+                  <p className="text-[10px] text-zinc-500 leading-relaxed px-1">
+                    Probes run after the upgrade completes via the Temporal workflow. If the Temporal
+                    service is unavailable, the legacy fallback pipeline uses its own built-in probe
+                    defaults instead.
+                  </p>
+                </>
+              ) : (
+                <div className="p-3.5 rounded-xl bg-zinc-900/40 border border-zinc-800/60 text-[11px] text-zinc-400 flex items-start gap-2.5">
+                  <Activity className="w-3.5 h-3.5 text-zinc-500 shrink-0 mt-0.5" />
+                  <span>
+                    Custom synthetic health probes apply to <strong className="text-zinc-300">Full OS Upgrade</strong> (Temporal) launches only. The Safe Reboot pipeline runs its own built-in preflight, reconnect, and health checks, so probe configuration is not used in this mode.
+                  </span>
+                </div>
+              )}
             </div>
           </div>
 
@@ -345,7 +400,7 @@ export function ParameterizedWorkflowLauncher({
                 enableSnapshot={enableSnapshot}
                 enableK8sDrain={enableK8sDrain}
                 requireApprovalBeforeReboot={requireApprovalBeforeReboot}
-                probeCount={probeUrls.length}
+                probeCount={workflowMode === 'reboot' ? 0 : probeUrls.length}
                 workflowMode={workflowMode}
                 height="100%"
                 className="h-full"
