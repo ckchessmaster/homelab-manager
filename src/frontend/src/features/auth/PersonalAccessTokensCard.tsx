@@ -3,6 +3,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   Key,
   Plus,
+  Pencil,
   Trash2,
   Copy,
   Check,
@@ -14,6 +15,7 @@ import {
 import {
   fetchApiTokens,
   createApiToken,
+  updateApiToken,
   revokeApiToken,
   type ApiTokenSummaryDto,
   type ApiTokenCreatedDto,
@@ -33,6 +35,8 @@ export function PersonalAccessTokensCard() {
   const queryClient = useQueryClient()
   const [createModalOpen, setCreateModalOpen] = useState(false)
   const [createdToken, setCreatedToken] = useState<ApiTokenCreatedDto | null>(null)
+  const [editingToken, setEditingToken] = useState<ApiTokenSummaryDto | null>(null)
+  const [editRole, setEditRole] = useState<'Admin' | 'Operator' | 'Viewer'>('Admin')
 
   // Form fields
   const [tokenName, setTokenName] = useState('')
@@ -57,6 +61,29 @@ export function PersonalAccessTokensCard() {
       setExpiresInDays(90)
     },
   })
+
+  const updateMutation = useMutation({
+    mutationFn: ({ id, role }: { id: string; role: 'Admin' | 'Operator' | 'Viewer' }) =>
+      updateApiToken(id, { role }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['api-tokens'] })
+      setEditingToken(null)
+    },
+  })
+
+  const handleOpenEdit = (t: ApiTokenSummaryDto) => {
+    const initialRole: 'Admin' | 'Operator' | 'Viewer' =
+      t.role === 'Operator' || t.role === 'Viewer' ? t.role : 'Admin'
+    setEditRole(initialRole)
+    updateMutation.reset()
+    setEditingToken(t)
+  }
+
+  const handleUpdateRole = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!editingToken) return
+    updateMutation.mutate({ id: editingToken.id, role: editRole })
+  }
 
   const revokeMutation = useMutation({
     mutationFn: revokeApiToken,
@@ -199,6 +226,17 @@ export function PersonalAccessTokensCard() {
                 <Button
                   variant="secondary"
                   size="sm"
+                  onClick={() => handleOpenEdit(t)}
+                  disabled={t.isRevoked}
+                  title={t.isRevoked ? 'Cannot modify permissions on a revoked token' : 'Edit token permissions'}
+                  className="text-xs text-zinc-300 hover:text-zinc-100 border-zinc-800 min-h-11 sm:min-h-0"
+                >
+                  <Pencil className="w-3.5 h-3.5 mr-1" />
+                  Edit
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
                   onClick={() => {
                     if (confirm(`Revoke token "${t.name}"? Any MCP client or agent using it will lose access immediately.`)) {
                       revokeMutation.mutate(t.id)
@@ -312,6 +350,90 @@ export function PersonalAccessTokensCard() {
             >
               {createMutation.isPending && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
               Generate Token
+            </Button>
+          </DialogFooter>
+        </form>
+      </Dialog>
+
+      {/* Edit Token Permissions Modal */}
+      <Dialog open={Boolean(editingToken)} onClose={() => setEditingToken(null)} maxWidth="md">
+        <DialogHeader onClose={() => setEditingToken(null)}>
+          <DialogTitle className="flex items-center gap-2 text-base text-zinc-100">
+            <Pencil className="w-4 h-4 text-sky-400" />
+            Edit Token Permissions
+          </DialogTitle>
+        </DialogHeader>
+
+        <form onSubmit={handleUpdateRole}>
+          <DialogBody className="space-y-4 py-2">
+            {editingToken && (
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="font-medium text-sm text-zinc-200">{editingToken.name}</span>
+                  <Badge
+                    variant={
+                      editingToken.role === 'Admin' ? 'default' : editingToken.role === 'Operator' ? 'purple' : 'warning'
+                    }
+                    className="text-[10px] px-1.5 py-0.5"
+                  >
+                    {editingToken.role}
+                  </Badge>
+                </div>
+                <p className="text-[11px] text-zinc-500 font-mono">Prefix: {editingToken.tokenPrefix}</p>
+              </div>
+            )}
+
+            {updateMutation.isError && (
+              <div className="p-3 bg-rose-500/10 border border-rose-500/20 rounded-lg text-rose-400 text-xs">
+                {(updateMutation.error as Error)?.message || 'Failed to update token permissions.'}
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                Role / Permission Level <span className="text-rose-400">*</span>
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                {(['Admin', 'Operator', 'Viewer'] as const).map((role) => (
+                  <button
+                    key={role}
+                    type="button"
+                    onClick={() => setEditRole(role)}
+                    className={`p-2.5 min-h-11 rounded-lg border text-left text-xs transition-colors ${
+                      editRole === role
+                        ? 'border-sky-500 bg-sky-500/10 text-sky-300'
+                        : 'border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:border-zinc-700'
+                    }`}
+                  >
+                    <div className="font-medium text-zinc-200">{role}</div>
+                    <div className="text-[10px] text-zinc-500 mt-0.5">
+                      {role === 'Admin' ? 'Full Access' : role === 'Operator' ? 'Deploy & Restart' : 'Read-Only'}
+                    </div>
+                  </button>
+                ))}
+              </div>
+              <p className="text-[11px] text-zinc-500 mt-1.5">
+                The new permission level takes effect on the next request made with this token.
+              </p>
+            </div>
+          </DialogBody>
+
+          <DialogFooter className="pt-2">
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={() => setEditingToken(null)}
+              disabled={updateMutation.isPending}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              disabled={updateMutation.isPending || editRole === editingToken?.role}
+              className="bg-sky-600 hover:bg-sky-500 text-white gap-2 font-medium text-xs"
+            >
+              {updateMutation.isPending && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              Save Changes
             </Button>
           </DialogFooter>
         </form>

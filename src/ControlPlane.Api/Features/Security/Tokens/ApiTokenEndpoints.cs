@@ -35,6 +35,25 @@ public static class ApiTokenEndpoints
         .WithName("CreateApiToken")
         .WithSummary("Generate a new Personal Access Token with assigned role and optional expiration");
 
+        group.MapPatch("/{id:guid}", async (
+            Guid id,
+            [FromBody] UpdateApiTokenRequest request,
+            ApiTokenService tokenService,
+            CancellationToken ct) =>
+        {
+            var result = await tokenService.UpdateTokenRoleAsync(id, request.Role, ct);
+            return result.Kind switch
+            {
+                UpdateTokenRoleKind.Updated => Results.Ok(result.Token),
+                UpdateTokenRoleKind.InvalidRole => Results.BadRequest(new { message = "Role must be Admin, Operator, or Viewer." }),
+                UpdateTokenRoleKind.NotFound => Results.NotFound(new { message = "Token not found." }),
+                UpdateTokenRoleKind.Revoked => Results.Conflict(new { message = "Cannot modify permissions on a revoked token." }),
+                _ => Results.Problem($"Unhandled token role update outcome: {result.Kind}")
+            };
+        })
+        .WithName("UpdateApiToken")
+        .WithSummary("Update the permission role on an existing Personal Access Token");
+
         group.MapDelete("/{id:guid}", async (
             Guid id,
             ApiTokenService tokenService,

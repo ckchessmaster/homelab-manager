@@ -24,14 +24,10 @@ public class ApiTokenService
             throw new ArgumentException("Token name is required.", nameof(request));
         }
 
-        var normalizedRole = request.Role?.Trim();
-        if (string.IsNullOrWhiteSpace(normalizedRole) ||
-            (!normalizedRole.Equals("Admin", StringComparison.OrdinalIgnoreCase) &&
-             !normalizedRole.Equals("Operator", StringComparison.OrdinalIgnoreCase) &&
-             !normalizedRole.Equals("Viewer", StringComparison.OrdinalIgnoreCase)))
-        {
-            normalizedRole = "Admin";
-        }
+        // Backward compatible: invalid or missing roles fall back to Admin on creation.
+        var normalizedRole = TryNormalizeRole(request.Role, out var canonicalRole)
+            ? canonicalRole
+            : "Admin";
 
         var randomBytes = RandomNumberGenerator.GetBytes(32);
         var hexToken = Convert.ToHexString(randomBytes).ToLowerInvariant();
@@ -70,6 +66,87 @@ public class ApiTokenService
             entity.CreatedAt,
             entity.ExpiresAt
         );
+    }
+
+    /// <summary>
+    /// Normalizes a role string to its canonical casing ("Admin" | "Operator" | "Viewer").
+    /// Returns false when the role is empty or not one of the three supported roles.
+    /// </summary>
+    public static bool TryNormalizeRole(string? role, out string normalizedRole)
+    {
+        normalizedRole = string.Empty;
+        if (string.IsNullOrWhiteSpace(role))
+        {
+            return false;
+        }
+
+        var trimmed = role.Trim();
+        if (trimmed.Equals("Admin", StringComparison.OrdinalIgnoreCase))
+        {
+            normalizedRole = "Admin";
+            return true;
+        }
+
+        if (trimmed.Equals("Operator", StringComparison.OrdinalIgnoreCase))
+        {
+            normalizedRole = "Operator";
+            return true;
+        }
+
+        if (trimmed.Equals("Viewer", StringComparison.OrdinalIgnoreCase))
+        {
+            normalizedRole = "Viewer";
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Updates the permission role on an existing (non-revoked) Personal Access Token.
+    /// </summary>
+    public async Task<UpdateTokenRoleResult> UpdateTokenRoleAsync(Guid id, string role, CancellationToken ct = default)
+    {
+        if (!TryNormalizeRole(role, out var normalizedRole))
+        {
+            _logger.LogWarning("Rejected role update for token {Id}: role '{Role}' is not Admin, Operator, or Viewer.", id, role);
+            return UpdateTokenRoleResult.InvalidRole();
+        }
+
+        var token = await _db.ApiTokens.FindAsync(new object[] { id }, ct);
+        if (token == null)
+        {
+            return UpdateTokenRoleResult.NotFound();
+        }
+
+        if (token.IsRevoked)
+        {
+            _logger.LogWarning("Rejected role update for revoked token '{Name}' ({Id}).", token.Name, token.Id);
+            return UpdateTokenRoleResult.Revoked();
+        }
+
+        var previousRole = token.Role;
+        if (previousRole != normalizedRole)
+        {
+            token.Role = normalizedRole;
+            await _db.SaveChangesAsync(ct);
+
+            _logger.LogInformation("Updated Personal Access Token '{Name}' ({Id}) role: {PreviousRole} -> {NewRole}",
+                token.Name, token.Id, previousRole, normalizedRole);
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        return UpdateTokenRoleResult.Updated(new ApiTokenSummaryDto(
+            token.Id,
+            token.Name,
+            token.TokenPrefix,
+            token.Role,
+            token.CreatedAt,
+            token.ExpiresAt,
+            token.LastUsedAt,
+            token.IsRevoked,
+            token.ExpiresAt.HasValue && token.ExpiresAt.Value < now
+        ));
     }
 
     public async Task<List<ApiTokenSummaryDto>> ListTokensAsync(CancellationToken ct = default)

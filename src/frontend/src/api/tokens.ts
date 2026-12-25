@@ -39,6 +39,17 @@ export async function createApiToken(request: CreateApiTokenRequest): Promise<Ap
   })
 }
 
+export interface UpdateApiTokenRequest {
+  role: 'Admin' | 'Operator' | 'Viewer'
+}
+
+export async function updateApiToken(id: string, request: UpdateApiTokenRequest): Promise<ApiTokenSummaryDto> {
+  return apiClient<ApiTokenSummaryDto>(`/api/v1/tokens/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify(request),
+  })
+}
+
 export async function revokeApiToken(id: string): Promise<void> {
   await apiClient<void>(`/api/v1/tokens/${id}`, {
     method: 'DELETE',

@@ -130,6 +130,116 @@ public class ApiTokenTests
     }
 
     [Fact]
+    public async Task UpdateTokenRoleAsync_ValidRole_UpdatesRoleAndNormalizesCasing()
+    {
+        var (db, service, tempDb) = CreateService();
+        try
+        {
+            var created = await service.CreateTokenAsync(new CreateApiTokenRequest("Editable Token", "Admin"));
+
+            var result = await service.UpdateTokenRoleAsync(created.Id, " operator ");
+
+            Assert.Equal(UpdateTokenRoleKind.Updated, result.Kind);
+            Assert.NotNull(result.Token);
+            Assert.Equal("Operator", result.Token.Role);
+
+            var entity = await db.ApiTokens.FindAsync(created.Id);
+            Assert.NotNull(entity);
+            Assert.Equal("Operator", entity.Role);
+        }
+        finally
+        {
+            try { File.Delete(tempDb); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task UpdateTokenRoleAsync_InvalidRole_ReturnsInvalidRoleWithoutModifyingDb()
+    {
+        var (db, service, tempDb) = CreateService();
+        try
+        {
+            var created = await service.CreateTokenAsync(new CreateApiTokenRequest("Strict Token", "Viewer"));
+
+            var result = await service.UpdateTokenRoleAsync(created.Id, "Superuser");
+
+            Assert.Equal(UpdateTokenRoleKind.InvalidRole, result.Kind);
+            Assert.Null(result.Token);
+
+            var entity = await db.ApiTokens.FindAsync(created.Id);
+            Assert.NotNull(entity);
+            Assert.Equal("Viewer", entity.Role);
+        }
+        finally
+        {
+            try { File.Delete(tempDb); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task UpdateTokenRoleAsync_MissingToken_ReturnsNotFound()
+    {
+        var (_, service, tempDb) = CreateService();
+        try
+        {
+            var result = await service.UpdateTokenRoleAsync(Guid.NewGuid(), "Admin");
+            Assert.Equal(UpdateTokenRoleKind.NotFound, result.Kind);
+            Assert.Null(result.Token);
+        }
+        finally
+        {
+            try { File.Delete(tempDb); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task UpdateTokenRoleAsync_RevokedToken_ReturnsRevoked()
+    {
+        var (db, service, tempDb) = CreateService();
+        try
+        {
+            var created = await service.CreateTokenAsync(new CreateApiTokenRequest("Gone Token", "Operator"));
+            var revoked = await service.RevokeTokenAsync(created.Id);
+            Assert.True(revoked);
+
+            var result = await service.UpdateTokenRoleAsync(created.Id, "Admin");
+
+            Assert.Equal(UpdateTokenRoleKind.Revoked, result.Kind);
+            Assert.Null(result.Token);
+
+            var entity = await db.ApiTokens.FindAsync(created.Id);
+            Assert.NotNull(entity);
+            Assert.Equal("Operator", entity.Role);
+        }
+        finally
+        {
+            try { File.Delete(tempDb); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task UpdateTokenRoleAsync_UpdatedRoleReflectedOnNextValidation()
+    {
+        var (_, service, tempDb) = CreateService();
+        try
+        {
+            var created = await service.CreateTokenAsync(new CreateApiTokenRequest("Role Flow Token", "Viewer"));
+
+            var update = await service.UpdateTokenRoleAsync(created.Id, "admin");
+            Assert.Equal(UpdateTokenRoleKind.Updated, update.Kind);
+            Assert.Equal("Admin", update.Token!.Role);
+
+            var validated = await service.ValidateTokenAsync(created.Token);
+            Assert.NotNull(validated);
+            Assert.Equal("Admin", validated.Role);
+        }
+        finally
+        {
+            try { File.Delete(tempDb); } catch { }
+        }
+    }
+
+    [Fact]
     public async Task ListTokensAsync_ReturnsSummaryWithExpirationState()
     {
         var (db, service, tempDb) = CreateService();
