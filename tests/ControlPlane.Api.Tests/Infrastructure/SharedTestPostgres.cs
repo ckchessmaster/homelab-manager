@@ -138,7 +138,7 @@ public static class SharedTestPostgres
             Database = dbName,
             Pooling = true,
             MinPoolSize = 0,
-            MaxPoolSize = 5,
+            MaxPoolSize = _maxConnections >= 200 ? 8 : 5,
             ConnectionIdleLifetime = 2,
             ConnectionPruningInterval = 1,
             Timeout = 30,
