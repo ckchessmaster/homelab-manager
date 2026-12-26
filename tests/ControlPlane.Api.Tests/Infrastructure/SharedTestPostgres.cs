@@ -41,10 +41,22 @@ public static class SharedTestPostgres
                 .WithDatabase("controlplane_tests")
                 .WithUsername("controlplane")
                 .WithPassword("controlplane_test_pw")
+                .WithCommand(
+                    "postgres",
+                    "-c", "max_connections=1000",
+                    "-c", "shared_buffers=256MB",
+                    "-c", "fsync=off",
+                    "-c", "synchronous_commit=off",
+                    "-c", "full_page_writes=off")
                 .Build();
 
             _container.StartAsync().GetAwaiter().GetResult();
-            _adminConnectionString = _container.GetConnectionString();
+            _adminConnectionString = new NpgsqlConnectionStringBuilder(_container.GetConnectionString())
+            {
+                Pooling = false,
+                Timeout = 30,
+                CommandTimeout = 30
+            }.ConnectionString;
             return _adminConnectionString;
         }
         finally
@@ -72,15 +84,32 @@ public static class SharedTestPostgres
             InitLock.Release();
         }
 
-        var builder = new NpgsqlConnectionStringBuilder(adminConnStr)
+        // One-shot unpooled connection for schema creation and migrations so zero idle
+        // connections are retained across hundreds of isolated test databases.
+        var migrationConnStr = new NpgsqlConnectionStringBuilder(adminConnStr)
         {
-            Database = dbName
-        };
+            Database = dbName,
+            Pooling = false,
+            Timeout = 30,
+            CommandTimeout = 30
+        }.ConnectionString;
+
+        var testConnStr = new NpgsqlConnectionStringBuilder(adminConnStr)
+        {
+            Database = dbName,
+            Pooling = true,
+            MinPoolSize = 0,
+            MaxPoolSize = 4,
+            ConnectionIdleLifetime = 1,
+            ConnectionPruningInterval = 1,
+            Timeout = 30,
+            CommandTimeout = 30
+        }.ConnectionString;
 
         // Pre-apply schema and migrations so tests calling EnsureCreated() before
         // WebApplicationFactory boots MigrateAsync() never hit 42P07 relation already exists.
         var opts = new DbContextOptionsBuilder<ControlPlaneDbContext>()
-            .UseNpgsql(builder.ConnectionString, npgsql =>
+            .UseNpgsql(migrationConnStr, npgsql =>
             {
                 npgsql.EnableRetryOnFailure(5, TimeSpan.FromSeconds(5), null);
             })
@@ -93,7 +122,7 @@ public static class SharedTestPostgres
             ctx.Database.Migrate();
         }
 
-        return new TestPostgresDatabase(adminConnStr, builder.ConnectionString, dbName);
+        return new TestPostgresDatabase(adminConnStr, testConnStr, dbName);
     }
 
     public static void ConfigureDbContext(DbContextOptionsBuilder options, TestPostgresDatabase database)

@@ -33,11 +33,14 @@ public class TemporalWorkflowTests : IDisposable
     private readonly string _tempDbFile;
     private readonly DbContextOptions<ControlPlaneDbContext> _dbOptions;
 
+    private readonly SharedTestPostgres.TestPostgresDatabase _pgDb;
+
     public TemporalWorkflowTests()
     {
         _tempDbFile = Path.Combine(Path.GetTempPath(), $"cp-temporal-test-{Guid.NewGuid():N}.db");
+        _pgDb = SharedTestPostgres.CreateDatabase();
         _dbOptions = new DbContextOptionsBuilder<ControlPlaneDbContext>()
-            .UseNpgsql(SharedTestPostgres.CreateDatabase().ConnectionString)
+            .UseNpgsql(_pgDb.ConnectionString)
             .UseSnakeCaseNamingConvention()
             .Options;
 
@@ -47,6 +50,7 @@ public class TemporalWorkflowTests : IDisposable
 
     public void Dispose()
     {
+        _pgDb.Dispose();
         if (File.Exists(_tempDbFile))
         {
             try { File.Delete(_tempDbFile); } catch { }
@@ -837,11 +841,11 @@ public class TemporalWorkflowTests : IDisposable
     public async Task WorkflowEndpoints_WhenTemporalUnavailable_ReturnsServiceUnavailable()
     {
         // Custom factory with Temporal:Enabled=false so Temporal is disabled
-        var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        using var wfPgDb = SharedTestPostgres.CreateDatabase();
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
             builder.UseSetting("Temporal:Enabled", "false");
-        builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", SharedTestPostgres.CreateDatabase().ConnectionString);
-            builder.UseSetting("Temporal:Enabled", "false");
+            builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", wfPgDb.ConnectionString);
             builder.UseSetting("ControlPlane:ApiKey", "test-key");
             builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
             builder.UseEnvironment("Development");

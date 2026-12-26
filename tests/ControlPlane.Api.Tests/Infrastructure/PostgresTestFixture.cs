@@ -35,10 +35,21 @@ public sealed class PostgresTestFixture : IAsyncLifetime
             .WithDatabase("controlplane_tests")
             .WithUsername("controlplane")
             .WithPassword("controlplane_test_pw")
+            .WithCommand(
+                "postgres",
+                "-c", "max_connections=500",
+                "-c", "fsync=off",
+                "-c", "synchronous_commit=off",
+                "-c", "full_page_writes=off")
             .Build();
 
         await _container.StartAsync();
-        _adminConnectionString = _container.GetConnectionString();
+        _adminConnectionString = new NpgsqlConnectionStringBuilder(_container.GetConnectionString())
+        {
+            Pooling = false,
+            Timeout = 30,
+            CommandTimeout = 30
+        }.ConnectionString;
         ConnectionString = _adminConnectionString;
     }
 
@@ -96,7 +107,6 @@ public sealed class PostgresTestFixture : IAsyncLifetime
             return;
         }
 
-        NpgsqlConnection.ClearAllPools();
         await using var adminConn = new NpgsqlConnection(_adminConnectionString);
         await adminConn.OpenAsync(ct);
         await using var cmd = adminConn.CreateCommand();
