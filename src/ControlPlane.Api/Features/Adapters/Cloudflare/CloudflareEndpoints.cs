@@ -102,9 +102,17 @@ public static class CloudflareEndpoints
                 var records = await service.GetDnsRecordsAsync(zoneId, source ?? "cache", search, type, proxied, ct);
                 return Results.Ok(records);
             }
+            catch (KeyNotFoundException ex)
+            {
+                return Results.NotFound(new { message = ex.Message });
+            }
             catch (InvalidOperationException ex)
             {
                 return Results.BadRequest(new { message = ex.Message });
+            }
+            catch (HttpRequestException ex)
+            {
+                return Results.Problem(ex.Message, statusCode: (int?)ex.StatusCode ?? StatusCodes.Status502BadGateway);
             }
         });
 
@@ -119,6 +127,10 @@ public static class CloudflareEndpoints
             {
                 var created = await service.CreateDnsRecordAsync(zoneId, request, ResolveActor(user), ct);
                 return Results.Created($"/api/v1/network/cloudflare/zones/{zoneId}/records/{created.Id}", created);
+            }
+            catch (KeyNotFoundException ex)
+            {
+                return Results.NotFound(new { message = ex.Message });
             }
             catch (ArgumentException ex)
             {
@@ -147,6 +159,10 @@ public static class CloudflareEndpoints
                 var updated = await service.UpdateDnsRecordAsync(zoneId, recordId, request, ResolveActor(user), ct);
                 return Results.Ok(updated);
             }
+            catch (KeyNotFoundException ex)
+            {
+                return Results.NotFound(new { message = ex.Message });
+            }
             catch (ArgumentException ex)
             {
                 return Results.BadRequest(new { message = ex.Message });
@@ -173,6 +189,10 @@ public static class CloudflareEndpoints
                 var deleted = await service.DeleteDnsRecordAsync(zoneId, recordId, ResolveActor(user), ct);
                 return deleted ? Results.NoContent() : Results.NotFound(new { message = $"DNS record '{recordId}' not found." });
             }
+            catch (KeyNotFoundException ex)
+            {
+                return Results.NotFound(new { message = ex.Message });
+            }
             catch (InvalidOperationException ex)
             {
                 return Results.BadRequest(new { message = ex.Message });
@@ -196,9 +216,17 @@ public static class CloudflareEndpoints
                 var result = await service.PurgeCacheAsync(zoneId, request, ResolveActor(user), ct);
                 return result.Success ? Results.Ok(result) : Results.BadRequest(result);
             }
+            catch (KeyNotFoundException ex)
+            {
+                return Results.NotFound(new { message = ex.Message });
+            }
             catch (InvalidOperationException ex)
             {
                 return Results.BadRequest(new { message = ex.Message });
+            }
+            catch (HttpRequestException ex)
+            {
+                return Results.Problem(ex.Message, statusCode: (int?)ex.StatusCode ?? StatusCodes.Status502BadGateway);
             }
         }).RequireAuthorization(AuthConstants.RequireOperator);
 
@@ -222,6 +250,14 @@ public static class CloudflareEndpoints
             {
                 return Results.NotFound(new { message = ex.Message });
             }
+            catch (InvalidOperationException ex)
+            {
+                return Results.BadRequest(new { message = ex.Message });
+            }
+            catch (HttpRequestException ex)
+            {
+                return Results.Problem(ex.Message, statusCode: (int?)ex.StatusCode ?? StatusCodes.Status502BadGateway);
+            }
         });
 
         cf.MapPost("/zones/{zoneId}/snapshots/{snapshotId:guid}/preview-restore", async (
@@ -242,6 +278,10 @@ public static class CloudflareEndpoints
             catch (InvalidOperationException ex)
             {
                 return Results.BadRequest(new { message = ex.Message });
+            }
+            catch (HttpRequestException ex)
+            {
+                return Results.Problem(ex.Message, statusCode: (int?)ex.StatusCode ?? StatusCodes.Status502BadGateway);
             }
         });
 
@@ -265,6 +305,10 @@ public static class CloudflareEndpoints
             catch (InvalidOperationException ex)
             {
                 return Results.BadRequest(new { message = ex.Message });
+            }
+            catch (HttpRequestException ex)
+            {
+                return Results.Problem(ex.Message, statusCode: (int?)ex.StatusCode ?? StatusCodes.Status502BadGateway);
             }
         }).RequireAuthorization(AuthConstants.RequireAdmin);
 

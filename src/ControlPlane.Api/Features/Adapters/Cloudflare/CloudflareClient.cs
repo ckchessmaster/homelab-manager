@@ -395,35 +395,67 @@ public class CloudflareClient : ICloudflareClient
 
     public async Task<CloudflarePurgeCacheResultDto> PurgeCacheAsync(string apiToken, string zoneId, CloudflarePurgeCacheRequest request, CancellationToken ct = default)
     {
-        object payload;
-        string scope;
-        int itemCount;
-
         if (request.PurgeEverything)
         {
-            payload = new { purge_everything = true };
-            scope = "everything";
-            itemCount = 1;
+            var (ok, err) = await SendPurgeRequestAsync(apiToken, zoneId, new { purge_everything = true }, ct);
+            return ok
+                ? new CloudflarePurgeCacheResultDto(true, "everything", 1, "Cache purge (everything) accepted by Cloudflare.")
+                : new CloudflarePurgeCacheResultDto(false, "everything", 1, err);
         }
-        else if (request.Files is { Count: > 0 })
-        {
-            var files = request.Files.Where(f => !string.IsNullOrWhiteSpace(f)).Select(f => f.Trim()).ToList();
-            payload = new { files };
-            scope = "files";
-            itemCount = files.Count;
-        }
-        else if (request.Hosts is { Count: > 0 })
-        {
-            var hosts = request.Hosts.Where(h => !string.IsNullOrWhiteSpace(h)).Select(h => h.Trim()).ToList();
-            payload = new { hosts };
-            scope = "hosts";
-            itemCount = hosts.Count;
-        }
-        else
+
+        var files = request.Files?
+            .Where(f => !string.IsNullOrWhiteSpace(f))
+            .Select(f => f.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .ToList() ?? [];
+
+        var hosts = request.Hosts?
+            .Where(h => !string.IsNullOrWhiteSpace(h))
+            .Select(h => h.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList() ?? [];
+
+        if (files.Count == 0 && hosts.Count == 0)
         {
             return new CloudflarePurgeCacheResultDto(false, "none", 0, "Specify purgeEverything=true, files, or hosts.");
         }
 
+        // Cloudflare's purge_cache endpoint accepts only one target type per request,
+        // so submit separate requests when both URLs (files) and hostnames (hosts) are provided.
+        if (files.Count > 0 && hosts.Count > 0)
+        {
+            var total = files.Count + hosts.Count;
+            var (filesOk, filesErr) = await SendPurgeRequestAsync(apiToken, zoneId, new { files }, ct);
+            var (hostsOk, hostsErr) = await SendPurgeRequestAsync(apiToken, zoneId, new { hosts }, ct);
+
+            if (filesOk && hostsOk)
+            {
+                return new CloudflarePurgeCacheResultDto(true, "files+hosts", total,
+                    $"Cache purge accepted for {files.Count} URL(s) and {hosts.Count} hostname(s).");
+            }
+
+            var parts = new List<string>();
+            parts.Add(filesOk ? $"files ({files.Count}) accepted" : $"files failed: {filesErr}");
+            parts.Add(hostsOk ? $"hosts ({hosts.Count}) accepted" : $"hosts failed: {hostsErr}");
+            return new CloudflarePurgeCacheResultDto(false, "files+hosts", total, string.Join("; ", parts));
+        }
+
+        if (files.Count > 0)
+        {
+            var (ok, err) = await SendPurgeRequestAsync(apiToken, zoneId, new { files }, ct);
+            return ok
+                ? new CloudflarePurgeCacheResultDto(true, "files", files.Count, "Cache purge (files) accepted by Cloudflare.")
+                : new CloudflarePurgeCacheResultDto(false, "files", files.Count, err);
+        }
+
+        var (onlyHostsOk, onlyHostsErr) = await SendPurgeRequestAsync(apiToken, zoneId, new { hosts }, ct);
+        return onlyHostsOk
+            ? new CloudflarePurgeCacheResultDto(true, "hosts", hosts.Count, "Cache purge (hosts) accepted by Cloudflare.")
+            : new CloudflarePurgeCacheResultDto(false, "hosts", hosts.Count, onlyHostsErr);
+    }
+
+    private async Task<(bool Success, string? ErrorMessage)> SendPurgeRequestAsync(string apiToken, string zoneId, object payload, CancellationToken ct)
+    {
         var client = CreateClient();
         using var req = CreateRequest(HttpMethod.Post, $"zones/{Uri.EscapeDataString(zoneId)}/purge_cache", apiToken, payload);
         using var resp = await client.SendAsync(req, ct);
@@ -432,10 +464,10 @@ public class CloudflareClient : ICloudflareClient
         if (!resp.IsSuccessStatusCode)
         {
             var err = ExtractErrorMessage(body) ?? $"HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}";
-            return new CloudflarePurgeCacheResultDto(false, scope, itemCount, err);
+            return (false, err);
         }
 
-        return new CloudflarePurgeCacheResultDto(true, scope, itemCount, $"Cache purge ({scope}) accepted by Cloudflare.");
+        return (true, null);
     }
 
     private static Dictionary<string, object?> BuildDnsPayload(UpsertCloudflareDnsRecordRequest request)

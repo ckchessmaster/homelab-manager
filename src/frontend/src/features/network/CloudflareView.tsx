@@ -53,7 +53,7 @@ export function CloudflareView({ initialSearch = '' }: CloudflareViewProps) {
   const [searchTerm, setSearchTerm] = useState(initialSearch)
   const [typeFilter, setTypeFilter] = useState('')
   const [proxyFilter, setProxyFilter] = useState<'all' | 'proxied' | 'dns-only'>('all')
-  const [toast, setToast] = useState<string | null>(null)
+  const [toast, setToast] = useState<{ message: string; variant: 'success' | 'error' } | null>(null)
 
   // Modals / Drawers
   const [configOpen, setConfigOpen] = useState(false)
@@ -76,9 +76,9 @@ export function CloudflareView({ initialSearch = '' }: CloudflareViewProps) {
   const syncMutation = useSyncCloudflareZone()
   const updateRecordMutation = useUpdateCloudflareDnsRecord()
 
-  const showToast = (msg: string) => {
-    setToast(msg)
-    setTimeout(() => setToast((prev) => (prev === msg ? null : prev)), 4000)
+  const showToast = (message: string, variant: 'success' | 'error' = 'success') => {
+    setToast({ message, variant })
+    setTimeout(() => setToast((prev) => (prev?.message === message ? null : prev)), 4000)
   }
 
   const filteredRecords = useMemo(() => {
@@ -100,32 +100,43 @@ export function CloudflareView({ initialSearch = '' }: CloudflareViewProps) {
 
   const handleSync = async () => {
     if (!activeZoneId) return
-    const res = await syncMutation.mutateAsync(activeZoneId)
-    if (res.deduplicated) {
-      showToast(`Synced ${res.zoneName}: ${res.recordCount} records (unchanged, snapshot deduplicated).`)
-    } else if (res.snapshotCreated) {
-      showToast(`Synced ${res.zoneName}: ${res.recordCount} records (new snapshot captured).`)
-    } else {
-      showToast(`Sync issue for ${res.zoneName}: ${res.message || res.sourceStatus}`)
+    try {
+      const res = await syncMutation.mutateAsync(activeZoneId)
+      if (res.deduplicated) {
+        showToast(`Synced ${res.zoneName}: ${res.recordCount} records (unchanged, snapshot deduplicated).`)
+      } else if (res.snapshotCreated) {
+        showToast(`Synced ${res.zoneName}: ${res.recordCount} records (new snapshot captured).`)
+      } else {
+        showToast(`Sync issue for ${res.zoneName}: ${res.message || res.sourceStatus}`, 'error')
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to sync zone.', 'error')
     }
   }
 
   const handleToggleProxy = async (rec: CloudflareDnsRecordDto) => {
     if (!activeZoneId || !rec.proxiable || !auth.isOperator) return
-    await updateRecordMutation.mutateAsync({
-      zoneId: activeZoneId,
-      recordId: rec.id,
-      request: {
-        name: rec.name,
-        type: rec.type,
-        content: rec.content,
-        ttl: rec.ttl,
-        proxied: !rec.proxied,
-        priority: rec.priority ?? null,
-        comment: rec.comment ?? null,
-      },
-    })
-    showToast(`${rec.name} switched to ${!rec.proxied ? 'Proxied' : 'DNS-only'}.`)
+    try {
+      await updateRecordMutation.mutateAsync({
+        zoneId: activeZoneId,
+        recordId: rec.id,
+        request: {
+          name: rec.name,
+          type: rec.type,
+          content: rec.content,
+          ttl: rec.ttl,
+          proxied: !rec.proxied,
+          priority: rec.priority ?? null,
+          comment: rec.comment ?? null,
+        },
+      })
+      showToast(`${rec.name} switched to ${!rec.proxied ? 'Proxied' : 'DNS-only'}.`)
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : `Failed to update proxy status for ${rec.name}.`,
+        'error'
+      )
+    }
   }
 
   if (!config?.hasApiToken && zones.length === 0 && !zonesLoading) {
@@ -166,8 +177,15 @@ export function CloudflareView({ initialSearch = '' }: CloudflareViewProps) {
   return (
     <div className="space-y-4">
       {toast && (
-        <div className="p-3 rounded-xl bg-emerald-950/30 border border-emerald-800/50 text-xs text-emerald-300">
-          {toast}
+        <div
+          role={toast.variant === 'error' ? 'alert' : 'status'}
+          className={`p-3 rounded-xl border text-xs ${
+            toast.variant === 'error'
+              ? 'bg-rose-950/30 border-rose-800/50 text-rose-300'
+              : 'bg-emerald-950/30 border-emerald-800/50 text-emerald-300'
+          }`}
+        >
+          {toast.message}
         </div>
       )}
 

@@ -1,8 +1,13 @@
 using System.Reflection;
 using System.Security.Claims;
+using System.Text.Json;
 using ControlPlane.Api.Features.Adapters.Cloudflare;
 using ControlPlane.Api.Features.Mcp;
 using ControlPlane.Api.Security;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using Xunit;
 
@@ -68,6 +73,92 @@ public class CloudflareMcpTests
         var allowlistOpts = new McpAuthorizationOptions { AllowCloudflareWrites = true, AllowedTools = ["cf_list_zones"] };
         Assert.True(McpToolAuthorizationFilter.Evaluate(MakeUser(AuthConstants.RoleAdmin), allowlistOpts, "cf_list_zones", AuthConstants.RoleViewer, false).Allowed);
         Assert.False(McpToolAuthorizationFilter.Evaluate(MakeUser(AuthConstants.RoleAdmin), allowlistOpts, "cf_get_drift_audit", AuthConstants.RoleViewer, false).Allowed);
+    }
+
+    [Fact]
+    public void EvaluateListPolicy_AppliesToNonCloudflareTools_AndDeniedWinsOverAllowed()
+    {
+        var opts = new McpAuthorizationOptions
+        {
+            AllowedTools = ["list_hosts", "reboot_host", "cf_list_zones"],
+            DeniedTools = [" reboot_host "]
+        };
+
+        Assert.True(McpToolAuthorizationFilter.EvaluateListPolicy(opts, "list_hosts").Allowed);
+        Assert.True(McpToolAuthorizationFilter.EvaluateListPolicy(opts, "cf_list_zones").Allowed);
+        Assert.False(McpToolAuthorizationFilter.EvaluateListPolicy(opts, "reboot_host").Allowed);
+        Assert.False(McpToolAuthorizationFilter.EvaluateListPolicy(opts, "power_cycle_uni_fi_port").Allowed);
+    }
+
+    [Fact]
+    public async Task McpServerRequestFilters_EnforceAllowAndDenyListsOnAllTools()
+    {
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ENABLE_MCP_SERVER"] = "true",
+                ["ControlPlane:Mcp:AllowedTools:0"] = "list_hosts",
+                ["ControlPlane:Mcp:AllowedTools:1"] = "reboot_host",
+                ["ControlPlane:Mcp:DeniedTools:0"] = "reboot_host"
+            })
+            .Build();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddControlPlaneMcpServer(config);
+        await using var sp = services.BuildServiceProvider();
+
+        var mcpOpts = sp.GetRequiredService<IOptions<McpServerOptions>>().Value;
+        Assert.NotEmpty(mcpOpts.Filters.Request.ListToolsFilters);
+        Assert.NotEmpty(mcpOpts.Filters.Request.CallToolFilters);
+
+        await using var server = McpServer.Create(
+            new StreamServerTransport(Stream.Null, Stream.Null),
+            mcpOpts,
+            serviceProvider: sp);
+
+        // Verify ListTools filter hides denied and non-allowlisted tools (including non-cf_* tools)
+        var listHandler = mcpOpts.Filters.Request.ListToolsFilters[0]((_, _) =>
+            ValueTask.FromResult(new ListToolsResult
+            {
+                Tools =
+                [
+                    new Tool { Name = "list_hosts" },
+                    new Tool { Name = "reboot_host" },
+                    new Tool { Name = "power_cycle_uni_fi_port" }
+                ]
+            }));
+
+        var listCtx = new RequestContext<ListToolsRequestParams>(server, new JsonRpcRequest { Method = "tools/list" }, new ListToolsRequestParams()) { Services = sp };
+        var filteredList = await listHandler(listCtx, CancellationToken.None);
+        Assert.Equal(["list_hosts"], filteredList.Tools.Select(t => t.Name).ToArray());
+
+        // Verify CallTool filter blocks denied and non-allowlisted non-cf_* tools without calling next
+        var invokedTools = new List<string>();
+        var callHandler = mcpOpts.Filters.Request.CallToolFilters[0]((ctx, _) =>
+        {
+            invokedTools.Add(ctx.Params!.Name);
+            return ValueTask.FromResult(new CallToolResult { Content = [new TextContentBlock { Text = "ok" }] });
+        });
+
+        var deniedCtx = new RequestContext<CallToolRequestParams>(server, new JsonRpcRequest { Method = "tools/call" }, new CallToolRequestParams { Name = "reboot_host" }) { Services = sp };
+        var deniedRes = await callHandler(deniedCtx, CancellationToken.None);
+        Assert.True(deniedRes.IsError);
+        var deniedText = Assert.IsType<TextContentBlock>(Assert.Single(deniedRes.Content)).Text;
+        using (var doc = JsonDocument.Parse(deniedText))
+        {
+            Assert.Equal("forbidden", doc.RootElement.GetProperty("error").GetString());
+            Assert.Equal("reboot_host", doc.RootElement.GetProperty("tool").GetString());
+        }
+
+        var unlistedCtx = new RequestContext<CallToolRequestParams>(server, new JsonRpcRequest { Method = "tools/call" }, new CallToolRequestParams { Name = "power_cycle_uni_fi_port" }) { Services = sp };
+        var unlistedRes = await callHandler(unlistedCtx, CancellationToken.None);
+        Assert.True(unlistedRes.IsError);
+
+        var allowedCtx = new RequestContext<CallToolRequestParams>(server, new JsonRpcRequest { Method = "tools/call" }, new CallToolRequestParams { Name = "list_hosts" }) { Services = sp };
+        var allowedRes = await callHandler(allowedCtx, CancellationToken.None);
+        Assert.NotEqual(true, allowedRes.IsError);
+        Assert.Equal(["list_hosts"], invokedTools);
     }
 
     [Fact]

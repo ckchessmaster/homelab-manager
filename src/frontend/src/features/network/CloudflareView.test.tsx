@@ -170,4 +170,81 @@ describe('CloudflareView', () => {
       expect(cloudflareApi.deleteCloudflareDnsRecord).toHaveBeenCalledWith('zone-1', 'r2')
     })
   })
+
+  it('shows error alerts instead of unhandled rejections when Sync Now or Proxy toggle fail', async () => {
+    vi.mocked(cloudflareApi.syncCloudflareZone).mockRejectedValueOnce(new Error('Sync endpoint 502'))
+    vi.mocked(cloudflareApi.updateCloudflareDnsRecord).mockRejectedValueOnce(new Error('Proxy update denied'))
+
+    renderView()
+
+    await waitFor(() => {
+      expect(screen.getAllByText('vpn.example.com').length).toBeGreaterThan(0)
+    })
+
+    // Sync Now failure -> rose alert toast
+    fireEvent.click(screen.getByRole('button', { name: /Sync Now/i }))
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Sync endpoint 502')
+    })
+
+    // Inline Proxy pill failure -> rose alert toast
+    fireEvent.click(screen.getAllByRole('button', { name: 'DNS-only' })[0])
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Proxy update denied')
+    })
+  })
+
+  it('shows error alert when Sync Now returns unsuccessful status', async () => {
+    vi.mocked(cloudflareApi.syncCloudflareZone).mockResolvedValueOnce({
+      zoneId: 'zone-1',
+      zoneName: 'example.com',
+      recordCount: 0,
+      snapshotCreated: false,
+      deduplicated: false,
+      sourceStatus: 'unavailable',
+      message: 'Cloudflare API unavailable',
+    })
+
+    renderView()
+
+    await waitFor(() => {
+      expect(screen.getAllByText('app.example.com').length).toBeGreaterThan(0)
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /Sync Now/i }))
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Cloudflare API unavailable')
+    })
+  })
+
+  it('submits both files and hosts when mixed URLs and hostnames are entered in Purge Cache modal', async () => {
+    vi.mocked(cloudflareApi.purgeCloudflareCache).mockResolvedValueOnce({
+      success: true,
+      scope: 'files+hosts',
+      itemCount: 2,
+      message: 'Purged',
+    })
+
+    renderView()
+
+    await waitFor(() => {
+      expect(screen.getAllByText('app.example.com').length).toBeGreaterThan(0)
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /Purge Cache/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Specific URLs \/ Hosts/i }))
+    fireEvent.change(screen.getByPlaceholderText(/assets\/app\.js/i), {
+      target: { value: 'https://example.com/app.js\napp.example.com' },
+    })
+    const submitButtons = screen.getAllByRole('button', { name: 'Purge Cache' })
+    fireEvent.click(submitButtons[submitButtons.length - 1])
+
+    await waitFor(() => {
+      expect(cloudflareApi.purgeCloudflareCache).toHaveBeenCalledWith('zone-1', {
+        purgeEverything: false,
+        files: ['https://example.com/app.js'],
+        hosts: ['app.example.com'],
+      })
+    })
+  })
 })

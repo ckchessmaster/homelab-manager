@@ -49,6 +49,35 @@ public class McpToolAuthorizationFilter
         return decision;
     }
 
+    public McpAuthorizationDecision CheckToolListPolicy(string toolName)
+    {
+        var decision = EvaluateListPolicy(_options.Value, toolName);
+        if (!decision.Allowed)
+        {
+            var caller = _httpContextAccessor.HttpContext?.User?.Identity?.Name ?? "unknown";
+            _logger.LogWarning("MCP tool '{Tool}' denied for caller '{Caller}': {Reason}", toolName, caller, decision.Reason);
+        }
+
+        return decision;
+    }
+
+    public static McpAuthorizationDecision EvaluateListPolicy(McpAuthorizationOptions opts, string toolName)
+    {
+        if (opts.DeniedTools is { Count: > 0 } &&
+            opts.DeniedTools.Any(t => string.Equals(t?.Trim(), toolName, StringComparison.OrdinalIgnoreCase)))
+        {
+            return new McpAuthorizationDecision(false, $"Tool '{toolName}' is explicitly denied by MCP policy.");
+        }
+
+        if (opts.AllowedTools is { Count: > 0 } &&
+            !opts.AllowedTools.Any(t => string.Equals(t?.Trim(), toolName, StringComparison.OrdinalIgnoreCase)))
+        {
+            return new McpAuthorizationDecision(false, $"Tool '{toolName}' is not present in ControlPlane:Mcp:AllowedTools.");
+        }
+
+        return new McpAuthorizationDecision(true);
+    }
+
     public static McpAuthorizationDecision Evaluate(
         ClaimsPrincipal? user,
         McpAuthorizationOptions opts,
@@ -56,16 +85,10 @@ public class McpToolAuthorizationFilter
         string requiredRole,
         bool isCloudflareWrite)
     {
-        if (opts.DeniedTools is { Count: > 0 } &&
-            opts.DeniedTools.Contains(toolName, StringComparer.OrdinalIgnoreCase))
+        var listDecision = EvaluateListPolicy(opts, toolName);
+        if (!listDecision.Allowed)
         {
-            return new McpAuthorizationDecision(false, $"Tool '{toolName}' is explicitly denied by MCP policy.");
-        }
-
-        if (opts.AllowedTools is { Count: > 0 } &&
-            !opts.AllowedTools.Contains(toolName, StringComparer.OrdinalIgnoreCase))
-        {
-            return new McpAuthorizationDecision(false, $"Tool '{toolName}' is not present in ControlPlane:Mcp:AllowedTools.");
+            return listDecision;
         }
 
         if (user?.Identity?.IsAuthenticated != true)

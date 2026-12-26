@@ -443,6 +443,7 @@ public class CloudflareService : ICloudflareService
     public async Task<CloudflareDnsRecordDto> CreateDnsRecordAsync(string zoneId, UpsertCloudflareDnsRecordRequest request, string initiatedBy, CancellationToken ct = default)
     {
         ValidateDnsRequest(request);
+        await RequireZoneAsync(zoneId, ct);
         var token = await RequireDecryptedTokenAsync(ct);
         await CapturePreChangeSnapshotAsync(token, zoneId, initiatedBy, ct);
 
@@ -457,6 +458,7 @@ public class CloudflareService : ICloudflareService
     public async Task<CloudflareDnsRecordDto> UpdateDnsRecordAsync(string zoneId, string recordId, UpsertCloudflareDnsRecordRequest request, string initiatedBy, CancellationToken ct = default)
     {
         ValidateDnsRequest(request);
+        await RequireZoneAsync(zoneId, ct);
         var token = await RequireDecryptedTokenAsync(ct);
         await CapturePreChangeSnapshotAsync(token, zoneId, initiatedBy, ct);
 
@@ -470,6 +472,7 @@ public class CloudflareService : ICloudflareService
 
     public async Task<bool> DeleteDnsRecordAsync(string zoneId, string recordId, string initiatedBy, CancellationToken ct = default)
     {
+        await RequireZoneAsync(zoneId, ct);
         var token = await RequireDecryptedTokenAsync(ct);
         await CapturePreChangeSnapshotAsync(token, zoneId, initiatedBy, ct);
 
@@ -485,6 +488,7 @@ public class CloudflareService : ICloudflareService
 
     public async Task<CloudflarePurgeCacheResultDto> PurgeCacheAsync(string zoneId, CloudflarePurgeCacheRequest request, string initiatedBy, CancellationToken ct = default)
     {
+        await RequireZoneAsync(zoneId, ct);
         var token = await RequireDecryptedTokenAsync(ct);
         var result = await _client.PurgeCacheAsync(token, zoneId, request, ct);
         _logger.LogInformation("Cloudflare cache purge ({Scope}, items={Count}, success={Success}) in zone {ZoneId} by {InitiatedBy}.",
@@ -824,6 +828,10 @@ public class CloudflareService : ICloudflareService
             ? _encryption.Decrypt(cfg.EncryptedApiToken)
             : null;
     }
+
+    private async Task<CloudflareZone> RequireZoneAsync(string zoneId, CancellationToken ct) =>
+        await _db.CloudflareZones.AsNoTracking().FirstOrDefaultAsync(z => z.ZoneId == zoneId, ct)
+            ?? throw new KeyNotFoundException($"Cloudflare zone '{zoneId}' not found.");
 
     private async Task<string> RequireDecryptedTokenAsync(CancellationToken ct)
     {

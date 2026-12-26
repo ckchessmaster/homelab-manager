@@ -140,6 +140,9 @@ export function CloudflarePurgeCacheModal({
                 onChange={(e) => setTargetsText(e.target.value)}
                 className="w-full rounded-lg bg-zinc-950/60 border border-zinc-800 p-3 text-xs font-mono text-zinc-100 focus:outline-none focus:ring-1 focus:ring-sky-500"
               />
+              <p className="text-[11px] text-zinc-500">
+                Full URLs (http:// or https://) and hostnames can be mixed; separate Cloudflare purge requests are sent for each type.
+              </p>
             </div>
           )}
 
