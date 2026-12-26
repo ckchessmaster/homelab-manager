@@ -24,7 +24,9 @@ namespace ControlPlane.Api.Tests;
 
 public class McpServerTests
 {
-    private (ControlPlaneDbContext Db, SqliteConnection Conn, IServiceProvider Sp) CreateTestServiceProvider(bool registerWorkloadService = false)
+    private (ControlPlaneDbContext Db, SqliteConnection Conn, IServiceProvider Sp) CreateTestServiceProvider(
+        bool registerWorkloadService = false,
+        Features.Adapters.Config.IAdapterConfigService? adapterConfigService = null)
     {
         var conn = new SqliteConnection("Data Source=:memory:");
         conn.Open();
@@ -47,6 +49,10 @@ public class McpServerTests
         if (registerWorkloadService)
         {
             services.AddScoped<Features.Workloads.IWorkloadService, FakeWorkloadService>();
+        }
+        if (adapterConfigService != null)
+        {
+            services.AddSingleton(adapterConfigService);
         }
         services.Configure<Features.Adapters.Proxmox.ProxmoxOptions>(_ => { });
         services.AddScoped<ControlPlaneMcpTools>();
@@ -297,6 +303,101 @@ public class McpServerTests
     }
 
     [Fact]
+    public async Task ListHelmReleases_ResolvesFirstClusterWhenClusterIdOmitted()
+    {
+        var configService = new FakeAdapterConfigService
+        {
+            Clusters =
+            [
+                new Features.Adapters.Config.KubernetesClusterDto("cluster-1", "Prod", "https://k1", "default", true, false, true, DateTimeOffset.UtcNow),
+                new Features.Adapters.Config.KubernetesClusterDto("cluster-2", "Staging", "https://k2", "default", true, false, true, DateTimeOffset.UtcNow)
+            ]
+        };
+        var (db, conn, sp) = CreateTestServiceProvider(registerWorkloadService: true, adapterConfigService: configService);
+        using var _ = conn;
+        using var __ = db;
+
+        using var scope = sp.CreateScope();
+        var tools = scope.ServiceProvider.GetRequiredService<ControlPlaneMcpTools>();
+
+        await tools.list_helm_releases();                       // omitted -> first configured cluster
+        await tools.list_helm_releases(clusterId: "   ");        // whitespace -> first configured cluster
+        await tools.list_helm_releases(clusterId: "cluster-2");  // explicit -> preserved as-is
+
+        var workloadService = (FakeWorkloadService)scope.ServiceProvider.GetRequiredService<Features.Workloads.IWorkloadService>();
+        Assert.Equal(new[] { "cluster-1", "cluster-1", "cluster-2" }, workloadService.HelmReleaseClusterIds);
+    }
+
+    [Fact]
+    public async Task DescribeKubernetesResource_ResolvesFirstClusterWhenClusterIdOmitted()
+    {
+        var configService = new FakeAdapterConfigService
+        {
+            Clusters =
+            [
+                new Features.Adapters.Config.KubernetesClusterDto("cluster-1", "Prod", "https://k1", "default", true, false, true, DateTimeOffset.UtcNow)
+            ]
+        };
+        var (db, conn, sp) = CreateTestServiceProvider(registerWorkloadService: true, adapterConfigService: configService);
+        using var _ = conn;
+        using var __ = db;
+
+        using var scope = sp.CreateScope();
+        var tools = scope.ServiceProvider.GetRequiredService<ControlPlaneMcpTools>();
+
+        await tools.describe_kubernetes_resource("Deployment", "web");
+
+        var workloadService = (FakeWorkloadService)scope.ServiceProvider.GetRequiredService<Features.Workloads.IWorkloadService>();
+        Assert.Equal("cluster-1", Assert.Single(workloadService.DescribeClusterIds));
+    }
+
+    private sealed class FakeAdapterConfigService : Features.Adapters.Config.IAdapterConfigService
+    {
+        public List<Features.Adapters.Config.KubernetesClusterDto> Clusters { get; set; } = new();
+
+        public Task<Features.Adapters.Config.ProxmoxConfigDto> GetProxmoxConfigAsync(CancellationToken ct = default)
+            => Task.FromResult(new Features.Adapters.Config.ProxmoxConfigDto("", "", "", false, false, 300, 1000, null));
+        public Task<Features.Adapters.Config.ProxmoxConfigDto> SaveProxmoxConfigAsync(Features.Adapters.Config.SaveProxmoxConfigRequest request, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<Features.Adapters.Proxmox.ProxmoxOptions> GetActiveProxmoxOptionsAsync(CancellationToken ct = default) => Task.FromResult(new Features.Adapters.Proxmox.ProxmoxOptions());
+        public Task<Features.Adapters.Proxmox.ProxmoxOptions> GetActiveProxmoxOptionsAsync(string? instanceId, CancellationToken ct = default) => Task.FromResult(new Features.Adapters.Proxmox.ProxmoxOptions());
+
+        public Task<List<Features.Adapters.Config.ProxmoxInstanceDto>> GetProxmoxInstancesAsync(CancellationToken ct = default) => Task.FromResult(new List<Features.Adapters.Config.ProxmoxInstanceDto>());
+        public Task<Features.Adapters.Config.ProxmoxInstanceDto?> GetProxmoxInstanceAsync(string id, CancellationToken ct = default) => Task.FromResult<Features.Adapters.Config.ProxmoxInstanceDto?>(null);
+        public Task<Features.Adapters.Config.ProxmoxInstanceDto> SaveProxmoxInstanceAsync(Features.Adapters.Config.SaveProxmoxInstanceRequest request, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<bool> DeleteProxmoxInstanceAsync(string id, CancellationToken ct = default) => Task.FromResult(true);
+
+        public Task<List<Features.Adapters.Config.KubernetesClusterDto>> GetKubernetesClustersAsync(CancellationToken ct = default) => Task.FromResult(Clusters);
+        public Task<Features.Adapters.Config.KubernetesClusterDto?> GetKubernetesClusterAsync(string id, CancellationToken ct = default) => Task.FromResult(Clusters.FirstOrDefault(c => c.Id == id));
+        public Task<Features.Adapters.Config.KubernetesStoredCluster?> GetRawKubernetesClusterAsync(string id, CancellationToken ct = default) => Task.FromResult<Features.Adapters.Config.KubernetesStoredCluster?>(null);
+        public Task<Features.Adapters.Config.KubernetesClusterDto> SaveKubernetesClusterAsync(Features.Adapters.Config.SaveKubernetesClusterRequest request, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<bool> DeleteKubernetesClusterAsync(string id, CancellationToken ct = default) => Task.FromResult(true);
+
+        public Task<List<Features.Adapters.Config.UniFiInstanceDto>> GetUniFiInstancesAsync(CancellationToken ct = default) => Task.FromResult(new List<Features.Adapters.Config.UniFiInstanceDto>());
+        public Task<Features.Adapters.Config.UniFiInstanceDto?> GetUniFiInstanceAsync(string id, CancellationToken ct = default) => Task.FromResult<Features.Adapters.Config.UniFiInstanceDto?>(null);
+        public Task<Features.Adapters.Config.UniFiStoredInstance?> GetRawUniFiInstanceAsync(string id, CancellationToken ct = default) => Task.FromResult<Features.Adapters.Config.UniFiStoredInstance?>(null);
+        public Task<Features.Adapters.Config.UniFiInstanceDto> SaveUniFiInstanceAsync(Features.Adapters.Config.SaveUniFiInstanceRequest request, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<bool> DeleteUniFiInstanceAsync(string id, CancellationToken ct = default) => Task.FromResult(true);
+
+        public Task<List<Features.Adapters.Config.OPNsenseInstanceDto>> GetOPNsenseInstancesAsync(CancellationToken ct = default) => Task.FromResult(new List<Features.Adapters.Config.OPNsenseInstanceDto>());
+        public Task<Features.Adapters.Config.OPNsenseInstanceDto?> GetOPNsenseInstanceAsync(string id, CancellationToken ct = default) => Task.FromResult<Features.Adapters.Config.OPNsenseInstanceDto?>(null);
+        public Task<Features.Adapters.Config.OPNsenseStoredInstance?> GetRawOPNsenseInstanceAsync(string id, CancellationToken ct = default) => Task.FromResult<Features.Adapters.Config.OPNsenseStoredInstance?>(null);
+        public Task<Features.Adapters.Config.OPNsenseInstanceDto> SaveOPNsenseInstanceAsync(Features.Adapters.Config.SaveOPNsenseInstanceRequest request, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<bool> DeleteOPNsenseInstanceAsync(string id, CancellationToken ct = default) => Task.FromResult(true);
+
+        public Task<List<Features.Adapters.Config.IdracInstanceDto>> GetIdracInstancesAsync(CancellationToken ct = default) => Task.FromResult(new List<Features.Adapters.Config.IdracInstanceDto>());
+        public Task<Features.Adapters.Config.IdracInstanceDto?> GetIdracInstanceAsync(string id, CancellationToken ct = default) => Task.FromResult<Features.Adapters.Config.IdracInstanceDto?>(null);
+        public Task<Features.Adapters.Config.IdracStoredInstance?> GetRawIdracInstanceAsync(string id, CancellationToken ct = default) => Task.FromResult<Features.Adapters.Config.IdracStoredInstance?>(null);
+        public Task<Features.Adapters.Config.IdracInstanceDto> SaveIdracInstanceAsync(Features.Adapters.Config.SaveIdracInstanceRequest request, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<bool> DeleteIdracInstanceAsync(string id, CancellationToken ct = default) => Task.FromResult(true);
+
+        public Task<List<Features.Adapters.Config.HomeAssistantInstanceDto>> GetHomeAssistantInstancesAsync(CancellationToken ct = default) => Task.FromResult(new List<Features.Adapters.Config.HomeAssistantInstanceDto>());
+        public Task<Features.Adapters.Config.HomeAssistantInstanceDto?> GetHomeAssistantInstanceAsync(string id, CancellationToken ct = default) => Task.FromResult<Features.Adapters.Config.HomeAssistantInstanceDto?>(null);
+        public Task<Features.Adapters.Config.HomeAssistantStoredInstance?> GetRawHomeAssistantInstanceAsync(string id, CancellationToken ct = default) => Task.FromResult<Features.Adapters.Config.HomeAssistantStoredInstance?>(null);
+        public Task<Features.Adapters.Config.HomeAssistantInstanceDto> SaveHomeAssistantInstanceAsync(Features.Adapters.Config.SaveHomeAssistantInstanceRequest request, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<bool> DeleteHomeAssistantInstanceAsync(string id, CancellationToken ct = default) => Task.FromResult(true);
+    }
+
+    [Fact]
     public async Task DescribeKubernetesResource_RespectsIncludeLiveYamlAndSecretRedaction()
     {
         var (db, conn, sp) = CreateTestServiceProvider(registerWorkloadService: true);
@@ -372,6 +473,11 @@ public class McpServerTests
 
     private sealed class FakeWorkloadService : Features.Workloads.IWorkloadService
     {
+        /// <summary>Cluster ids received by ListHelmReleasesAsync, in call order.</summary>
+        public List<string> HelmReleaseClusterIds { get; } = new();
+
+        /// <summary>Cluster ids received by DescribeResourceAsync, in call order.</summary>
+        public List<string> DescribeClusterIds { get; } = new();
         public Task<Features.Workloads.WorkloadAggregationResultDto> GetAggregatedWorkloadsAsync(string? clusterId = null, string? namespaceName = null, CancellationToken ct = default)
             => Task.FromResult(new Features.Workloads.WorkloadAggregationResultDto(new List<Features.Workloads.WorkloadSummaryDto>(), new List<string>(), new List<string>(), 0, 0));
         public Task<Features.Workloads.WorkloadAggregationResultDto> GetAggregatedWorkloadsAsync(string? clusterId, string? namespaceName, bool includeAll, CancellationToken ct = default)
@@ -441,7 +547,10 @@ public class McpServerTests
         public Task<bool> DeleteConfigMapAsync(string clusterId, string namespaceName, string configMapName, CancellationToken ct = default)
             => Task.FromResult(true);
         public Task<List<Features.Adapters.Kubernetes.Helm.HelmReleaseSummaryDto>> ListHelmReleasesAsync(string clusterId, string? namespaceName = null, CancellationToken ct = default)
-            => Task.FromResult(new List<Features.Adapters.Kubernetes.Helm.HelmReleaseSummaryDto>());
+        {
+            HelmReleaseClusterIds.Add(clusterId);
+            return Task.FromResult(new List<Features.Adapters.Kubernetes.Helm.HelmReleaseSummaryDto>());
+        }
         public Task<Features.Adapters.Kubernetes.Helm.HelmReleaseDetailDto?> GetHelmReleaseAsync(string clusterId, string namespaceName, string releaseName, CancellationToken ct = default)
             => Task.FromResult<Features.Adapters.Kubernetes.Helm.HelmReleaseDetailDto?>(null);
         public Task<List<Features.Adapters.Kubernetes.Helm.HelmReleaseRevisionDto>> GetHelmReleaseHistoryAsync(string clusterId, string namespaceName, string releaseName, CancellationToken ct = default)
@@ -457,7 +566,10 @@ public class McpServerTests
         public Task<string> GetPodLogsAsync(string clusterId, string namespaceName, string podName, string? container = null, int? tailLines = 100, CancellationToken ct = default)
             => Task.FromResult(string.Empty);
         public Task<Features.Adapters.Kubernetes.K8sResourceDescribeDto?> DescribeResourceAsync(string clusterId, string kind, string name, string? namespaceName = null, string? apiVersion = null, CancellationToken ct = default)
-            => new FakeKubernetesAdapter().DescribeResourceAsync(kind, name, namespaceName, apiVersion, ct);
+        {
+            DescribeClusterIds.Add(clusterId);
+            return new FakeKubernetesAdapter().DescribeResourceAsync(kind, name, namespaceName, apiVersion, ct);
+        }
         public Task<List<Features.Adapters.Kubernetes.K8sDeploymentRevisionDto>> GetDeploymentRevisionsAsync(string clusterId, string namespaceName, string deploymentName, CancellationToken ct = default)
             => Task.FromResult(new List<Features.Adapters.Kubernetes.K8sDeploymentRevisionDto>());
         public Task<bool> RollbackDeploymentAsync(string clusterId, string namespaceName, string deploymentName, int revision, CancellationToken ct = default)

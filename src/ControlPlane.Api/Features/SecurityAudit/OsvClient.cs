@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Globalization;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Caching.Memory;
@@ -28,24 +30,43 @@ public interface IOsvClient
     /// <summary>
     /// Queries OSV.dev for vulnerabilities affecting the given packages.
     /// Returns one result list per query (same order), or an empty list when nothing matches.
+    /// Non-fatal diagnostics (hydration caps, transient failures) are appended to
+    /// <paramref name="diagnostics"/> when supplied.
     /// </summary>
     Task<List<List<OsvVulnerability>>> QueryBatchAsync(
         IReadOnlyList<OsvPackageQuery> queries,
+        List<string>? diagnostics = null,
         CancellationToken cancellationToken = default);
 }
 
 /// <summary>
 /// OSV.dev (https://osv.dev) batch vulnerability lookup client with in-memory response caching.
 /// Used to enrich agent-reported upgradable packages with CVE ids, severities, and fixed versions.
+/// The querybatch endpoint returns minimal vulnerability stubs (id + modified); full records are
+/// hydrated via cached GET /v1/vulns/{id} lookups bounded by a small concurrency semaphore.
 /// </summary>
 public class OsvClient : IOsvClient
 {
     public const string HttpClientName = "OsvDev";
 
     private const string QueryBatchUrl = "https://api.osv.dev/v1/querybatch";
+    private const string VulnDetailUrlPrefix = "https://api.osv.dev/v1/vulns/";
     private const int MaxBatchSize = 100;
+    private const int MaxHydratedVulnsPerBatchCall = 200;
+    private const int MaxHydrationConcurrency = 6;
+
+    /// <summary>Sentinel cached for vulnerability ids that OSV.dev reports as 404 NotFound.</summary>
+    private const string VulnNotFoundSentinel = "";
+
     private static readonly TimeSpan CacheDuration = TimeSpan.FromHours(12);
-    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan VulnCacheDuration = TimeSpan.FromHours(24);
+    private static readonly TimeSpan VulnNotFoundCacheDuration = TimeSpan.FromHours(1);
+    private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(20);
+
+    /// <summary>Test seam: overrides the per-request timeout when set.</summary>
+    internal TimeSpan? RequestTimeoutOverride { get; set; }
+
+    private TimeSpan RequestTimeout => RequestTimeoutOverride ?? DefaultRequestTimeout;
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -64,25 +85,72 @@ public class OsvClient : IOsvClient
     }
 
     /// <summary>
-    /// Maps an agent-reported OS distribution to the OSV.dev package ecosystem.
-    /// Returns null when the distro has no OSV ecosystem (e.g. windows, fedora/rhel use native advisories).
+    /// Maps an agent-reported OS distribution to the OSV.dev package ecosystem, optionally
+    /// release-qualified from the agent-reported OS version (e.g. Debian:13, Ubuntu:24.04,
+    /// Alpine:v3.20, Rocky Linux:9). Falls back to the bare ecosystem name when no version
+    /// qualifier can be parsed. Returns null when the distro has no OSV ecosystem
+    /// (e.g. windows, fedora/rhel use native advisories).
     /// </summary>
-    public static string? MapDistroToEcosystem(string? distro)
+    public static string? MapDistroToEcosystem(string? distro, string? osVersion = null)
     {
         if (string.IsNullOrWhiteSpace(distro)) return null;
 
         return distro.Trim().ToLowerInvariant() switch
         {
-            "ubuntu" => "Ubuntu",
-            "debian" => "Debian",
-            "rocky" or "rocky linux" => "Rocky Linux",
-            "alpine" => "Alpine",
+            "ubuntu" => QualifyEcosystem("Ubuntu", osVersion, majorOnly: false, prefixV: false),
+            "debian" => QualifyEcosystem("Debian", osVersion, majorOnly: true, prefixV: false),
+            "rocky" or "rocky linux" => QualifyEcosystem("Rocky Linux", osVersion, majorOnly: true, prefixV: false),
+            "alpine" => QualifyEcosystem("Alpine", osVersion, majorOnly: false, prefixV: true),
             _ => null
         };
     }
 
+    private static string QualifyEcosystem(string ecosystem, string? osVersion, bool majorOnly, bool prefixV)
+    {
+        var qualifier = ExtractVersionQualifier(osVersion, majorOnly, prefixV);
+        return qualifier is null ? ecosystem : $"{ecosystem}:{qualifier}";
+    }
+
+    /// <summary>
+    /// Extracts a release qualifier from an agent-reported OS version string.
+    /// majorOnly=true keeps just the major component (Debian:13, Rocky Linux:9); otherwise
+    /// major.minor is kept (Ubuntu:24.04, Alpine:v3.20). prefixV prepends "v" for Alpine-style
+    /// ecosystems. Returns null when no clean numeric qualifier can be parsed.
+    /// </summary>
+    internal static string? ExtractVersionQualifier(string? osVersion, bool majorOnly, bool prefixV = false)
+    {
+        if (string.IsNullOrWhiteSpace(osVersion)) return null;
+
+        var value = osVersion.Trim();
+        if (prefixV && value.StartsWith('v'))
+        {
+            value = value[1..];
+        }
+
+        var parts = value.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) return null;
+
+        if (majorOnly)
+        {
+            return int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var major) && major > 0
+                ? major.ToString(CultureInfo.InvariantCulture)
+                : null;
+        }
+
+        if (parts.Length < 2 ||
+            !int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var maj) ||
+            !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var min))
+        {
+            return null;
+        }
+
+        var qualifier = $"{maj}.{min:00}";
+        return prefixV ? $"v{qualifier}" : qualifier;
+    }
+
     public async Task<List<List<OsvVulnerability>>> QueryBatchAsync(
         IReadOnlyList<OsvPackageQuery> queries,
+        List<string>? diagnostics = null,
         CancellationToken cancellationToken = default)
     {
         var results = new List<OsvVulnerability>?[queries.Count];
@@ -107,30 +175,45 @@ public class OsvClient : IOsvClient
         for (var offset = 0; offset < pendingQueries.Count; offset += MaxBatchSize)
         {
             var batch = pendingQueries.GetRange(offset, Math.Min(MaxBatchSize, pendingQueries.Count - offset));
-            var batchVulns = await QueryChunkAsync(batch, cancellationToken);
+            var outcome = await QueryChunkWithHydrationAsync(batch, diagnostics, cancellationToken);
             for (var j = 0; j < batch.Count; j++)
             {
                 var idx = pendingIndexes[offset + j];
-                var vulns = j < batchVulns.Count ? batchVulns[j] : new List<OsvVulnerability>();
-                results[idx] = vulns;
-                _cache.Set(BuildCacheKey(batch[j]), vulns, CacheDuration);
+                results[idx] = outcome.Results[j];
+
+                // Only cache complete results: a failed querybatch, a transient hydration
+                // failure, or a truncation by the hydration cap must be retried next scan.
+                if (outcome.Cacheable[j])
+                {
+                    _cache.Set(BuildCacheKey(batch[j]), outcome.Results[j], CacheDuration);
+                }
             }
         }
 
         return results.Select(r => r ?? new List<OsvVulnerability>()).ToList();
     }
 
-    private async Task<List<List<OsvVulnerability>>> QueryChunkAsync(
+    private sealed record ChunkOutcome(List<List<OsvVulnerability>> Results, bool[] Cacheable);
+
+    private async Task<ChunkOutcome> QueryChunkWithHydrationAsync(
         IReadOnlyList<OsvPackageQuery> queries,
+        List<string>? diagnostics,
         CancellationToken ct)
     {
-        var empty = Enumerable.Range(0, queries.Count).Select(_ => new List<OsvVulnerability>()).ToList();
-        if (queries.Count == 0) return empty;
+        var results = Enumerable.Range(0, queries.Count).Select(_ => new List<OsvVulnerability>()).ToList();
+        var cacheable = Enumerable.Repeat(false, queries.Count).ToArray();
+        if (queries.Count == 0) return new ChunkOutcome(results, cacheable);
+
+        // Minimal stubs returned by querybatch that still need GET /v1/vulns/{id} hydration.
+        var stubs = new List<(int QueryIndex, string VulnId)>();
+        var batchSucceeded = false;
 
         try
         {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(RequestTimeout);
+
             var client = _httpClientFactory.CreateClient(HttpClientName);
-            client.Timeout = RequestTimeout;
 
             var payload = new
             {
@@ -148,28 +231,27 @@ public class OsvClient : IOsvClient
             request.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
             request.Headers.UserAgent.ParseAdd("ControlPlane-HomelabManager/1.0");
 
-            using var response = await client.SendAsync(request, ct);
+            using var response = await client.SendAsync(request, timeoutCts.Token);
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogWarning("OSV.dev querybatch returned HTTP {StatusCode}; skipping enrichment for {Count} packages.",
                     (int)response.StatusCode, queries.Count);
-                return empty;
+                return new ChunkOutcome(results, cacheable);
             }
 
-            var json = await response.Content.ReadAsStringAsync(ct);
+            var json = await response.Content.ReadAsStringAsync(timeoutCts.Token);
             using var doc = JsonDocument.Parse(json);
             if (!doc.RootElement.TryGetProperty("results", out var resultsProp) ||
                 resultsProp.ValueKind != JsonValueKind.Array)
             {
-                return empty;
+                return new ChunkOutcome(results, cacheable);
             }
 
-            var parsed = new List<List<OsvVulnerability>>();
+            batchSucceeded = true;
             var index = 0;
             foreach (var resultEl in resultsProp.EnumerateArray())
             {
                 var query = index < queries.Count ? queries[index] : null;
-                var vulns = new List<OsvVulnerability>();
 
                 if (query is not null &&
                     resultEl.TryGetProperty("vulns", out var vulnsProp) &&
@@ -177,24 +259,227 @@ public class OsvClient : IOsvClient
                 {
                     foreach (var vulnEl in vulnsProp.EnumerateArray())
                     {
-                        var vuln = TryParseVulnerability(vulnEl, query);
-                        if (vuln is not null)
+                        if (vulnEl.ValueKind != JsonValueKind.Object) continue;
+
+                        if (vulnEl.TryGetProperty("affected", out _))
                         {
-                            vulns.Add(vuln);
+                            // Full payload returned inline (e.g. cached proxies or future API behavior).
+                            var vuln = TryParseVulnerability(vulnEl, query);
+                            if (vuln is not null)
+                            {
+                                results[index].Add(vuln);
+                            }
+                        }
+                        else if (vulnEl.TryGetProperty("id", out var idProp) &&
+                                 idProp.GetString() is { } vulnId &&
+                                 !string.IsNullOrWhiteSpace(vulnId))
+                        {
+                            // Minimal stub: { id, modified } - hydrate below.
+                            stubs.Add((index, vulnId.Trim()));
                         }
                     }
                 }
 
-                parsed.Add(vulns);
                 index++;
             }
-
-            return parsed;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
+            // A linked-timeout TaskCanceledException (outer token not cancelled) must degrade
+            // to an empty, non-cached result like any other transient failure instead of
+            // aborting the entire scan run. Genuine caller cancellation still propagates.
             _logger.LogWarning(ex, "OSV.dev querybatch failed; host enrichment degrades to native advisory data only.");
-            return empty;
+            return new ChunkOutcome(results, cacheable);
+        }
+
+        if (!batchSucceeded)
+        {
+            return new ChunkOutcome(results, cacheable);
+        }
+
+        await HydrateStubsAsync(queries, stubs, results, cacheable, diagnostics, ct);
+        return new ChunkOutcome(results, cacheable);
+    }
+
+    private async Task HydrateStubsAsync(
+        IReadOnlyList<OsvPackageQuery> queries,
+        List<(int QueryIndex, string VulnId)> stubs,
+        List<List<OsvVulnerability>> results,
+        bool[] cacheable,
+        List<string>? diagnostics,
+        CancellationToken ct)
+    {
+        // Split stub ids into pre-cached vs. needing a GET /v1/vulns/{id} fetch.
+        var uniqueStubIds = stubs.Select(s => s.VulnId).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var preCachedJson = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var missingIds = new List<string>();
+
+        foreach (var id in uniqueStubIds)
+        {
+            if (_cache.TryGetValue(BuildVulnCacheKey(id), out string? cachedJson) && cachedJson is not null)
+            {
+                preCachedJson[id] = cachedJson;
+            }
+            else
+            {
+                missingIds.Add(id);
+            }
+        }
+
+        var skippedByCap = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (missingIds.Count > MaxHydratedVulnsPerBatchCall)
+        {
+            var total = missingIds.Count;
+            foreach (var id in missingIds.Skip(MaxHydratedVulnsPerBatchCall))
+            {
+                skippedByCap.Add(id);
+            }
+
+            missingIds = missingIds.Take(MaxHydratedVulnsPerBatchCall).ToList();
+            var message = $"OSV.dev hydration capped at {MaxHydratedVulnsPerBatchCall} of {total} unique vulnerability ids; " +
+                          $"{total - MaxHydratedVulnsPerBatchCall} skipped and will be retried on the next scan.";
+            _logger.LogInformation(message);
+            diagnostics?.Add(message);
+        }
+
+        // Fetch missing vulnerability details with bounded concurrency.
+        var fetchedJson = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var hydrationFailed = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        using var hydrationThrottle = new SemaphoreSlim(MaxHydrationConcurrency);
+
+        var fetchTasks = missingIds.Select(async id =>
+        {
+            await hydrationThrottle.WaitAsync(ct);
+            try
+            {
+                var detailJson = await FetchVulnDetailAsync(id, ct);
+                switch (detailJson)
+                {
+                    case null:
+                        // Transient failure: do not cache so the next scan retries.
+                        hydrationFailed.TryAdd(id, 0);
+                        break;
+                    case VulnNotFoundSentinel:
+                        // Negative-cache 404s briefly so vanished ids are not re-fetched every scan.
+                        _cache.Set(BuildVulnCacheKey(id), VulnNotFoundSentinel, VulnNotFoundCacheDuration);
+                        fetchedJson[id] = VulnNotFoundSentinel;
+                        break;
+                    default:
+                        _cache.Set(BuildVulnCacheKey(id), detailJson, VulnCacheDuration);
+                        fetchedJson[id] = detailJson;
+                        break;
+                }
+            }
+            finally
+            {
+                hydrationThrottle.Release();
+            }
+        });
+        await Task.WhenAll(fetchTasks);
+
+        // Resolve each stub against its owning package query.
+        var incompleteQueries = new HashSet<int>();
+        var transientFailureCount = 0;
+
+        foreach (var (queryIndex, vulnId) in stubs)
+        {
+            if (skippedByCap.Contains(vulnId))
+            {
+                incompleteQueries.Add(queryIndex);
+                continue;
+            }
+
+            string? detailJson;
+            if (preCachedJson.TryGetValue(vulnId, out var preCached))
+            {
+                detailJson = preCached;
+            }
+            else if (fetchedJson.TryGetValue(vulnId, out var fetched))
+            {
+                detailJson = fetched;
+            }
+            else if (hydrationFailed.ContainsKey(vulnId))
+            {
+                transientFailureCount++;
+                incompleteQueries.Add(queryIndex);
+                continue;
+            }
+            else
+            {
+                continue;
+            }
+
+            // NotFound sentinel or corrupt cache entry: nothing to parse, but the package
+            // result is complete (the vulnerability simply no longer exists in OSV.dev).
+            if (string.IsNullOrEmpty(detailJson)) continue;
+
+            try
+            {
+                using var vulnDoc = JsonDocument.Parse(detailJson);
+                var vuln = TryParseVulnerability(vulnDoc.RootElement, queries[queryIndex]);
+                if (vuln is not null)
+                {
+                    results[queryIndex].Add(vuln);
+                }
+            }
+            catch (JsonException)
+            {
+                _logger.LogWarning("Cached OSV.dev vulnerability {VulnId} is not valid JSON; evicting cache entry.", vulnId);
+                _cache.Remove(BuildVulnCacheKey(vulnId));
+            }
+        }
+
+        if (transientFailureCount > 0)
+        {
+            var message = $"OSV.dev vulnerability hydration hit {transientFailureCount} transient failure(s); " +
+                          "affected packages will be retried on the next scan.";
+            _logger.LogWarning(message);
+            diagnostics?.Add(message);
+        }
+
+        for (var i = 0; i < cacheable.Length; i++)
+        {
+            cacheable[i] = !incompleteQueries.Contains(i);
+        }
+    }
+
+    /// <summary>
+    /// Fetches a full vulnerability record from GET /v1/vulns/{id}.
+    /// Returns the raw JSON on success, the NotFound sentinel on 404, or null on transient failure.
+    /// </summary>
+    private async Task<string?> FetchVulnDetailAsync(string vulnId, CancellationToken ct)
+    {
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(RequestTimeout);
+
+            var client = _httpClientFactory.CreateClient(HttpClientName);
+            using var request = new HttpRequestMessage(HttpMethod.Get, VulnDetailUrlPrefix + Uri.EscapeDataString(vulnId));
+            request.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
+            request.Headers.UserAgent.ParseAdd("ControlPlane-HomelabManager/1.0");
+
+            using var response = await client.SendAsync(request, timeoutCts.Token);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+            {
+                return VulnNotFoundSentinel;
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("OSV.dev vuln detail for {VulnId} returned HTTP {StatusCode}; not caching the failure.",
+                    vulnId, (int)response.StatusCode);
+                return null;
+            }
+
+            return await response.Content.ReadAsStringAsync(timeoutCts.Token);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            // Linked-timeout TaskCanceledException degrades to a transient (non-cached)
+            // failure; genuine caller cancellation still propagates.
+            _logger.LogWarning(ex, "OSV.dev vuln detail fetch failed for {VulnId}; not caching the failure.", vulnId);
+            return null;
         }
     }
 
@@ -329,7 +614,10 @@ public class OsvClient : IOsvClient
     }
 
     private static string BuildCacheKey(OsvPackageQuery query) =>
-        $"osv:{query.Ecosystem}:{query.Name}:{query.Version}";
+        $"osv:{query.Ecosystem.Trim().ToLowerInvariant()}:{query.Name.Trim().ToLowerInvariant()}:{query.Version.Trim().ToLowerInvariant()}";
+
+    private static string BuildVulnCacheKey(string vulnId) =>
+        $"osv:vuln:{vulnId.Trim().ToUpperInvariant()}";
 }
 
 /// <summary>

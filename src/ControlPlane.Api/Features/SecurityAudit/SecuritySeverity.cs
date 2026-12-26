@@ -49,6 +49,7 @@ public static class SecuritySeverity
             case "urgent":
             case "severe":
             case "9":
+            case "9.0":
             case "10":
                 return Critical;
 
@@ -59,7 +60,6 @@ public static class SecuritySeverity
             case "7":
             case "8":
             case "8.9":
-            case "9.0":
                 return High;
 
             // Medium band
