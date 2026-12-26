@@ -12,6 +12,7 @@ using EFCore.NamingConventions;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -35,6 +36,9 @@ public class SecurityAuditTests
     [InlineData("Moderate", "Medium")]
     [InlineData("moderate", "Medium")]
     [InlineData("Low", "Low")]
+    [InlineData("9", "Critical")]
+    [InlineData("9.0", "Critical")]
+    [InlineData("8.9", "High")]
     [InlineData("", "Unknown")]
     [InlineData(null, "Unknown")]
     [InlineData("garbage", "Unknown")]
@@ -178,6 +182,343 @@ public class SecurityAuditTests
     public void MapDistroToEcosystem_MapsKnownDistros(string? distro, string? expected)
     {
         Assert.Equal(expected, OsvClient.MapDistroToEcosystem(distro));
+    }
+
+    [Theory]
+    [InlineData("debian", "13", "Debian:13")]
+    [InlineData("debian", null, "Debian")]
+    [InlineData("debian", "", "Debian")]
+    [InlineData("debian", "bookworm", "Debian")]
+    [InlineData("ubuntu", "24.04", "Ubuntu:24.04")]
+    [InlineData("ubuntu", "24.04.1", "Ubuntu:24.04")]
+    [InlineData("ubuntu", "", "Ubuntu")]
+    [InlineData("ubuntu", "noble", "Ubuntu")]
+    [InlineData("alpine", "3.20.3", "Alpine:v3.20")]
+    [InlineData("alpine", "v3.20", "Alpine:v3.20")]
+    [InlineData("alpine", "3.20", "Alpine:v3.20")]
+    [InlineData("alpine", null, "Alpine")]
+    [InlineData("rocky", "9.4", "Rocky Linux:9")]
+    [InlineData("rocky linux", "9", "Rocky Linux:9")]
+    [InlineData("rocky", null, "Rocky Linux")]
+    [InlineData("windows", "10", null)]
+    [InlineData("fedora", "40", null)]
+    public void MapDistroToEcosystem_QualifiesWithOsVersion(string distro, string? osVersion, string? expected)
+    {
+        Assert.Equal(expected, OsvClient.MapDistroToEcosystem(distro, osVersion));
+    }
+
+    // -----------------------------------------------------------------
+    // OSV.dev client (querybatch stub hydration, caching, caps)
+    // -----------------------------------------------------------------
+
+    private sealed class StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        public List<HttpRequestMessage> Requests { get; } = new();
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            lock (Requests)
+            {
+                Requests.Add(request);
+            }
+
+            return Task.FromResult(responder(request));
+        }
+    }
+
+    private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new HttpClient(handler);
+    }
+
+    private static OsvClient CreateOsvClient(StubHttpHandler handler) =>
+        new(new StubHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<OsvClient>.Instance);
+
+    private static HttpResponseMessage JsonResponse(string json) =>
+        new(HttpStatusCode.OK) { Content = new StringContent(json) };
+
+    [Fact]
+    public async Task QueryBatchAsync_HydratesMinimalBatchStubsViaVulnDetailEndpoint()
+    {
+        const string batchJson = """
+        { "results": [ { "vulns": [ { "id": "DSA-5800-1", "modified": "2025-06-01T00:00:00Z" } ] } ] }
+        """;
+        const string vulnJson = """
+        {
+          "id": "DSA-5800-1",
+          "aliases": ["CVE-2025-31234"],
+          "summary": "sudo vulnerability",
+          "database_specific": { "severity": "HIGH" },
+          "affected": [
+            {
+              "package": { "ecosystem": "Debian:13", "name": "sudo" },
+              "ranges": [ { "events": [ { "introduced": "0" }, { "fixed": "1.9.16-1" } ] } ]
+            }
+          ],
+          "references": [ { "type": "ADVISORY", "url": "https://www.debian.org/security/2025/dsa-5800" } ]
+        }
+        """;
+
+        var handler = new StubHttpHandler(request =>
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                return JsonResponse(batchJson);
+            }
+
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.EndsWith("/v1/vulns/DSA-5800-1", request.RequestUri!.AbsolutePath);
+            return JsonResponse(vulnJson);
+        });
+
+        var client = CreateOsvClient(handler);
+        var diagnostics = new List<string>();
+        var results = await client.QueryBatchAsync(
+            [new OsvPackageQuery("Debian:13", "sudo", "1.9.13-1")], diagnostics);
+
+        Assert.Empty(diagnostics);
+        var vuln = Assert.Single(results[0]);
+        Assert.Equal("DSA-5800-1", vuln.Id);
+        Assert.Contains("CVE-2025-31234", vuln.Aliases);
+        Assert.Equal("High", vuln.Severity);
+        Assert.Equal("1.9.16-1", vuln.FixedVersion);
+        Assert.Equal(2, handler.Requests.Count); // 1 querybatch + 1 vuln detail hydration
+    }
+
+    [Fact]
+    public async Task QueryBatchAsync_ParsesFullInlinePayloadsWithoutDetailFetch()
+    {
+        const string batchJson = """
+        {
+          "results": [
+            {
+              "vulns": [
+                {
+                  "id": "OSV-INLINE",
+                  "affected": [ { "package": { "name": "openssl" }, "ranges": [ { "events": [ { "fixed": "3.0.14" } ] } ] } ]
+                }
+              ]
+            }
+          ]
+        }
+        """;
+
+        var handler = new StubHttpHandler(_ => JsonResponse(batchJson));
+        var client = CreateOsvClient(handler);
+
+        var results = await client.QueryBatchAsync([new OsvPackageQuery("Ubuntu", "openssl", "3.0.13")]);
+
+        var vuln = Assert.Single(results[0]);
+        Assert.Equal("OSV-INLINE", vuln.Id);
+        Assert.All(handler.Requests, r => Assert.Equal(HttpMethod.Post, r.Method));
+    }
+
+    [Fact]
+    public async Task QueryBatchAsync_CachesResultsCaseInsensitivelyAcrossCalls()
+    {
+        const string batchJson = """
+        { "results": [ { "vulns": [ { "id": "DSA-1" } ] } ] }
+        """;
+        const string vulnJson = """
+        {
+          "id": "DSA-1",
+          "affected": [ { "package": { "name": "sudo" }, "ranges": [ { "events": [ { "fixed": "2.0" } ] } ] } ]
+        }
+        """;
+
+        var handler = new StubHttpHandler(request =>
+            request.Method == HttpMethod.Post ? JsonResponse(batchJson) : JsonResponse(vulnJson));
+        var client = CreateOsvClient(handler);
+
+        var first = await client.QueryBatchAsync([new OsvPackageQuery("Debian:13", "sudo", "1.9.13")]);
+        Assert.Single(first[0]);
+        var requestsAfterFirst = handler.Requests.Count;
+
+        // Differently-cased ecosystem/name/version must hit the same cache entry.
+        var second = await client.QueryBatchAsync([new OsvPackageQuery("debian:13", "Sudo", "1.9.13")]);
+        Assert.Single(second[0]);
+        Assert.Equal(requestsAfterFirst, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task QueryBatchAsync_RetriesUncachedVulnsAfterTransientHydrationFailure()
+    {
+        const string batchJson = """
+        { "results": [ { "vulns": [ { "id": "DSA-500" } ] } ] }
+        """;
+        const string vulnJson = """
+        {
+          "id": "DSA-500",
+          "affected": [ { "package": { "name": "sudo" }, "ranges": [ { "events": [ { "fixed": "2.0" } ] } ] } ]
+        }
+        """;
+
+        var detailCalls = 0;
+        var handler = new StubHttpHandler(request =>
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                return JsonResponse(batchJson);
+            }
+
+            detailCalls++;
+            return detailCalls == 1
+                ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                : JsonResponse(vulnJson);
+        });
+
+        var client = CreateOsvClient(handler);
+        var queries = new List<OsvPackageQuery> { new("Debian:13", "sudo", "1.9.13") };
+        var diagnostics = new List<string>();
+
+        // First scan: transient hydration failure -> empty result, diagnostic, nothing cached.
+        var first = await client.QueryBatchAsync(queries, diagnostics);
+        Assert.Empty(first[0]);
+        Assert.Contains(diagnostics, d => d.Contains("transient failure", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(1, detailCalls);
+
+        // Second scan: retries the vuln detail (not negatively cached) and succeeds.
+        var second = await client.QueryBatchAsync(queries);
+        Assert.Single(second[0]);
+        Assert.Equal(2, detailCalls);
+    }
+
+    [Fact]
+    public async Task QueryBatchAsync_CapsHydrationAndRetriesTruncatedPackagesNextScan()
+    {
+        const int stubCount = 250;
+        var stubs = string.Join(", ", Enumerable.Range(1, stubCount).Select(i => $$"""{ "id": "OSV-{{i:D4}}" }"""));
+        var batchJson = $$"""{ "results": [ { "vulns": [ {{stubs}} ] } ] }""";
+
+        var detailCalls = 0;
+        var handler = new StubHttpHandler(request =>
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                return JsonResponse(batchJson);
+            }
+
+            detailCalls++;
+            var id = request.RequestUri!.AbsolutePath["/v1/vulns/".Length..];
+            return JsonResponse($$"""
+            { "id": "{{id}}", "affected": [ { "package": { "name": "sudo" }, "ranges": [ { "events": [ { "fixed": "2.0" } ] } ] } ] }
+            """);
+        });
+
+        var client = CreateOsvClient(handler);
+        var query = new OsvPackageQuery("Debian:13", "sudo", "1.9.13");
+        var diagnostics = new List<string>();
+
+        var first = await client.QueryBatchAsync([query], diagnostics);
+        Assert.Equal(200, first[0].Count); // capped at MaxHydratedVulnsPerBatchCall
+        Assert.Equal(200, detailCalls);
+        Assert.Contains(diagnostics, d => d.Contains("capped", StringComparison.OrdinalIgnoreCase));
+
+        // The truncated per-package result is not cached: the second call re-queries the
+        // batch and fetches only the 50 vuln ids skipped by the cap.
+        var second = await client.QueryBatchAsync([query]);
+        Assert.Equal(250, second[0].Count);
+        Assert.Equal(250, detailCalls);
+    }
+
+    private sealed class CapturingOsvClient : IOsvClient
+    {
+        public List<OsvPackageQuery> Queries { get; } = new();
+
+        public Task<List<List<OsvVulnerability>>> QueryBatchAsync(
+            IReadOnlyList<OsvPackageQuery> queries,
+            List<string>? diagnostics = null,
+            CancellationToken cancellationToken = default)
+        {
+            lock (Queries)
+            {
+                Queries.AddRange(queries);
+            }
+
+            return Task.FromResult(queries.Select(_ => new List<OsvVulnerability>()).ToList());
+        }
+    }
+
+    [Fact]
+    public async Task HostScanner_EmitsTruncationDiagnosticAndCapsOsvQueries()
+    {
+        using var fixture = new AuditTestFixture();
+
+        var packages = Enumerable.Range(0, 61)
+            .Select(i => new AgentSecurityPackage
+            {
+                Name = $"pkg-{i:D2}",
+                InstalledVersion = "1.0.0",
+                IsSecurity = i < 5
+            })
+            .ToList();
+
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var host = db.Hosts.Single(h => h.Hostname == "host-a");
+            host.Agent.OsDistro = "debian";
+            host.Agent.OsVersion = "13";
+            host.Agent.SecurityPackagesJson = JsonSerializer.Serialize(packages);
+            db.SaveChanges();
+        }
+
+        var osvClient = new CapturingOsvClient();
+        ScannerOutput output;
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var scanner = new HostVulnerabilityScanner(db, osvClient, NullLogger<HostVulnerabilityScanner>.Instance);
+            output = await scanner.ScanAsync(new SecurityScanRun(), new SecurityAuditSettings());
+        }
+
+        Assert.Equal(60, osvClient.Queries.Count);
+        Assert.All(osvClient.Queries, q => Assert.Equal("Debian:13", q.Ecosystem));
+        Assert.Contains(output.Diagnostics, d => d.Contains("capped OSV lookups at 60 of 61", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void MapNativePackages_MarksPendingWindowsUpdatesFixAvailableWithoutCandidateVersion()
+    {
+        var host = new HostEntity { Hostname = "win-01", OsFamily = "windows" };
+        host.Agent.OsDistro = "windows";
+
+        var packages = new List<AgentSecurityPackage>
+        {
+            // Pending Windows Update KBs report blank CandidateVersion even when installable.
+            new() { Name = "KB5143580", IsSecurity = true, Severity = null, AdvisoryId = "KB5143580", CandidateVersion = "", InstalledVersion = "" },
+            new() { Name = "KB5007651", IsSecurity = true, Severity = "", AdvisoryId = null, CandidateVersion = null },
+            new() { Name = "advisory-only", IsSecurity = false, Severity = null, AdvisoryId = "ADV-42", CandidateVersion = "" },
+            // Non-security, no advisory, no CVEs -> skipped entirely.
+            new() { Name = "noise", IsSecurity = false, Severity = null, AdvisoryId = null, CandidateVersion = "" }
+        };
+
+        var findings = HostVulnerabilityScanner.MapNativePackages(host, packages, "windows").ToList();
+
+        Assert.Equal(3, findings.Count);
+        Assert.All(findings, f =>
+        {
+            Assert.True(f.FixAvailable);
+            Assert.Equal("Unknown", f.Severity); // MSRC severity blank -> stays Unknown.
+            Assert.Equal("agent_native", f.Source);
+        });
+        Assert.Contains(findings, f => f.AdvisoryId == "KB5143580");
+        Assert.Contains(findings, f => f.AdvisoryId == "ADV-42");
+    }
+
+    [Fact]
+    public void MapNativePackages_NonWindowsWithoutCandidateVersionStaysNotFixable()
+    {
+        var host = new HostEntity { Hostname = "deb-01", OsFamily = "linux_debian" };
+        var packages = new List<AgentSecurityPackage>
+        {
+            new() { Name = "sudo", IsSecurity = true, Severity = null, AdvisoryId = "DSA-1", CandidateVersion = "" }
+        };
+
+        var findings = HostVulnerabilityScanner.MapNativePackages(host, packages, "debian").ToList();
+
+        var finding = Assert.Single(findings);
+        Assert.False(finding.FixAvailable);
     }
 
     // -----------------------------------------------------------------
@@ -979,6 +1320,72 @@ public class SecurityAuditTests
 
         Assert.Empty(findings);
         Assert.Contains("prod-k8s/default/web", scannedAssets);
+    }
+
+    [Fact]
+    public void ParseVulnerabilityReport_UsesTrivyOperatorOwnerLabelsWhenInvolvedObjectsAbsent()
+    {
+        const string json = """
+        {
+          "metadata": {
+            "labels": {
+              "trivy-operator.resource.kind": "Deployment",
+              "trivy-operator.resource.name": "api",
+              "trivy-operator.resource.namespace": "prod"
+            }
+          },
+          "report": {
+            "artifact": { "repository": "registry.example.com/api", "tags": ["1.0"] },
+            "vulnerabilities": [
+              {
+                "severity": "HIGH",
+                "vulnerabilityID": "CVE-2025-0002",
+                "packageName": "openssl",
+                "installedVersion": "3.0.0",
+                "fixedVersions": ["3.0.1"],
+                "title": "openssl issue"
+              }
+            ]
+          }
+        }
+        """;
+
+        using var doc = JsonDocument.Parse(json);
+        var findings = new List<RawSecurityFinding>();
+        var scannedAssets = new HashSet<string>(StringComparer.Ordinal);
+
+        KubernetesVulnerabilityScanner.ParseVulnerabilityReport(doc.RootElement, "c1", findings, scannedAssets);
+
+        Assert.Contains("c1/prod/api", scannedAssets);
+        var finding = Assert.Single(findings);
+        Assert.Equal("c1/prod/api", finding.AssetId);
+        Assert.Equal("CVE-2025-0002", finding.CveId);
+        Assert.Equal("trivy_operator", finding.Source);
+    }
+
+    [Fact]
+    public void TryExtractVulnerabilityReportItems_RejectsUnexpectedShapes()
+    {
+        Assert.False(KubernetesVulnerabilityScanner.TryExtractVulnerabilityReportItems(null, out _));
+        Assert.False(KubernetesVulnerabilityScanner.TryExtractVulnerabilityReportItems("not-a-json-element", out _));
+        Assert.False(KubernetesVulnerabilityScanner.TryExtractVulnerabilityReportItems(new { items = "nope" }, out _));
+
+        using var missingItems = JsonDocument.Parse("""{ "kind": "VulnerabilityReportList" }""");
+        Assert.False(KubernetesVulnerabilityScanner.TryExtractVulnerabilityReportItems(missingItems.RootElement, out _));
+
+        using var valid = JsonDocument.Parse("""{ "items": [ { "report": {} } ] }""");
+        Assert.True(KubernetesVulnerabilityScanner.TryExtractVulnerabilityReportItems(valid.RootElement, out var items));
+        Assert.Equal(1, items.GetArrayLength());
+    }
+
+    [Theory]
+    [InlineData(0, 0, 0, false)]
+    [InlineData(2, 0, 0, true)]   // CRD installed but zero reports for known workloads.
+    [InlineData(2, 5, 0, true)]   // Reports exist but match none of the known workloads.
+    [InlineData(2, 5, 2, false)]
+    public void ShouldFallbackToTrivyCli_OnlyWhenWorkloadsExistWithoutCoverage(int workloads, int reports, int matched, bool expected)
+    {
+        Assert.Equal(expected, KubernetesVulnerabilityScanner.ShouldFallbackToTrivyCli(workloads, reports, matched));
     }
 
     [Fact]

@@ -142,14 +142,21 @@ ControlPlane strictly follows **Semantic Versioning (SemVer 2.0.0)** (`MAJOR.MIN
   * UI/UX refinements, CSS/theme adjustments, or minor performance optimizations.
   * Security patches for direct dependencies without breaking public interfaces or behavioral contracts.
 
-When creating a release, all corresponding version references must be bumped simultaneously:
-1. `charts/controlplane/Chart.yaml` (`version` and `appVersion`)
-2. `src/ControlPlane.Api/ControlPlane.Api.csproj` (`<Version>`)
-3. `src/ControlPlane.Cli/ControlPlane.Cli.csproj` (`<Version>`)
-4. `src/ControlPlane.Api/Features/Agents/AgentBinaryService.cs` (`CurrentAgentVersion` and `DefaultAgentVersion`)
-5. `src/agent/cmd/agent/main.go` (`Version`)
-6. `src/frontend/package.json` (`version`)
-7. `CHANGELOG.md` (new section with categorized changes)
+### Tag-Driven Releases (`.github/workflows/release.yml`)
+
+Releases are **tag-driven**: the git tag is the single source of truth for the release version.
+Pushing a `vX.Y.Z` tag (or dispatching the workflow manually with an explicit version) triggers
+`release.yml`, which automatically:
+
+1. Validates the tag against SemVer and injects the version into the multi-stage Docker image tags.
+2. Builds the `controlplane-agent` Go binaries for `linux/amd64`, `linux/arm64`, and `windows/amd64` with `-ldflags "-X main.Version=${VERSION}"` (the compiled-in `Version` constant is overridden at build time).
+3. Packages the Helm chart with `helm package charts/controlplane --version "$VERSION" --app-version "$VERSION"`.
+4. Builds GitHub release notes from the matching `## vX.Y.Z` section in `CHANGELOG.md`, falling back to generated notes when no matching heading exists.
+
+Manual version bumps across `Chart.yaml`, the `.csproj` files, `AgentBinaryService.cs`, `main.go`,
+and `package.json` are **not required** for feature or fix PRs — do not bump them unless deliberately
+aligning in-repo defaults. Optionally add a `CHANGELOG.md` section for the upcoming `vX.Y.Z` tag to
+enrich the generated release notes.
 
 ---
 

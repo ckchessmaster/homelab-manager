@@ -95,6 +95,38 @@ public class ControlPlaneMcpTools
         _securityAuditService = securityAuditService;
     }
 
+    /// <summary>
+    /// Resolves the target cluster for MCP tools that accept an optional clusterId.
+    /// An explicit id is used as-is; when omitted, the first configured Kubernetes
+    /// cluster is used instead of falling through to the in-cluster default
+    /// ServiceAccount (which is forbidden for cluster-scoped operations).
+    /// </summary>
+    private async Task<string> ResolveClusterIdAsync(string? clusterId, CancellationToken ct)
+    {
+        if (!string.IsNullOrWhiteSpace(clusterId))
+        {
+            return clusterId.Trim();
+        }
+
+        if (_adapterConfigService != null)
+        {
+            try
+            {
+                var clusters = await _adapterConfigService.GetKubernetesClustersAsync(ct);
+                if (clusters.Count > 0)
+                {
+                    return clusters[0].Id;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Fall through: the workload service will surface its own resolution error.
+            }
+        }
+
+        return string.Empty;
+    }
+
     [McpServerTool]
     [Description("Query backend system application logs with optional level, category, and text search filters.")]
     public Task<object> QuerySystemLogs(
@@ -1183,7 +1215,8 @@ public class ControlPlaneMcpTools
             return new { error = "Workload service is not available." };
         }
 
-        return await _workloadService.ListHelmReleasesAsync(clusterId ?? "", namespaceName, cancellationToken);
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
+        return await _workloadService.ListHelmReleasesAsync(resolvedClusterId, namespaceName, cancellationToken);
     }
 
     [McpServerTool]
@@ -1231,7 +1264,8 @@ public class ControlPlaneMcpTools
             RegistrySecretName: registrySecretName
         );
 
-        return await _workloadService.InstallOrUpgradeHelmReleaseAsync(clusterId ?? "", req, cancellationToken);
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
+        return await _workloadService.InstallOrUpgradeHelmReleaseAsync(resolvedClusterId, req, cancellationToken);
     }
 
     [McpServerTool]
@@ -1247,7 +1281,8 @@ public class ControlPlaneMcpTools
             return new { error = "Workload service is not available." };
         }
 
-        return await _workloadService.UninstallHelmReleaseAsync(clusterId ?? "", namespaceName, releaseName, cancellationToken);
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
+        return await _workloadService.UninstallHelmReleaseAsync(resolvedClusterId, namespaceName, releaseName, cancellationToken);
     }
 
     [McpServerTool]
@@ -1262,7 +1297,8 @@ public class ControlPlaneMcpTools
             return new { error = "Workload service is not available." };
         }
 
-        return await _workloadService.CheckHelmUpdatesAsync(clusterId ?? "", force, null, cancellationToken);
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
+        return await _workloadService.CheckHelmUpdatesAsync(resolvedClusterId, force, null, cancellationToken);
     }
 
     [McpServerTool]
@@ -1278,7 +1314,8 @@ public class ControlPlaneMcpTools
             return new { success = false, error = "Workload service is not available." };
         }
 
-        var result = await _workloadService.ApplyManifestYamlAsync(clusterId ?? "", yamlContent, dryRun, cancellationToken);
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
+        var result = await _workloadService.ApplyManifestYamlAsync(resolvedClusterId, yamlContent, dryRun, cancellationToken);
         return result;
     }
 
@@ -1297,9 +1334,10 @@ public class ControlPlaneMcpTools
             return new { success = false, error = "Workload service is not available." };
         }
 
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
         var req = new K8sCreateSecretRequestDto(name, namespaceName, type, stringData);
-        var result = await _workloadService.CreateSecretAsync(clusterId ?? "", namespaceName, req, cancellationToken);
-        return new { success = result.Success, name, namespaceName, clusterId, message = result.Message };
+        var result = await _workloadService.CreateSecretAsync(resolvedClusterId, namespaceName, req, cancellationToken);
+        return new { success = result.Success, name, namespaceName, clusterId = resolvedClusterId, message = result.Message };
     }
 
     [McpServerTool]
@@ -1314,7 +1352,8 @@ public class ControlPlaneMcpTools
             return new { error = "Workload service is not available." };
         }
 
-        var secrets = await _workloadService.ListSecretsAsync(clusterId ?? "", namespaceName, cancellationToken);
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
+        var secrets = await _workloadService.ListSecretsAsync(resolvedClusterId, namespaceName, cancellationToken);
         return new { count = secrets.Count, secrets };
     }
 
@@ -1332,9 +1371,10 @@ public class ControlPlaneMcpTools
             return new { success = false, error = "Workload service is not available." };
         }
 
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
         var req = new K8sCreateConfigMapRequestDto(name, namespaceName, data);
-        var result = await _workloadService.CreateConfigMapAsync(clusterId ?? "", namespaceName, req, cancellationToken);
-        return new { success = result.Success, name, namespaceName, clusterId, message = result.Message };
+        var result = await _workloadService.CreateConfigMapAsync(resolvedClusterId, namespaceName, req, cancellationToken);
+        return new { success = result.Success, name, namespaceName, clusterId = resolvedClusterId, message = result.Message };
     }
 
     [McpServerTool]
@@ -1352,9 +1392,10 @@ public class ControlPlaneMcpTools
             return new { success = false, error = "Workload service is not available." };
         }
 
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
         var req = new K8sCreateSecretRequestDto(name, namespaceName, type, stringData);
-        var result = await _workloadService.UpdateSecretAsync(clusterId ?? "", namespaceName, name, req, cancellationToken);
-        return new { success = result.Success, name, namespaceName, clusterId, message = result.Message };
+        var result = await _workloadService.UpdateSecretAsync(resolvedClusterId, namespaceName, name, req, cancellationToken);
+        return new { success = result.Success, name, namespaceName, clusterId = resolvedClusterId, message = result.Message };
     }
 
     [McpServerTool]
@@ -1371,9 +1412,10 @@ public class ControlPlaneMcpTools
             return new { success = false, error = "Workload service is not available." };
         }
 
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
         var req = new K8sCreateConfigMapRequestDto(name, namespaceName, data);
-        var result = await _workloadService.UpdateConfigMapAsync(clusterId ?? "", namespaceName, name, req, cancellationToken);
-        return new { success = result.Success, name, namespaceName, clusterId, message = result.Message };
+        var result = await _workloadService.UpdateConfigMapAsync(resolvedClusterId, namespaceName, name, req, cancellationToken);
+        return new { success = result.Success, name, namespaceName, clusterId = resolvedClusterId, message = result.Message };
     }
 
     [McpServerTool]
@@ -1389,7 +1431,8 @@ public class ControlPlaneMcpTools
             return new { success = false, error = "Workload service is not available." };
         }
 
-        var ingress = await _workloadService.GetIngressAsync(clusterId ?? "", namespaceName, name, cancellationToken);
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
+        var ingress = await _workloadService.GetIngressAsync(resolvedClusterId, namespaceName, name, cancellationToken);
         return ingress != null
             ? new { success = true, ingress }
             : (object)new { success = false, error = $"Ingress '{name}' not found in namespace '{namespaceName}'." };
@@ -1423,8 +1466,9 @@ public class ControlPlaneMcpTools
             Annotations: annotations
         );
 
-        var result = await _workloadService.UpdateIngressAsync(clusterId ?? "", namespaceName, name, req, cancellationToken);
-        return new { success = result.Success, name, namespaceName, clusterId, message = result.Message };
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
+        var result = await _workloadService.UpdateIngressAsync(resolvedClusterId, namespaceName, name, req, cancellationToken);
+        return new { success = result.Success, name, namespaceName, clusterId = resolvedClusterId, message = result.Message };
     }
 
     [McpServerTool]
@@ -1440,7 +1484,8 @@ public class ControlPlaneMcpTools
             return new { success = false, error = "Workload service is not available." };
         }
 
-        var service = await _workloadService.GetServiceAsync(clusterId ?? "", namespaceName, name, cancellationToken);
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
+        var service = await _workloadService.GetServiceAsync(resolvedClusterId, namespaceName, name, cancellationToken);
         return service != null
             ? new { success = true, service }
             : (object)new { success = false, error = $"Service '{name}' not found in namespace '{namespaceName}'." };
@@ -1472,8 +1517,9 @@ public class ControlPlaneMcpTools
             Labels: labels
         );
 
-        var result = await _workloadService.UpdateServiceAsync(clusterId ?? "", namespaceName, name, req, cancellationToken);
-        return new { success = result.Success, name, namespaceName, clusterId, message = result.Message };
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
+        var result = await _workloadService.UpdateServiceAsync(resolvedClusterId, namespaceName, name, req, cancellationToken);
+        return new { success = result.Success, name, namespaceName, clusterId = resolvedClusterId, message = result.Message };
     }
 
     [McpServerTool]
@@ -1682,7 +1728,8 @@ public class ControlPlaneMcpTools
             return new { error = "Both 'kind' and 'name' are required." };
         }
 
-        var result = await _workloadService.DescribeResourceAsync(clusterId ?? "", kind, name, namespaceName, apiVersion, cancellationToken);
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
+        var result = await _workloadService.DescribeResourceAsync(resolvedClusterId, kind, name, namespaceName, apiVersion, cancellationToken);
         if (result == null)
         {
             return new { error = $"Resource {kind} '{name}' not found." };
