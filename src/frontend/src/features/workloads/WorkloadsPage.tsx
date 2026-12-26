@@ -544,9 +544,11 @@ export function WorkloadsPage() {
         <ClusterVitalsView clusterId={activeClusterId} />
       </div>
 
-      <div className={currentSubTab === 'homeassistant' ? 'block' : 'hidden'}>
-        <HomeAssistantAdaptersView />
-      </div>
+      {currentSubTab === 'homeassistant' && (
+        <div>
+          <HomeAssistantAdaptersView />
+        </div>
+      )}
 
       <div className={currentSubTab === 'applications' ? 'block space-y-6' : 'hidden'}>
           {/* Sleek Top Metric Strip */}

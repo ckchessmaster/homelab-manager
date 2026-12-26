@@ -25,7 +25,7 @@ export function NetworkOverviewView({ onSelectFindingHostname }: NetworkOverview
   const { data: overview, isLoading, isFetching, refetch } = useNetworkOverview()
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all')
 
-  const findings = useMemo(() => overview?.driftAudit.findings ?? [], [overview])
+  const findings = useMemo(() => overview?.driftAudit?.findings ?? [], [overview])
   const filteredFindings = useMemo(() => {
     if (categoryFilter === 'all') return findings
     return findings.filter((f) => f.category === categoryFilter)
@@ -69,7 +69,7 @@ export function NetworkOverviewView({ onSelectFindingHostname }: NetworkOverview
         </div>
 
         <div className="flex flex-col md:flex-row items-stretch gap-3">
-          {overview && (
+          {overview?.cloudflare && overview?.opnsense && overview?.clusterAndUniFi && (
             <>
               <LayerCard card={overview.cloudflare} icon={Cloud} />
               <TrafficConnector label="WAN" />
@@ -90,7 +90,7 @@ export function NetworkOverviewView({ onSelectFindingHostname }: NetworkOverview
               Cross-layer correlation across Cloudflare DNS, OPNsense firewall/NAT/WireGuard, and all Kubernetes Ingresses.
             </p>
           </div>
-          {overview?.driftAudit.detectedWanIp && (
+          {overview?.driftAudit?.detectedWanIp && (
             <Badge variant="default" className="font-mono text-[11px] w-fit">
               WAN IP: {overview.driftAudit.detectedWanIp}
             </Badge>
@@ -98,7 +98,7 @@ export function NetworkOverviewView({ onSelectFindingHostname }: NetworkOverview
         </div>
 
         {/* Layer Source Status Chips */}
-        {overview?.driftAudit.sourceStatuses && (
+        {overview?.driftAudit?.sourceStatuses && (
           <div className="flex flex-wrap gap-2">
             <SourceStatusChip label="Cloudflare" status={overview.driftAudit.sourceStatuses.cloudflare.status} message={overview.driftAudit.sourceStatuses.cloudflare.message} />
             <SourceStatusChip label="OPNsense WAN" status={overview.driftAudit.sourceStatuses.opnsenseWan.status} message={overview.driftAudit.sourceStatuses.opnsenseWan.message} />

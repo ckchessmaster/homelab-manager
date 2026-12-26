@@ -145,9 +145,9 @@ test.describe('Network & Cloudflare Section', () => {
 
   test('renders Network Overview traffic path and Cloudflare DNS records', async ({ page }) => {
     await page.goto('/?tab=network')
-    await expect(page.getByText('Cloudflare Edge')).toBeVisible()
-    await expect(page.getByText('OPNsense Firewall')).toBeVisible()
-    await expect(page.getByText('UniFi & Kubernetes')).toBeVisible()
+    await expect(page.getByText('Cloudflare Edge', { exact: true })).toBeVisible()
+    await expect(page.getByText('OPNsense Firewall', { exact: true })).toBeVisible()
+    await expect(page.getByText('UniFi & Kubernetes', { exact: true })).toBeVisible()
     await expect(page.getByText('NAT / DNAT: unsupported')).toBeVisible()
 
     await page.getByRole('button', { name: 'Cloudflare' }).click()

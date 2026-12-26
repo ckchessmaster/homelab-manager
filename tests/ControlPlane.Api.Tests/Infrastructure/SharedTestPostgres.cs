@@ -77,6 +77,22 @@ public static class SharedTestPostgres
             Database = dbName
         };
 
+        // Pre-apply schema and migrations so tests calling EnsureCreated() before
+        // WebApplicationFactory boots MigrateAsync() never hit 42P07 relation already exists.
+        var opts = new DbContextOptionsBuilder<ControlPlaneDbContext>()
+            .UseNpgsql(builder.ConnectionString, npgsql =>
+            {
+                npgsql.EnableRetryOnFailure(5, TimeSpan.FromSeconds(5), null);
+            })
+            .UseSnakeCaseNamingConvention()
+            .Options;
+
+        using (var ctx = new ControlPlaneDbContext(opts))
+        {
+            ctx.Database.ExecuteSqlRaw("CREATE SCHEMA IF NOT EXISTS controlplane;");
+            ctx.Database.Migrate();
+        }
+
         return new TestPostgresDatabase(adminConnStr, builder.ConnectionString, dbName);
     }
 
