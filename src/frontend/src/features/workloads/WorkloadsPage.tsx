@@ -841,7 +841,7 @@ export function WorkloadsPage() {
               <p className="text-xs text-zinc-400 max-w-md mx-auto">
                 {searchTerm || selectedCluster || workloadNamespace || statusFilter !== 'all' || kindFilter !== 'main'
                   ? 'No workloads match your active filters. Try adjusting your query or kind filter.'
-                  : 'Connect your first Kubernetes cluster in Infrastructure Adapters or click "Create Application" to deploy your first container.'}
+                  : 'Connect your first Kubernetes cluster in System & Settings → Integrations or click "Create Application" to deploy your first container.'}
               </p>
             </div>
           ) : viewMode === 'table' ? (

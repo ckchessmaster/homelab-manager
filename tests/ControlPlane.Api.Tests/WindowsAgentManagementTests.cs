@@ -20,7 +20,8 @@ public class WindowsAgentManagementTests
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             builder.UseSetting("Temporal:Enabled", "false");
-        builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", SharedTestPostgres.CreateDatabase().ConnectionString);
+        var pgConnStr = SharedTestPostgres.CreateDatabase().ConnectionString;
+            builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", pgConnStr);
             builder.UseSetting("ControlPlane:ApiKey", "dev-secret-key-123");
             builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
             builder.UseEnvironment("Development");
@@ -35,7 +36,7 @@ public class WindowsAgentManagementTests
 
                 services.AddDbContext<ControlPlaneDbContext>(options =>
                 {
-                    options.UseNpgsql(SharedTestPostgres.CreateDatabase().ConnectionString)
+                    options.UseNpgsql(pgConnStr)
                         .UseSnakeCaseNamingConvention();
                 });
             });

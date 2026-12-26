@@ -21,8 +21,8 @@ public class ApiTokenTests
     {
         var tempDb = Path.Combine(Path.GetTempPath(), $"cp-test-tokens-{Guid.NewGuid():N}.db");
         var services = new ServiceCollection();
-        services.AddDbContext<ControlPlaneDbContext>(opt =>
-            opt.UseNpgsql(SharedTestPostgres.CreateDatabase().ConnectionString).UseSnakeCaseNamingConvention());
+        var pgConn_1 = SharedTestPostgres.CreateDatabase().ConnectionString;
+        services.AddDbContext<ControlPlaneDbContext>(opt => opt.UseNpgsql(pgConn_1).UseSnakeCaseNamingConvention());
         services.AddLogging();
         services.AddScoped<ApiTokenService>();
 

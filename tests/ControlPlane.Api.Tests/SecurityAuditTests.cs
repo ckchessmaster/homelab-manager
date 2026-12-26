@@ -928,17 +928,13 @@ public class SecurityAuditTests
 
         public AuditTestFixture(SecurityAuditOptions? auditOptions = null)
         {
-            // Use a named shared-cache in-memory database with an anchor connection so each
-            // DbContext gets its own SharedTestPostgres.TestPostgresDatabase handle (avoiding SQLite Error 5 when
-            // StartScanAsync's background Task.Run overlaps with test queries).
-            _connectionString = $"Data Source=cp-audit-{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
             Connection = SharedTestPostgres.CreateDatabase();
             Connection.Open();
+            _connectionString = Connection.ConnectionString;
 
             var services = new ServiceCollection();
             services.AddLogging();
-            services.AddDbContext<ControlPlaneDbContext>(opts =>
-                opts.UseNpgsql(SharedTestPostgres.CreateDatabase().ConnectionString).UseSnakeCaseNamingConvention());
+            services.AddDbContext<ControlPlaneDbContext>(opts => opts.UseNpgsql(_connectionString).UseSnakeCaseNamingConvention());
 
             if (auditOptions is not null)
             {
@@ -1749,7 +1745,8 @@ public class SecurityAuditTests
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             builder.UseSetting("Temporal:Enabled", "false");
-        builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", SharedTestPostgres.CreateDatabase().ConnectionString);
+        var pgConnStr = SharedTestPostgres.CreateDatabase().ConnectionString;
+            builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", pgConnStr);
             builder.UseSetting("ControlPlane:ApiKey", "dev-secret-key-123");
             builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
             builder.UseEnvironment("Development");
@@ -1764,7 +1761,7 @@ public class SecurityAuditTests
 
                 services.AddDbContext<ControlPlaneDbContext>(options =>
                 {
-                    options.UseNpgsql(SharedTestPostgres.CreateDatabase().ConnectionString)
+                    options.UseNpgsql(pgConnStr)
                         .UseSnakeCaseNamingConvention();
                 });
             });

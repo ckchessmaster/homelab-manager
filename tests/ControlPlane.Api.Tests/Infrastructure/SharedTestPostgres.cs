@@ -58,12 +58,18 @@ public static class SharedTestPostgres
         var adminConnStr = EnsureAdminConnectionString();
         var dbName = $"cp_test_{Guid.NewGuid():N}";
 
-        using (var adminConn = new NpgsqlConnection(adminConnStr))
+        InitLock.Wait();
+        try
         {
+            using var adminConn = new NpgsqlConnection(adminConnStr);
             adminConn.Open();
             using var cmd = adminConn.CreateCommand();
             cmd.CommandText = $"CREATE DATABASE \"{dbName}\";";
             cmd.ExecuteNonQuery();
+        }
+        finally
+        {
+            InitLock.Release();
         }
 
         var builder = new NpgsqlConnectionStringBuilder(adminConnStr)
@@ -108,7 +114,6 @@ public static class SharedTestPostgres
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             try
             {
-                NpgsqlConnection.ClearAllPools();
                 using var adminConn = new NpgsqlConnection(_adminConnectionString);
                 adminConn.Open();
                 using var cmd = adminConn.CreateCommand();

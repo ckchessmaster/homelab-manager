@@ -21,7 +21,7 @@ test.describe('Mobile Experience & Responsive Shell', () => {
 
     // 2. Switch to Workloads
     await bottomNav.getByRole('button', { name: 'Workloads' }).click()
-    await expect(page.getByRole('heading', { name: 'Applications & Workloads' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Apps & Services' })).toBeVisible()
 
     // 3. Switch to Discovery
     await bottomNav.getByRole('button', { name: 'Discovery' }).click()

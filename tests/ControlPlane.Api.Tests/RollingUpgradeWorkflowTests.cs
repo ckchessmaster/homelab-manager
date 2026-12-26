@@ -317,7 +317,8 @@ public class RollingUpgradeWorkflowTests
             using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
             {
                 builder.UseSetting("Temporal:Enabled", "false");
-        builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", SharedTestPostgres.CreateDatabase().ConnectionString);
+        var pgConnStr = SharedTestPostgres.CreateDatabase().ConnectionString;
+            builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", pgConnStr);
                 builder.UseSetting("Temporal:Enabled", "false");
                 builder.UseSetting("ControlPlane:ApiKey", "test-key");
                 builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
@@ -331,7 +332,7 @@ public class RollingUpgradeWorkflowTests
                     }
                     services.AddDbContext<ControlPlaneDbContext>(options =>
                     {
-                        options.UseNpgsql(SharedTestPostgres.CreateDatabase().ConnectionString)
+                        options.UseNpgsql(pgConnStr)
                             .UseSnakeCaseNamingConvention();
                     });
                     services.RemoveAll<ITemporalClient>();

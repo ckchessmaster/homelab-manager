@@ -1,21 +1,9 @@
 import { test, expect } from '@playwright/test'
+import { setupMockApi } from './fixtures/mockApi'
 
 test.describe('Network & Cloudflare Section', () => {
   test.beforeEach(async ({ page }) => {
-    await page.route('**/api/v1/auth/config', (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          authMode: 'api_key',
-          podExecRequireAdmin: false,
-          oidc: { enabled: false },
-        }),
-      })
-    )
-    await page.route('**/api/v1/hosts', (route) =>
-      route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
-    )
+    await setupMockApi(page)
     await page.route('**/api/storage/status', (route) =>
       route.fulfill({
         status: 200,

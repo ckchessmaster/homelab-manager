@@ -37,12 +37,12 @@ test.describe('Modern Grouped Inventory & Application Workloads Hub', () => {
     await expect(page.getByText('ubuntu-worker-01')).not.toBeVisible()
   })
 
-  test('navigates to Applications & Workloads, inspects pods, and scales deployment', async ({ page }) => {
+  test('navigates to Apps & Services, inspects pods, and scales deployment', async ({ page }) => {
     // Click Workloads navigation in sidebar
-    await page.getByRole('button', { name: /Applications & Workloads/i }).click()
+    await page.getByRole('button', { name: /Apps & Services/i }).click()
 
     // Header and metrics should appear
-    await expect(page.getByRole('heading', { name: 'Applications & Workloads', exact: true })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Apps & Services', exact: true })).toBeVisible()
     await expect(page.getByText(/Total (Workloads|Deployments)/i)).toBeVisible()
     await expect(page.getByText('nginx-ingress-controller', { exact: true })).toBeVisible()
     await expect(page.getByText('prometheus-server')).toBeVisible()
@@ -88,7 +88,7 @@ test.describe('Modern Grouped Inventory & Application Workloads Hub', () => {
   })
 
   test('Inspects workload Info & Events and Storage PVC ResourceInfoDrawer', async ({ page }) => {
-    await page.getByRole('button', { name: /Applications & Workloads/i }).click()
+    await page.getByRole('button', { name: /Apps & Services/i }).click()
     await expect(page.getByText('nginx-ingress-controller', { exact: true })).toBeVisible()
 
     // Open Pods drawer and switch to Info & Events tab
