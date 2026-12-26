@@ -26,8 +26,13 @@ public sealed class PostgresTestFixture : IAsyncLifetime
         if (!string.IsNullOrWhiteSpace(external))
         {
             IsExternalPostgres = true;
-            _adminConnectionString = external;
-            ConnectionString = external;
+            _adminConnectionString = new NpgsqlConnectionStringBuilder(external)
+            {
+                Pooling = false,
+                Timeout = 30,
+                CommandTimeout = 30
+            }.ConnectionString;
+            ConnectionString = _adminConnectionString;
             return;
         }
 
@@ -77,7 +82,12 @@ public sealed class PostgresTestFixture : IAsyncLifetime
 
         var builder = new NpgsqlConnectionStringBuilder(_adminConnectionString)
         {
-            Database = dbName
+            Database = dbName,
+            Pooling = true,
+            MinPoolSize = 0,
+            MaxPoolSize = 5,
+            ConnectionIdleLifetime = 2,
+            ConnectionPruningInterval = 1
         };
 
         await using var ctx = CreateDbContext(builder.ConnectionString);

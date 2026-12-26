@@ -43,8 +43,37 @@ jobs:
       - name: Build Solution
         run: dotnet build --no-restore -c Release
 
+      - name: Start PostgreSQL Test Instance
+        run: |
+          docker run -d --name ci-postgres \
+            --shm-size=256m \
+            -e POSTGRES_DB=controlplane_tests \
+            -e POSTGRES_USER=controlplane \
+            -e POSTGRES_PASSWORD=controlplane_test_pw \
+            -p 127.0.0.1:5432:5432 \
+            postgres:16-alpine \
+            -c max_connections=500 \
+            -c fsync=off \
+            -c synchronous_commit=off \
+            -c full_page_writes=off
+          for i in $(seq 1 30); do
+            if docker exec ci-postgres pg_isready -U controlplane -d controlplane_tests >/dev/null 2>&1; then
+              echo "PostgreSQL is ready."
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs ci-postgres
+          exit 1
+
       - name: Run Backend Unit & Integration Tests
+        env:
+          TEST_POSTGRES_CONNECTION_STRING: Host=127.0.0.1;Port=5432;Database=controlplane_tests;Username=controlplane;Password=controlplane_test_pw
         run: dotnet test tests/ControlPlane.Api.Tests -c Release --no-build --verbosity normal --logger "trx;LogFileName=test-results.trx"
+
+      - name: Stop PostgreSQL Test Instance
+        if: always()
+        run: docker rm -f ci-postgres || true
 
       - name: Upload Test Results
         if: always()

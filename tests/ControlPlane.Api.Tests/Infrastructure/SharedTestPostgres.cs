@@ -14,6 +14,7 @@ public static class SharedTestPostgres
     private static readonly SemaphoreSlim InitLock = new(1, 1);
     private static PostgreSqlContainer? _container;
     private static string? _adminConnectionString;
+    private static int _maxConnections = 100;
 
     private static string EnsureAdminConnectionString()
     {
@@ -30,26 +31,47 @@ public static class SharedTestPostgres
                 return _adminConnectionString;
             }
 
+            string rawConnStr;
             var external = Environment.GetEnvironmentVariable("TEST_POSTGRES_CONNECTION_STRING");
             if (!string.IsNullOrWhiteSpace(external))
             {
-                _adminConnectionString = external;
-                return _adminConnectionString;
+                rawConnStr = external;
+            }
+            else
+            {
+                _container = new PostgreSqlBuilder("postgres:16-alpine")
+                    .WithDatabase("controlplane_tests")
+                    .WithUsername("controlplane")
+                    .WithPassword("controlplane_test_pw")
+                    .Build();
+
+                _container.StartAsync().GetAwaiter().GetResult();
+                rawConnStr = _container.GetConnectionString();
             }
 
-            _container = new PostgreSqlBuilder("postgres:16-alpine")
-                .WithDatabase("controlplane_tests")
-                .WithUsername("controlplane")
-                .WithPassword("controlplane_test_pw")
-                .Build();
-
-            _container.StartAsync().GetAwaiter().GetResult();
-            _adminConnectionString = new NpgsqlConnectionStringBuilder(_container.GetConnectionString())
+            _adminConnectionString = new NpgsqlConnectionStringBuilder(rawConnStr)
             {
                 Pooling = false,
                 Timeout = 30,
                 CommandTimeout = 30
             }.ConnectionString;
+
+            try
+            {
+                using var conn = new NpgsqlConnection(_adminConnectionString);
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SHOW max_connections;";
+                if (int.TryParse(cmd.ExecuteScalar()?.ToString(), out var parsed) && parsed > 0)
+                {
+                    _maxConnections = parsed;
+                }
+            }
+            catch
+            {
+                _maxConnections = 100;
+            }
+
             return _adminConnectionString;
         }
         finally
@@ -69,13 +91,14 @@ public static class SharedTestPostgres
             using var adminConn = new NpgsqlConnection(adminConnStr);
             adminConn.Open();
 
-            // Reclaim stale idle connections from un-disposed test DBs if approaching
-            // PostgreSQL's default max_connections=100.
+            // Reclaim stale idle non-LISTEN connections only when approaching the server's
+            // max_connections limit (e.g., stock local containers at max_connections=100).
+            var reclaimThreshold = Math.Max(65, (int)(_maxConnections * 0.8));
             using (var checkCmd = adminConn.CreateCommand())
             {
                 checkCmd.CommandText = "SELECT count(*) FROM pg_stat_activity WHERE datname LIKE 'cp_test_%';";
                 var openCount = Convert.ToInt64(checkCmd.ExecuteScalar() ?? 0L);
-                if (openCount >= 65)
+                if (openCount >= reclaimThreshold)
                 {
                     using var reclaimCmd = adminConn.CreateCommand();
                     reclaimCmd.CommandText = """
@@ -84,6 +107,7 @@ public static class SharedTestPostgres
                         WHERE datname LIKE 'cp_test_%'
                           AND state = 'idle'
                           AND state_change < now() - interval '3 seconds'
+                          AND (query IS NULL OR query NOT ILIKE 'LISTEN %')
                           AND pid <> pg_backend_pid();
                         """;
                     reclaimCmd.ExecuteNonQuery();
@@ -114,8 +138,8 @@ public static class SharedTestPostgres
             Database = dbName,
             Pooling = true,
             MinPoolSize = 0,
-            MaxPoolSize = 3,
-            ConnectionIdleLifetime = 1,
+            MaxPoolSize = 5,
+            ConnectionIdleLifetime = 2,
             ConnectionPruningInterval = 1,
             Timeout = 30,
             CommandTimeout = 30
