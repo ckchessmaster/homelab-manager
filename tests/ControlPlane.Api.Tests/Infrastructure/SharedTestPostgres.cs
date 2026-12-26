@@ -41,13 +41,6 @@ public static class SharedTestPostgres
                 .WithDatabase("controlplane_tests")
                 .WithUsername("controlplane")
                 .WithPassword("controlplane_test_pw")
-                .WithCommand(
-                    "postgres",
-                    "-c", "max_connections=1000",
-                    "-c", "shared_buffers=256MB",
-                    "-c", "fsync=off",
-                    "-c", "synchronous_commit=off",
-                    "-c", "full_page_writes=off")
                 .Build();
 
             _container.StartAsync().GetAwaiter().GetResult();
@@ -75,6 +68,28 @@ public static class SharedTestPostgres
         {
             using var adminConn = new NpgsqlConnection(adminConnStr);
             adminConn.Open();
+
+            // Reclaim stale idle connections from un-disposed test DBs if approaching
+            // PostgreSQL's default max_connections=100.
+            using (var checkCmd = adminConn.CreateCommand())
+            {
+                checkCmd.CommandText = "SELECT count(*) FROM pg_stat_activity WHERE datname LIKE 'cp_test_%';";
+                var openCount = Convert.ToInt64(checkCmd.ExecuteScalar() ?? 0L);
+                if (openCount >= 65)
+                {
+                    using var reclaimCmd = adminConn.CreateCommand();
+                    reclaimCmd.CommandText = """
+                        SELECT pg_terminate_backend(pid)
+                        FROM pg_stat_activity
+                        WHERE datname LIKE 'cp_test_%'
+                          AND state = 'idle'
+                          AND state_change < now() - interval '3 seconds'
+                          AND pid <> pg_backend_pid();
+                        """;
+                    reclaimCmd.ExecuteNonQuery();
+                }
+            }
+
             using var cmd = adminConn.CreateCommand();
             cmd.CommandText = $"CREATE DATABASE \"{dbName}\";";
             cmd.ExecuteNonQuery();
@@ -99,7 +114,7 @@ public static class SharedTestPostgres
             Database = dbName,
             Pooling = true,
             MinPoolSize = 0,
-            MaxPoolSize = 4,
+            MaxPoolSize = 3,
             ConnectionIdleLifetime = 1,
             ConnectionPruningInterval = 1,
             Timeout = 30,

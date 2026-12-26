@@ -35,12 +35,6 @@ public sealed class PostgresTestFixture : IAsyncLifetime
             .WithDatabase("controlplane_tests")
             .WithUsername("controlplane")
             .WithPassword("controlplane_test_pw")
-            .WithCommand(
-                "postgres",
-                "-c", "max_connections=500",
-                "-c", "fsync=off",
-                "-c", "synchronous_commit=off",
-                "-c", "full_page_writes=off")
             .Build();
 
         await _container.StartAsync();
