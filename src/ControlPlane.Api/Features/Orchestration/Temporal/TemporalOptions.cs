@@ -51,7 +51,7 @@ public class TemporalAuthOptions
     public bool Enabled { get; set; } = false;
 
     /// <summary>
-    /// OAuth2 / OIDC token endpoint URL (e.g. "https://auth.chriskingdon.com/oauth/v2/token").
+    /// OAuth2 / OIDC token endpoint URL (e.g. "https://auth.example.com/oauth/v2/token").
     /// </summary>
     public string TokenUrl { get; set; } = string.Empty;
 

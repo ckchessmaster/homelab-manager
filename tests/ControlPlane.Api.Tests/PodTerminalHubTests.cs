@@ -1,3 +1,4 @@
+using ControlPlane.Api.Tests.Infrastructure;
 using System.Collections.Concurrent;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net;
@@ -139,7 +140,8 @@ public class PodTerminalHubTests
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
-            builder.UseSetting("STANDBY_MODE", "true");
+            builder.UseSetting("Temporal:Enabled", "false");
+        builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", SharedTestPostgres.CreateDatabase().ConnectionString);
             builder.UseSetting("ControlPlane:ApiKey", TestApiKey);
             builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
             builder.UseSetting("DEMO_MODE", _demoMode ? "true" : "false");
@@ -156,7 +158,7 @@ public class PodTerminalHubTests
 
                 services.AddDbContext<ControlPlaneDbContext>(options =>
                 {
-                    options.UseSqlite($"Data Source={_tempDbFile}")
+                    options.UseNpgsql(SharedTestPostgres.CreateDatabase().ConnectionString)
                         .UseSnakeCaseNamingConvention();
                 });
 

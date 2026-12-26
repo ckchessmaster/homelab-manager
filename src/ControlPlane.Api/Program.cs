@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text.Json.Serialization;
+using ControlPlane.Api.Features.Adapters.Cloudflare;
 using ControlPlane.Api.Features.Adapters.Config;
 using ControlPlane.Api.Features.Adapters.Kubernetes;
 using ControlPlane.Api.Features.Adapters.Kubernetes.Helm;
@@ -101,6 +102,10 @@ builder.Services.AddScoped<IOPNsenseClient, OPNsenseClient>();
 builder.Services.AddScoped<IOPNsenseClientFactory, OPNsenseClientFactory>();
 builder.Services.AddScoped<IHomeAssistantClient, HomeAssistantClient>();
 builder.Services.AddScoped<IHomeAssistantClientFactory, HomeAssistantClientFactory>();
+builder.Services.AddScoped<ICloudflareClient, CloudflareClient>();
+builder.Services.AddScoped<ICloudflareService, CloudflareService>();
+builder.Services.AddScoped<ICloudflareDriftAuditService, CloudflareDriftAuditService>();
+builder.Services.AddHostedService<CloudflareSyncWorker>();
 builder.Services.AddSingleton<IRegistryCredentialStore, RegistryCredentialStore>();
 builder.Services.AddSingleton<IHelmRepoStore, HelmRepoStore>();
 builder.Services.AddSingleton<IHelmClient, HelmClient>();
@@ -160,6 +165,7 @@ builder.Services.AddHttpClient(HomeAssistantClient.InsecureHttpClientName)
     {
         ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
     });
+builder.Services.AddHttpClient(CloudflareConstants.HttpClientName);
 builder.Services.AddHttpClient(ImageUpdateService.HttpClientName);
 builder.Services.AddHttpClient(HelmUpdateService.HttpClientName);
 builder.Services.AddHttpClient(AgentBinarySyncService.HttpClientName);
@@ -326,6 +332,7 @@ app.MapIdracEndpoints();
 app.MapUniFiEndpoints();
 app.MapOPNsenseEndpoints();
 app.MapHomeAssistantEndpoints();
+app.MapCloudflareEndpoints();
 app.MapKubernetesEndpoints();
 app.MapWorkloadEndpoints();
 app.MapDiscoveryEndpoints();

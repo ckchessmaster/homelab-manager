@@ -5,7 +5,7 @@ using ControlPlane.Api.Features.Notifications;
 using ControlPlane.Api.Features.Security;
 using ControlPlane.Api.Storage;
 using EFCore.NamingConventions;
-using Microsoft.Data.Sqlite;
+using ControlPlane.Api.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -16,19 +16,19 @@ namespace ControlPlane.Api.Tests.Notifications;
 
 public class PushNotificationServiceTests : IDisposable
 {
-    private readonly SqliteConnection _connection;
+    private readonly SharedTestPostgres.TestPostgresDatabase _connection;
     private readonly ServiceProvider _provider;
     private readonly SecretEncryptionService _encryption;
     private readonly VapidKeyService _vapidService;
 
     public PushNotificationServiceTests()
     {
-        _connection = new SqliteConnection("Data Source=:memory:");
+        _connection = SharedTestPostgres.CreateDatabase();
         _connection.Open();
 
         var services = new ServiceCollection();
         services.AddDbContext<ControlPlaneDbContext>(opts =>
-            opts.UseSqlite(_connection).UseSnakeCaseNamingConvention());
+            opts.UseNpgsql(_connection.ConnectionString).UseSnakeCaseNamingConvention());
         _provider = services.BuildServiceProvider();
 
         using var scope = _provider.CreateScope();

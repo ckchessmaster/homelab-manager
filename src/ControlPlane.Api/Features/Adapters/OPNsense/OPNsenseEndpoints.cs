@@ -1,4 +1,5 @@
 using ControlPlane.Api.Features.Adapters.Config;
+using ControlPlane.Api.Security;
 using Microsoft.AspNetCore.Mvc;
 
 namespace ControlPlane.Api.Features.Adapters.OPNsense;
@@ -8,7 +9,7 @@ public static class OPNsenseEndpoints
     public static IEndpointRouteBuilder MapOPNsenseEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/api/v1/adapters/opnsense")
-            .RequireAuthorization();
+            .RequireAuthorization(AuthConstants.RequireViewer);
 
         // --- Instance Management ---
 
@@ -48,7 +49,7 @@ public static class OPNsenseEndpoints
 
             var saved = await configService.SaveOPNsenseInstanceAsync(request, ct);
             return Results.Ok(saved);
-        });
+        }).RequireAuthorization(AuthConstants.RequireAdmin);
 
         group.MapDelete("/instances/{id}", async (
             string id,
@@ -59,7 +60,7 @@ public static class OPNsenseEndpoints
             return deleted
                 ? Results.Ok(new { message = $"OPNsense instance '{id}' deleted." })
                 : Results.NotFound(new { message = $"OPNsense instance '{id}' not found." });
-        });
+        }).RequireAuthorization(AuthConstants.RequireAdmin);
 
         // --- Connectivity Testing ---
 
@@ -229,7 +230,7 @@ public static class OPNsenseEndpoints
             {
                 return Results.NotFound(new { message = $"OPNsense instance '{id}' not found." });
             }
-        });
+        }).RequireAuthorization(AuthConstants.RequireOperator);
 
         // --- DHCP Leases ---
 
@@ -279,7 +280,7 @@ public static class OPNsenseEndpoints
             {
                 return Results.NotFound(new { message = $"OPNsense instance '{id}' not found." });
             }
-        });
+        }).RequireAuthorization(AuthConstants.RequireOperator);
 
         group.MapPost("/instances/{id}/firmware/check", async (
             string id,
@@ -302,7 +303,7 @@ public static class OPNsenseEndpoints
             {
                 return Results.NotFound(new { message = $"OPNsense instance '{id}' not found." });
             }
-        });
+        }).RequireAuthorization(AuthConstants.RequireOperator);
 
         // --- System Vitals & Hardware ---
 
@@ -447,6 +448,75 @@ public static class OPNsenseEndpoints
                     ct);
 
                 return Results.Ok(arp);
+            }
+            catch (KeyNotFoundException)
+            {
+                return Results.NotFound(new { message = $"OPNsense instance '{id}' not found." });
+            }
+        });
+
+        group.MapGet("/instances/{id}/filter-rules", async (
+            string id,
+            IOPNsenseClientFactory factory,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                var (client, config, secret) = await factory.ResolveAsync(id, ct);
+                var rules = await client.GetFilterRulesAsync(
+                    config.BaseUrl,
+                    config.ApiKey,
+                    secret,
+                    config.AllowSelfSignedCert,
+                    ct);
+
+                return Results.Ok(rules);
+            }
+            catch (KeyNotFoundException)
+            {
+                return Results.NotFound(new { message = $"OPNsense instance '{id}' not found." });
+            }
+        });
+
+        group.MapGet("/instances/{id}/nat-rules", async (
+            string id,
+            IOPNsenseClientFactory factory,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                var (client, config, secret) = await factory.ResolveAsync(id, ct);
+                var rules = await client.GetNatPortForwardsAsync(
+                    config.BaseUrl,
+                    config.ApiKey,
+                    secret,
+                    config.AllowSelfSignedCert,
+                    ct);
+
+                return Results.Ok(rules);
+            }
+            catch (KeyNotFoundException)
+            {
+                return Results.NotFound(new { message = $"OPNsense instance '{id}' not found." });
+            }
+        });
+
+        group.MapGet("/instances/{id}/wireguard", async (
+            string id,
+            IOPNsenseClientFactory factory,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                var (client, config, secret) = await factory.ResolveAsync(id, ct);
+                var wg = await client.GetWireGuardStatusAsync(
+                    config.BaseUrl,
+                    config.ApiKey,
+                    secret,
+                    config.AllowSelfSignedCert,
+                    ct);
+
+                return Results.Ok(wg);
             }
             catch (KeyNotFoundException)
             {

@@ -11,7 +11,7 @@ using ControlPlane.Api.Storage;
 using EFCore.NamingConventions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.Data.Sqlite;
+using ControlPlane.Api.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -22,12 +22,12 @@ namespace ControlPlane.Api.Tests;
 
 public class DemoModeTests
 {
-    private static (ControlPlaneDbContext Db, SqliteConnection Conn) CreateTestDbContext()
+    private static (ControlPlaneDbContext Db, SharedTestPostgres.TestPostgresDatabase Conn) CreateTestDbContext()
     {
-        var conn = new SqliteConnection("DataSource=:memory:");
+        var conn = SharedTestPostgres.CreateDatabase();
         conn.Open();
         var options = new DbContextOptionsBuilder<ControlPlaneDbContext>()
-            .UseSqlite(conn)
+            .UseNpgsql(conn.ConnectionString)
             .UseSnakeCaseNamingConvention()
             .Options;
         var db = new ControlPlaneDbContext(options);
@@ -137,7 +137,7 @@ public class DemoModeTests
             services.AddScoped<ControlPlaneDbContext>(_ =>
             {
                 var options = new DbContextOptionsBuilder<ControlPlaneDbContext>()
-                    .UseSqlite(conn)
+                    .UseNpgsql(conn.ConnectionString)
                     .UseSnakeCaseNamingConvention()
                     .Options;
                 return new ControlPlaneDbContext(options);
@@ -158,7 +158,7 @@ public class DemoModeTests
 
             // Agent should be back online and PendingReboot cleared
             Assert.True(connectionManager.IsOnline(DemoDataSeeder.HostK8sCp01Id));
-            using var verifyDb = new ControlPlaneDbContext(new DbContextOptionsBuilder<ControlPlaneDbContext>().UseSqlite(conn).UseSnakeCaseNamingConvention().Options);
+            using var verifyDb = new ControlPlaneDbContext(new DbContextOptionsBuilder<ControlPlaneDbContext>().UseNpgsql(conn.ConnectionString).UseSnakeCaseNamingConvention().Options);
             var reloadedHost = await verifyDb.Hosts.FirstOrDefaultAsync(h => h.Id == DemoDataSeeder.HostK8sCp01Id);
             Assert.NotNull(reloadedHost);
             Assert.False(reloadedHost.Agent.PendingReboot);

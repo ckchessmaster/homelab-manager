@@ -19,13 +19,14 @@ import { SecurityAuditSettingsCard } from '../security/SecurityAuditSettingsCard
 import { AgentBinariesCard } from './AgentBinariesCard'
 import { HardwareThresholdsCard } from './HardwareThresholdsCard'
 import { NotificationsSettingsCard } from './NotificationsSettingsCard'
+import { IntegrationsSettingsTab } from './IntegrationsSettingsTab'
 import { useAuthUser } from '../auth/useAuthUser'
 import { getApiKey } from '../../api/client'
 import { fetchSystemInfo, type SystemInfoDto } from '../../api/system'
 import { Badge } from '../../components/ui/badge'
 import { useAppVersion } from '../../hooks/useAppVersion'
 
-export type SettingsSubTab = 'logs' | 'security' | 'agents' | 'hardware' | 'storage' | 'notifications'
+export type SettingsSubTab = 'logs' | 'security' | 'integrations' | 'agents' | 'hardware' | 'storage' | 'notifications'
 
 export function SystemSettingsView({ initialSubTab }: { initialSubTab?: SettingsSubTab }) {
   const [activeSubTab, setActiveSubTab] = useState<SettingsSubTab>(initialSubTab ?? 'logs')
@@ -116,6 +117,19 @@ export function SystemSettingsView({ initialSubTab }: { initialSubTab?: Settings
 
           <button
             type="button"
+            onClick={() => setActiveSubTab('integrations')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              activeSubTab === 'integrations'
+                ? 'bg-sky-500 text-zinc-950 font-semibold shadow-xs'
+                : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>Integrations</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setActiveSubTab('agents')}
             className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
               activeSubTab === 'agents'
@@ -188,6 +202,9 @@ export function SystemSettingsView({ initialSubTab }: { initialSubTab?: Settings
 
       {/* Tab 3: App & Notifications */}
       {activeSubTab === 'notifications' && <NotificationsSettingsCard />}
+
+      {/* Tab: Compute & Cluster Integrations */}
+      {activeSubTab === 'integrations' && <IntegrationsSettingsTab />}
 
       {/* Tab 3: Agent Binaries */}
       {activeSubTab === 'agents' && (
@@ -263,24 +280,24 @@ export function SystemSettingsView({ initialSubTab }: { initialSubTab?: Settings
             </div>
           </div>
 
-          {/* Dual Topology Information */}
+          {/* PostgreSQL Storage Information */}
           <div className="p-6 bg-zinc-900/60 border border-zinc-800 rounded-xl space-y-4">
             <h3 className="text-base font-semibold text-zinc-100 flex items-center gap-2">
               <Database className="h-5 w-5 text-sky-400" />
-              Dual-Topology Storage Architecture
+              PostgreSQL Storage Architecture
             </h3>
             <p className="text-xs text-zinc-400 leading-relaxed">
-              When operating inside Kubernetes, ControlPlane runs against PostgreSQL. During node reboot or maintenance windows, the autonomous <strong>Standby Runner</strong> takes over locally using SQLite and lease lock coordination (<code>GLOBAL_MAINTENANCE_LOCK</code>).
+              ControlPlane persists inventory, snapshots, adapter credentials, and audit records in PostgreSQL (<code>controlplane</code> schema) with lease-coordinated background workers across replicas.
             </p>
 
             <div className="p-4 bg-zinc-950/80 border border-zinc-800 rounded-lg space-y-2 text-xs">
               <div className="flex items-center justify-between text-zinc-300">
                 <span className="font-medium">Active Database Provider:</span>
-                <span className="font-mono text-sky-400">PostgreSQL / SQLite (Dual-Provider)</span>
+                <span className="font-mono text-sky-400">PostgreSQL</span>
               </div>
               <div className="flex items-center justify-between text-zinc-300">
-                <span className="font-medium">Standby Lease Coordination:</span>
-                <span className="font-mono text-emerald-400">GLOBAL_MAINTENANCE_LOCK</span>
+                <span className="font-medium">Worker Lease Coordination:</span>
+                <span className="font-mono text-emerald-400">cluster_leases</span>
               </div>
             </div>
           </div>

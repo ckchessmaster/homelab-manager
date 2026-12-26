@@ -4,7 +4,7 @@ import type { NavTab } from './components/layout/AppSidebar'
 import { HostTable } from './features/hosts/HostTable'
 import { AddHostModal } from './features/hosts/AddHostModal'
 import { DiscoveryView } from './features/discovery/DiscoveryView'
-import { AdaptersView } from './features/adapters/AdaptersView'
+import { NetworkPage } from './features/network/NetworkPage'
 import { WorkflowsView } from './features/orchestration/WorkflowsView'
 import { WorkloadsPage } from './features/workloads/WorkloadsPage'
 import { useHosts } from './features/hosts/useHosts'
@@ -33,7 +33,7 @@ const VALID_NAV_TABS: readonly NavTab[] = [
   'workloads',
   'discovery',
   'workflows',
-  'adapters',
+  'network',
   'security',
   'settings',
 ]
@@ -41,6 +41,7 @@ const VALID_NAV_TABS: readonly NavTab[] = [
 const VALID_SETTINGS_TABS: readonly SettingsSubTab[] = [
   'logs',
   'security',
+  'integrations',
   'agents',
   'hardware',
   'storage',
@@ -195,7 +196,7 @@ function AuthenticatedApp() {
       )}
 
       {activeTab === 'workloads' && (
-        <ErrorBoundary fallbackTitle="Applications & Workloads Encountered an Error">
+        <ErrorBoundary fallbackTitle="Apps & Services Encountered an Error">
           <WorkloadsPage />
         </ErrorBoundary>
       )}
@@ -206,9 +207,9 @@ function AuthenticatedApp() {
         </ErrorBoundary>
       )}
 
-      {activeTab === 'adapters' && (
-        <ErrorBoundary fallbackTitle="Infrastructure Adapters Encountered an Error">
-          <AdaptersView />
+      {activeTab === 'network' && (
+        <ErrorBoundary fallbackTitle="Network Encountered an Error">
+          <NetworkPage />
         </ErrorBoundary>
       )}
 

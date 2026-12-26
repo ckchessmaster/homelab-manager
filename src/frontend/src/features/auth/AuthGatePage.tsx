@@ -218,7 +218,7 @@ export const AuthGatePage: React.FC = () => {
 
       {/* Footer */}
       <footer className="w-full max-w-4xl text-center text-[11px] text-zinc-600 z-10">
-        ControlPlane • Homelab Orchestration & Management Engine • Standby-Ready
+        ControlPlane • Homelab Orchestration & Management Engine
       </footer>
     </div>
   )

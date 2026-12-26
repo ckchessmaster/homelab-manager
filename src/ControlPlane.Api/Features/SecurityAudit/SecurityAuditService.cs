@@ -71,14 +71,10 @@ public class SecurityAuditService : ISecurityAuditService
             .Select(f => new { f.Severity, f.IsNew, f.FixAvailable, f.AssetType, f.AssetId })
             .ToListAsync(ct);
 
-        var lastScan = db.Database.IsSqlite()
-            ? (await db.SecurityScanRuns.AsNoTracking().ToListAsync(ct))
-                .OrderByDescending(r => r.StartedAt)
-                .FirstOrDefault()
-            : await db.SecurityScanRuns
-                .AsNoTracking()
-                .OrderByDescending(r => r.StartedAt)
-                .FirstOrDefaultAsync(ct);
+        var lastScan = await db.SecurityScanRuns
+            .AsNoTracking()
+            .OrderByDescending(r => r.StartedAt)
+            .FirstOrDefaultAsync(ct);
 
         return new SecuritySummaryDto(
             CriticalCount: open.Count(f => f.Severity == SecuritySeverity.Critical),
@@ -150,33 +146,19 @@ public class SecurityAuditService : ISecurityAuditService
 
         var totalCount = await query.CountAsync(ct);
 
-        List<SecurityFinding> items;
-        if (db.Database.IsSqlite())
-        {
-            var allMatched = await query.ToListAsync(ct);
-            items = allMatched
-                .OrderByDescending(f => SecuritySeverity.Rank(f.Severity))
-                .ThenByDescending(f => f.LastSeenAt)
-                .Skip((page - 1) * pageSize)
-                .Take(pageSize)
-                .ToList();
-        }
-        else
-        {
-            // Portable severity ranking (translates to CASE WHEN on PostgreSQL).
-            query = query
-                .OrderByDescending(f => f.Severity == SecuritySeverity.Critical ? 4
-                    : f.Severity == SecuritySeverity.High ? 3
-                    : f.Severity == SecuritySeverity.Medium ? 2
-                    : f.Severity == SecuritySeverity.Low ? 1
-                    : 0)
-                .ThenByDescending(f => f.LastSeenAt);
+        // Portable severity ranking (translates to CASE WHEN on PostgreSQL).
+        query = query
+            .OrderByDescending(f => f.Severity == SecuritySeverity.Critical ? 4
+                : f.Severity == SecuritySeverity.High ? 3
+                : f.Severity == SecuritySeverity.Medium ? 2
+                : f.Severity == SecuritySeverity.Low ? 1
+                : 0)
+            .ThenByDescending(f => f.LastSeenAt);
 
-            items = await query
-                .Skip((page - 1) * pageSize)
-                .Take(pageSize)
-                .ToListAsync(ct);
-        }
+        var items = await query
+            .Skip((page - 1) * pageSize)
+            .Take(pageSize)
+            .ToListAsync(ct);
 
         return new PagedSecurityFindingsDto(
             Items: items.Select(ToDto).ToList(),
@@ -240,16 +222,11 @@ public class SecurityAuditService : ISecurityAuditService
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
 
-        var runs = db.Database.IsSqlite()
-            ? (await db.SecurityScanRuns.AsNoTracking().ToListAsync(ct))
-                .OrderByDescending(r => r.StartedAt)
-                .Take(take)
-                .ToList()
-            : await db.SecurityScanRuns
-                .AsNoTracking()
-                .OrderByDescending(r => r.StartedAt)
-                .Take(take)
-                .ToListAsync(ct);
+        var runs = await db.SecurityScanRuns
+            .AsNoTracking()
+            .OrderByDescending(r => r.StartedAt)
+            .Take(take)
+            .ToListAsync(ct);
 
         return runs.Select(ToDto).ToList();
     }
@@ -443,12 +420,11 @@ public class SecurityAuditService : ISecurityAuditService
         var lease = await db.ClusterLeases
             .FirstOrDefaultAsync(l => l.LeaseKey == ScanLockLeaseKey, ct);
 
-        // On startup, treat leftover 'Running' runs as orphaned if we are in single-process
-        // SQLite standby mode, if no valid lease exists, or if the lease belonged to a prior
-        // process on this same host (avoiding killing an active scan on another K8s replica).
+        // On startup, treat leftover 'Running' runs as orphaned if no valid lease exists
+        // or if the lease belonged to a prior process on this same host (avoiding killing
+        // an active scan on another K8s replica).
         var canRecoverOrphans = recoverOrphanedOnStartup && (
-            db.Database.IsSqlite()
-            || lease is null
+            lease is null
             || lease.ExpiresAt <= now
             || (lease.HolderIdentifier.StartsWith($"{Environment.MachineName}:", StringComparison.Ordinal)
                 && !string.Equals(lease.HolderIdentifier, HolderIdentifier, StringComparison.Ordinal)));

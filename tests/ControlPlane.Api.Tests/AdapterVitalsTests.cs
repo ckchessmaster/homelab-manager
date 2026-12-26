@@ -6,7 +6,7 @@ using ControlPlane.Api.Features.Adapters.Proxmox;
 using ControlPlane.Api.Features.Security;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
-using Microsoft.Data.Sqlite;
+using ControlPlane.Api.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -16,12 +16,12 @@ namespace ControlPlane.Api.Tests;
 
 public class AdapterVitalsTests
 {
-    private static (ControlPlaneDbContext Db, SqliteConnection Conn) CreateTestDbContext()
+    private static (ControlPlaneDbContext Db, SharedTestPostgres.TestPostgresDatabase Conn) CreateTestDbContext()
     {
-        var conn = new SqliteConnection("DataSource=:memory:");
+        var conn = SharedTestPostgres.CreateDatabase();
         conn.Open();
         var options = new DbContextOptionsBuilder<ControlPlaneDbContext>()
-            .UseSqlite(conn)
+            .UseNpgsql(conn.ConnectionString)
             .UseSnakeCaseNamingConvention()
             .Options;
         var db = new ControlPlaneDbContext(options);

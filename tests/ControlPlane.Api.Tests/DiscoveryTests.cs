@@ -8,7 +8,7 @@ using ControlPlane.Api.Features.Discovery;
 using ControlPlane.Api.Features.Hosts;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
-using Microsoft.Data.Sqlite;
+using ControlPlane.Api.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -66,12 +66,12 @@ public class DiscoveryTests
         public Task<K8sNodeStatus?> GetNodeStatusAsync(string nodeName, CancellationToken ct = default) => Task.FromResult<K8sNodeStatus?>(new K8sNodeStatus(nodeName, true, false, "192.168.1.10", 5));
     }
 
-    private (ControlPlaneDbContext Db, SqliteConnection Conn) CreateInMemoryDbContext()
+    private (ControlPlaneDbContext Db, SharedTestPostgres.TestPostgresDatabase Conn) CreateInMemoryDbContext()
     {
-        var conn = new SqliteConnection("Data Source=:memory:");
+        var conn = SharedTestPostgres.CreateDatabase();
         conn.Open();
         var options = new DbContextOptionsBuilder<ControlPlaneDbContext>()
-            .UseSqlite(conn)
+            .UseNpgsql(conn.ConnectionString)
             .UseSnakeCaseNamingConvention()
             .Options;
         var db = new ControlPlaneDbContext(options);
@@ -287,7 +287,7 @@ public class DiscoveryTests
 
         var request = new ImportCandidateRequest(
             Name: "pve-root-node",
-            IpAddress: "proxmox.local.chriskingdon.com",
+            IpAddress: "proxmox.local.example.com",
             TargetType: "baremetal",
             OsFamily: "linux_debian",
             FriendlyName: "Primary Proxmox Hypervisor",

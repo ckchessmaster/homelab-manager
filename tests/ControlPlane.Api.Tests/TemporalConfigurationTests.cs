@@ -96,14 +96,13 @@ public class TemporalConfigurationTests
     }
 
     [Fact]
-    public void AddTemporalOrchestration_WhenStandbyModeWithoutStandbyTemporal_SkipsRegistration()
+    public void AddTemporalOrchestration_WhenDisabled_SkipsRegistration()
     {
         var services = new ServiceCollection();
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["STANDBY_MODE"] = "true",
-                ["Temporal:Enabled"] = "true",
+                ["Temporal:Enabled"] = "false",
                 ["Temporal:ServerUrl"] = "localhost:7233"
             })
             .Build();
@@ -116,14 +115,12 @@ public class TemporalConfigurationTests
     }
 
     [Fact]
-    public void AddTemporalOrchestration_WhenStandbyModeWithStandbyTemporal_RegistersClient()
+    public void AddTemporalOrchestration_WhenEnabled_RegistersClient()
     {
         var services = new ServiceCollection();
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["STANDBY_MODE"] = "true",
-                ["STANDBY_TEMPORAL"] = "true",
                 ["Temporal:Enabled"] = "true",
                 ["Temporal:ServerUrl"] = "127.0.0.1:7233"
             })

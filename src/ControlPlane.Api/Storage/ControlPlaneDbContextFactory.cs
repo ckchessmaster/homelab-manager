@@ -16,34 +16,15 @@ public class ControlPlaneDbContextFactory : IDesignTimeDbContextFactory<ControlP
             .AddEnvironmentVariables()
             .Build();
 
-        var isStandby = configuration.GetValue<bool>("STANDBY_MODE", false);
         var optionsBuilder = new DbContextOptionsBuilder<ControlPlaneDbContext>();
+        var connectionString = configuration.GetConnectionString("ControlPlaneDatabase")
+            ?? configuration.GetConnectionString("PostgresDatabase")
+            ?? "Host=localhost;Database=controlplane;Username=postgres";
 
-        if (isStandby)
+        optionsBuilder.UseNpgsql(connectionString, npgsql =>
         {
-            var dbPath = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                ".controlplane",
-                "standby-state.db"
-            );
-            var directory = Path.GetDirectoryName(dbPath);
-            if (!string.IsNullOrEmpty(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
-            optionsBuilder.UseSqlite($"Data Source={dbPath}").UseSnakeCaseNamingConvention();
-        }
-        else
-        {
-            var connectionString = configuration.GetConnectionString("ControlPlaneDatabase")
-                ?? configuration.GetConnectionString("PostgresDatabase")
-                ?? "Host=localhost;Database=controlplane;Username=postgres";
-
-            optionsBuilder.UseNpgsql(connectionString, npgsql =>
-            {
-                npgsql.EnableRetryOnFailure(10, TimeSpan.FromSeconds(30), null);
-            }).UseSnakeCaseNamingConvention();
-        }
+            npgsql.EnableRetryOnFailure(10, TimeSpan.FromSeconds(30), null);
+        }).UseSnakeCaseNamingConvention();
 
         return new ControlPlaneDbContext(optionsBuilder.Options);
     }

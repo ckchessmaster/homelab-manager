@@ -7,7 +7,7 @@ using ControlPlane.Api.Features.Mcp;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using EFCore.NamingConventions;
-using Microsoft.Data.Sqlite;
+using ControlPlane.Api.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -16,12 +16,12 @@ namespace ControlPlane.Api.Tests;
 
 public class HardwareMonitoringTests
 {
-    private static (ControlPlaneDbContext Db, SqliteConnection Conn) CreateTestDbContext()
+    private static (ControlPlaneDbContext Db, SharedTestPostgres.TestPostgresDatabase Conn) CreateTestDbContext()
     {
-        var conn = new SqliteConnection("DataSource=:memory:");
+        var conn = SharedTestPostgres.CreateDatabase();
         conn.Open();
         var options = new DbContextOptionsBuilder<ControlPlaneDbContext>()
-            .UseSqlite(conn)
+            .UseNpgsql(conn.ConnectionString)
             .UseSnakeCaseNamingConvention()
             .Options;
         var db = new ControlPlaneDbContext(options);

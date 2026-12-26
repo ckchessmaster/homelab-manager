@@ -1,3 +1,4 @@
+using ControlPlane.Api.Tests.Infrastructure;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -24,7 +25,8 @@ public class MassAgentUpdateTests
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
-            builder.UseSetting("STANDBY_MODE", "true");
+            builder.UseSetting("Temporal:Enabled", "false");
+        builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", SharedTestPostgres.CreateDatabase().ConnectionString);
             builder.UseSetting("ControlPlane:ApiKey", "dev-secret-key-123");
             builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
             builder.UseSetting("ControlPlane:AgentDistDir", _tempDistDir);
@@ -41,7 +43,7 @@ public class MassAgentUpdateTests
 
                 services.AddDbContext<ControlPlaneDbContext>(options =>
                 {
-                    options.UseSqlite($"Data Source={_tempDbFile}")
+                    options.UseNpgsql(SharedTestPostgres.CreateDatabase().ConnectionString)
                         .UseSnakeCaseNamingConvention();
                 });
             });
@@ -211,12 +213,12 @@ public class MassAgentUpdateTests
         var config = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["ControlPlane:HubUrl"] = "wss://manage.local.chriskingdon.com/agent-hub"
+                ["ControlPlane:HubUrl"] = "wss://manage.local.example.com/agent-hub"
             })
             .Build();
 
         var resolved = MassAgentUpdateService.ResolveLanAddress("http://127.0.0.1:5029", config);
-        Assert.Equal("https://manage.local.chriskingdon.com", resolved);
+        Assert.Equal("https://manage.local.example.com", resolved);
     }
 
     [Fact]
@@ -236,7 +238,7 @@ public class MassAgentUpdateTests
         var config = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["ControlPlane:HubUrl"] = "wss://manage.local.chriskingdon.com/agent-hub"
+                ["ControlPlane:HubUrl"] = "wss://manage.local.example.com/agent-hub"
             })
             .Build();
 
@@ -257,7 +259,7 @@ public class MassAgentUpdateTests
         // Register online session with http inbound scheme (as reported behind reverse proxy)
         // Using a mock open WebSocket
         using var fakeWs = new TestWebSocket();
-        connManager.Register(hostId, hostId.ToString(), fakeWs, "manage.local.chriskingdon.com", "http");
+        connManager.Register(hostId, hostId.ToString(), fakeWs, "manage.local.example.com", "http");
 
         var service = new MassAgentUpdateService(db, connManager, binaryService, config, logger);
         var batch = await service.TriggerMassUpdateAsync(new MassUpdateRequest(HostIds: new List<Guid> { hostId }, AllOutdated: false), "http://localhost:5029");
@@ -265,8 +267,8 @@ public class MassAgentUpdateTests
         Assert.Equal(1, batch.TotalTargeted);
         Assert.Equal(1, batch.DispatchedCount);
         Assert.NotNull(fakeWs.LastSentJson);
-        Assert.Contains("https://manage.local.chriskingdon.com/api/v1/agents/binaries/linux-amd64", fakeWs.LastSentJson);
-        Assert.DoesNotContain("http://manage.local.chriskingdon.com", fakeWs.LastSentJson);
+        Assert.Contains("https://manage.local.example.com/api/v1/agents/binaries/linux-amd64", fakeWs.LastSentJson);
+        Assert.DoesNotContain("http://manage.local.example.com", fakeWs.LastSentJson);
     }
 
     [Fact]

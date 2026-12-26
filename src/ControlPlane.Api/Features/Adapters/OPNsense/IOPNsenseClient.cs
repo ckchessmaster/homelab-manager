@@ -20,4 +20,10 @@ public interface IOPNsenseClient
     Task<OPNsenseFirmwareAudit> GetFirmwareAuditAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default);
     Task<OPNsenseFirewallStats> GetFirewallStatsAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default);
     Task<List<OPNsenseArpEntry>> GetArpTableAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default);
+    Task<OPNsenseLayerFetchResult<OPNsenseFilterRule>> GetFilterRulesAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default)
+        => Task.FromResult(new OPNsenseLayerFetchResult<OPNsenseFilterRule>(OPNsenseSourceStatus.Unsupported, []));
+    Task<OPNsenseLayerFetchResult<OPNsenseNatRule>> GetNatPortForwardsAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default)
+        => Task.FromResult(new OPNsenseLayerFetchResult<OPNsenseNatRule>(OPNsenseSourceStatus.Unsupported, []));
+    Task<OPNsenseLayerFetchResult<OPNsenseWireGuardPeer>> GetWireGuardStatusAsync(string baseUrl, string apiKey, string apiSecret, bool allowSelfSigned = true, CancellationToken ct = default)
+        => Task.FromResult(new OPNsenseLayerFetchResult<OPNsenseWireGuardPeer>(OPNsenseSourceStatus.Unsupported, []));
 }

@@ -7,7 +7,7 @@ using ControlPlane.Api.Features.Hosts;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using EFCore.NamingConventions;
-using Microsoft.Data.Sqlite;
+using ControlPlane.Api.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -95,12 +95,12 @@ public class VmVitalsFallbackTests
         public HttpClient CreateClient(string name) => _client;
     }
 
-    private static (ControlPlaneDbContext Db, SqliteConnection Conn) CreateInMemoryDb()
+    private static (ControlPlaneDbContext Db, SharedTestPostgres.TestPostgresDatabase Conn) CreateInMemoryDb()
     {
-        var conn = new SqliteConnection("Data Source=:memory:");
+        var conn = SharedTestPostgres.CreateDatabase();
         conn.Open();
         var options = new DbContextOptionsBuilder<ControlPlaneDbContext>()
-            .UseSqlite(conn)
+            .UseNpgsql(conn.ConnectionString)
             .UseSnakeCaseNamingConvention()
             .Options;
         var db = new ControlPlaneDbContext(options);

@@ -114,14 +114,10 @@ public class SecurityAuditWorker : BackgroundService
         }
 
         // Skip if the last completed/failed run is newer than the configured interval.
-        var lastRun = db.Database.IsSqlite()
-            ? (await db.SecurityScanRuns.AsNoTracking().ToListAsync(ct))
-                .OrderByDescending(r => r.StartedAt)
-                .FirstOrDefault()
-            : await db.SecurityScanRuns
-                .AsNoTracking()
-                .OrderByDescending(r => r.StartedAt)
-                .FirstOrDefaultAsync(ct);
+        var lastRun = await db.SecurityScanRuns
+            .AsNoTracking()
+            .OrderByDescending(r => r.StartedAt)
+            .FirstOrDefaultAsync(ct);
         if (lastRun is not null &&
             lastRun.StartedAt.AddHours(Math.Max(1, settings.IntervalHours)) > now)
         {

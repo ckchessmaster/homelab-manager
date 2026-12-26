@@ -10,7 +10,7 @@ using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using EFCore.NamingConventions;
 using Microsoft.AspNetCore.SignalR;
-using Microsoft.Data.Sqlite;
+using ControlPlane.Api.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -556,12 +556,12 @@ public class AgentProtocolAndReconnectTests
     [Fact]
     public async Task WorkflowLogEmitter_SeedsSequenceCounterFromDatabase_OnPodFailover()
     {
-        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await using var connection = SharedTestPostgres.CreateDatabase();
         await connection.OpenAsync();
 
         var services = new ServiceCollection();
         services.AddDbContext<ControlPlaneDbContext>(options =>
-            options.UseSqlite(connection).UseSnakeCaseNamingConvention());
+            options.UseNpgsql(connection.ConnectionString).UseSnakeCaseNamingConvention());
         using var provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
 

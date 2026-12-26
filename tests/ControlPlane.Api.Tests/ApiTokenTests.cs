@@ -1,3 +1,4 @@
+using ControlPlane.Api.Tests.Infrastructure;
 using System.Security.Claims;
 using ControlPlane.Api.Features.Security.Tokens;
 using ControlPlane.Api.Security;
@@ -21,7 +22,7 @@ public class ApiTokenTests
         var tempDb = Path.Combine(Path.GetTempPath(), $"cp-test-tokens-{Guid.NewGuid():N}.db");
         var services = new ServiceCollection();
         services.AddDbContext<ControlPlaneDbContext>(opt =>
-            opt.UseSqlite($"Data Source={tempDb}").UseSnakeCaseNamingConvention());
+            opt.UseNpgsql(SharedTestPostgres.CreateDatabase().ConnectionString).UseSnakeCaseNamingConvention());
         services.AddLogging();
         services.AddScoped<ApiTokenService>();
 

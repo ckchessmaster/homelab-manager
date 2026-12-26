@@ -1,3 +1,4 @@
+using ControlPlane.Api.Tests.Infrastructure;
 using System.Net;
 using System.Net.Http.Json;
 using System.Reflection;
@@ -315,7 +316,8 @@ public class RollingUpgradeWorkflowTests
 
             using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
             {
-                builder.UseSetting("STANDBY_MODE", "true");
+                builder.UseSetting("Temporal:Enabled", "false");
+        builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", SharedTestPostgres.CreateDatabase().ConnectionString);
                 builder.UseSetting("Temporal:Enabled", "false");
                 builder.UseSetting("ControlPlane:ApiKey", "test-key");
                 builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
@@ -329,7 +331,7 @@ public class RollingUpgradeWorkflowTests
                     }
                     services.AddDbContext<ControlPlaneDbContext>(options =>
                     {
-                        options.UseSqlite($"Data Source={tempDb}")
+                        options.UseNpgsql(SharedTestPostgres.CreateDatabase().ConnectionString)
                             .UseSnakeCaseNamingConvention();
                     });
                     services.RemoveAll<ITemporalClient>();

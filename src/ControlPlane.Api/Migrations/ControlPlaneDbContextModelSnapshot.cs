@@ -79,6 +79,187 @@ namespace ControlPlane.Api.Migrations
                     b.ToTable("api_tokens", "controlplane");
                 });
 
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.CloudflareConfig", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("integer")
+                        .HasColumnName("id");
+
+                    b.Property<string>("EncryptedApiToken")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("encrypted_api_token");
+
+                    b.Property<DateTimeOffset?>("LastTokenCheckAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_token_check_at");
+
+                    b.Property<int>("SyncIntervalMinutes")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(60)
+                        .HasColumnName("sync_interval_minutes");
+
+                    b.Property<string>("TokenScopesJson")
+                        .HasColumnType("text")
+                        .HasColumnName("token_scopes_json");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("Id")
+                        .HasName("pk_cloudflare_config");
+
+                    b.ToTable("cloudflare_config", "controlplane");
+                });
+
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.CloudflareSnapshot", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<DateTimeOffset>("CapturedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("captured_at");
+
+                    b.Property<string>("ContentHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("content_hash");
+
+                    b.Property<string>("EdgeMetricsJson")
+                        .HasColumnType("text")
+                        .HasColumnName("edge_metrics_json");
+
+                    b.Property<string>("InitiatedBy")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("initiated_by");
+
+                    b.Property<int>("RecordCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("record_count");
+
+                    b.Property<string>("RecordsJson")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("records_json");
+
+                    b.Property<string>("Trigger")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("trigger");
+
+                    b.Property<string>("ZoneId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("zone_id");
+
+                    b.Property<string>("ZoneStateJson")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("zone_state_json");
+
+                    b.HasKey("Id")
+                        .HasName("pk_cloudflare_snapshots");
+
+                    b.HasIndex("ZoneId", "CapturedAt")
+                        .IsDescending(false, true)
+                        .HasDatabaseName("ix_cloudflare_snapshots_zone_id_captured_at");
+
+                    b.ToTable("cloudflare_snapshots", "controlplane");
+                });
+
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.CloudflareZone", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<DateTimeOffset?>("CertExpiresAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("cert_expires_at");
+
+                    b.Property<string>("EdgeMetricsJson")
+                        .HasColumnType("text")
+                        .HasColumnName("edge_metrics_json");
+
+                    b.Property<bool>("Enabled")
+                        .HasColumnType("boolean")
+                        .HasColumnName("enabled");
+
+                    b.Property<string>("ExpectedExposureOverridesJson")
+                        .HasColumnType("text")
+                        .HasColumnName("expected_exposure_overrides_json");
+
+                    b.Property<string>("ExpectedTargetIpsJson")
+                        .HasColumnType("text")
+                        .HasColumnName("expected_target_ips_json");
+
+                    b.Property<string>("LastSyncError")
+                        .HasMaxLength(2048)
+                        .HasColumnType("character varying(2048)")
+                        .HasColumnName("last_sync_error");
+
+                    b.Property<DateTimeOffset?>("LastSyncedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_synced_at");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(255)
+                        .HasColumnType("character varying(255)")
+                        .HasColumnName("name");
+
+                    b.Property<string>("PlanName")
+                        .HasMaxLength(120)
+                        .HasColumnType("character varying(120)")
+                        .HasColumnName("plan_name");
+
+                    b.Property<string>("SslMode")
+                        .HasMaxLength(40)
+                        .HasColumnType("character varying(40)")
+                        .HasColumnName("ssl_mode");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(40)
+                        .HasColumnType("character varying(40)")
+                        .HasColumnName("status");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.Property<string>("ZoneId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("zone_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_cloudflare_zones");
+
+                    b.HasAlternateKey("ZoneId")
+                        .HasName("ak_cloudflare_zones_zone_id");
+
+                    b.HasIndex("Name")
+                        .HasDatabaseName("ix_cloudflare_zones_name");
+
+                    b.HasIndex("ZoneId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_cloudflare_zones_zone_id");
+
+                    b.ToTable("cloudflare_zones", "controlplane");
+                });
+
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.ClusterLease", b =>
                 {
                     b.Property<string>("LeaseKey")
@@ -585,6 +766,19 @@ namespace ControlPlane.Api.Migrations
                     b.ToTable("update_jobs", "controlplane");
                 });
 
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.CloudflareSnapshot", b =>
+                {
+                    b.HasOne("ControlPlane.Api.Storage.Entities.CloudflareZone", "Zone")
+                        .WithMany("Snapshots")
+                        .HasForeignKey("ZoneId")
+                        .HasPrincipalKey("ZoneId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_cloudflare_snapshots_cloudflare_zones_zone_id");
+
+                    b.Navigation("Zone");
+                });
+
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.Host", b =>
                 {
                     b.OwnsOne("ControlPlane.Api.Storage.Entities.AgentState", "Agent", b1 =>
@@ -785,6 +979,11 @@ namespace ControlPlane.Api.Migrations
                         .HasConstraintName("fk_update_jobs_hosts_target_host_id");
 
                     b.Navigation("TargetHost");
+                });
+
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.CloudflareZone", b =>
+                {
+                    b.Navigation("Snapshots");
                 });
 
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.Host", b =>

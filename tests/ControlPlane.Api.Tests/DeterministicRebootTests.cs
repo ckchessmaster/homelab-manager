@@ -1,3 +1,4 @@
+using ControlPlane.Api.Tests.Infrastructure;
 using System.Net;
 using System.Net.Http.Json;
 using System.Net.Sockets;
@@ -93,7 +94,8 @@ public class DeterministicRebootTests
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
-            builder.UseSetting("STANDBY_MODE", "true");
+            builder.UseSetting("Temporal:Enabled", "false");
+        builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", SharedTestPostgres.CreateDatabase().ConnectionString);
             builder.UseSetting("ControlPlane:ApiKey", "dev-secret-key-123");
             builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
             builder.UseEnvironment("Development");
@@ -108,7 +110,7 @@ public class DeterministicRebootTests
 
                 services.AddDbContext<ControlPlaneDbContext>(options =>
                 {
-                    options.UseSqlite($"Data Source={_tempDbFile}")
+                    options.UseNpgsql(SharedTestPostgres.CreateDatabase().ConnectionString)
                         .UseSnakeCaseNamingConvention();
                 });
             });
@@ -558,7 +560,7 @@ public class DeterministicRebootTests
             _dbFile = Path.Combine(Path.GetTempPath(), $"cp-test-probe-{Guid.NewGuid():N}.db");
 
             var seedOptions = new DbContextOptionsBuilder<ControlPlaneDbContext>()
-                .UseSqlite($"Data Source={_dbFile}")
+                .UseNpgsql(SharedTestPostgres.CreateDatabase().ConnectionString)
                 .UseSnakeCaseNamingConvention()
                 .Options;
             using (var db = new ControlPlaneDbContext(seedOptions))
@@ -573,7 +575,7 @@ public class DeterministicRebootTests
             services.AddSignalR();
             services.AddHttpClient();
             services.AddDbContext<ControlPlaneDbContext>(options =>
-                options.UseSqlite($"Data Source={_dbFile}").UseSnakeCaseNamingConvention());
+                options.UseNpgsql(SharedTestPostgres.CreateDatabase().ConnectionString).UseSnakeCaseNamingConvention());
             _serviceProvider = services.BuildServiceProvider();
 
             Context = new JobExecutionContext(

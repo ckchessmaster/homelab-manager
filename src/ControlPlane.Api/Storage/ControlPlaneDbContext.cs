@@ -29,6 +29,12 @@ public class ControlPlaneDbContext : DbContext
 
     public DbSet<SecurityFinding> SecurityFindings => Set<SecurityFinding>();
 
+    public DbSet<CloudflareConfig> CloudflareConfigs => Set<CloudflareConfig>();
+
+    public DbSet<CloudflareZone> CloudflareZones => Set<CloudflareZone>();
+
+    public DbSet<CloudflareSnapshot> CloudflareSnapshots => Set<CloudflareSnapshot>();
+
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
     {
         base.OnConfiguring(optionsBuilder);
@@ -39,10 +45,7 @@ public class ControlPlaneDbContext : DbContext
     {
         base.OnModelCreating(modelBuilder);
 
-        if (!Database.IsSqlite())
-        {
-            modelBuilder.HasDefaultSchema("controlplane");
-        }
+        modelBuilder.HasDefaultSchema("controlplane");
 
         modelBuilder.ApplyConfigurationsFromAssembly(typeof(ControlPlaneDbContext).Assembly);
     }

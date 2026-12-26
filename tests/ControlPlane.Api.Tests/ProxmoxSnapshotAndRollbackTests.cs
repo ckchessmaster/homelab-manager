@@ -1,3 +1,4 @@
+using ControlPlane.Api.Tests.Infrastructure;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -142,7 +143,8 @@ public class ProxmoxSnapshotAndRollbackTests
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
-            builder.UseSetting("STANDBY_MODE", "true");
+            builder.UseSetting("Temporal:Enabled", "false");
+        builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", SharedTestPostgres.CreateDatabase().ConnectionString);
             builder.UseSetting("ControlPlane:ApiKey", "dev-secret-key-123");
             builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
             builder.UseSetting("Proxmox:BaseUrl", "https://pve.homelab.local:8006");
@@ -161,7 +163,7 @@ public class ProxmoxSnapshotAndRollbackTests
 
                 services.AddDbContext<ControlPlaneDbContext>(options =>
                 {
-                    options.UseSqlite($"Data Source={_tempDbFile}")
+                    options.UseNpgsql(SharedTestPostgres.CreateDatabase().ConnectionString)
                         .UseSnakeCaseNamingConvention();
                 });
             });
@@ -836,7 +838,7 @@ public class ProxmoxSnapshotAndRollbackTests
             services.AddLogging();
             services.AddDbContext<ControlPlaneDbContext>(options =>
             {
-                options.UseSqlite($"Data Source={tempDb}")
+                options.UseNpgsql(SharedTestPostgres.CreateDatabase().ConnectionString)
                     .UseSnakeCaseNamingConvention();
             });
 
@@ -894,7 +896,7 @@ public class ProxmoxSnapshotAndRollbackTests
                 // Save Proxmox configuration into SystemSettings table in DB
                 var configJson = JsonSerializer.Serialize(new
                 {
-                    baseUrl = "https://proxmox.local.chriskingdon.com",
+                    baseUrl = "https://proxmox.local.example.com",
                     apiTokenId = "user@pam!token",
                     apiTokenSecret = "secret-key",
                     allowSelfSignedCert = true,

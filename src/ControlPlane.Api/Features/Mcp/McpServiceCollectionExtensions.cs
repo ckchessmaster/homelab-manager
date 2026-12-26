@@ -1,3 +1,4 @@
+using ControlPlane.Api.Security;
 using ModelContextProtocol.Server;
 
 namespace ControlPlane.Api.Features.Mcp;
@@ -25,6 +26,10 @@ public static class McpServiceCollectionExtensions
 
     public static IServiceCollection AddControlPlaneMcpServer(this IServiceCollection services, IConfiguration configuration)
     {
+        services.Configure<McpAuthorizationOptions>(configuration.GetSection(McpAuthorizationOptions.SectionName));
+        services.AddHttpContextAccessor();
+        services.AddScoped<McpToolAuthorizationFilter>();
+
         if (!IsMcpServerEnabled(configuration))
         {
             return services;
@@ -53,7 +58,8 @@ public static class McpServiceCollectionExtensions
             return endpoints;
         }
 
-        endpoints.MapMcp("/mcp");
+        endpoints.MapMcp("/mcp")
+            .RequireAuthorization(AuthConstants.RequireViewer);
 
         return endpoints;
     }

@@ -168,7 +168,7 @@ temporal:
   existingSecret: ""
   auth:
     enabled: false
-    tokenUrl: "https://auth.chriskingdon.com/oauth/v2/token"
+    tokenUrl: ""
     clientId: ""
     # Provide clientSecret directly (stored in chart-managed Secret):
     clientSecret: ""
