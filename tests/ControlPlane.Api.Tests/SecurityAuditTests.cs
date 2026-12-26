@@ -211,18 +211,30 @@ public class SecurityAuditTests
     // OSV.dev client (querybatch stub hydration, caching, caps)
     // -----------------------------------------------------------------
 
-    private sealed class StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    private sealed class StubHttpHandler : HttpMessageHandler
     {
+        private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _responder;
+
         public List<HttpRequestMessage> Requests { get; } = new();
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        public StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
+            : this((request, _) => Task.FromResult(responder(request)))
+        {
+        }
+
+        public StubHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder)
+        {
+            _responder = responder;
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             lock (Requests)
             {
                 Requests.Add(request);
             }
 
-            return Task.FromResult(responder(request));
+            return await _responder(request, cancellationToken);
         }
     }
 
@@ -381,6 +393,55 @@ public class SecurityAuditTests
         var second = await client.QueryBatchAsync(queries);
         Assert.Single(second[0]);
         Assert.Equal(2, detailCalls);
+    }
+
+    [Fact]
+    public async Task QueryBatchAsync_DegradesGracefullyWhenQueryBatchRequestTimesOut()
+    {
+        // Hung endpoint: block until the linked request timeout cancels the call.
+        var handler = new StubHttpHandler(async (_, ct) =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+
+        var client = CreateOsvClient(handler);
+        client.RequestTimeoutOverride = TimeSpan.FromMilliseconds(150);
+
+        // Must not throw TaskCanceledException (which would abort the entire scan run);
+        // the timeout degrades to an empty, non-cached result.
+        var results = await client.QueryBatchAsync([new OsvPackageQuery("Debian:13", "sudo", "1.9.13")]);
+        Assert.Empty(results[0]);
+    }
+
+    [Fact]
+    public async Task QueryBatchAsync_DegradesGracefullyWhenVulnDetailRequestTimesOut()
+    {
+        const string batchJson = """
+        { "results": [ { "vulns": [ { "id": "DSA-500" } ] } ] }
+        """;
+
+        var handler = new StubHttpHandler(async (request, ct) =>
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(batchJson) };
+            }
+
+            // Hung vuln-detail endpoint: block until the linked request timeout cancels.
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+
+        var client = CreateOsvClient(handler);
+        client.RequestTimeoutOverride = TimeSpan.FromMilliseconds(150);
+
+        var diagnostics = new List<string>();
+        var results = await client.QueryBatchAsync(
+            [new OsvPackageQuery("Debian:13", "sudo", "1.9.13")], diagnostics);
+
+        Assert.Empty(results[0]);
+        Assert.Contains(diagnostics, d => d.Contains("transient failure", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
@@ -1386,6 +1447,94 @@ public class SecurityAuditTests
     public void ShouldFallbackToTrivyCli_OnlyWhenWorkloadsExistWithoutCoverage(int workloads, int reports, int matched, bool expected)
     {
         Assert.Equal(expected, KubernetesVulnerabilityScanner.ShouldFallbackToTrivyCli(workloads, reports, matched));
+    }
+
+    private static WorkloadSummaryDto TrivyTestWorkload(string clusterId, string ns, string name) =>
+        new(
+            ClusterId: clusterId,
+            ClusterName: "Test Cluster",
+            Namespace: ns,
+            Name: name,
+            DesiredReplicas: 1,
+            ReadyReplicas: 1,
+            AvailableReplicas: 1,
+            Images: ["registry.example.com/api:1.0"],
+            CreationTimestamp: DateTime.UtcNow,
+            Status: "Healthy",
+            Kind: "Deployment");
+
+    [Fact]
+    public void ProcessTrivyOperatorReports_DoesNotMarkAssetsScannedWhenFallingBackToTrivyCli()
+    {
+        var scanner = new StubbedTrivyK8sScanner("""{"Results":[]}""");
+        var workloads = new List<WorkloadSummaryDto> { TrivyTestWorkload("c1", "prod", "api") };
+        var scannedAssets = new HashSet<string>(StringComparer.Ordinal);
+        var diagnostics = new List<string>();
+
+        // CRD exists but reports zero VulnerabilityReports -> CLI fallback, no scanned markers.
+        using var emptyDoc = JsonDocument.Parse("""{ "items": [] }""");
+        var emptyResult = scanner.ProcessTrivyOperatorReports(
+            emptyDoc.RootElement.GetProperty("items"), "c1", workloads, scannedAssets, diagnostics);
+
+        Assert.Null(emptyResult);
+        Assert.Empty(scannedAssets);
+        Assert.Contains(diagnostics, d => d.Contains("falling back to trivy CLI", StringComparison.Ordinal));
+
+        // Reports exist but match none of the known workloads -> CLI fallback, and the
+        // synthetic image asset ids from the discarded parse must not leak into scannedAssets.
+        const string unmatchedReport = """
+        {
+          "report": {
+            "artifact": { "repository": "registry.example.com/other", "tags": ["2.0"] },
+            "vulnerabilities": [
+              { "severity": "HIGH", "vulnerabilityID": "CVE-2025-9999", "packageName": "openssl", "title": "unrelated" }
+            ]
+          }
+        }
+        """;
+        using var unmatchedDoc = JsonDocument.Parse($$"""{ "items": [ {{unmatchedReport}} ] }""");
+        var unmatchedResult = scanner.ProcessTrivyOperatorReports(
+            unmatchedDoc.RootElement.GetProperty("items"), "c1", workloads, scannedAssets, diagnostics);
+
+        Assert.Null(unmatchedResult);
+        Assert.Empty(scannedAssets);
+        Assert.DoesNotContain("c1/image/registry.example.com/other:2.0", scannedAssets);
+    }
+
+    [Fact]
+    public void ProcessTrivyOperatorReports_MarksMatchedAssetsScannedOnSuccess()
+    {
+        var scanner = new StubbedTrivyK8sScanner("""{"Results":[]}""");
+        var workloads = new List<WorkloadSummaryDto> { TrivyTestWorkload("c1", "prod", "api") };
+        var scannedAssets = new HashSet<string>(StringComparer.Ordinal);
+        var diagnostics = new List<string>();
+
+        const string matchedReport = """
+        {
+          "metadata": {
+            "labels": {
+              "trivy-operator.resource.kind": "Deployment",
+              "trivy-operator.resource.name": "api",
+              "trivy-operator.resource.namespace": "prod"
+            }
+          },
+          "report": {
+            "artifact": { "repository": "registry.example.com/api", "tags": ["1.0"] },
+            "vulnerabilities": [
+              { "severity": "HIGH", "vulnerabilityID": "CVE-2025-0002", "packageName": "openssl", "title": "openssl issue" }
+            ]
+          }
+        }
+        """;
+        using var doc = JsonDocument.Parse($$"""{ "items": [ {{matchedReport}} ] }""");
+        var result = scanner.ProcessTrivyOperatorReports(
+            doc.RootElement.GetProperty("items"), "c1", workloads, scannedAssets, diagnostics);
+
+        Assert.NotNull(result);
+        Assert.Single(result!);
+        Assert.Equal("c1/prod/api", result![0].AssetId);
+        Assert.Contains("c1/prod/api", scannedAssets);
+        Assert.Empty(diagnostics);
     }
 
     [Fact]

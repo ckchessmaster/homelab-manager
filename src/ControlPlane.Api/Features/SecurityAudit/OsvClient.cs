@@ -61,7 +61,12 @@ public class OsvClient : IOsvClient
     private static readonly TimeSpan CacheDuration = TimeSpan.FromHours(12);
     private static readonly TimeSpan VulnCacheDuration = TimeSpan.FromHours(24);
     private static readonly TimeSpan VulnNotFoundCacheDuration = TimeSpan.FromHours(1);
-    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(20);
+
+    /// <summary>Test seam: overrides the per-request timeout when set.</summary>
+    internal TimeSpan? RequestTimeoutOverride { get; set; }
+
+    private TimeSpan RequestTimeout => RequestTimeoutOverride ?? DefaultRequestTimeout;
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -278,8 +283,11 @@ public class OsvClient : IOsvClient
                 index++;
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
+            // A linked-timeout TaskCanceledException (outer token not cancelled) must degrade
+            // to an empty, non-cached result like any other transient failure instead of
+            // aborting the entire scan run. Genuine caller cancellation still propagates.
             _logger.LogWarning(ex, "OSV.dev querybatch failed; host enrichment degrades to native advisory data only.");
             return new ChunkOutcome(results, cacheable);
         }
@@ -466,8 +474,10 @@ public class OsvClient : IOsvClient
 
             return await response.Content.ReadAsStringAsync(timeoutCts.Token);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
+            // Linked-timeout TaskCanceledException degrades to a transient (non-cached)
+            // failure; genuine caller cancellation still propagates.
             _logger.LogWarning(ex, "OSV.dev vuln detail fetch failed for {VulnId}; not caching the failure.", vulnId);
             return null;
         }
