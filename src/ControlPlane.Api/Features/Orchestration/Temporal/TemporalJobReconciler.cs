@@ -101,6 +101,12 @@ public class TemporalJobReconciler
             return false;
         }
 
+        var job = await db.UpdateJobs.AsNoTracking().FirstOrDefaultAsync(j => j.Id == jobId, ct);
+        if (job is null || !ActiveStatuses.Contains(job.Status) || !IsStandaloneHostUpgradeJob(job))
+        {
+            return false;
+        }
+
         try
         {
             var handle = _temporalClient.GetWorkflowHandle(workflowId);

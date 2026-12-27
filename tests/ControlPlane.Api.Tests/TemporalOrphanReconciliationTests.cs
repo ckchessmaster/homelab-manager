@@ -221,6 +221,28 @@ public class TemporalOrphanReconciliationTests : IDisposable
         Assert.Equal(UpdateJobState.Running, reloaded.Status);
     }
 
+    [Theory]
+    [InlineData("temporal-host-upgrade", "RollingUpgradeWorkflow")]
+    [InlineData("standard-os-upgrade", "Operator")]
+    public async Task TryReconcile_NonStandaloneJob_WorkflowNotFound_LeavesJobUntouched(
+        string pipelineId, string initiatedBy)
+    {
+        var fakeClient = FakeTemporalClientProxy.Create(out var proxyState);
+        using var db = CreateDbContext();
+        var hub = new RecordingHubContext();
+        var job = SeedJob(db, pipelineId: pipelineId, initiatedBy: initiatedBy);
+        proxyState.NotFoundWorkflowIds.Add($"host-upgrade-{job.Id}");
+
+        var reconciler = CreateReconciler(fakeClient);
+        var reconciled = await reconciler.TryReconcileIfNotFoundAsync(
+            job.Id, $"host-upgrade-{job.Id}", db, hub);
+
+        Assert.False(reconciled);
+        var reloaded = await db.UpdateJobs.AsNoTracking().SingleAsync(j => j.Id == job.Id);
+        Assert.Equal(UpdateJobState.Running, reloaded.Status);
+        Assert.Empty(hub.StatusChanges);
+    }
+
     // ------------------------------------------------------------------
     // IsStandaloneHostUpgradeJob
     // ------------------------------------------------------------------
