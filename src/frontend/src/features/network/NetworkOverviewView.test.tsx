@@ -257,6 +257,47 @@ describe('NetworkOverviewView', () => {
     expect(request.expectedExposureOverrides).toMatchObject({ 'old.example.com': 'ignored' })
   })
 
+  it('consecutive triage actions on different findings never drop the earlier override', async () => {
+    // Simulate server semantics: PATCH replaces the whole expectedExposureOverrides map, and
+    // zone refetches are slow — the second merge must come from the cache the first mutation
+    // updated synchronously (setQueryData) and only settles after reconciliation.
+    let serverOverrides: Record<string, string> = { 'ha.example.com': 'internal_only' }
+    vi.mocked(cloudflareApi.fetchCloudflareZones).mockImplementation(async () => {
+      // Deliberately slower than any second action could arrive after the first PATCH settles.
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      return [{ ...mockZone, expectedExposureOverrides: { ...serverOverrides } }]
+    })
+    vi.mocked(cloudflareApi.updateCloudflareZone).mockImplementation(async (_zoneId, req) => {
+      serverOverrides = { ...serverOverrides, ...(req.expectedExposureOverrides ?? {}) }
+      return { ...mockZone, expectedExposureOverrides: { ...serverOverrides } }
+    })
+
+    renderView()
+    await waitForOverview()
+
+    // First triage: ignore vpn.example.com (wait for zones to load so the button enables).
+    const ignoreVpn = screen.getAllByRole('button', { name: 'Ignore vpn.example.com' })[0]
+    await waitFor(() => expect(ignoreVpn).toBeEnabled())
+    fireEvent.click(ignoreVpn)
+    // Toast only appears once the mutation has fully settled (cache reconciled).
+    await screen.findByRole('status')
+
+    // Second triage immediately after: old.example.com must merge on top of the first override.
+    const ignoreOld = screen.getAllByRole('button', { name: 'Ignore old.example.com' })[0]
+    await waitFor(() => expect(ignoreOld).toBeEnabled())
+    fireEvent.click(ignoreOld)
+    await waitFor(() => {
+      expect(cloudflareApi.updateCloudflareZone).toHaveBeenCalledTimes(2)
+    })
+
+    const [, secondRequest] = vi.mocked(cloudflareApi.updateCloudflareZone).mock.calls[1]
+    expect(secondRequest.expectedExposureOverrides).toEqual({
+      'ha.example.com': 'internal_only',
+      'vpn.example.com': 'ignored',
+      'old.example.com': 'ignored',
+    })
+  })
+
   it('renders without crashing and disables triage when the zones payload is not an array', async () => {
     // E2E catch-all mocks (and some proxy/error responses) can resolve to a non-array body.
     vi.mocked(cloudflareApi.fetchCloudflareZones).mockResolvedValue({} as unknown as cloudflareApi.CloudflareZoneDto[])
