@@ -1,3 +1,4 @@
+using ControlPlane.Api.Tests.Infrastructure;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net;
 using System.Net.Http.Headers;
@@ -67,7 +68,9 @@ public class OidcAuthAndRbacTests
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
-            builder.UseSetting("STANDBY_MODE", "true");
+            builder.UseSetting("Temporal:Enabled", "false");
+        var pgConnStr = SharedTestPostgres.CreateDatabase().ConnectionString;
+            builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", pgConnStr);
             builder.UseSetting("ControlPlane:ApiKey", "test-api-key-999");
             builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
             builder.UseEnvironment("Development");
@@ -82,7 +85,7 @@ public class OidcAuthAndRbacTests
 
                 services.AddDbContext<ControlPlaneDbContext>(options =>
                 {
-                    options.UseSqlite($"Data Source={_tempDbFile}")
+                    options.UseNpgsql(pgConnStr)
                         .UseSnakeCaseNamingConvention();
                 });
 

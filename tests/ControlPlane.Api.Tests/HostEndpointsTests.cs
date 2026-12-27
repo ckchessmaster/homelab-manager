@@ -1,3 +1,4 @@
+using ControlPlane.Api.Tests.Infrastructure;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -21,7 +22,9 @@ public class HostEndpointsTests
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
-            builder.UseSetting("STANDBY_MODE", "true");
+            builder.UseSetting("Temporal:Enabled", "false");
+        var pgConnStr = SharedTestPostgres.CreateDatabase().ConnectionString;
+            builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", pgConnStr);
             builder.UseSetting("ControlPlane:ApiKey", "dev-secret-key-123");
             builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
             builder.UseEnvironment("Development");
@@ -36,7 +39,7 @@ public class HostEndpointsTests
 
                 services.AddDbContext<ControlPlaneDbContext>(options =>
                 {
-                    options.UseSqlite($"Data Source={_tempDbFile}")
+                    options.UseNpgsql(pgConnStr)
                         .UseSnakeCaseNamingConvention();
                 });
             });
@@ -56,6 +59,54 @@ public class HostEndpointsTests
     {
         var client = factory.CreateClient();
         client.DefaultRequestHeaders.Add("X-ControlPlane-Key", "dev-secret-key-123");
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+        if (!db.Hosts.Any())
+        {
+            db.Hosts.AddRange(
+                new HostEntity
+                {
+                    Id = Guid.Parse("11111111-1111-1111-1111-111111111111"),
+                    Hostname = "k8s-control-01",
+                    FriendlyName = "K8s Control Plane 01",
+                    IpAddress = "192.168.1.10",
+                    OsFamily = "linux_debian",
+                    TargetType = "proxmox_vm",
+                    Proxmox = new ProxmoxTarget { Node = "pve-node-01", Vmid = 101 },
+                    Agent = new AgentState
+                    {
+                        Installed = true,
+                        Version = "1.0.0",
+                        LastSeenAt = DateTimeOffset.UtcNow,
+                        PendingReboot = false,
+                        UpgradablePackagesCount = 2
+                    },
+                    CreatedAt = DateTimeOffset.UtcNow,
+                    UpdatedAt = DateTimeOffset.UtcNow
+                },
+                new HostEntity
+                {
+                    Id = Guid.Parse("22222222-2222-2222-2222-222222222222"),
+                    Hostname = "pve-node-01",
+                    FriendlyName = "Proxmox Hypervisor Primary",
+                    IpAddress = "192.168.1.20",
+                    OsFamily = "linux_debian",
+                    TargetType = "baremetal",
+                    Agent = new AgentState
+                    {
+                        Installed = true,
+                        Version = "1.0.0",
+                        LastSeenAt = DateTimeOffset.UtcNow,
+                        PendingReboot = true,
+                        UpgradablePackagesCount = 0
+                    },
+                    CreatedAt = DateTimeOffset.UtcNow,
+                    UpdatedAt = DateTimeOffset.UtcNow
+                });
+            db.SaveChanges();
+        }
+
         return client;
     }
 
@@ -373,7 +424,7 @@ public class HostEndpointsTests
         var req = new CreateHostRequest(
             Hostname: "proxmox-pve-node",
             FriendlyName: "Proxmox Host",
-            IpAddress: "proxmox.local.chriskingdon.com",
+            IpAddress: "proxmox.local.example.com",
             OsFamily: "linux_debian",
             TargetType: "baremetal"
         );

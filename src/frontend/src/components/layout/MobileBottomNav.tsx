@@ -3,7 +3,7 @@ import {
   Server,
   Compass,
   GitFork,
-  Radio,
+  Globe,
   Settings,
   Layers,
   MoreHorizontal,
@@ -75,7 +75,7 @@ export function MobileBottomNav({
     setMoreOpen(false)
   }
 
-  const isMoreActive = activeTab === 'adapters' || activeTab === 'security' || activeTab === 'settings'
+  const isMoreActive = activeTab === 'network' || activeTab === 'security' || activeTab === 'settings'
 
   return (
     <>
@@ -155,21 +155,21 @@ export function MobileBottomNav({
 
             <button
               type="button"
-              onClick={() => handleSelectTab('adapters')}
-              className={`w-full flex items-center justify-between p-3 rounded-xl text-left transition-colors cursor-pointer border ${
-                activeTab === 'adapters'
+              onClick={() => handleSelectTab('network')}
+              className={`w-full flex items-center justify-between p-3 min-h-[44px] rounded-xl text-left transition-colors cursor-pointer border ${
+                activeTab === 'network'
                   ? 'bg-zinc-800 text-white border-zinc-700'
                   : 'bg-zinc-900/60 text-zinc-300 border-zinc-800 hover:bg-zinc-800/60'
               }`}
             >
               <div className="flex items-center gap-3">
-                <Radio className={`w-5 h-5 ${activeTab === 'adapters' ? 'text-sky-400' : 'text-zinc-400'}`} />
+                <Globe className={`w-5 h-5 ${activeTab === 'network' ? 'text-sky-400' : 'text-zinc-400'}`} />
                 <div>
-                  <div className="text-xs font-semibold text-zinc-100">Infrastructure Adapters</div>
-                  <div className="text-[11px] text-zinc-400">Proxmox, UniFi, OPNsense, Redfish & Home Assistant</div>
+                  <div className="text-xs font-semibold text-zinc-100">Network</div>
+                  <div className="text-[11px] text-zinc-400">Overview, Cloudflare, OPNsense &amp; UniFi</div>
                 </div>
               </div>
-              <Badge variant="purple" className="text-[10px] shrink-0">Hub</Badge>
+              <Badge variant="default" className="text-[10px] shrink-0">Edge</Badge>
             </button>
 
             <button
@@ -267,7 +267,7 @@ export function MobileBottomNav({
                 </span>
               </div>
               <p className="text-[10px] text-zinc-400">
-                Dual-topology active with automatic offline standby failover.
+                PostgreSQL-backed runtime with lease-coordinated workers.
               </p>
             </div>
           </div>

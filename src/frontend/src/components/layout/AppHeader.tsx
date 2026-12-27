@@ -64,8 +64,8 @@ export function AppHeader({
       desc: 'Managed physical servers, virtual machines, and Proxmox containers.',
     },
     workloads: {
-      title: 'Applications & Workloads',
-      desc: 'Multi-cluster Kubernetes deployments, rolling rollouts, and replica autoscaling.',
+      title: 'Apps & Services',
+      desc: 'Kubernetes workloads, Helm releases, and connected appliances like Home Assistant.',
     },
     discovery: {
       title: 'Service Discovery & Adoption',
@@ -75,9 +75,9 @@ export function AppHeader({
       title: 'Update Workflows & DAGs',
       desc: 'Directed acyclic graph orchestration with pre-flight checks and rollback.',
     },
-    adapters: {
-      title: 'Infrastructure Adapters',
-      desc: 'Agentless hypervisor, BMC Redfish, network switch, and Kubernetes cluster connectors.',
+    network: {
+      title: 'Network',
+      desc: 'Unified traffic path, Cloudflare DNS & snapshots, OPNsense firewall, UniFi switches, and drift audit.',
     },
     security: {
       title: 'Security Audit',
@@ -85,16 +85,14 @@ export function AppHeader({
     },
     settings: {
       title: 'Settings & Security',
-      desc: 'Authentication credentials, API keys, and standby synchronization.',
+      desc: 'Authentication credentials, API keys, integrations, and platform diagnostics.',
     },
   }
 
   const currentTab = tabTitles[activeTab]
-  const dbProvider = storageStatus?.provider?.includes('Sqlite')
-    ? 'SQLite (Standby)'
-    : storageStatus?.provider?.includes('Npgsql')
-    ? 'PostgreSQL (Cluster)'
-    : 'Database Online'
+  const dbProvider = storageStatus?.provider?.includes('Npgsql')
+    ? 'PostgreSQL'
+    : 'PostgreSQL Online'
 
   return (
     <header className="min-h-14 sm:min-h-16 pt-[env(safe-area-inset-top,0px)] border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur-md px-3 sm:px-6 flex items-center justify-between sticky top-0 z-20">

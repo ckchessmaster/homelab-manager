@@ -10,7 +10,7 @@ using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using EFCore.NamingConventions;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.Data.Sqlite;
+using ControlPlane.Api.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
@@ -916,7 +916,7 @@ public class SecurityAuditTests
     private sealed class AuditTestFixture : IDisposable
     {
         private readonly string _connectionString;
-        public SqliteConnection Connection { get; }
+        public SharedTestPostgres.TestPostgresDatabase Connection { get; }
         public ServiceProvider Provider { get; }
         public RecordingPushService PushService { get; } = new();
 
@@ -928,17 +928,13 @@ public class SecurityAuditTests
 
         public AuditTestFixture(SecurityAuditOptions? auditOptions = null)
         {
-            // Use a named shared-cache in-memory database with an anchor connection so each
-            // DbContext gets its own SqliteConnection handle (avoiding SQLite Error 5 when
-            // StartScanAsync's background Task.Run overlaps with test queries).
-            _connectionString = $"Data Source=cp-audit-{Guid.NewGuid():N};Mode=Memory;Cache=Shared";
-            Connection = new SqliteConnection(_connectionString);
+            Connection = SharedTestPostgres.CreateDatabase();
             Connection.Open();
+            _connectionString = Connection.ConnectionString;
 
             var services = new ServiceCollection();
             services.AddLogging();
-            services.AddDbContext<ControlPlaneDbContext>(opts =>
-                opts.UseSqlite(_connectionString).UseSnakeCaseNamingConvention());
+            services.AddDbContext<ControlPlaneDbContext>(opts => opts.UseNpgsql(_connectionString).UseSnakeCaseNamingConvention());
 
             if (auditOptions is not null)
             {
@@ -1748,7 +1744,9 @@ public class SecurityAuditTests
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
-            builder.UseSetting("STANDBY_MODE", "true");
+            builder.UseSetting("Temporal:Enabled", "false");
+        var pgConnStr = SharedTestPostgres.CreateDatabase().ConnectionString;
+            builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", pgConnStr);
             builder.UseSetting("ControlPlane:ApiKey", "dev-secret-key-123");
             builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
             builder.UseEnvironment("Development");
@@ -1763,7 +1761,7 @@ public class SecurityAuditTests
 
                 services.AddDbContext<ControlPlaneDbContext>(options =>
                 {
-                    options.UseSqlite($"Data Source={_tempDbFile}")
+                    options.UseNpgsql(pgConnStr)
                         .UseSnakeCaseNamingConvention();
                 });
             });

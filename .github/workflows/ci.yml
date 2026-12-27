@@ -43,8 +43,61 @@ jobs:
       - name: Build Solution
         run: dotnet build --no-restore -c Release
 
+      - name: Start PostgreSQL Test Instance
+        run: |
+          docker run -d --name ci-postgres \
+            --shm-size=256m \
+            -e POSTGRES_DB=controlplane_tests \
+            -e POSTGRES_USER=controlplane \
+            -e POSTGRES_PASSWORD=controlplane_test_pw \
+            -p 127.0.0.1:5432:5432 \
+            postgres:16-alpine \
+            -c max_connections=500 \
+            -c fsync=off \
+            -c synchronous_commit=off \
+            -c full_page_writes=off
+          for i in $(seq 1 30); do
+            if docker exec ci-postgres pg_isready -U controlplane -d controlplane_tests >/dev/null 2>&1; then
+              echo "PostgreSQL is ready."
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs ci-postgres
+          exit 1
+
       - name: Run Backend Unit & Integration Tests
-        run: dotnet test tests/ControlPlane.Api.Tests -c Release --no-build --verbosity normal --logger "trx;LogFileName=test-results.trx"
+        env:
+          TEST_POSTGRES_CONNECTION_STRING: Host=127.0.0.1;Port=5432;Database=controlplane_tests;Username=controlplane;Password=controlplane_test_pw
+        run: dotnet test tests/ControlPlane.Api.Tests -c Release --no-build --logger "console;verbosity=minimal" --logger "trx;LogFileName=test-results.trx"
+
+      - name: Print Failed Test Details
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("tests/ControlPlane.Api.Tests/TestResults/*.trx"))
+          if not files:
+              print("No TRX files found.")
+          for path in files:
+              root = ET.parse(path).getroot()
+              ns = {"t": root.tag.split("}")[0].lstrip("{")} if root.tag.startswith("{") else {}
+              tag = (lambda name: f"t:{name}") if ns else (lambda name: name)
+              failed = [el for el in root.findall(f".//{tag('UnitTestResult')}", ns) if el.attrib.get("outcome") == "Failed"]
+              print(f"=== {path}: {len(failed)} failed test(s) ===")
+              for el in failed:
+                  print(f"\nFAIL: {el.attrib.get('testName')}")
+                  msg = el.find(f".//{tag('Message')}", ns)
+                  st = el.find(f".//{tag('StackTrace')}", ns)
+                  if msg is not None and msg.text:
+                      print(f"Message: {msg.text.strip()}")
+                  if st is not None and st.text:
+                      print(f"StackTrace:\n{st.text.strip()}")
+          PY
+
+      - name: Stop PostgreSQL Test Instance
+        if: always()
+        run: docker rm -f ci-postgres || true
 
       - name: Upload Test Results
         if: always()

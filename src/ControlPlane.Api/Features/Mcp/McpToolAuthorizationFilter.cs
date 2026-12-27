@@ -1,0 +1,133 @@
+using System.Security.Claims;
+using ControlPlane.Api.Security;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace ControlPlane.Api.Features.Mcp;
+
+public record McpAuthorizationDecision(bool Allowed, string? Reason = null);
+
+/// <summary>
+/// Enforces role-based authorization, optional allowlist/denylist rules, and the
+/// Cloudflare write gate for MCP tool invocations, with structured audit logging.
+/// </summary>
+public class McpToolAuthorizationFilter
+{
+    public const string McpAuditActor = "AI Agent via MCP";
+
+    private readonly IOptions<McpAuthorizationOptions> _options;
+    private readonly IHttpContextAccessor _httpContextAccessor;
+    private readonly ILogger<McpToolAuthorizationFilter> _logger;
+
+    public McpToolAuthorizationFilter(
+        IOptions<McpAuthorizationOptions> options,
+        IHttpContextAccessor httpContextAccessor,
+        ILogger<McpToolAuthorizationFilter> logger)
+    {
+        _options = options;
+        _httpContextAccessor = httpContextAccessor;
+        _logger = logger;
+    }
+
+    public McpAuthorizationDecision CheckToolAccess(string toolName, string requiredRole, bool isCloudflareWrite = false)
+    {
+        var user = _httpContextAccessor.HttpContext?.User;
+        var decision = Evaluate(user, _options.Value, toolName, requiredRole, isCloudflareWrite);
+        var caller = user?.Identity?.Name ?? "unknown";
+
+        if (!decision.Allowed)
+        {
+            _logger.LogWarning("MCP tool '{Tool}' denied for caller '{Caller}': {Reason}", toolName, caller, decision.Reason);
+        }
+        else if (isCloudflareWrite)
+        {
+            _logger.LogInformation("MCP write tool '{Tool}' authorized (InitiatedBy={Actor}, Caller={Caller}).",
+                toolName, McpAuditActor, caller);
+        }
+
+        return decision;
+    }
+
+    public McpAuthorizationDecision CheckToolListPolicy(string toolName)
+    {
+        var decision = EvaluateListPolicy(_options.Value, toolName);
+        if (!decision.Allowed)
+        {
+            var caller = _httpContextAccessor.HttpContext?.User?.Identity?.Name ?? "unknown";
+            _logger.LogWarning("MCP tool '{Tool}' denied for caller '{Caller}': {Reason}", toolName, caller, decision.Reason);
+        }
+
+        return decision;
+    }
+
+    public static McpAuthorizationDecision EvaluateListPolicy(McpAuthorizationOptions opts, string toolName)
+    {
+        if (opts.DeniedTools is { Count: > 0 } &&
+            opts.DeniedTools.Any(t => string.Equals(t?.Trim(), toolName, StringComparison.OrdinalIgnoreCase)))
+        {
+            return new McpAuthorizationDecision(false, $"Tool '{toolName}' is explicitly denied by MCP policy.");
+        }
+
+        if (opts.AllowedTools is { Count: > 0 } &&
+            !opts.AllowedTools.Any(t => string.Equals(t?.Trim(), toolName, StringComparison.OrdinalIgnoreCase)))
+        {
+            return new McpAuthorizationDecision(false, $"Tool '{toolName}' is not present in ControlPlane:Mcp:AllowedTools.");
+        }
+
+        return new McpAuthorizationDecision(true);
+    }
+
+    public static McpAuthorizationDecision Evaluate(
+        ClaimsPrincipal? user,
+        McpAuthorizationOptions opts,
+        string toolName,
+        string requiredRole,
+        bool isCloudflareWrite)
+    {
+        var listDecision = EvaluateListPolicy(opts, toolName);
+        if (!listDecision.Allowed)
+        {
+            return listDecision;
+        }
+
+        if (user?.Identity?.IsAuthenticated != true)
+        {
+            return new McpAuthorizationDecision(false, "Authentication required for MCP tool invocation.");
+        }
+
+        if (!HasSufficientRole(user, requiredRole))
+        {
+            return new McpAuthorizationDecision(false, $"Tool '{toolName}' requires role '{requiredRole}'.");
+        }
+
+        if (isCloudflareWrite && !opts.AllowCloudflareWrites)
+        {
+            return new McpAuthorizationDecision(false,
+                "Cloudflare write MCP tools are disabled (set ControlPlane:Mcp:AllowCloudflareWrites=true to enable).");
+        }
+
+        return new McpAuthorizationDecision(true);
+    }
+
+    private static bool HasSufficientRole(ClaimsPrincipal user, string requiredRole)
+    {
+        if (user.IsInRole(AuthConstants.RoleAdmin))
+        {
+            return true;
+        }
+        if (string.Equals(requiredRole, AuthConstants.RoleAdmin, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if (user.IsInRole(AuthConstants.RoleOperator))
+        {
+            return true;
+        }
+        if (string.Equals(requiredRole, AuthConstants.RoleOperator, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        return user.IsInRole(AuthConstants.RoleViewer);
+    }
+}

@@ -34,15 +34,16 @@ import { AddHomeAssistantModal } from './AddHomeAssistantModal'
 import type { HomeAssistantInstanceDto } from '../../../api/homeAssistant'
 
 export function HomeAssistantAdaptersView() {
-  const { data: instances, isLoading, refetch } = useHomeAssistantInstances()
+  const { data: rawInstances, isLoading, refetch } = useHomeAssistantInstances()
+  const instances = Array.isArray(rawInstances) ? rawInstances : []
   const deleteMutation = useDeleteHomeAssistantInstance()
 
   const [selectedInstanceId, setSelectedInstanceId] = useState<string | null>(null)
   const [modalOpen, setModalOpen] = useState(false)
   const [editingInstance, setEditingInstance] = useState<HomeAssistantInstanceDto | null>(null)
 
-  const activeInstanceId = selectedInstanceId || (instances && instances.length > 0 ? instances[0].id : null)
-  const activeInstance = instances?.find((i) => i.id === activeInstanceId)
+  const activeInstanceId = selectedInstanceId || (instances.length > 0 ? instances[0].id : null)
+  const activeInstance = instances.find((i) => i.id === activeInstanceId)
 
   // Sub-view Tab: 'overview' | 'backups'
   const [activeTab, setActiveTab] = useState<'overview' | 'backups'>('overview')

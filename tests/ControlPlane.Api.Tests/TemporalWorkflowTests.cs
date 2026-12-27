@@ -1,3 +1,4 @@
+using ControlPlane.Api.Tests.Infrastructure;
 using System.Net;
 using System.Net.Http.Json;
 using System.Net.Sockets;
@@ -32,11 +33,14 @@ public class TemporalWorkflowTests : IDisposable
     private readonly string _tempDbFile;
     private readonly DbContextOptions<ControlPlaneDbContext> _dbOptions;
 
+    private readonly SharedTestPostgres.TestPostgresDatabase _pgDb;
+
     public TemporalWorkflowTests()
     {
         _tempDbFile = Path.Combine(Path.GetTempPath(), $"cp-temporal-test-{Guid.NewGuid():N}.db");
+        _pgDb = SharedTestPostgres.CreateDatabase();
         _dbOptions = new DbContextOptionsBuilder<ControlPlaneDbContext>()
-            .UseSqlite($"Data Source={_tempDbFile}")
+            .UseNpgsql(_pgDb.ConnectionString)
             .UseSnakeCaseNamingConvention()
             .Options;
 
@@ -46,6 +50,7 @@ public class TemporalWorkflowTests : IDisposable
 
     public void Dispose()
     {
+        _pgDb.Dispose();
         if (File.Exists(_tempDbFile))
         {
             try { File.Delete(_tempDbFile); } catch { }
@@ -835,11 +840,12 @@ public class TemporalWorkflowTests : IDisposable
     [Fact]
     public async Task WorkflowEndpoints_WhenTemporalUnavailable_ReturnsServiceUnavailable()
     {
-        // Custom factory with STANDBY_MODE=true so Temporal is disabled
-        var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        // Custom factory with Temporal:Enabled=false so Temporal is disabled
+        using var wfPgDb = SharedTestPostgres.CreateDatabase();
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
-            builder.UseSetting("STANDBY_MODE", "true");
             builder.UseSetting("Temporal:Enabled", "false");
+            builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", wfPgDb.ConnectionString);
             builder.UseSetting("ControlPlane:ApiKey", "test-key");
             builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
             builder.UseEnvironment("Development");

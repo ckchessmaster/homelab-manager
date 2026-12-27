@@ -1,3 +1,4 @@
+using ControlPlane.Api.Tests.Infrastructure;
 using System.Net;
 using System.Net.Http.Json;
 using System.Net.Sockets;
@@ -93,7 +94,9 @@ public class DeterministicRebootTests
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
-            builder.UseSetting("STANDBY_MODE", "true");
+            builder.UseSetting("Temporal:Enabled", "false");
+        var pgConnStr = SharedTestPostgres.CreateDatabase().ConnectionString;
+            builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", pgConnStr);
             builder.UseSetting("ControlPlane:ApiKey", "dev-secret-key-123");
             builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
             builder.UseEnvironment("Development");
@@ -108,7 +111,7 @@ public class DeterministicRebootTests
 
                 services.AddDbContext<ControlPlaneDbContext>(options =>
                 {
-                    options.UseSqlite($"Data Source={_tempDbFile}")
+                    options.UseNpgsql(pgConnStr)
                         .UseSnakeCaseNamingConvention();
                 });
             });
@@ -557,8 +560,9 @@ public class DeterministicRebootTests
         {
             _dbFile = Path.Combine(Path.GetTempPath(), $"cp-test-probe-{Guid.NewGuid():N}.db");
 
+            var pgConn_1 = SharedTestPostgres.CreateDatabase().ConnectionString;
             var seedOptions = new DbContextOptionsBuilder<ControlPlaneDbContext>()
-                .UseSqlite($"Data Source={_dbFile}")
+                .UseNpgsql(pgConn_1)
                 .UseSnakeCaseNamingConvention()
                 .Options;
             using (var db = new ControlPlaneDbContext(seedOptions))
@@ -572,8 +576,7 @@ public class DeterministicRebootTests
             var services = new ServiceCollection();
             services.AddSignalR();
             services.AddHttpClient();
-            services.AddDbContext<ControlPlaneDbContext>(options =>
-                options.UseSqlite($"Data Source={_dbFile}").UseSnakeCaseNamingConvention());
+            services.AddDbContext<ControlPlaneDbContext>(options => options.UseNpgsql(pgConn_1).UseSnakeCaseNamingConvention());
             _serviceProvider = services.BuildServiceProvider();
 
             Context = new JobExecutionContext(

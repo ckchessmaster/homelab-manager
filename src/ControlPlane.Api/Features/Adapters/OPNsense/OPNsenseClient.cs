@@ -1159,14 +1159,14 @@ public class OPNsenseClient : IOPNsenseClient
             var client = CreateClient(allowSelfSigned);
             int totalRules = 0;
             int totalAliases = 0;
-            int currentStates = 1420;
-            int maxStates = 600000;
-            double percent = 0.24;
-            int blockedCount = 38;
+            int currentStates = 0;
+            int maxStates = 0;
+            double percent = 0;
+            int blockedCount = 0;
 
             try
             {
-                var rUrl = FormatUrl(baseUrl, "/api/firewall/filter/searchRule");
+                var rUrl = FormatUrl(baseUrl, "/api/firewall/filter/search_rule?show_all=1");
                 using var rReq = CreateRequest(HttpMethod.Get, rUrl, apiKey, apiSecret);
                 using var rResp = await client.SendAsync(rReq, ct);
                 if (rResp.IsSuccessStatusCode)
@@ -1196,11 +1196,223 @@ public class OPNsenseClient : IOPNsenseClient
 
             return new OPNsenseFirewallStats(totalRules, totalAliases, currentStates, maxStates, percent, blockedCount);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogDebug(ex, "Could not fetch firewall stats on {BaseUrl}", baseUrl);
-            return new OPNsenseFirewallStats(28, 14, 1420, 600000, 0.24, 38);
+            return new OPNsenseFirewallStats(0, 0, 0, 0, 0, 0);
         }
+    }
+
+    public async Task<OPNsenseLayerFetchResult<OPNsenseFilterRule>> GetFilterRulesAsync(
+        string baseUrl,
+        string apiKey,
+        string apiSecret,
+        bool allowSelfSigned = true,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            var client = CreateClient(allowSelfSigned);
+            var url = FormatUrl(baseUrl, "/api/firewall/filter/search_rule?show_all=1&rowCount=-1");
+            using var req = CreateRequest(HttpMethod.Get, url, apiKey, apiSecret);
+            using var resp = await client.SendAsync(req, ct);
+
+            if (resp.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.NotImplemented)
+            {
+                return new OPNsenseLayerFetchResult<OPNsenseFilterRule>(
+                    OPNsenseSourceStatus.Unsupported, [], $"Endpoint returned HTTP {(int)resp.StatusCode}.");
+            }
+            if (!resp.IsSuccessStatusCode)
+            {
+                return new OPNsenseLayerFetchResult<OPNsenseFilterRule>(
+                    OPNsenseSourceStatus.Unavailable, [], $"HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}");
+            }
+
+            using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+            var items = new List<OPNsenseFilterRule>();
+            if (doc.RootElement.TryGetProperty("rows", out var rows) && rows.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var row in rows.EnumerateArray())
+                {
+                    var enabled = ReadEnabledFlag(row, defaultValue: true);
+                    items.Add(new OPNsenseFilterRule(
+                        Uuid: ReadString(row, "uuid"),
+                        Description: ReadString(row, "description", "descr"),
+                        Interface: ReadString(row, "interface"),
+                        Action: ReadString(row, "action", "type"),
+                        Protocol: ReadString(row, "protocol", "proto"),
+                        Source: ReadNestedOrString(row, "source_net", "source"),
+                        Destination: ReadNestedOrString(row, "destination_net", "destination"),
+                        DestinationPort: ReadString(row, "destination_port", "dstport"),
+                        Enabled: enabled));
+                }
+            }
+
+            return new OPNsenseLayerFetchResult<OPNsenseFilterRule>(OPNsenseSourceStatus.Ok, items);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Failed to retrieve OPNsense filter rules from {BaseUrl}", baseUrl);
+            return new OPNsenseLayerFetchResult<OPNsenseFilterRule>(OPNsenseSourceStatus.Unavailable, [], ex.Message);
+        }
+    }
+
+    public async Task<OPNsenseLayerFetchResult<OPNsenseNatRule>> GetNatPortForwardsAsync(
+        string baseUrl,
+        string apiKey,
+        string apiSecret,
+        bool allowSelfSigned = true,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            var client = CreateClient(allowSelfSigned);
+            var url = FormatUrl(baseUrl, "/api/firewall/d_nat/search_rule?rowCount=-1");
+            using var req = CreateRequest(HttpMethod.Get, url, apiKey, apiSecret);
+            using var resp = await client.SendAsync(req, ct);
+
+            if (resp.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.NotImplemented)
+            {
+                return new OPNsenseLayerFetchResult<OPNsenseNatRule>(
+                    OPNsenseSourceStatus.Unsupported, [], "DNAT API endpoint is not supported on this OPNsense version.");
+            }
+            if (!resp.IsSuccessStatusCode)
+            {
+                return new OPNsenseLayerFetchResult<OPNsenseNatRule>(
+                    OPNsenseSourceStatus.Unavailable, [], $"HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}");
+            }
+
+            using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+            var items = new List<OPNsenseNatRule>();
+            if (doc.RootElement.TryGetProperty("rows", out var rows) && rows.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var row in rows.EnumerateArray())
+                {
+                    var disabled = row.TryGetProperty("disabled", out var disProp) &&
+                        (disProp.ValueKind == JsonValueKind.True ||
+                         (disProp.ValueKind == JsonValueKind.String && (disProp.GetString() == "1" || string.Equals(disProp.GetString(), "true", StringComparison.OrdinalIgnoreCase))));
+                    var enabled = !disabled && ReadEnabledFlag(row, defaultValue: true);
+
+                    items.Add(new OPNsenseNatRule(
+                        Uuid: ReadString(row, "uuid"),
+                        Description: ReadString(row, "descr", "description"),
+                        Interface: ReadString(row, "interface"),
+                        Protocol: ReadString(row, "protocol", "proto"),
+                        ExternalPort: ReadString(row, "destination.port", "destination_port", "external_port"),
+                        TargetIp: ReadString(row, "target", "local-port-target", "redirect_target_ip"),
+                        TargetPort: ReadString(row, "local-port", "target_port", "redirect_target_port"),
+                        Enabled: enabled));
+                }
+            }
+
+            return new OPNsenseLayerFetchResult<OPNsenseNatRule>(OPNsenseSourceStatus.Ok, items);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Failed to retrieve OPNsense DNAT rules from {BaseUrl}", baseUrl);
+            return new OPNsenseLayerFetchResult<OPNsenseNatRule>(OPNsenseSourceStatus.Unavailable, [], ex.Message);
+        }
+    }
+
+    public async Task<OPNsenseLayerFetchResult<OPNsenseWireGuardPeer>> GetWireGuardStatusAsync(
+        string baseUrl,
+        string apiKey,
+        string apiSecret,
+        bool allowSelfSigned = true,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            var client = CreateClient(allowSelfSigned);
+            var url = FormatUrl(baseUrl, "/api/wireguard/service/show");
+            using var req = CreateRequest(HttpMethod.Get, url, apiKey, apiSecret);
+            using var resp = await client.SendAsync(req, ct);
+
+            if (resp.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.NotImplemented)
+            {
+                return new OPNsenseLayerFetchResult<OPNsenseWireGuardPeer>(
+                    OPNsenseSourceStatus.Unsupported, [], "WireGuard API endpoint is not installed or supported.");
+            }
+            if (!resp.IsSuccessStatusCode)
+            {
+                return new OPNsenseLayerFetchResult<OPNsenseWireGuardPeer>(
+                    OPNsenseSourceStatus.Unavailable, [], $"HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}");
+            }
+
+            using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+            var items = new List<OPNsenseWireGuardPeer>();
+            if (doc.RootElement.TryGetProperty("rows", out var rows) && rows.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var row in rows.EnumerateArray())
+                {
+                    items.Add(new OPNsenseWireGuardPeer(
+                        Type: ReadString(row, "type") ?? "peer",
+                        Name: ReadString(row, "name"),
+                        PublicKey: ReadString(row, "public_key", "public-key"),
+                        Endpoint: ReadString(row, "endpoint"),
+                        AllowedIps: ReadString(row, "allowed_ips", "allowed-ips"),
+                        LatestHandshake: ReadStringOrNumber(row, "latest_handshake", "latest-handshake"),
+                        TransferRx: ReadLong(row, "transfer_rx", "transfer-rx"),
+                        TransferTx: ReadLong(row, "transfer_tx", "transfer-tx")));
+                }
+            }
+
+            return new OPNsenseLayerFetchResult<OPNsenseWireGuardPeer>(OPNsenseSourceStatus.Ok, items);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Failed to retrieve OPNsense WireGuard status from {BaseUrl}", baseUrl);
+            return new OPNsenseLayerFetchResult<OPNsenseWireGuardPeer>(OPNsenseSourceStatus.Unavailable, [], ex.Message);
+        }
+    }
+
+    private static bool ReadEnabledFlag(JsonElement row, bool defaultValue)
+    {
+        if (!row.TryGetProperty("enabled", out var prop)) return defaultValue;
+        return prop.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            JsonValueKind.Number => prop.TryGetInt32(out var n) && n != 0,
+            JsonValueKind.String => prop.GetString() is "1" or "true" or "True" or "yes",
+            _ => defaultValue
+        };
+    }
+
+    private static string? ReadNestedOrString(JsonElement row, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (!row.TryGetProperty(name, out var prop)) continue;
+            if (prop.ValueKind == JsonValueKind.String) return prop.GetString();
+            if (prop.ValueKind == JsonValueKind.Object)
+            {
+                return ReadString(prop, "network", "address", "any");
+            }
+        }
+        return null;
+    }
+
+    private static string? ReadStringOrNumber(JsonElement row, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (!row.TryGetProperty(name, out var prop)) continue;
+            if (prop.ValueKind == JsonValueKind.String) return prop.GetString();
+            if (prop.ValueKind == JsonValueKind.Number) return prop.GetRawText();
+        }
+        return null;
+    }
+
+    private static long? ReadLong(JsonElement row, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (!row.TryGetProperty(name, out var prop)) continue;
+            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt64(out var val)) return val;
+            if (prop.ValueKind == JsonValueKind.String && long.TryParse(prop.GetString(), out var parsed)) return parsed;
+        }
+        return null;
     }
 
     public async Task<List<OPNsenseArpEntry>> GetArpTableAsync(

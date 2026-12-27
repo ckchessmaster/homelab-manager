@@ -1,3 +1,7 @@
+using System.Text.Json;
+using ControlPlane.Api.Security;
+using Microsoft.Extensions.Options;
+using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 
 namespace ControlPlane.Api.Features.Mcp;
@@ -25,6 +29,10 @@ public static class McpServiceCollectionExtensions
 
     public static IServiceCollection AddControlPlaneMcpServer(this IServiceCollection services, IConfiguration configuration)
     {
+        services.Configure<McpAuthorizationOptions>(configuration.GetSection(McpAuthorizationOptions.SectionName));
+        services.AddHttpContextAccessor();
+        services.AddScoped<McpToolAuthorizationFilter>();
+
         if (!IsMcpServerEnabled(configuration))
         {
             return services;
@@ -41,7 +49,54 @@ public static class McpServiceCollectionExtensions
             };
         })
         .WithHttpTransport()
-        .WithTools<ControlPlaneMcpTools>();
+        .WithTools<ControlPlaneMcpTools>()
+        .WithRequestFilters(filters =>
+        {
+            // Enforce AllowedTools / DeniedTools globally across all MCP tools (existing + cf_* + future).
+            filters.AddListToolsFilter(next => async (context, cancellationToken) =>
+            {
+                var result = await next(context, cancellationToken);
+                var opts = context.Services?.GetService<IOptions<McpAuthorizationOptions>>()?.Value;
+                if (opts != null && result.Tools is { Count: > 0 })
+                {
+                    result.Tools = result.Tools
+                        .Where(t => McpToolAuthorizationFilter.EvaluateListPolicy(opts, t.Name).Allowed)
+                        .ToList();
+                }
+
+                return result;
+            });
+
+            filters.AddCallToolFilter(next => async (context, cancellationToken) =>
+            {
+                var toolName = context.Params?.Name;
+                var opts = context.Services?.GetService<IOptions<McpAuthorizationOptions>>()?.Value;
+                if (!string.IsNullOrWhiteSpace(toolName) && opts != null)
+                {
+                    var decision = McpToolAuthorizationFilter.EvaluateListPolicy(opts, toolName);
+                    if (!decision.Allowed)
+                    {
+                        var caller = context.Services?.GetService<IHttpContextAccessor>()?.HttpContext?.User?.Identity?.Name ?? "unknown";
+                        var logger = context.Services?.GetService<ILogger<McpToolAuthorizationFilter>>();
+                        logger?.LogWarning("MCP tool '{Tool}' denied for caller '{Caller}': {Reason}", toolName, caller, decision.Reason);
+
+                        return new CallToolResult
+                        {
+                            IsError = true,
+                            Content =
+                            [
+                                new TextContentBlock
+                                {
+                                    Text = JsonSerializer.Serialize(new { error = "forbidden", tool = toolName, reason = decision.Reason })
+                                }
+                            ]
+                        };
+                    }
+                }
+
+                return await next(context, cancellationToken);
+            });
+        });
 
         return services;
     }
@@ -53,7 +108,8 @@ public static class McpServiceCollectionExtensions
             return endpoints;
         }
 
-        endpoints.MapMcp("/mcp");
+        endpoints.MapMcp("/mcp")
+            .RequireAuthorization(AuthConstants.RequireViewer);
 
         return endpoints;
     }

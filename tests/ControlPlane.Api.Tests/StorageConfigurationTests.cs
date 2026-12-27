@@ -80,35 +80,18 @@ public class StorageConfigurationTests
     }
 
     [Fact]
-    public void StandbyMode_ConfiguresSqlite()
+    public void AddControlPlaneStorage_WithoutConnectionString_ThrowsOnDbContextResolution()
     {
-        var tempDb = Path.Combine(Path.GetTempPath(), $"standby-{Guid.NewGuid()}.db");
-        try
-        {
-            var inMemory = new Dictionary<string, string?>
-            {
-                ["STANDBY_MODE"] = "true",
-                ["STANDBY_DB_PATH"] = tempDb
-            };
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>())
+            .Build();
 
-            var config = new ConfigurationBuilder()
-                .AddInMemoryCollection(inMemory)
-                .Build();
+        var services = new ServiceCollection();
+        services.AddControlPlaneStorage(config);
 
-            var services = new ServiceCollection();
-            services.AddControlPlaneStorage(config);
-
-            var sp = services.BuildServiceProvider();
-            using var scope = sp.CreateScope();
-            var context = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
-
-            var connectionString = context.Database.GetConnectionString();
-            Assert.NotNull(connectionString);
-            Assert.Contains(tempDb, connectionString);
-        }
-        finally
-        {
-            if (File.Exists(tempDb)) File.Delete(tempDb);
-        }
+        var sp = services.BuildServiceProvider();
+        using var scope = sp.CreateScope();
+        Assert.Throws<InvalidOperationException>(() =>
+            scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>());
     }
 }

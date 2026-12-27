@@ -62,7 +62,7 @@ describe('MobileBottomNav', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /More views and options/i }))
     expect(screen.getByText('ControlPlane Navigation')).toBeInTheDocument()
-    expect(screen.getByText('Infrastructure Adapters')).toBeInTheDocument()
+    expect(screen.getByText('Network')).toBeInTheDocument()
     expect(screen.getByText('Security Audit')).toBeInTheDocument()
     expect(screen.getByText('System & Settings')).toBeInTheDocument()
   })
@@ -81,7 +81,7 @@ describe('MobileBottomNav', () => {
     expect(onSelectTab).toHaveBeenCalledWith('security')
   })
 
-  it('navigates to adapters from More sheet and closes it', () => {
+  it('navigates to network from More sheet and closes it', () => {
     const onSelectTab = vi.fn()
     renderWithProviders(
       <MobileBottomNav
@@ -91,8 +91,8 @@ describe('MobileBottomNav', () => {
     )
 
     fireEvent.click(screen.getByRole('button', { name: /More views and options/i }))
-    fireEvent.click(screen.getByText('Infrastructure Adapters'))
-    expect(onSelectTab).toHaveBeenCalledWith('adapters')
+    fireEvent.click(screen.getByText('Network'))
+    expect(onSelectTab).toHaveBeenCalledWith('network')
   })
 
   it('renders pending approval badge dot on workflows tab when pendingApprovalCount > 0', () => {

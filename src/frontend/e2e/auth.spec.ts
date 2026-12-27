@@ -17,8 +17,8 @@ test.describe('Authentication & RBAC User Experience', () => {
 
     // Assert dropdown contents
     await expect(page.getByText('admin@controlplane.local')).toBeVisible()
-    await expect(page.getByText(/Dev Bypass/i)).toBeVisible()
-    await expect(page.getByText(/Running in local dev\/standby bypass mode/i)).toBeVisible()
+    await expect(page.getByText('Dev Bypass', { exact: true })).toBeVisible()
+    await expect(page.getByText(/Running in local dev bypass mode/i)).toBeVisible()
   })
 
   test('enforces RBAC role gating when switching roles in dev mode', async ({ page }) => {

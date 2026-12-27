@@ -1,3 +1,4 @@
+using ControlPlane.Api.Tests.Infrastructure;
 using System.Net.WebSockets;
 using ControlPlane.Api.Features.Adoption;
 using ControlPlane.Api.Features.Agents;
@@ -83,8 +84,8 @@ public class NodeAdoptionTests
         try
         {
             var services = new ServiceCollection();
-            services.AddDbContext<ControlPlaneDbContext>(opt =>
-                opt.UseSqlite($"Data Source={tempDb}").UseSnakeCaseNamingConvention());
+            var pgConn_1 = SharedTestPostgres.CreateDatabase().ConnectionString;
+            services.AddDbContext<ControlPlaneDbContext>(opt => opt.UseNpgsql(pgConn_1).UseSnakeCaseNamingConvention());
             var serviceProvider = services.BuildServiceProvider();
 
             using (var initScope = serviceProvider.CreateScope())
@@ -160,8 +161,8 @@ public class NodeAdoptionTests
         try
         {
             var services = new ServiceCollection();
-            services.AddDbContext<ControlPlaneDbContext>(opt =>
-                opt.UseSqlite($"Data Source={tempDb}").UseSnakeCaseNamingConvention());
+            var pgConn_2 = SharedTestPostgres.CreateDatabase().ConnectionString;
+            services.AddDbContext<ControlPlaneDbContext>(opt => opt.UseNpgsql(pgConn_2).UseSnakeCaseNamingConvention());
             var serviceProvider = services.BuildServiceProvider();
 
             using (var initScope = serviceProvider.CreateScope())
@@ -224,8 +225,8 @@ public class NodeAdoptionTests
         try
         {
             var services = new ServiceCollection();
-            services.AddDbContext<ControlPlaneDbContext>(opt =>
-                opt.UseSqlite($"Data Source={tempDb}").UseSnakeCaseNamingConvention());
+            var pgConn_3 = SharedTestPostgres.CreateDatabase().ConnectionString;
+            services.AddDbContext<ControlPlaneDbContext>(opt => opt.UseNpgsql(pgConn_3).UseSnakeCaseNamingConvention());
             var serviceProvider = services.BuildServiceProvider();
 
             using (var initScope = serviceProvider.CreateScope())

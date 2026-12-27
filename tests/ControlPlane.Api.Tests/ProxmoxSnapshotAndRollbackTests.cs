@@ -1,3 +1,4 @@
+using ControlPlane.Api.Tests.Infrastructure;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -142,7 +143,9 @@ public class ProxmoxSnapshotAndRollbackTests
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
-            builder.UseSetting("STANDBY_MODE", "true");
+            builder.UseSetting("Temporal:Enabled", "false");
+        var pgConnStr = SharedTestPostgres.CreateDatabase().ConnectionString;
+            builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", pgConnStr);
             builder.UseSetting("ControlPlane:ApiKey", "dev-secret-key-123");
             builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
             builder.UseSetting("Proxmox:BaseUrl", "https://pve.homelab.local:8006");
@@ -161,7 +164,7 @@ public class ProxmoxSnapshotAndRollbackTests
 
                 services.AddDbContext<ControlPlaneDbContext>(options =>
                 {
-                    options.UseSqlite($"Data Source={_tempDbFile}")
+                    options.UseNpgsql(pgConnStr)
                         .UseSnakeCaseNamingConvention();
                 });
             });
@@ -834,9 +837,9 @@ public class ProxmoxSnapshotAndRollbackTests
         {
             var services = new ServiceCollection();
             services.AddLogging();
-            services.AddDbContext<ControlPlaneDbContext>(options =>
-            {
-                options.UseSqlite($"Data Source={tempDb}")
+            var pgConn_1 = SharedTestPostgres.CreateDatabase().ConnectionString;
+            services.AddDbContext<ControlPlaneDbContext>(options => {
+                options.UseNpgsql(pgConn_1)
                     .UseSnakeCaseNamingConvention();
             });
 
@@ -894,7 +897,7 @@ public class ProxmoxSnapshotAndRollbackTests
                 // Save Proxmox configuration into SystemSettings table in DB
                 var configJson = JsonSerializer.Serialize(new
                 {
-                    baseUrl = "https://proxmox.local.chriskingdon.com",
+                    baseUrl = "https://proxmox.local.example.com",
                     apiTokenId = "user@pam!token",
                     apiTokenSecret = "secret-key",
                     allowSelfSignedCert = true,

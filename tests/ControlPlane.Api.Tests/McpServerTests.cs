@@ -12,7 +12,7 @@ using ControlPlane.Api.Storage.Entities;
 using EFCore.NamingConventions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.Data.Sqlite;
+using ControlPlane.Api.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -24,16 +24,16 @@ namespace ControlPlane.Api.Tests;
 
 public class McpServerTests
 {
-    private (ControlPlaneDbContext Db, SqliteConnection Conn, IServiceProvider Sp) CreateTestServiceProvider(
+    private (ControlPlaneDbContext Db, SharedTestPostgres.TestPostgresDatabase Conn, IServiceProvider Sp) CreateTestServiceProvider(
         bool registerWorkloadService = false,
         Features.Adapters.Config.IAdapterConfigService? adapterConfigService = null)
     {
-        var conn = new SqliteConnection("Data Source=:memory:");
+        var conn = SharedTestPostgres.CreateDatabase();
         conn.Open();
         var services = new ServiceCollection();
         services.AddDbContext<ControlPlaneDbContext>(options =>
         {
-            options.UseSqlite(conn).UseSnakeCaseNamingConvention();
+            options.UseNpgsql(conn.ConnectionString).UseSnakeCaseNamingConvention();
         });
         services.AddLogging();
         services.AddSignalR();

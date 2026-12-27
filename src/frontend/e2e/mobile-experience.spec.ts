@@ -21,7 +21,7 @@ test.describe('Mobile Experience & Responsive Shell', () => {
 
     // 2. Switch to Workloads
     await bottomNav.getByRole('button', { name: 'Workloads' }).click()
-    await expect(page.getByRole('heading', { name: 'Applications & Workloads' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Apps & Services' })).toBeVisible()
 
     // 3. Switch to Discovery
     await bottomNav.getByRole('button', { name: 'Discovery' }).click()
@@ -47,9 +47,9 @@ test.describe('Mobile Experience & Responsive Shell', () => {
     // Verify More sheet opens
     await expect(page.getByText('ControlPlane Navigation')).toBeVisible()
 
-    // Navigate to Infrastructure Adapters
-    await page.getByRole('button', { name: /Infrastructure Adapters/i }).click()
-    await expect(page.getByRole('heading', { name: /Infrastructure Adapters/i })).toBeVisible()
+    // Navigate to Network
+    await page.getByRole('button', { name: /Network/i }).click()
+    await expect(page.getByRole('heading', { name: /^Network$/i })).toBeVisible()
 
     // Open More sheet again and navigate to System & Settings
     await bottomNav.getByRole('button', { name: /More views and options/i }).click()

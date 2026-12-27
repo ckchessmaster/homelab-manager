@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using ControlPlane.Api.Features.Adapters.Cloudflare;
 using ControlPlane.Api.Features.Adapters.Config;
 using ControlPlane.Api.Features.Adapters.Idrac;
 using ControlPlane.Api.Features.Adapters.Kubernetes;
@@ -15,6 +16,7 @@ using ControlPlane.Api.Features.Orchestration;
 using ControlPlane.Api.Features.Orchestration.Pipelines;
 using ControlPlane.Api.Features.SystemLogs;
 using ControlPlane.Api.Features.Workloads;
+using ControlPlane.Api.Security;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using Microsoft.EntityFrameworkCore;
@@ -48,6 +50,9 @@ public class ControlPlaneMcpTools
     private readonly Features.Hosts.Hardware.IHostHardwareService? _hostHardwareService;
     private readonly Features.Hosts.WindowsLicense.IWindowsLicenseService? _windowsLicenseService;
     private readonly Features.SecurityAudit.ISecurityAuditService? _securityAuditService;
+    private readonly ICloudflareService? _cloudflareService;
+    private readonly ICloudflareDriftAuditService? _cloudflareDriftAuditService;
+    private readonly McpToolAuthorizationFilter? _mcpAuthFilter;
 
     public ControlPlaneMcpTools(
         ControlPlaneDbContext db,
@@ -70,7 +75,10 @@ public class ControlPlaneMcpTools
         ISystemLogBuffer? systemLogBuffer = null,
         Features.Hosts.Hardware.IHostHardwareService? hostHardwareService = null,
         Features.Hosts.WindowsLicense.IWindowsLicenseService? windowsLicenseService = null,
-        Features.SecurityAudit.ISecurityAuditService? securityAuditService = null)
+        Features.SecurityAudit.ISecurityAuditService? securityAuditService = null,
+        ICloudflareService? cloudflareService = null,
+        ICloudflareDriftAuditService? cloudflareDriftAuditService = null,
+        McpToolAuthorizationFilter? mcpAuthFilter = null)
     {
         _db = db;
         _hostService = hostService;
@@ -93,6 +101,9 @@ public class ControlPlaneMcpTools
         _hostHardwareService = hostHardwareService;
         _windowsLicenseService = windowsLicenseService;
         _securityAuditService = securityAuditService;
+        _cloudflareService = cloudflareService;
+        _cloudflareDriftAuditService = cloudflareDriftAuditService;
+        _mcpAuthFilter = mcpAuthFilter;
     }
 
     /// <summary>
@@ -1928,6 +1939,269 @@ public class ControlPlaneMcpTools
                 : new { success = true, statusUpdatedBy = "AI Agent via MCP", finding };
         }
         catch (ArgumentException ex)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    private object? GuardCloudflareTool(string toolName, string requiredRole, bool isWrite)
+    {
+        if (_mcpAuthFilter == null)
+        {
+            return null;
+        }
+
+        var decision = _mcpAuthFilter.CheckToolAccess(toolName, requiredRole, isWrite);
+        return decision.Allowed
+            ? null
+            : new { error = "forbidden", tool = toolName, reason = decision.Reason };
+    }
+
+    // --- Cloudflare Read / Audit Tools (6) ---
+
+    [McpServerTool(Name = "cf_list_zones")]
+    [Description("List all auto-discovered Cloudflare zones, sync state, and record counts.")]
+    public async Task<object> cf_list_zones(CancellationToken ct = default)
+    {
+        if (GuardCloudflareTool("cf_list_zones", AuthConstants.RoleViewer, false) is { } denied) return denied;
+        if (_cloudflareService == null) return new { error = "Cloudflare service is unavailable." };
+        return await _cloudflareService.ListZonesAsync(ct);
+    }
+
+    [McpServerTool(Name = "cf_list_dns_records")]
+    [Description("List DNS records for a Cloudflare zone from cache or live API, with optional search, type, and proxy filters.")]
+    public async Task<object> cf_list_dns_records(
+        [Description("Cloudflare zone ID.")] string zoneId,
+        [Description("Data source: 'cache' (default) or 'live'.")] string source = "cache",
+        [Description("Optional substring filter for record name, content, or comment.")] string? search = null,
+        [Description("Optional DNS record type filter (A, AAAA, CNAME, TXT, MX, SRV, CAA, NS).")] string? type = null,
+        [Description("Optional filter for Cloudflare proxy state (true = Proxied, false = DNS-only).")] bool? proxied = null,
+        CancellationToken ct = default)
+    {
+        if (GuardCloudflareTool("cf_list_dns_records", AuthConstants.RoleViewer, false) is { } denied) return denied;
+        if (_cloudflareService == null) return new { error = "Cloudflare service is unavailable." };
+        try
+        {
+            return await _cloudflareService.GetDnsRecordsAsync(zoneId, source, search, type, proxied, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { error = ex.Message };
+        }
+    }
+
+    [McpServerTool(Name = "cf_get_zone_status")]
+    [Description("Get SSL/TLS mode, certificate expiry, 24h edge analytics, record counts, and last sync status for a Cloudflare zone.")]
+    public async Task<object> cf_get_zone_status(
+        [Description("Cloudflare zone ID.")] string zoneId,
+        CancellationToken ct = default)
+    {
+        if (GuardCloudflareTool("cf_get_zone_status", AuthConstants.RoleViewer, false) is { } denied) return denied;
+        if (_cloudflareService == null) return new { error = "Cloudflare service is unavailable." };
+        var status = await _cloudflareService.GetZoneStatusAsync(zoneId, ct);
+        return status is null ? new { error = $"Zone '{zoneId}' not found." } : status;
+    }
+
+    [McpServerTool(Name = "cf_get_drift_audit")]
+    [Description("Run cross-layer drift and exposure audit correlating Cloudflare DNS against OPNsense firewall/NAT/WireGuard and all Kubernetes Ingresses.")]
+    public async Task<object> cf_get_drift_audit(
+        [Description("Optional Cloudflare zone ID to scope the audit.")] string? zoneId = null,
+        CancellationToken ct = default)
+    {
+        if (GuardCloudflareTool("cf_get_drift_audit", AuthConstants.RoleViewer, false) is { } denied) return denied;
+        if (_cloudflareDriftAuditService == null) return new { error = "Cloudflare drift audit service is unavailable." };
+        return await _cloudflareDriftAuditService.RunDriftAuditAsync(zoneId, ct);
+    }
+
+    [McpServerTool(Name = "cf_list_snapshots")]
+    [Description("List up to 30 retained DNS/SSL snapshots for a Cloudflare zone.")]
+    public async Task<object> cf_list_snapshots(
+        [Description("Cloudflare zone ID.")] string zoneId,
+        CancellationToken ct = default)
+    {
+        if (GuardCloudflareTool("cf_list_snapshots", AuthConstants.RoleViewer, false) is { } denied) return denied;
+        if (_cloudflareService == null) return new { error = "Cloudflare service is unavailable." };
+        return await _cloudflareService.ListSnapshotsAsync(zoneId, ct);
+    }
+
+    [McpServerTool(Name = "cf_diff_snapshots")]
+    [Description("Diff two Cloudflare zone snapshots, or compare a snapshot against live DNS records when toSnapshotId is omitted.")]
+    public async Task<object> cf_diff_snapshots(
+        [Description("Cloudflare zone ID.")] string zoneId,
+        [Description("Source snapshot GUID.")] Guid fromSnapshotId,
+        [Description("Optional target snapshot GUID. Omit to diff against live Cloudflare DNS.")] Guid? toSnapshotId = null,
+        CancellationToken ct = default)
+    {
+        if (GuardCloudflareTool("cf_diff_snapshots", AuthConstants.RoleViewer, false) is { } denied) return denied;
+        if (_cloudflareService == null) return new { error = "Cloudflare service is unavailable." };
+        try
+        {
+            return await _cloudflareService.DiffSnapshotsAsync(zoneId, fromSnapshotId, toSnapshotId, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { error = ex.Message };
+        }
+    }
+
+    // --- Cloudflare Gated Write Tools (6) ---
+
+    [McpServerTool(Name = "cf_create_dns_record")]
+    [Description("Create a new DNS record in a Cloudflare zone (gated write; captures pre_change snapshot).")]
+    public async Task<object> cf_create_dns_record(
+        [Description("Cloudflare zone ID.")] string zoneId,
+        [Description("DNS record name (FQDN or '@').")] string name,
+        [Description("Record type (A, AAAA, CNAME, TXT, MX, SRV, CAA, NS).")] string type,
+        [Description("Record content / target value.")] string content,
+        [Description("TTL in seconds (1 = Auto).")] int ttl = 1,
+        [Description("Whether to proxy traffic through Cloudflare (orange cloud).")] bool proxied = false,
+        [Description("Optional priority for MX/SRV records.")] int? priority = null,
+        [Description("Optional record comment.")] string? comment = null,
+        CancellationToken ct = default)
+    {
+        if (GuardCloudflareTool("cf_create_dns_record", AuthConstants.RoleOperator, true) is { } denied) return denied;
+        if (_cloudflareService == null) return new { error = "Cloudflare service is unavailable." };
+        try
+        {
+            var created = await _cloudflareService.CreateDnsRecordAsync(
+                zoneId,
+                new UpsertCloudflareDnsRecordRequest(name, type, content, ttl, proxied, priority, comment),
+                McpToolAuthorizationFilter.McpAuditActor,
+                ct);
+            return new { success = true, initiatedBy = McpToolAuthorizationFilter.McpAuditActor, record = created };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    [McpServerTool(Name = "cf_update_dns_record")]
+    [Description("Update an existing DNS record or proxy state in a Cloudflare zone (gated write; captures pre_change snapshot).")]
+    public async Task<object> cf_update_dns_record(
+        [Description("Cloudflare zone ID.")] string zoneId,
+        [Description("Cloudflare DNS record ID to update.")] string recordId,
+        [Description("DNS record name.")] string name,
+        [Description("Record type (A, AAAA, CNAME, TXT, MX, SRV, CAA, NS).")] string type,
+        [Description("Record content / target value.")] string content,
+        [Description("TTL in seconds (1 = Auto).")] int ttl = 1,
+        [Description("Whether to proxy traffic through Cloudflare (orange cloud).")] bool proxied = false,
+        [Description("Optional priority for MX/SRV records.")] int? priority = null,
+        [Description("Optional record comment.")] string? comment = null,
+        CancellationToken ct = default)
+    {
+        if (GuardCloudflareTool("cf_update_dns_record", AuthConstants.RoleOperator, true) is { } denied) return denied;
+        if (_cloudflareService == null) return new { error = "Cloudflare service is unavailable." };
+        try
+        {
+            var updated = await _cloudflareService.UpdateDnsRecordAsync(
+                zoneId,
+                recordId,
+                new UpsertCloudflareDnsRecordRequest(name, type, content, ttl, proxied, priority, comment),
+                McpToolAuthorizationFilter.McpAuditActor,
+                ct);
+            return new { success = true, initiatedBy = McpToolAuthorizationFilter.McpAuditActor, record = updated };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    [McpServerTool(Name = "cf_delete_dns_record")]
+    [Description("Delete a DNS record from a Cloudflare zone (gated write; captures pre_change snapshot).")]
+    public async Task<object> cf_delete_dns_record(
+        [Description("Cloudflare zone ID.")] string zoneId,
+        [Description("Cloudflare DNS record ID to delete.")] string recordId,
+        CancellationToken ct = default)
+    {
+        if (GuardCloudflareTool("cf_delete_dns_record", AuthConstants.RoleOperator, true) is { } denied) return denied;
+        if (_cloudflareService == null) return new { error = "Cloudflare service is unavailable." };
+        try
+        {
+            var deleted = await _cloudflareService.DeleteDnsRecordAsync(
+                zoneId, recordId, McpToolAuthorizationFilter.McpAuditActor, ct);
+            return new { success = deleted, initiatedBy = McpToolAuthorizationFilter.McpAuditActor, recordId };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    [McpServerTool(Name = "cf_purge_cache")]
+    [Description("Purge Cloudflare edge cache (everything, specific URLs, or hostnames) for a zone (gated write).")]
+    public async Task<object> cf_purge_cache(
+        [Description("Cloudflare zone ID.")] string zoneId,
+        [Description("Set true to purge entire zone cache.")] bool purgeEverything = false,
+        [Description("Optional list of specific URLs to purge.")] List<string>? files = null,
+        [Description("Optional list of hostnames to purge.")] List<string>? hosts = null,
+        CancellationToken ct = default)
+    {
+        if (GuardCloudflareTool("cf_purge_cache", AuthConstants.RoleOperator, true) is { } denied) return denied;
+        if (_cloudflareService == null) return new { error = "Cloudflare service is unavailable." };
+        try
+        {
+            var res = await _cloudflareService.PurgeCacheAsync(
+                zoneId,
+                new CloudflarePurgeCacheRequest(purgeEverything, files, hosts),
+                McpToolAuthorizationFilter.McpAuditActor,
+                ct);
+            return new { initiatedBy = McpToolAuthorizationFilter.McpAuditActor, result = res };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    [McpServerTool(Name = "cf_sync_zone_now")]
+    [Description("Trigger an immediate sync of DNS records, SSL/TLS mode, certificate expiry, and 24h edge metrics for a Cloudflare zone (gated write).")]
+    public async Task<object> cf_sync_zone_now(
+        [Description("Cloudflare zone ID.")] string zoneId,
+        CancellationToken ct = default)
+    {
+        if (GuardCloudflareTool("cf_sync_zone_now", AuthConstants.RoleOperator, true) is { } denied) return denied;
+        if (_cloudflareService == null) return new { error = "Cloudflare service is unavailable." };
+        try
+        {
+            return await _cloudflareService.SyncZoneAsync(zoneId, "manual", McpToolAuthorizationFilter.McpAuditActor, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    [McpServerTool(Name = "cf_restore_snapshot")]
+    [Description("Restore DNS records for a Cloudflare zone to a previous snapshot (Admin gated write; supports dryRun diff preview; DNS-only).")]
+    public async Task<object> cf_restore_snapshot(
+        [Description("Cloudflare zone ID.")] string zoneId,
+        [Description("Target snapshot GUID to restore.")] Guid snapshotId,
+        [Description("If true, returns a diff preview without mutating Cloudflare DNS.")] bool dryRun = true,
+        [Description("Optional list of record keys from preview to apply. Omit to apply all.")] List<string>? includeRecordKeys = null,
+        [Description("If true (default), deletes records added after the snapshot (full reconciliation).")] bool deleteAdditions = true,
+        CancellationToken ct = default)
+    {
+        if (GuardCloudflareTool("cf_restore_snapshot", AuthConstants.RoleAdmin, true) is { } denied) return denied;
+        if (_cloudflareService == null) return new { error = "Cloudflare service is unavailable." };
+        try
+        {
+            if (dryRun)
+            {
+                var preview = await _cloudflareService.PreviewRestoreAsync(zoneId, snapshotId, ct);
+                return new { applied = false, dryRun = true, preview };
+            }
+
+            var result = await _cloudflareService.RestoreSnapshotAsync(
+                zoneId,
+                snapshotId,
+                new CloudflareRestoreRequest(includeRecordKeys, deleteAdditions),
+                McpToolAuthorizationFilter.McpAuditActor,
+                ct);
+            return new { applied = true, dryRun = false, result };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new { success = false, error = ex.Message };
         }

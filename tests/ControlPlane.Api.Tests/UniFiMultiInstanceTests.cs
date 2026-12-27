@@ -1,3 +1,4 @@
+using ControlPlane.Api.Tests.Infrastructure;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
@@ -16,12 +17,12 @@ namespace ControlPlane.Api.Tests;
 
 public class UniFiMultiInstanceTests
 {
-    private static (ControlPlaneDbContext Db, Microsoft.Data.Sqlite.SqliteConnection Conn) CreateTestDbContext()
+    private static (ControlPlaneDbContext Db, SharedTestPostgres.TestPostgresDatabase Conn) CreateTestDbContext()
     {
-        var conn = new Microsoft.Data.Sqlite.SqliteConnection("DataSource=:memory:");
+        var conn = SharedTestPostgres.CreateDatabase();
         conn.Open();
         var options = new DbContextOptionsBuilder<ControlPlaneDbContext>()
-            .UseSqlite(conn)
+            .UseNpgsql(conn.ConnectionString)
             .UseSnakeCaseNamingConvention()
             .Options;
         var db = new ControlPlaneDbContext(options);

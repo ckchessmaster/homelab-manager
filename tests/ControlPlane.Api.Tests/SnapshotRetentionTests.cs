@@ -6,7 +6,7 @@ using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using EFCore.NamingConventions;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.Data.Sqlite;
+using ControlPlane.Api.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -16,16 +16,16 @@ namespace ControlPlane.Api.Tests;
 
 public class SnapshotRetentionTests : IDisposable
 {
-    private readonly SqliteConnection _sqliteConnection;
+    private readonly SharedTestPostgres.TestPostgresDatabase _sqliteConnection;
     private readonly ControlPlaneDbContext _db;
 
     public SnapshotRetentionTests()
     {
-        _sqliteConnection = new SqliteConnection("DataSource=:memory:");
+        _sqliteConnection = SharedTestPostgres.CreateDatabase();
         _sqliteConnection.Open();
 
         var dbOptions = new DbContextOptionsBuilder<ControlPlaneDbContext>()
-            .UseSqlite(_sqliteConnection)
+            .UseNpgsql(_sqliteConnection.ConnectionString)
             .UseSnakeCaseNamingConvention()
             .Options;
 

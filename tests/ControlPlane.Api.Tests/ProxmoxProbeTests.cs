@@ -1,3 +1,4 @@
+using ControlPlane.Api.Tests.Infrastructure;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -147,8 +148,8 @@ public class ProxmoxProbeTests
             using var factory = new WebApplicationFactory<Program>()
                 .WithWebHostBuilder(builder =>
                 {
-                    builder.UseSetting("STANDBY_MODE", "true");
-                    builder.UseSetting("STANDBY_DB_PATH", tempDb);
+                    builder.UseSetting("Temporal:Enabled", "false");
+        builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", SharedTestPostgres.CreateDatabase().ConnectionString);
                     builder.UseSetting("AUTH_BYPASS", "true");
                     builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
                 });
@@ -182,8 +183,8 @@ public class ProxmoxProbeTests
             using var factory = new WebApplicationFactory<Program>()
                 .WithWebHostBuilder(builder =>
                 {
-                    builder.UseSetting("STANDBY_MODE", "true");
-                    builder.UseSetting("STANDBY_DB_PATH", tempDb);
+                    builder.UseSetting("Temporal:Enabled", "false");
+        builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", SharedTestPostgres.CreateDatabase().ConnectionString);
                     builder.UseSetting("AUTH_BYPASS", "true");
                     builder.UseSetting("ConnectionStrings:PostgresDatabase", "");
                 });

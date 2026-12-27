@@ -265,15 +265,6 @@ public class JobOrchestratorService
             query = query.Where(j => j.TargetHostId == hostId.Value);
         }
 
-        if (db.Database.IsSqlite())
-        {
-            var jobs = await query.ToListAsync(ct);
-            return jobs
-                .OrderByDescending(j => j.StartedAt ?? DateTimeOffset.MinValue)
-                .Take(limit)
-                .ToList();
-        }
-
         return await query
             .OrderByDescending(j => j.StartedAt)
             .Take(limit)

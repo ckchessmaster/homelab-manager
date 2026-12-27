@@ -27,6 +27,7 @@ import {
   ArrowUpDown,
   Sparkles,
   Info,
+  Home,
 } from 'lucide-react'
 import { Select } from '../../components/ui/select'
 import { Button } from '../../components/ui/button'
@@ -68,6 +69,7 @@ import { ClusterVitalsView } from './ClusterVitalsView'
 import { HelmReleasesView } from './helm/HelmReleasesView'
 import { ConfigSecretsView } from './ConfigSecretsView'
 import { CreateResourceModal } from './CreateResourceModal'
+import { HomeAssistantAdaptersView } from '../adapters/homeAssistant/HomeAssistantAdaptersView'
 import { useAuthUser } from '../auth/useAuthUser'
 import { canUserExecPods } from '../auth/roleUtils'
 import {
@@ -122,7 +124,7 @@ function getResourceIcon(kind?: string) {
   }
 }
 
-type SubTab = 'applications' | 'helm' | 'config' | 'network' | 'storage' | 'vitals'
+type SubTab = 'applications' | 'helm' | 'config' | 'network' | 'storage' | 'vitals' | 'homeassistant'
 type WorkloadSort = 'name' | 'cpu-desc' | 'cpu-asc' | 'memory-desc' | 'memory-asc'
 
 export function WorkloadsPage() {
@@ -444,6 +446,19 @@ export function WorkloadsPage() {
             <HardDrive className="h-4 w-4" />
             <span>Storage & Volumes (Longhorn)</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setCurrentSubTab('homeassistant')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+              currentSubTab === 'homeassistant'
+                ? 'bg-sky-600 text-white shadow-md'
+                : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
+            }`}
+          >
+            <Home className="h-4 w-4" />
+            <span>Home Assistant</span>
+          </button>
         </div>
 
         {isOperator && (
@@ -528,6 +543,12 @@ export function WorkloadsPage() {
       <div className={currentSubTab === 'vitals' ? 'block' : 'hidden'}>
         <ClusterVitalsView clusterId={activeClusterId} />
       </div>
+
+      {currentSubTab === 'homeassistant' && (
+        <div>
+          <HomeAssistantAdaptersView />
+        </div>
+      )}
 
       <div className={currentSubTab === 'applications' ? 'block space-y-6' : 'hidden'}>
           {/* Sleek Top Metric Strip */}
@@ -822,7 +843,7 @@ export function WorkloadsPage() {
               <p className="text-xs text-zinc-400 max-w-md mx-auto">
                 {searchTerm || selectedCluster || workloadNamespace || statusFilter !== 'all' || kindFilter !== 'main'
                   ? 'No workloads match your active filters. Try adjusting your query or kind filter.'
-                  : 'Connect your first Kubernetes cluster in Infrastructure Adapters or click "Create Application" to deploy your first container.'}
+                  : 'Connect your first Kubernetes cluster in System & Settings → Integrations or click "Create Application" to deploy your first container.'}
               </p>
             </div>
           ) : viewMode === 'table' ? (

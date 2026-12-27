@@ -8,7 +8,7 @@ using ControlPlane.Api.Features.Orchestration.Temporal;
 using ControlPlane.Api.Features.Orchestration.Temporal.Auth;
 using ControlPlane.Api.Storage;
 using EFCore.NamingConventions;
-using Microsoft.Data.Sqlite;
+using ControlPlane.Api.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -376,12 +376,12 @@ public class TemporalAuthAndHealthTests
     [Fact]
     public async Task AgentHeartbeatHandler_ThrottlesHostnameMismatchWarnings_AndResetsWhenMatched()
     {
-        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await using var connection = SharedTestPostgres.CreateDatabase();
         await connection.OpenAsync();
 
         var services = new ServiceCollection();
         services.AddDbContext<ControlPlaneDbContext>(o =>
-            o.UseSqlite(connection).UseSnakeCaseNamingConvention());
+            o.UseNpgsql(connection.ConnectionString).UseSnakeCaseNamingConvention());
         using var sp = services.BuildServiceProvider();
 
         var hostId = Guid.NewGuid();

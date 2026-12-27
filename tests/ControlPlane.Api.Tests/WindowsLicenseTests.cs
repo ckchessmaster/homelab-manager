@@ -9,7 +9,7 @@ using ControlPlane.Api.Features.Orchestration.Temporal.Activities.Models;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using EFCore.NamingConventions;
-using Microsoft.Data.Sqlite;
+using ControlPlane.Api.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -55,7 +55,7 @@ public class WindowsLicenseTests : IDisposable
             => Task.CompletedTask;
     }
 
-    private readonly SqliteConnection _conn;
+    private readonly SharedTestPostgres.TestPostgresDatabase _conn;
     private readonly ControlPlaneDbContext _db;
     private readonly AgentConnectionManager _connectionManager;
     private readonly FakeAgentCommandExecutor _commandExecutor;
@@ -64,11 +64,11 @@ public class WindowsLicenseTests : IDisposable
 
     public WindowsLicenseTests()
     {
-        _conn = new SqliteConnection("DataSource=:memory:");
+        _conn = SharedTestPostgres.CreateDatabase();
         _conn.Open();
 
         var options = new DbContextOptionsBuilder<ControlPlaneDbContext>()
-            .UseSqlite(_conn)
+            .UseNpgsql(_conn.ConnectionString)
             .UseSnakeCaseNamingConvention()
             .Options;
 

@@ -2,7 +2,7 @@ import {
   Server,
   Compass,
   GitFork,
-  Radio,
+  Globe,
   Settings,
   Layers,
   Database,
@@ -11,7 +11,7 @@ import {
 import { Badge } from '../ui/badge'
 import { useAppVersion } from '../../hooks/useAppVersion'
 
-export type NavTab = 'hosts' | 'workloads' | 'discovery' | 'workflows' | 'adapters' | 'security' | 'settings'
+export type NavTab = 'hosts' | 'workloads' | 'discovery' | 'workflows' | 'network' | 'security' | 'settings'
 
 interface AppSidebarProps {
   activeTab: NavTab
@@ -48,7 +48,7 @@ export function AppSidebar({
     },
     {
       id: 'workloads',
-      label: 'Applications & Workloads',
+      label: 'Apps & Services',
       icon: Layers,
       badge: 'K8s',
       badgeVariant: 'default',
@@ -69,11 +69,11 @@ export function AppSidebar({
       badgeDot: pendingApprovalCount > 0,
     },
     {
-      id: 'adapters',
-      label: 'Infrastructure Adapters',
-      icon: Radio,
-      badge: 'Hub',
-      badgeVariant: 'purple',
+      id: 'network',
+      label: 'Network',
+      icon: Globe,
+      badge: 'Edge',
+      badgeVariant: 'default',
     },
     {
       id: 'security',
@@ -160,7 +160,7 @@ export function AppSidebar({
             </span>
           </div>
           <p className="text-[10px] text-zinc-500 leading-tight">
-            Dual-topology runtime with zero-downtime offline standby takeover.
+            PostgreSQL-backed cluster state with lease-coordinated workers.
           </p>
         </div>
       </div>

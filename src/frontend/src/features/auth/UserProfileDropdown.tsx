@@ -167,7 +167,7 @@ export function UserProfileDropdown() {
           <div className="pt-2 space-y-1">
             <div className="px-2 py-1 text-[10px] text-zinc-500">
               {isBypass
-                ? 'Running in local dev/standby bypass mode'
+                ? 'Running in local dev bypass mode'
                 : 'Authenticated via OIDC (PKCE)'}
             </div>
 

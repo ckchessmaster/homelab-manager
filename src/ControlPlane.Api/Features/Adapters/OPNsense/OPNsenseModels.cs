@@ -180,3 +180,50 @@ public record OPNsenseServiceActionResult(
     bool Success,
     string Message
 );
+
+public static class OPNsenseSourceStatus
+{
+    public const string Ok = "ok";
+    public const string Unavailable = "unavailable";
+    public const string Unsupported = "unsupported";
+}
+
+public record OPNsenseLayerFetchResult<T>(
+    string SourceStatus,
+    List<T> Items,
+    string? Message = null
+);
+
+public record OPNsenseFilterRule(
+    string? Uuid,
+    string? Description,
+    string? Interface,
+    string? Action,
+    string? Protocol,
+    string? Source,
+    string? Destination,
+    string? DestinationPort,
+    bool Enabled
+);
+
+public record OPNsenseNatRule(
+    string? Uuid,
+    string? Description,
+    string? Interface,
+    string? Protocol,
+    string? ExternalPort,
+    string? TargetIp,
+    string? TargetPort,
+    bool Enabled
+);
+
+public record OPNsenseWireGuardPeer(
+    string Type,
+    string? Name,
+    string? PublicKey,
+    string? Endpoint,
+    string? AllowedIps,
+    string? LatestHandshake,
+    long? TransferRx,
+    long? TransferTx
+);

@@ -12,69 +12,30 @@ public static class DependencyInjection
 {
     public static IServiceCollection AddControlPlaneStorage(this IServiceCollection services, IConfiguration config)
     {
-        var isStandby = config.GetValue<bool>("STANDBY_MODE", false);
         string? resolvedPgConnString = null;
-        if (!isStandby)
+        try
         {
-            try
-            {
-                resolvedPgConnString = ResolvePostgresConnectionString(config);
-            }
-            catch
-            {
-                // In fallback or test environments where connection string is absent
-            }
+            resolvedPgConnString = ResolvePostgresConnectionString(config);
+        }
+        catch
+        {
+            // In fallback or test environments where connection string is absent
         }
 
         services.AddDbContext<ControlPlaneDbContext>(options =>
         {
-            if (isStandby)
+            if (string.IsNullOrWhiteSpace(resolvedPgConnString))
             {
-                var dbPath = config.GetValue<string>("STANDBY_DB_PATH");
-                if (string.IsNullOrWhiteSpace(dbPath))
-                {
-                    try
-                    {
-                        var defaultDir = Path.Combine(
-                            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                            ".controlplane");
-                        Directory.CreateDirectory(defaultDir);
-                        dbPath = Path.Combine(defaultDir, "standby-state.db");
-                    }
-                    catch
-                    {
-                        var fallbackDir = Path.Combine(Path.GetTempPath(), "controlplane");
-                        Directory.CreateDirectory(fallbackDir);
-                        dbPath = Path.Combine(fallbackDir, "standby-state.db");
-                    }
-                }
-                else
-                {
-                    var directory = Path.GetDirectoryName(dbPath);
-                    if (!string.IsNullOrEmpty(directory))
-                    {
-                        Directory.CreateDirectory(directory);
-                    }
-                }
-
-                options.UseSqlite($"Data Source={dbPath}")
-                    .UseSnakeCaseNamingConvention();
+                throw new InvalidOperationException("Connection string 'ControlPlaneDatabase' or 'PostgresDatabase' not found. Ensure Aspire has referenced the database resource or provide ConnectionStrings:ControlPlaneDatabase.");
             }
-            else
+
+            options.UseNpgsql(resolvedPgConnString, npgsql =>
             {
-                if (string.IsNullOrWhiteSpace(resolvedPgConnString))
-                {
-                    throw new InvalidOperationException("Connection string 'ControlPlaneDatabase' or 'PostgresDatabase' not found. Ensure Aspire has referenced the database resource or provide ConnectionStrings:ControlPlaneDatabase.");
-                }
-
-                options.UseNpgsql(resolvedPgConnString, npgsql =>
-                {
-                    npgsql.EnableRetryOnFailure(10, TimeSpan.FromSeconds(30), null);
-                }).UseSnakeCaseNamingConvention();
-            }
+                npgsql.EnableRetryOnFailure(10, TimeSpan.FromSeconds(30), null);
+            }).UseSnakeCaseNamingConvention();
         });
 
-        if (isStandby || string.IsNullOrWhiteSpace(resolvedPgConnString))
+        if (string.IsNullOrWhiteSpace(resolvedPgConnString))
         {
             services.AddSingleton<IAgentMessageBus, InMemoryAgentMessageBus>();
         }
@@ -284,161 +245,11 @@ public static class DependencyInjection
         var context = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
         var logger = scope.ServiceProvider.GetRequiredService<ILogger<ControlPlaneDbContext>>();
 
-        if (context.Database.IsSqlite())
-        {
-            logger.LogInformation("Standby mode active: initializing SQLite database.");
-            await context.Database.EnsureCreatedAsync(cancellationToken);
-            await context.Database.ExecuteSqlRawAsync(
-                "CREATE TABLE IF NOT EXISTS system_settings (key TEXT NOT NULL PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);",
-                cancellationToken);
-            await context.Database.ExecuteSqlRawAsync(
-                "CREATE TABLE IF NOT EXISTS api_tokens (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL, token_prefix TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT, last_used_at TEXT, is_revoked INTEGER NOT NULL);",
-                cancellationToken);
-            await context.Database.ExecuteSqlRawAsync(
-                @"CREATE TABLE IF NOT EXISTS push_subscriptions (
-                    id TEXT NOT NULL PRIMARY KEY,
-                    user_id TEXT NOT NULL,
-                    user_name TEXT NOT NULL,
-                    device_label TEXT NOT NULL,
-                    endpoint TEXT NOT NULL,
-                    p256dh TEXT NOT NULL,
-                    auth_encrypted TEXT NOT NULL,
-                    notify_workflow_approval INTEGER NOT NULL DEFAULT 1,
-                    notify_workflow_failed INTEGER NOT NULL DEFAULT 1,
-                    notify_host_offline INTEGER NOT NULL DEFAULT 1,
-                    notify_workflow_completed INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    last_used_at TEXT,
-                    failure_count INTEGER NOT NULL DEFAULT 0
-                );",
-                cancellationToken);
-            await context.Database.ExecuteSqlRawAsync(
-                "CREATE UNIQUE INDEX IF NOT EXISTS ix_push_subscriptions_endpoint ON push_subscriptions (endpoint);",
-                cancellationToken);
-            await context.Database.ExecuteSqlRawAsync(
-                "CREATE INDEX IF NOT EXISTS ix_push_subscriptions_user_id ON push_subscriptions (user_id);",
-                cancellationToken);
-            await context.Database.ExecuteSqlRawAsync(
-                @"CREATE TABLE IF NOT EXISTS security_scan_runs (
-                    id TEXT NOT NULL PRIMARY KEY,
-                    started_at TEXT NOT NULL,
-                    completed_at TEXT,
-                    status TEXT NOT NULL,
-                    triggered_by TEXT NOT NULL,
-                    scope TEXT NOT NULL,
-                    hosts_scanned INTEGER NOT NULL DEFAULT 0,
-                    workloads_scanned INTEGER NOT NULL DEFAULT 0,
-                    appliances_scanned INTEGER NOT NULL DEFAULT 0,
-                    findings_new INTEGER NOT NULL DEFAULT 0,
-                    findings_total INTEGER NOT NULL DEFAULT 0,
-                    duration_seconds REAL,
-                    error TEXT
-                );",
-                cancellationToken);
-            await context.Database.ExecuteSqlRawAsync(
-                "CREATE INDEX IF NOT EXISTS ix_security_scan_runs_started_at ON security_scan_runs (started_at);",
-                cancellationToken);
-            await context.Database.ExecuteSqlRawAsync(
-                @"CREATE TABLE IF NOT EXISTS security_findings (
-                    id TEXT NOT NULL PRIMARY KEY,
-                    scan_run_id TEXT,
-                    asset_type TEXT NOT NULL,
-                    asset_id TEXT NOT NULL,
-                    asset_name TEXT NOT NULL,
-                    severity TEXT NOT NULL,
-                    cvss_score REAL,
-                    cve_id TEXT,
-                    advisory_id TEXT,
-                    title TEXT NOT NULL,
-                    package_name TEXT NOT NULL,
-                    installed_version TEXT,
-                    fixed_version TEXT,
-                    fix_available INTEGER NOT NULL DEFAULT 0,
-                    status TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    fingerprint TEXT NOT NULL,
-                    is_new INTEGER NOT NULL DEFAULT 0,
-                    first_detected_at TEXT NOT NULL,
-                    last_seen_at TEXT NOT NULL,
-                    resolved_at TEXT,
-                    metadata_json TEXT
-                );",
-                cancellationToken);
-            await context.Database.ExecuteSqlRawAsync(
-                "CREATE INDEX IF NOT EXISTS ix_security_findings_fingerprint ON security_findings (fingerprint);",
-                cancellationToken);
-            await context.Database.ExecuteSqlRawAsync(
-                "CREATE INDEX IF NOT EXISTS ix_security_findings_asset_type_asset_id ON security_findings (asset_type, asset_id);",
-                cancellationToken);
-            await context.Database.ExecuteSqlRawAsync(
-                "CREATE INDEX IF NOT EXISTS ix_security_findings_severity ON security_findings (severity);",
-                cancellationToken);
-            await context.Database.ExecuteSqlRawAsync(
-                "CREATE INDEX IF NOT EXISTS ix_security_findings_status ON security_findings (status);",
-                cancellationToken);
-            foreach (var alter in new[]
-            {
-                "ALTER TABLE hosts ADD COLUMN security_packages_count INTEGER NOT NULL DEFAULT 0;",
-                "ALTER TABLE hosts ADD COLUMN os_distro TEXT;",
-                "ALTER TABLE hosts ADD COLUMN os_version TEXT;",
-                "ALTER TABLE hosts ADD COLUMN os_codename TEXT;",
-                "ALTER TABLE hosts ADD COLUMN security_packages_json TEXT;",
-                "ALTER TABLE hosts ADD COLUMN agent_last_security_scan_at TEXT;",
-                "ALTER TABLE push_subscriptions ADD COLUMN notify_security_alerts INTEGER NOT NULL DEFAULT 1;"
-            })
-            {
-                try
-                {
-                    await context.Database.ExecuteSqlRawAsync(alter, cancellationToken);
-                }
-                catch
-                {
-                    // Ignored if column already exists
-                }
-            }
-            try
-            {
-                await context.Database.ExecuteSqlRawAsync("ALTER TABLE hosts ADD COLUMN proxmox_instance_id TEXT;", cancellationToken);
-            }
-            catch
-            {
-                // Ignored if column already exists
-            }
-            try
-            {
-                await context.Database.ExecuteSqlRawAsync("ALTER TABLE hosts ADD COLUMN k8s_cluster_id TEXT;", cancellationToken);
-            }
-            catch
-            {
-                // Ignored if column already exists
-            }
-            try
-            {
-                await context.Database.ExecuteSqlRawAsync("ALTER TABLE hosts ADD COLUMN k8s_node_name TEXT;", cancellationToken);
-            }
-            catch
-            {
-                // Ignored if column already exists
-            }
-            try
-            {
-                await context.Database.ExecuteSqlRawAsync("ALTER TABLE hosts ADD COLUMN windows_license TEXT;", cancellationToken);
-            }
-            catch
-            {
-                // Ignored if column already exists
-            }
-            await DbSeeder.SeedStandbyAsync(context, cancellationToken);
-            logger.LogInformation("SQLite database schema ensured and seeded.");
-        }
-        else
-        {
-            var dbConn = context.Database.GetDbConnection();
-            logger.LogInformation("Cluster mode active: connecting to PostgreSQL '{DataSource}/{Database}', ensuring 'controlplane' schema and applying migrations.",
-                dbConn.DataSource, dbConn.Database);
-            await context.Database.ExecuteSqlRawAsync("CREATE SCHEMA IF NOT EXISTS controlplane;", cancellationToken);
-            await context.Database.MigrateAsync(cancellationToken);
-            logger.LogInformation("PostgreSQL migrations applied successfully.");
-        }
+        var dbConn = context.Database.GetDbConnection();
+        logger.LogInformation("Connecting to PostgreSQL '{DataSource}/{Database}', ensuring 'controlplane' schema and applying migrations.",
+            dbConn.DataSource, dbConn.Database);
+        await context.Database.ExecuteSqlRawAsync("CREATE SCHEMA IF NOT EXISTS controlplane;", cancellationToken);
+        await context.Database.MigrateAsync(cancellationToken);
+        logger.LogInformation("PostgreSQL migrations applied successfully.");
     }
 }
