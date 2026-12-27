@@ -1476,6 +1476,30 @@ public class SecurityAuditEnhancementsTests
     }
 
     [Fact]
+    public async Task MisconfigScan_CorruptJsonOutputDoesNotMutateResolveState()
+    {
+        // Regression: RunTrivyK8sAsync surfaces non-empty stdout even on non-zero exit
+        // codes, so corrupt/truncated output reaches the parser and throws JsonException.
+        // Parsing must happen BEFORE scannedAssets/completedSources are mutated —
+        // otherwise a single malformed report silently auto-resolved every open
+        // trivy_k8s finding for the cluster once ScanAsync caught and continued.
+        var scanner = new TestMisconfigScanner(
+            ("<html>truncated output{{{</html>", null),
+            new List<string> { "home/misconfig/old-deployment" });
+
+        var scanned = new HashSet<string>(StringComparer.Ordinal);
+        var completedSources = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var diagnostics = new List<string>();
+
+        await Assert.ThrowsAnyAsync<System.Text.Json.JsonException>(() =>
+            scanner.ScanMisconfigurationsAsync(
+                "home", new List<WorkloadSummaryDto>(), scanned, diagnostics, completedSources, CancellationToken.None));
+
+        Assert.Empty(scanned);
+        Assert.Empty(completedSources);
+    }
+
+    [Fact]
     public async Task MisconfigScan_SuccessfulRunMarksStaleSyntheticAssetsAndParsesResults()
     {
         var scanner = new TestMisconfigScanner(
@@ -1682,6 +1706,47 @@ public class SecurityAuditEnhancementsTests
         var second = await client.ExpandKbAsync("KB5001234", diagnostics);
         Assert.Null(second);
         Assert.Equal(2, documentCalls);
+    }
+
+    [Fact]
+    public async Task MsrcClient_PartialDocumentFailureEmitsDiagnosticAndServesParsedData()
+    {
+        // Regression: the partial-failure diagnostic was nested inside the
+        // index.Count == 0 branch, so when at least one rollup parsed while others
+        // failed, the incomplete index was cached for 24h with NO diagnostic and KBs
+        // from the failed documents were negative-cached as "unindexed".
+        var cache = new MemoryCache(CacheOptions);
+
+        var updatesJson = """
+        { "value": [
+            { "cvrf_id": "CVRF-2026-0012", "current_release_date": "2026-12-09T00:00:00Z" },
+            { "cvrf_id": "CVRF-2026-0011", "current_release_date": "2026-11-10T00:00:00Z" }
+        ] }
+        """;
+        var goodDocJson = """
+        { "Vulnerabilities": [ { "CVE-ID": "CVE-2026-3333", "Notes": "KB7001111", "CVSSData": { "BaseScore": 7.5 } } ] }
+        """;
+
+        var handler = new StubHandler(request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            if (path.EndsWith("/updates", StringComparison.Ordinal)) return Json(updatesJson);
+            if (path.Contains("CVRF-2026-0012", StringComparison.Ordinal)) return Json(goodDocJson);
+            return Json("{}", HttpStatusCode.BadGateway); // second rollup document fails
+        });
+
+        var client = new MsrcCvrfClient(new StubHttpClientFactory(handler), cache, NullLogger<MsrcCvrfClient>.Instance);
+
+        var diagnostics = new List<string>();
+        var result = await client.ExpandKbAsync("KB7001111", diagnostics);
+
+        // Data from the successfully parsed document is still served.
+        Assert.NotNull(result);
+        Assert.Single(result!);
+        Assert.Equal("CVE-2026-3333", result![0].CveId);
+
+        // The incompleteness IS reported even though index.Count > 0.
+        Assert.Contains(diagnostics, d => d.Contains("1/2 rollup documents failed"));
     }
 
     [Fact]

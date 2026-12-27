@@ -219,6 +219,10 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
       void queryClient.invalidateQueries({ queryKey: SECURITY_SUMMARY_QUERY_KEY })
       void queryClient.invalidateQueries({ queryKey: [...SECURITY_QUERY_KEY, 'findings'] })
       void queryClient.invalidateQueries({ queryKey: SECURITY_ASSET_SUMMARIES_QUERY_KEY })
+      // Drop per-finding mutation snapshots: a completed scan (new findings, KEV
+      // auto-resurface, suppression expiry) supersedes anything cached from an
+      // earlier mutation.
+      queryClient.removeQueries({ queryKey: [...SECURITY_QUERY_KEY, 'finding'] })
     }
   }, [scansHasRunning, summaryScanKnownFinished, queryClient])
 
@@ -236,11 +240,22 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
   const totalCount = findings?.totalCount ?? 0
   const totalPages = Math.max(1, Math.ceil(totalCount / pageSize))
 
-  // Keep the open inspector in sync after status/rule mutations: the mutation
-  // caches the updated finding immediately, and the findings list refresh is
-  // the fallback source. Without this the sheet stays stale until reopened.
+  // Keep the open inspector in sync after status/rule mutations. The refreshed
+  // findings list is the PRIMARY source (server-fresh — it reflects later scans,
+  // rule expiry, KEV auto-resurface, etc.); the per-finding mutation cache is
+  // only a fallback for when the finding has dropped out of the current filter.
+  // The cache entry is removed when the sheet closes so a stale snapshot can
+  // never resurrect on a later reopen.
   useEffect(() => {
     if (!inspectedFinding) return
+
+    const refreshed = items.find((f) => f.id === inspectedFinding.id)
+    if (refreshed) {
+      if (refreshed !== inspectedFinding) {
+        setInspectedFinding(refreshed)
+      }
+      return
+    }
 
     const cached = queryClient.getQueryData<SecurityFindingDto>([
       ...SECURITY_QUERY_KEY,
@@ -249,14 +264,19 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
     ])
     if (cached && cached !== inspectedFinding) {
       setInspectedFinding(cached)
-      return
-    }
-
-    const refreshed = items.find((f) => f.id === inspectedFinding.id)
-    if (refreshed && refreshed !== inspectedFinding) {
-      setInspectedFinding(refreshed)
     }
   }, [items, inspectedFinding, queryClient])
+
+  const closeInspector = () => {
+    if (inspectedFinding) {
+      // Drop the per-finding mutation cache with the sheet so reopening always
+      // reflects fresh list data instead of a stale snapshot.
+      queryClient.removeQueries({
+        queryKey: [...SECURITY_QUERY_KEY, 'finding', inspectedFinding.id],
+      })
+    }
+    setInspectedFinding(null)
+  }
 
   const handleToggleSeverity = (severity: SecuritySeverity) => {
     setSelectedSeverities((prev) =>
@@ -884,7 +904,7 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
       <VulnerabilityInspectorSheet
         finding={inspectedFinding}
         open={Boolean(inspectedFinding)}
-        onClose={() => setInspectedFinding(null)}
+        onClose={closeInspector}
         onNavigateToTab={onNavigateToTab}
       />
     </div>

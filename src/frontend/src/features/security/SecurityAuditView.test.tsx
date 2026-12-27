@@ -611,6 +611,44 @@ describe('SecurityAuditView', () => {
     expect(screen.queryByTestId('suppression-rule-form')).not.toBeInTheDocument()
   })
 
+  it('prefers fresh findings-list data over the stale per-finding mutation cache', async () => {
+    // Regression: the per-finding mutation cache used to win over the refreshed
+    // findings list and was never cleared, so reopening a finding after a later
+    // scan (KEV auto-resurface, rule expiry, …) silently reverted the sheet to a
+    // stale snapshot. The list is now the primary source; the cache is only a
+    // fallback for filtered-out findings and is dropped on close.
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() =>
+      expect(screen.getAllByTestId('security-finding-row')).toHaveLength(2)
+    )
+
+    fireEvent.click(screen.getAllByTestId('security-finding-row')[0])
+    const dialog = await screen.findByRole('dialog')
+
+    // Ignore the finding: this populates the stale per-finding mutation cache.
+    fireEvent.click(within(dialog).getByTestId('ignore-button'))
+    fireEvent.change(within(dialog).getByTestId('ignore-reason-input'), {
+      target: { value: 'Triaged: no action needed' },
+    })
+    fireEvent.click(within(dialog).getByTestId('confirm-ignore-button'))
+    await waitFor(() => expect(securityApi.updateSecurityFindingStatus).toHaveBeenCalled())
+
+    // A later scan resurfaces the finding as Open again; the list refetch returns
+    // the fresh snapshot. The open sheet must follow the LIST, not the cache.
+    vi.mocked(securityApi.fetchSecurityFindings).mockResolvedValue({
+      items: [{ ...FINDING, status: 'Open' as const }, FINDING_2],
+      totalCount: 2,
+      page: 1,
+      pageSize: 25,
+    })
+    fireEvent.click(screen.getByTitle('Refresh security audit data'))
+
+    await waitFor(() =>
+      expect(within(dialog).getByRole('button', { name: /^Ignore$/i })).toBeInTheDocument()
+    )
+    expect(within(dialog).queryByRole('button', { name: /Reopen/i })).not.toBeInTheDocument()
+  })
+
   it('syncs the open inspector after a status mutation', async () => {
     renderWithProviders(<SecurityAuditView />)
     await waitFor(() =>

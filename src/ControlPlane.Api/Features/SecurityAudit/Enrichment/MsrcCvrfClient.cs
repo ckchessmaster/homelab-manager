@@ -183,6 +183,17 @@ public partial class MsrcCvrfClient : IMsrcCvrfClient
             }
         }
 
+        if (failedDocs > 0 && fetchedDocs > 0)
+        {
+            // ALWAYS surface partial rollup failures — including when at least one
+            // document parsed successfully (index.Count > 0), where the incomplete
+            // index would otherwise be cached silently and KBs from the failed
+            // documents negative-cached as "unindexed" Medium heuristic.
+            var message = $"MSRC CVRF: {failedDocs}/{documents.Count} rollup documents failed to fetch; the KB index may be incomplete.";
+            _logger.LogWarning(message);
+            diagnostics?.Add(message);
+        }
+
         if (index.Count == 0 && documents.Count > 0)
         {
             if (fetchedDocs == 0)
@@ -197,20 +208,16 @@ public partial class MsrcCvrfClient : IMsrcCvrfClient
                 return null;
             }
 
-            if (failedDocs > 0)
-            {
-                var message = $"MSRC CVRF: {failedDocs}/{documents.Count} rollup documents failed to fetch; the KB index may be incomplete.";
-                _logger.LogWarning(message);
-                diagnostics?.Add(message);
-            }
-
             // Feed reachable and documents parsed, but no KB mappings found: cache the
             // empty index briefly so we do not re-download documents every scan.
             _cache.Set("msrc:kbindex", index, TimeSpan.FromHours(6));
             return index;
         }
 
-        _cache.Set("msrc:kbindex", index, CacheDuration);
+        // A partial index (some documents failed) is cached only briefly so the next
+        // scan retries the missing rollups instead of serving incomplete data for 24h.
+        var indexCacheDuration = failedDocs > 0 ? TimeSpan.FromHours(6) : CacheDuration;
+        _cache.Set("msrc:kbindex", index, indexCacheDuration);
         return index;
     }
 

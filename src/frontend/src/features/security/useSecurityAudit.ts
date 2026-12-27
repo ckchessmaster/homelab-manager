@@ -138,6 +138,9 @@ export function useCreateSuppressionRule() {
       queryClient.invalidateQueries({ queryKey: SECURITY_SUPPRESSION_RULES_QUERY_KEY })
       queryClient.invalidateQueries({ queryKey: [...SECURITY_QUERY_KEY, 'findings'] })
       queryClient.invalidateQueries({ queryKey: SECURITY_SUMMARY_QUERY_KEY })
+      // Rule changes alter finding statuses server-side: drop per-finding mutation
+      // snapshots so the inspector can never show a stale pre-rule state.
+      queryClient.removeQueries({ queryKey: [...SECURITY_QUERY_KEY, 'finding'] })
     },
   })
 }
@@ -151,6 +154,9 @@ export function useUpdateSuppressionRule() {
       queryClient.invalidateQueries({ queryKey: SECURITY_SUPPRESSION_RULES_QUERY_KEY })
       queryClient.invalidateQueries({ queryKey: [...SECURITY_QUERY_KEY, 'findings'] })
       queryClient.invalidateQueries({ queryKey: SECURITY_SUMMARY_QUERY_KEY })
+      // Rule changes alter finding statuses server-side: drop per-finding mutation
+      // snapshots so the inspector can never show a stale pre-rule state.
+      queryClient.removeQueries({ queryKey: [...SECURITY_QUERY_KEY, 'finding'] })
     },
   })
 }
@@ -163,6 +169,9 @@ export function useDeleteSuppressionRule() {
       queryClient.invalidateQueries({ queryKey: SECURITY_SUPPRESSION_RULES_QUERY_KEY })
       queryClient.invalidateQueries({ queryKey: [...SECURITY_QUERY_KEY, 'findings'] })
       queryClient.invalidateQueries({ queryKey: SECURITY_SUMMARY_QUERY_KEY })
+      // Rule changes alter finding statuses server-side: drop per-finding mutation
+      // snapshots so the inspector can never show a stale pre-rule state.
+      queryClient.removeQueries({ queryKey: [...SECURITY_QUERY_KEY, 'finding'] })
     },
   })
 }
