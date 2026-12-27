@@ -290,7 +290,7 @@ public class CloudflareDriftAuditTests
     }
 
     [Fact]
-    public void ResolveTerminalRecord_FollowsChainAcrossZones_AndDetectsExternalTargets()
+    public void ResolveTerminalRecords_FollowsChainAcrossZones_AndDetectsExternalTargets()
     {
         var byName = new Dictionary<string, List<CloudflareDnsRecordDto>>(StringComparer.OrdinalIgnoreCase)
         {
@@ -299,16 +299,105 @@ public class CloudflareDriftAuditTests
             ["c.example.com"] = [Rec("r3", "c.example.com", "A", "203.0.113.10")]
         };
 
-        var (terminal, isExternal) = CloudflareDriftAuditService.ResolveTerminalRecord(byName["a.example.com"][0], byName);
+        var (terminals, isExternal) = CloudflareDriftAuditService.ResolveTerminalRecords(byName["a.example.com"][0], byName);
 
+        var terminal = Assert.Single(terminals);
         Assert.Equal("c.example.com", terminal.Name);
         Assert.Equal("A", terminal.Type);
         Assert.False(isExternal);
 
-        var (externalTerminal, externalFlag) = CloudflareDriftAuditService.ResolveTerminalRecord(
+        var (externalTerminals, externalFlag) = CloudflareDriftAuditService.ResolveTerminalRecords(
             Rec("r4", "verify.example.com", "CNAME", "verify.bing.com"), byName);
 
-        Assert.Equal("verify.example.com", externalTerminal.Name);
+        Assert.Equal("verify.example.com", Assert.Single(externalTerminals).Name);
         Assert.True(externalFlag);
+    }
+
+    [Fact]
+    public void ResolveTerminalRecords_RoundRobinTarget_ReturnsAllAddressTerminals()
+    {
+        var byName = new Dictionary<string, List<CloudflareDnsRecordDto>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["rr.example.com"] =
+            [
+                Rec("r1", "rr.example.com", "A", "192.168.50.20"),
+                Rec("r2", "rr.example.com", "AAAA", "fd00::20"),
+                Rec("r3", "rr.example.com", "A", "203.0.113.10")
+            ]
+        };
+
+        var (terminals, isExternal) = CloudflareDriftAuditService.ResolveTerminalRecords(
+            Rec("r4", "alias.example.com", "CNAME", "rr.example.com"), byName);
+
+        Assert.Equal(3, terminals.Count);
+        Assert.False(isExternal);
+    }
+
+    [Fact]
+    public void EvaluateDrift_CoexistingTxtMxRecordsAtCnameTarget_DontSuppressInternalOnlyExposure()
+    {
+        // MX/TXT/CAA listed BEFORE the A record: an unfiltered name index would resolve the chain
+        // to the first non-address record and silently drop the exposure finding.
+        var records = new List<CloudflareDnsRecordDto>
+        {
+            new("r-mx", "home.example.com", "MX", "10 mail.example.com", 1, false, false, 10, null, null),
+            new("r-txt", "home.example.com", "TXT", "v=spf1 -all", 1, false, false, null, null, null),
+            new("r-caa", "home.example.com", "CAA", "0 issue \"letsencrypt.org\"", 1, false, false, null, null, null),
+            Rec("r-a", "home.example.com", "A", "203.0.113.10"),
+            Rec("r-cname", "ha.example.com", "CNAME", "home.example.com")
+        };
+        var zone = MakeZone(overrides: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ha.example.com"] = "internal_only"
+        });
+
+        var findings = CloudflareDriftAuditService.EvaluateDrift(
+            [(zone, records)], "203.0.113.10", [], [], [], [], AllSourcesOk());
+
+        var finding = Assert.Single(findings);
+        Assert.Equal("ha.example.com", finding.Hostname);
+        Assert.Equal("unexpected_exposure", finding.Category);
+    }
+
+    [Fact]
+    public void EvaluateDrift_RoundRobinCnameTarget_FlagsExposureWhenAnyTerminalIsPublic()
+    {
+        // Private address first, public second: checking only the first terminal record would
+        // produce a false negative on the internal_only alias.
+        var records = new List<CloudflareDnsRecordDto>
+        {
+            Rec("r1", "multi.example.com", "A", "192.168.50.20"),
+            Rec("r2", "multi.example.com", "A", "203.0.113.10"),
+            Rec("r3", "leak.example.com", "CNAME", "multi.example.com")
+        };
+        var zone = MakeZone(overrides: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["leak.example.com"] = "internal_only"
+        });
+
+        var findings = CloudflareDriftAuditService.EvaluateDrift(
+            [(zone, records)], "203.0.113.10", [], [], [], [], AllSourcesOk());
+
+        Assert.Contains(findings, f => f.Hostname == "leak.example.com" && f.Category == "unexpected_exposure");
+    }
+
+    [Fact]
+    public void EvaluateDrift_RoundRobinCnameTargetAllPrivate_DoesNotFlagExposure()
+    {
+        var records = new List<CloudflareDnsRecordDto>
+        {
+            Rec("r1", "multi.example.com", "A", "192.168.50.20"),
+            Rec("r2", "multi.example.com", "A", "192.168.50.21"),
+            Rec("r3", "leak.example.com", "CNAME", "multi.example.com")
+        };
+        var zone = MakeZone(overrides: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["leak.example.com"] = "internal_only"
+        });
+
+        var findings = CloudflareDriftAuditService.EvaluateDrift(
+            [(zone, records)], "203.0.113.10", [], [], [], [], AllSourcesOk());
+
+        Assert.DoesNotContain(findings, f => f.Category == "unexpected_exposure");
     }
 }

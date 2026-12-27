@@ -237,11 +237,19 @@ public class CloudflareDriftAuditService : ICloudflareDriftAuditService
             .ToList();
 
         // Cross-zone name lookup so CNAME chains can be resolved across all loaded zones.
+        // Only address/alias records participate in resolution — coexisting TXT/MX/NS/CAA records
+        // at a target name must never shadow or break chain walking.
         var recordsByName = new Dictionary<string, List<CloudflareDnsRecordDto>>(StringComparer.OrdinalIgnoreCase);
         foreach (var (_, records) in zoneRecords)
         {
             foreach (var r in records)
             {
+                var recType = r.Type.Trim().ToUpperInvariant();
+                if (recType is not ("A" or "AAAA" or "CNAME"))
+                {
+                    continue;
+                }
+
                 var key = NormalizeHostName(r.Name);
                 if (key.Length == 0)
                 {
@@ -283,7 +291,7 @@ public class CloudflareDriftAuditService : ICloudflareDriftAuditService
                     continue;
                 }
 
-                var (terminal, isExternal) = ResolveTerminalRecord(rec, recordsByName);
+                var (terminals, isExternal) = ResolveTerminalRecords(rec, recordsByName);
                 var matchesIngress = MatchesAnyHostPattern(host, ingressHosts);
                 var matchesWgHint = IsVpnOrUdpHostname(host) ||
                     wgPeers.Any(p => !string.IsNullOrWhiteSpace(p.Endpoint) && p.Endpoint.Contains(host, StringComparison.OrdinalIgnoreCase));
@@ -335,10 +343,12 @@ public class CloudflareDriftAuditService : ICloudflareDriftAuditService
                 }
 
                 // 3. Unexpected public exposure — internal_only records that are proxied, Ingress-bound,
-                // CNAME'd to an external target, or resolving (via CNAME chain) to a public IP.
+                // CNAME'd to an external target, or resolving (via CNAME chain) to any public IP.
+                // Round-robin target sets are checked exhaustively so a private first record can never
+                // mask a publicly routed sibling.
                 if (exposureOverride == "internal_only" &&
                     (rec.Proxied || matchesIngress || isExternal ||
-                     (IPAddress.TryParse(terminal.Content, out var parsedPub) && !IsPrivateIp(parsedPub) && !IsOriginlessPlaceholder(parsedPub, terminal.Proxied))))
+                     terminals.Any(t => IPAddress.TryParse(t.Content, out var parsedPub) && !IsPrivateIp(parsedPub) && !IsOriginlessPlaceholder(parsedPub, t.Proxied))))
                 {
                     findings.Add(new DriftFindingDto(
                         Id: $"exposure:{zone.ZoneId}:{rec.Id}",
@@ -364,37 +374,58 @@ public class CloudflareDriftAuditService : ICloudflareDriftAuditService
     }
 
     /// <summary>
-    /// Follows CNAME chains (across all loaded zones) to the terminal record, guarding against cycles
-    /// and bounding chain depth. Returns the terminal record and whether resolution left the managed
-    /// zones (i.e. the CNAME points at an external third-party target).
+    /// Follows CNAME chains (across all loaded zones) to the terminal records, guarding against cycles
+    /// and bounding chain depth. The lookup must contain only A/AAAA/CNAME records. Returns every
+    /// terminal record — all A/AAAA records when the final hop is a round-robin set — and whether
+    /// resolution left the managed zones (no in-zone address record was reached and a CNAME pointed
+    /// at an external third-party target).
     /// </summary>
-    public static (CloudflareDnsRecordDto Terminal, bool IsExternal) ResolveTerminalRecord(
+    public static (List<CloudflareDnsRecordDto> Terminals, bool IsExternal) ResolveTerminalRecords(
         CloudflareDnsRecordDto start,
         IReadOnlyDictionary<string, List<CloudflareDnsRecordDto>> byName)
     {
-        var current = start;
+        var current = new List<CloudflareDnsRecordDto> { start };
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { NormalizeHostName(start.Name) };
         var depth = 0;
+        var leftZones = false;
 
-        while (string.Equals(current.Type, "CNAME", StringComparison.OrdinalIgnoreCase) && depth < 8)
+        while (depth < 8 && current.Any(r => string.Equals(r.Type, "CNAME", StringComparison.OrdinalIgnoreCase)))
         {
-            var target = NormalizeHostName(current.Content);
-            if (target.Length == 0 || !visited.Add(target))
+            var next = new List<CloudflareDnsRecordDto>();
+            foreach (var rec in current)
             {
-                // Empty target or CNAME loop — stop resolving without classifying as external.
-                return (current, IsExternal: false);
+                if (!string.Equals(rec.Type, "CNAME", StringComparison.OrdinalIgnoreCase))
+                {
+                    next.Add(rec);
+                    continue;
+                }
+
+                var target = NormalizeHostName(rec.Content);
+                if (target.Length == 0 || !visited.Add(target))
+                {
+                    // Empty target or CNAME loop — stop here without classifying as external.
+                    next.Add(rec);
+                    continue;
+                }
+
+                if (byName.TryGetValue(target, out var targets) && targets.Count > 0)
+                {
+                    next.AddRange(targets);
+                }
+                else
+                {
+                    // Target is not managed by any loaded zone — this branch left the zones.
+                    leftZones = true;
+                    next.Add(rec);
+                }
             }
 
+            current = next;
             depth++;
-            if (!byName.TryGetValue(target, out var nextRecords) || nextRecords.Count == 0)
-            {
-                return (current, IsExternal: true);
-            }
-
-            current = nextRecords[0];
         }
 
-        return (current, IsExternal: false);
+        var reachedInZoneAddress = current.Any(r => !string.Equals(r.Type, "CNAME", StringComparison.OrdinalIgnoreCase));
+        return (current, IsExternal: leftZones && !reachedInZoneAddress);
     }
 
     /// <summary>
