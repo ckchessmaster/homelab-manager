@@ -15,6 +15,10 @@ export const MOCK_SECURITY_SUMMARY: SecuritySummaryDto = {
   newSinceLastScan: 2,
   affectedAssets: 3,
   fixAvailableCount: 4,
+  kevCount: 1,
+  internetFacingCount: 0,
+  misconfigCount: 0,
+  suppressedCount: 0,
   lastScan: {
     id: 'scan-e2e-1',
     startedAt: new Date(Date.now() - 3600_000).toISOString(),
@@ -40,6 +44,7 @@ export const MOCK_SECURITY_FINDING_CRITICAL: SecurityFindingDto = {
   assetName: 'k8s-control-01',
   severity: 'Critical',
   cvssScore: 9.8,
+  cvssSource: 'nvd',
   cveId: 'CVE-2026-50001',
   advisoryId: null,
   title: 'OpenSSL remote code execution vulnerability',
@@ -53,6 +58,15 @@ export const MOCK_SECURITY_FINDING_CRITICAL: SecurityFindingDto = {
   lastSeenAt: '2026-12-17T00:00:00Z',
   resolvedAt: null,
   isNew: true,
+  findingType: 'vulnerability',
+  isKev: true,
+  kevDueDate: '2027-01-15T00:00:00Z',
+  epssScore: 0.94,
+  epssPercentile: 0.99,
+  riskScore: 97,
+  enrichedAt: '2026-12-27T00:00:00Z',
+  isInternetFacing: false,
+  exposedHostnames: null,
 }
 
 export const MOCK_SECURITY_FINDING_HIGH: SecurityFindingDto = {
@@ -73,6 +87,21 @@ export const MOCK_SECURITY_FINDING_HIGH: SecurityFindingDto = {
 }
 
 export const MOCK_SECURITY_SCAN_RUN: SecurityScanRunDto = MOCK_SECURITY_SUMMARY.lastScan!
+
+export const MOCK_HOST_SBOM = {
+  hostId: '11111111-1111-1111-1111-111111111111',
+  hostname: 'k8s-control-01',
+  friendlyName: 'k8s-control-01',
+  sbomScanEnabled: true,
+  syftVersion: '1.4.1',
+  hasSbom: true,
+  packageCount: 640,
+  compressedBytes: 180224,
+  uncompressedBytes: 912345,
+  uploadedAt: new Date(Date.now() - 1800_000).toISOString(),
+  lastScannedAt: new Date(Date.now() - 1500_000).toISOString(),
+  sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+}
 
 /**
  * Registers Playwright route mocks for the Security Audit Engine REST API.
@@ -159,6 +188,49 @@ export async function mockSecurityApi(page: Page) {
         intervalHours: 24,
         notifyCriticalHigh: true,
         minSeverityToReport: 'Low',
+        enableSbomScanning: true,
+        enableK8sMisconfigScanning: true,
+        enableNvdEnrichment: true,
+        enableMsrcEnrichment: true,
+        autoResurfaceSuppressedOnKev: true,
+      }),
+    })
+  })
+
+  // --- Trivy Security Scanning Enhancements routes ---
+
+  // On-demand SBOM collection (registered before the generic /sboms list route).
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/security\/sboms\/[^/?]+\/collect$/, async (route) => {
+    await route.fulfill({
+      status: 202,
+      contentType: 'application/json',
+      body: JSON.stringify({ dispatched: true, message: 'SBOM collection dispatched.' }),
+    })
+  })
+
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/security\/sboms(\?.*)?$/, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ hosts: [MOCK_HOST_SBOM] }),
+    })
+  })
+
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/security\/suppression-rules(\?.*)?$/, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([]),
+    })
+  })
+
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/hosts\/[^/?]+\/sbom-settings$/, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        hostId: MOCK_HOST_SBOM.hostId,
+        sbomScanEnabled: true,
       }),
     })
   })

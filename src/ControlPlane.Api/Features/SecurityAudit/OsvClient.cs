@@ -493,6 +493,12 @@ public class OsvClient : IOsvClient
         // Confirm the vulnerability actually affects the queried package.
         var affectsPackage = false;
         string? fixedVersion = null;
+
+        // Debian/Ubuntu OSV records nest the distro severity signal inside the matching
+        // affected[] entry: affected[i].ecosystem_specific.urgency. Capture it while we
+        // know which entry matched the queried package.
+        string? affectedUrgency = null;
+
         if (vulnEl.TryGetProperty("affected", out var affectedProp) && affectedProp.ValueKind == JsonValueKind.Array)
         {
             foreach (var affected in affectedProp.EnumerateArray())
@@ -505,6 +511,14 @@ public class OsvClient : IOsvClient
                 }
 
                 affectsPackage = true;
+
+                if (affectedUrgency is null &&
+                    affected.TryGetProperty("ecosystem_specific", out var affectedEco) &&
+                    affectedEco.ValueKind == JsonValueKind.Object &&
+                    affectedEco.TryGetProperty("urgency", out var affectedUrgencyProp))
+                {
+                    affectedUrgency = affectedUrgencyProp.GetString();
+                }
 
                 if (fixedVersion is null &&
                     affected.TryGetProperty("ranges", out var rangesProp) &&
@@ -569,31 +583,67 @@ public class OsvClient : IOsvClient
 
         var summary = vulnEl.TryGetProperty("summary", out var sumProp) ? sumProp.GetString() : null;
 
-        // Severity: prefer database_specific.severity, then compute from CVSS v3 vector.
+        // Severity resolution order:
+        //  1. database_specific.severity (explicit ecosystem label)
+        //  2. numeric CVSS score from the severity[] array (CVSS_V3 vector or
+        //     CVSS_V4 numeric) or database_specific.cvss_score — the score is
+        //     always extracted even when a textual severity already won.
+        //  3. Debian/Ubuntu ecosystem_specific.urgency ("not yet assigned" is
+        //     left Unknown so NVD enrichment can fill the gap).
         string severity = SecuritySeverity.Unknown;
         double? cvssScore = null;
 
-        if (vulnEl.TryGetProperty("database_specific", out var dbSpecific) && dbSpecific.ValueKind == JsonValueKind.Object &&
-            dbSpecific.TryGetProperty("severity", out var dbSeverity))
+        if (vulnEl.TryGetProperty("database_specific", out var dbSpecific) && dbSpecific.ValueKind == JsonValueKind.Object)
         {
-            var normalized = SecuritySeverity.Normalize(dbSeverity.GetString());
-            if (normalized != SecuritySeverity.Unknown)
+            if (dbSpecific.TryGetProperty("severity", out var dbSeverity))
             {
-                severity = normalized;
+                var normalized = SecuritySeverity.Normalize(dbSeverity.GetString());
+                if (normalized != SecuritySeverity.Unknown)
+                {
+                    severity = normalized;
+                }
+            }
+
+            if (dbSpecific.TryGetProperty("cvss_score", out var dbCvss) && dbCvss.ValueKind == JsonValueKind.Number)
+            {
+                var parsed = dbCvss.GetDouble();
+                if (parsed is >= 0.0 and <= 10.0)
+                {
+                    cvssScore = parsed;
+                }
             }
         }
 
-        if (severity == SecuritySeverity.Unknown &&
-            vulnEl.TryGetProperty("severity", out var severityProp) && severityProp.ValueKind == JsonValueKind.Array)
+        if (vulnEl.TryGetProperty("severity", out var severityProp) && severityProp.ValueKind == JsonValueKind.Array)
         {
             foreach (var sev in severityProp.EnumerateArray())
             {
                 var type = sev.TryGetProperty("type", out var t) ? t.GetString() : null;
                 var score = sev.TryGetProperty("score", out var s) ? s.GetString() : null;
-                if (string.Equals(type, "CVSS_V3", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(score))
+                if (string.IsNullOrWhiteSpace(score)) continue;
+
+                double? parsedScore = null;
+                if (string.Equals(type, "CVSS_V3", StringComparison.OrdinalIgnoreCase))
                 {
-                    cvssScore = CvssV3Calculator.ComputeBaseScore(score);
-                    var band = SecuritySeverity.FromCvss(cvssScore);
+                    parsedScore = CvssV3Calculator.ComputeBaseScore(score);
+                }
+                else if (string.Equals(type, "CVSS_V4", StringComparison.OrdinalIgnoreCase) &&
+                         double.TryParse(score, NumberStyles.Float, CultureInfo.InvariantCulture, out var v4) &&
+                         v4 is >= 0.0 and <= 10.0)
+                {
+                    // OSV publishes CVSS v4 as a vector string; a full v4 base-score
+                    // calculator is out of scope, so accept numeric scores when present
+                    // and leave vector-only records for NVD enrichment.
+                    parsedScore = v4;
+                }
+
+                if (parsedScore is null) continue;
+
+                cvssScore ??= parsedScore;
+
+                if (severity == SecuritySeverity.Unknown)
+                {
+                    var band = SecuritySeverity.FromCvss(parsedScore);
                     if (band != SecuritySeverity.Unknown)
                     {
                         severity = band;
@@ -601,6 +651,32 @@ public class OsvClient : IOsvClient
                     }
                 }
             }
+        }
+
+        if (severity == SecuritySeverity.Unknown)
+        {
+            // Prefer the urgency carried by the matched affected[] entry (real Debian/
+            // Ubuntu OSV shape); fall back to a root-level ecosystem_specific for
+            // records that surface urgency there.
+            var urgency = affectedUrgency;
+            if (urgency is null &&
+                vulnEl.TryGetProperty("ecosystem_specific", out var ecoSpecific) && ecoSpecific.ValueKind == JsonValueKind.Object &&
+                ecoSpecific.TryGetProperty("urgency", out var urgencyProp))
+            {
+                urgency = urgencyProp.GetString();
+            }
+
+            if (urgency is not null)
+            {
+                severity = MapDistroUrgency(urgency);
+            }
+        }
+
+        // Last resort: derive the band from any extracted numeric score so findings
+        // are not silently dropped by the minimum-severity filter.
+        if (severity == SecuritySeverity.Unknown && cvssScore.HasValue)
+        {
+            severity = SecuritySeverity.FromCvss(cvssScore);
         }
 
         return new OsvVulnerability(
@@ -612,6 +688,25 @@ public class OsvClient : IOsvClient
             FixedVersion: fixedVersion,
             References: references);
     }
+
+    /// <summary>
+    /// Maps Debian/Ubuntu OSV ecosystem_specific.urgency onto normalized severities.
+    /// Covers both Debian ('unimportant'…'end-of-life') and Ubuntu ('negligible'…
+    /// 'critical') scales. 'not yet assigned' (and unknown values) stay Unknown so
+    /// NVD enrichment can fill the gap on a later pass.
+    /// </summary>
+    internal static string MapDistroUrgency(string? urgency) =>
+        urgency?.Trim().ToLowerInvariant() switch
+        {
+            "critical" => SecuritySeverity.Critical,
+            "high" => SecuritySeverity.High,
+            "end-of-life" => SecuritySeverity.High,
+            "medium" => SecuritySeverity.Medium,
+            "low" => SecuritySeverity.Low,
+            "unimportant" => SecuritySeverity.Low,
+            "negligible" => SecuritySeverity.Low,
+            _ => SecuritySeverity.Unknown
+        };
 
     private static string BuildCacheKey(OsvPackageQuery query) =>
         $"osv:{query.Ecosystem.Trim().ToLowerInvariant()}:{query.Name.Trim().ToLowerInvariant()}:{query.Version.Trim().ToLowerInvariant()}";

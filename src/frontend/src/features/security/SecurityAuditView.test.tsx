@@ -6,6 +6,7 @@ import { AuthContext } from '../auth/AuthContext'
 import type { AuthState } from '../auth/AuthTypes'
 import { SecurityAuditView } from './SecurityAuditView'
 import { SecurityAuditSettingsCard } from './SecurityAuditSettingsCard'
+import { VulnerabilityInspectorSheet } from './VulnerabilityInspectorSheet'
 import * as securityApi from '../../api/security'
 import type {
   SecurityFindingDto,
@@ -25,6 +26,13 @@ vi.mock('../../api/security', async () => {
     updateSecurityFindingStatus: vi.fn(),
     fetchSecurityAuditSettings: vi.fn(),
     updateSecurityAuditSettings: vi.fn(),
+    fetchSuppressionRules: vi.fn(),
+    createSuppressionRule: vi.fn(),
+    updateSuppressionRule: vi.fn(),
+    deleteSuppressionRule: vi.fn(),
+    fetchHostSboms: vi.fn(),
+    collectHostSbom: vi.fn(),
+    updateHostSbomSettings: vi.fn(),
   }
 })
 
@@ -73,6 +81,10 @@ const SUMMARY: SecuritySummaryDto = {
   newSinceLastScan: 3,
   affectedAssets: 5,
   fixAvailableCount: 6,
+  kevCount: 1,
+  internetFacingCount: 2,
+  misconfigCount: 1,
+  suppressedCount: 0,
   lastScan: {
     id: 'scan-1',
     startedAt: new Date(Date.now() - 3600_000).toISOString(),
@@ -144,6 +156,51 @@ describe('SecurityAuditView', () => {
       run: SCAN_RUN,
       message: 'Scan dispatched',
     })
+    vi.mocked(securityApi.fetchSuppressionRules).mockResolvedValue([])
+    vi.mocked(securityApi.createSuppressionRule).mockResolvedValue({
+      rule: {
+        id: 'rule-1',
+        matchType: 'cve',
+        matchValue: 'CVE-2026-0001',
+        assetId: null,
+        reason: 'test',
+        createdBy: 'Test Admin',
+        createdAt: new Date().toISOString(),
+        expiresAt: null,
+        isActive: true,
+      },
+      suppressedFindings: 1,
+    })
+    vi.mocked(securityApi.updateSuppressionRule).mockResolvedValue({
+      id: 'rule-1',
+      matchType: 'cve',
+      matchValue: 'CVE-2026-0001',
+      assetId: null,
+      reason: 'test',
+      createdBy: 'Test Admin',
+      createdAt: new Date().toISOString(),
+      expiresAt: null,
+      isActive: true,
+    })
+    vi.mocked(securityApi.deleteSuppressionRule).mockResolvedValue({
+      id: 'rule-1',
+      deleted: true,
+      reopenedFindings: 1,
+    })
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({ hosts: [] })
+    vi.mocked(securityApi.collectHostSbom).mockResolvedValue({
+      dispatched: true,
+      message: 'dispatched',
+    })
+    vi.mocked(securityApi.updateHostSbomSettings).mockResolvedValue({
+      hostId: 'host-1',
+      sbomScanEnabled: false,
+    })
+    vi.mocked(securityApi.updateSecurityFindingStatus).mockImplementation(async (id, status) => ({
+      ...FINDING,
+      id,
+      status,
+    }))
   })
 
   it('renders the metric strip with severity counts and affected assets', async () => {
@@ -299,6 +356,330 @@ describe('SecurityAuditView', () => {
     expect(vi.mocked(securityApi.fetchSecuritySummary).mock.calls.length).toBeGreaterThanOrEqual(2)
     expect(vi.mocked(securityApi.fetchSecurityFindings).mock.calls.length).toBeGreaterThanOrEqual(2)
   })
+
+  // -----------------------------------------------------------------
+  // Trivy Security Scanning Enhancements
+  // -----------------------------------------------------------------
+
+  const KEV_FINDING: SecurityFindingDto = {
+    ...FINDING,
+    id: 'finding-kev',
+    cveId: 'CVE-2021-44228',
+    title: 'Log4Shell JNDI injection',
+    packageName: 'log4j-core',
+    isKev: true,
+    kevDueDate: '2021-12-24T00:00:00Z',
+    epssScore: 0.975,
+    epssPercentile: 0.99,
+    riskScore: 96,
+    cvssSource: 'nvd',
+    isInternetFacing: true,
+    exposedHostnames: ['app.chriskingdon.com'],
+  }
+
+  const MISCONFIG_FINDING: SecurityFindingDto = {
+    ...FINDING,
+    id: 'finding-misconfig',
+    assetType: 'workload',
+    assetId: 'home/kube-system/coredns',
+    assetName: 'kube-system/coredns',
+    cveId: null,
+    advisoryId: 'AVD-KSV-005',
+    findingType: 'misconfiguration',
+    severity: 'High',
+    packageName: 'coredns',
+    title: 'Container is running as root',
+    metadataJson: JSON.stringify({
+      resolution: 'Set securityContext.runAsNonRoot=true',
+      message: 'container running as root',
+    }),
+  }
+
+  it('renders KEV / Internet-Facing / Misconfig KPI tiles from the summary', async () => {
+    renderWithProviders(<SecurityAuditView />)
+
+    await waitFor(() => expect(screen.getByText('KEV:')).toBeInTheDocument())
+    expect(screen.getByText('Internet-Facing:')).toBeInTheDocument()
+    expect(screen.getByText('Misconfigs:')).toBeInTheDocument()
+  })
+
+  it('passes the KEV filter chip to the findings query', async () => {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByTestId('kev-filter-chip'))
+
+    await waitFor(() => {
+      const lastCall = vi.mocked(securityApi.fetchSecurityFindings).mock.calls.at(-1)?.[0]
+      expect(lastCall?.isKev).toBe(true)
+    })
+  })
+
+  it('passes the internet-facing filter chip to the findings query', async () => {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByTestId('internet-facing-filter-chip'))
+
+    await waitFor(() => {
+      const lastCall = vi.mocked(securityApi.fetchSecurityFindings).mock.calls.at(-1)?.[0]
+      expect(lastCall?.isInternetFacing).toBe(true)
+    })
+  })
+
+  it('passes the finding type filter to the findings query', async () => {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+
+    fireEvent.change(screen.getByTestId('finding-type-filter'), {
+      target: { value: 'misconfiguration' },
+    })
+
+    await waitFor(() => {
+      const lastCall = vi.mocked(securityApi.fetchSecurityFindings).mock.calls.at(-1)?.[0]
+      expect(lastCall?.findingType).toBe('misconfiguration')
+    })
+  })
+
+  it('renders KEV, risk score, and exposure badges on enriched findings', async () => {
+    vi.mocked(securityApi.fetchSecurityFindings).mockResolvedValue({
+      items: [KEV_FINDING, MISCONFIG_FINDING],
+      totalCount: 2,
+      page: 1,
+      pageSize: 25,
+    })
+
+    renderWithProviders(<SecurityAuditView />)
+
+    await waitFor(() =>
+      expect(screen.getAllByTestId('security-finding-row')).toHaveLength(2)
+    )
+
+    expect(screen.getAllByText('KEV').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('96').length).toBeGreaterThan(0) // risk pill
+    expect(screen.getAllByText('MISCONFIG').length).toBeGreaterThan(0)
+  })
+
+  it('uses the selected scan scope when Scan Now is clicked', async () => {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+
+    fireEvent.change(screen.getByTestId('scan-scope-select'), { target: { value: 'sbom' } })
+    fireEvent.click(screen.getByRole('button', { name: /Scan Now/i }))
+
+    await waitFor(() => expect(securityApi.triggerSecurityScan).toHaveBeenCalledWith('sbom'))
+  })
+
+  it('switches to the Suppression Rules and Host SBOMs tabs', async () => {
+    vi.mocked(securityApi.fetchSuppressionRules).mockResolvedValue([
+      {
+        id: 'rule-1',
+        matchType: 'cve',
+        matchValue: 'CVE-2005-1119',
+        assetId: null,
+        reason: 'No fix available for ancient advisory',
+        createdBy: 'admin',
+        createdAt: new Date().toISOString(),
+        expiresAt: null,
+        isActive: true,
+      },
+    ])
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [
+        {
+          hostId: 'host-1',
+          hostname: 'kube-host-01',
+          friendlyName: 'kube-host-01',
+          sbomScanEnabled: true,
+          syftVersion: '1.4.1',
+          hasSbom: true,
+          packageCount: 812,
+          compressedBytes: 204800,
+          uncompressedBytes: 1048576,
+          uploadedAt: new Date().toISOString(),
+          lastScannedAt: new Date().toISOString(),
+          sha256: 'abc',
+        },
+      ],
+    })
+
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByTestId('security-tab-rules'))
+    const rulesPanel = await screen.findByTestId('suppression-rules-panel')
+    expect(await within(rulesPanel).findByText('CVE-2005-1119')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByTestId('security-tab-sboms'))
+    const sbomPanel = await screen.findByTestId('host-sbom-panel')
+    expect((await within(sbomPanel).findAllByText('kube-host-01')).length).toBeGreaterThan(0)
+    expect(within(sbomPanel).getByText('812')).toBeInTheDocument()
+  })
+
+  it('captures an ignore reason and submits it with the status change', async () => {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() =>
+      expect(screen.getAllByTestId('security-finding-row')).toHaveLength(2)
+    )
+
+    fireEvent.click(screen.getAllByTestId('security-finding-row')[0])
+    const dialog = await screen.findByRole('dialog')
+
+    fireEvent.click(within(dialog).getByTestId('ignore-button'))
+    fireEvent.change(within(dialog).getByTestId('ignore-reason-input'), {
+      target: { value: 'Ancient unfixable advisory' },
+    })
+    fireEvent.click(within(dialog).getByTestId('confirm-ignore-button'))
+
+    await waitFor(() =>
+      expect(securityApi.updateSecurityFindingStatus).toHaveBeenCalledWith(
+        'finding-1',
+        'Ignored',
+        'Ancient unfixable advisory'
+      )
+    )
+  })
+
+  it('sends clearExpiresAt when an edited suppression rule has its expiry blanked', async () => {
+    vi.mocked(securityApi.fetchSuppressionRules).mockResolvedValue([
+      {
+        id: 'rule-1',
+        matchType: 'cve',
+        matchValue: 'CVE-2026-0001',
+        assetId: null,
+        reason: 'Temporary suppression',
+        createdBy: 'admin',
+        createdAt: new Date().toISOString(),
+        expiresAt: '2027-06-01T00:00:00.000Z',
+        isActive: true,
+      },
+    ])
+
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByTestId('security-tab-rules'))
+    const panel = await screen.findByTestId('suppression-rules-panel')
+    expect(await within(panel).findByText('CVE-2026-0001')).toBeInTheDocument()
+
+    // Open the edit form for the expiring rule.
+    fireEvent.click(within(panel).getByRole('button', { name: /Edit rule CVE-2026-0001/i }))
+    const form = await within(panel).findByTestId('rule-form')
+    expect(within(form).getByTestId('form-expires')).toHaveValue('2027-06-01')
+
+    // Blank the expiry and save: the payload must carry clearExpiresAt so the API
+    // actually removes the date (expiresAt: null alone is indistinguishable from omitted).
+    fireEvent.change(within(form).getByTestId('form-expires'), { target: { value: '' } })
+    fireEvent.click(within(form).getByTestId('form-save'))
+
+    await waitFor(() =>
+      expect(securityApi.updateSuppressionRule).toHaveBeenCalledWith(
+        'rule-1',
+        expect.objectContaining({ clearExpiresAt: true, expiresAt: null })
+      )
+    )
+  })
+
+  it('creates a suppression rule from the inspector shortcut', async () => {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() =>
+      expect(screen.getAllByTestId('security-finding-row')).toHaveLength(2)
+    )
+
+    fireEvent.click(screen.getAllByTestId('security-finding-row')[0])
+    const dialog = await screen.findByRole('dialog')
+
+    fireEvent.click(within(dialog).getByTestId('suppress-rule-button'))
+    fireEvent.change(within(dialog).getByTestId('rule-reason'), {
+      target: { value: 'Backported distro package, no upstream fix needed' },
+    })
+    fireEvent.click(within(dialog).getByTestId('create-rule-button'))
+
+    await waitFor(() =>
+      expect(securityApi.createSuppressionRule).toHaveBeenCalledWith(
+        expect.objectContaining({
+          matchType: 'cve',
+          matchValue: 'CVE-2026-0001',
+          reason: 'Backported distro package, no upstream fix needed',
+        })
+      )
+    )
+
+    // Regression: the confirmation used to render INSIDE the form block and vanished
+    // the moment the form closed on success. It must stay visible after closing.
+    const notice = await screen.findByTestId('rule-notice')
+    expect(notice).toHaveTextContent('Suppression rule created')
+    expect(screen.queryByTestId('suppression-rule-form')).not.toBeInTheDocument()
+  })
+
+  it('prefers fresh findings-list data over the stale per-finding mutation cache', async () => {
+    // Regression: the per-finding mutation cache used to win over the refreshed
+    // findings list and was never cleared, so reopening a finding after a later
+    // scan (KEV auto-resurface, rule expiry, …) silently reverted the sheet to a
+    // stale snapshot. The list is now the primary source; the cache is only a
+    // fallback for filtered-out findings and is dropped on close.
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() =>
+      expect(screen.getAllByTestId('security-finding-row')).toHaveLength(2)
+    )
+
+    fireEvent.click(screen.getAllByTestId('security-finding-row')[0])
+    const dialog = await screen.findByRole('dialog')
+
+    // Ignore the finding: this populates the stale per-finding mutation cache.
+    fireEvent.click(within(dialog).getByTestId('ignore-button'))
+    fireEvent.change(within(dialog).getByTestId('ignore-reason-input'), {
+      target: { value: 'Triaged: no action needed' },
+    })
+    fireEvent.click(within(dialog).getByTestId('confirm-ignore-button'))
+    await waitFor(() => expect(securityApi.updateSecurityFindingStatus).toHaveBeenCalled())
+
+    // A later scan resurfaces the finding as Open again; the list refetch returns
+    // the fresh snapshot. The open sheet must follow the LIST, not the cache.
+    vi.mocked(securityApi.fetchSecurityFindings).mockResolvedValue({
+      items: [{ ...FINDING, status: 'Open' as const }, FINDING_2],
+      totalCount: 2,
+      page: 1,
+      pageSize: 25,
+    })
+    fireEvent.click(screen.getByTitle('Refresh security audit data'))
+
+    await waitFor(() =>
+      expect(within(dialog).getByRole('button', { name: /^Ignore$/i })).toBeInTheDocument()
+    )
+    expect(within(dialog).queryByRole('button', { name: /Reopen/i })).not.toBeInTheDocument()
+  })
+
+  it('syncs the open inspector after a status mutation', async () => {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() =>
+      expect(screen.getAllByTestId('security-finding-row')).toHaveLength(2)
+    )
+
+    fireEvent.click(screen.getAllByTestId('security-finding-row')[0])
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).queryByRole('button', { name: /Reopen/i })).not.toBeInTheDocument()
+
+    // Simulate the server reflecting the ignore once the mutation's invalidation
+    // refetches the list; the open sheet must update instead of staying stale.
+    vi.mocked(securityApi.fetchSecurityFindings).mockResolvedValue({
+      items: [{ ...FINDING, status: 'Ignored' as const }, FINDING_2],
+      totalCount: 2,
+      page: 1,
+      pageSize: 25,
+    })
+
+    fireEvent.click(within(dialog).getByTestId('ignore-button'))
+    fireEvent.change(within(dialog).getByTestId('ignore-reason-input'), {
+      target: { value: 'Triaged: no action needed' },
+    })
+    fireEvent.click(within(dialog).getByTestId('confirm-ignore-button'))
+
+    // The synced sheet now shows the Ignored state (Reopen action appears).
+    await waitFor(() =>
+      expect(within(dialog).getByRole('button', { name: /Reopen/i })).toBeInTheDocument()
+    )
+  })
 })
 
 describe('SecurityAuditSettingsCard', () => {
@@ -360,8 +741,140 @@ describe('SecurityAuditSettingsCard', () => {
         intervalHours: 24,
         notifyCriticalHigh: true,
         minSeverityToReport: 'Low',
+        enableSbomScanning: true,
+        enableK8sMisconfigScanning: true,
+        enableNvdEnrichment: true,
+        enableMsrcEnrichment: true,
+        autoResurfaceSuppressedOnKev: true,
       })
     )
     expect(await screen.findByText('Security audit settings saved.')).toBeInTheDocument()
+  })
+
+  it('saves the enhancement toggles when flipped by an Admin', async () => {
+    renderWithProviders(<SecurityAuditSettingsCard />)
+
+    const sbomSwitch = await screen.findByRole('switch', {
+      name: /Enable host SBOM scanning/i,
+    })
+    fireEvent.click(sbomSwitch)
+    fireEvent.click(screen.getByRole('button', { name: /Save Settings/i }))
+
+    await waitFor(() =>
+      expect(securityApi.updateSecurityAuditSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ enableSbomScanning: false })
+      )
+    )
+  })
+})
+describe('VulnerabilityInspectorSheet transient state across refetches', () => {
+  // Regression coverage: SecurityAuditView syncs the open sheet to a REFRESHED
+  // list object on every findings refetch (same id, new reference). Transient
+  // state (rule-confirmation banner, in-progress ignore/rule form input) must
+  // survive that reference change and only reset when the finding ID changes.
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(securityApi.updateSecurityFindingStatus).mockImplementation(async (id, status) => ({
+      ...FINDING,
+      id,
+      status,
+    }))
+    vi.mocked(securityApi.createSuppressionRule).mockResolvedValue({
+      rule: {
+        id: 'rule-1',
+        matchType: 'cve',
+        matchValue: 'CVE-2026-0001',
+        assetId: null,
+        reason: 'test',
+        createdBy: 'Test Admin',
+        createdAt: new Date().toISOString(),
+        expiresAt: null,
+        isActive: true,
+      },
+      suppressedFindings: 1,
+    })
+  })
+
+  function inspectorElement(finding: SecurityFindingDto | null, queryClient: QueryClient): ReactElement {
+    return (
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider value={createMockAuth()}>
+          <VulnerabilityInspectorSheet finding={finding} open onClose={vi.fn()} />
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    )
+  }
+
+  function freshQueryClient(): QueryClient {
+    return new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+  }
+
+  it('keeps the rule-creation notice when the same finding id arrives with a new object reference', async () => {
+    const queryClient = freshQueryClient()
+    const { rerender } = render(inspectorElement(FINDING, queryClient))
+
+    fireEvent.click(screen.getByTestId('suppress-rule-button'))
+    const form = await screen.findByTestId('suppression-rule-form')
+    fireEvent.change(within(form).getByTestId('rule-reason'), {
+      target: { value: 'Backported distro package' },
+    })
+    fireEvent.click(within(form).getByTestId('create-rule-button'))
+
+    const notice = await screen.findByTestId('rule-notice')
+    expect(notice).toHaveTextContent('Suppression rule created')
+
+    // Production sync: a findings refetch replaces the sheet's finding object
+    // (same id, NEW reference). The confirmation banner must survive.
+    rerender(inspectorElement({ ...FINDING }, queryClient))
+
+    expect(screen.getByTestId('rule-notice')).toBeInTheDocument()
+    expect(screen.queryByTestId('suppression-rule-form')).not.toBeInTheDocument()
+  })
+
+  it('keeps in-progress ignore and rule form input across a same-id object refresh', async () => {
+    const queryClient = freshQueryClient()
+    const { rerender } = render(inspectorElement(FINDING, queryClient))
+
+    // Start the ignore flow with a draft reason.
+    fireEvent.click(screen.getByTestId('ignore-button'))
+    fireEvent.change(screen.getByTestId('ignore-reason-input'), {
+      target: { value: 'draft ignore reason' },
+    })
+
+    // Also open the suppression-rule form with a draft reason.
+    fireEvent.click(screen.getByTestId('suppress-rule-button'))
+    const form = await screen.findByTestId('suppression-rule-form')
+    fireEvent.change(within(form).getByTestId('rule-reason'), {
+      target: { value: 'draft rule reason' },
+    })
+
+    // Same finding id, refreshed object reference.
+    rerender(inspectorElement({ ...FINDING }, queryClient))
+
+    expect(screen.getByTestId('ignore-reason-input')).toHaveValue('draft ignore reason')
+    const stillOpen = screen.getByTestId('suppression-rule-form')
+    expect(within(stillOpen).getByTestId('rule-reason')).toHaveValue('draft rule reason')
+  })
+
+  it('still resets transient state when switching to a different finding id', async () => {
+    const otherFinding: SecurityFindingDto = { ...FINDING, id: 'finding-2', cveId: 'CVE-2026-0002' }
+    const queryClient = freshQueryClient()
+    const { rerender } = render(inspectorElement(FINDING, queryClient))
+
+    fireEvent.click(screen.getByTestId('suppress-rule-button'))
+    const form = await screen.findByTestId('suppression-rule-form')
+    fireEvent.change(within(form).getByTestId('rule-reason'), {
+      target: { value: 'draft for finding-1' },
+    })
+
+    // Switching findings MUST reset the transient flows.
+    rerender(inspectorElement(otherFinding, queryClient))
+    expect(screen.queryByTestId('suppression-rule-form')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByTestId('suppress-rule-button'))
+    const freshForm = await screen.findByTestId('suppression-rule-form')
+    expect(within(freshForm).getByTestId('rule-reason')).toHaveValue('')
+    // Prefill tracks the new finding's CVE id.
+    expect(within(freshForm).getByTestId('rule-match-value')).toHaveValue('CVE-2026-0002')
   })
 })

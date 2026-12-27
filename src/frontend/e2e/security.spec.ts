@@ -48,4 +48,50 @@ test.describe('Security Audit View (desktop)', () => {
     await scanButton.click()
     await expect(page.getByText('Scan dispatched')).toBeVisible()
   })
+
+  test('renders KEV and risk-score badges on enriched findings', async ({ page }) => {
+    await page.getByRole('button', { name: /Security Audit/i }).first().click()
+
+    const rows = page.getByTestId('security-finding-row')
+    await expect(rows).toHaveCount(2)
+
+    // The critical finding is KEV-listed with a composite risk score of 97.
+    await expect(rows.first()).toContainText('KEV')
+    await expect(rows.first()).toContainText('97')
+
+    // KPI tiles reflect the enrichment summary.
+    await expect(page.getByText('KEV:')).toBeVisible()
+    await expect(page.getByText('Misconfigs:')).toBeVisible()
+  })
+
+  test('opens the Suppression Rules and Host SBOMs tabs', async ({ page }) => {
+    await page.getByRole('button', { name: /Security Audit/i }).first().click()
+
+    await page.getByTestId('security-tab-rules').click()
+    await expect(page.getByTestId('suppression-rules-panel')).toBeVisible()
+    await expect(page.getByText('No suppression rules defined')).toBeVisible()
+
+    await page.getByTestId('security-tab-sboms').click()
+    await expect(page.getByTestId('host-sbom-panel')).toBeVisible()
+    await expect(page.getByText('k8s-control-01').first()).toBeVisible()
+    await expect(page.getByText('1.4.1')).toBeVisible() // syft version
+    await expect(page.getByText('640')).toBeVisible() // package count
+  })
+
+  test('captures an ignore reason through the inspector', async ({ page }) => {
+    await page.getByRole('button', { name: /Security Audit/i }).first().click()
+
+    const rows = page.getByTestId('security-finding-row')
+    await rows.first().click()
+
+    const dialog = page.getByRole('dialog')
+    await expect(dialog).toBeVisible()
+
+    await dialog.getByTestId('ignore-button').click()
+    await dialog.getByTestId('ignore-reason-input').fill('Backported distro package')
+    await dialog.getByTestId('confirm-ignore-button').click()
+
+    // The PATCH mock returns the finding as Resolved; the sheet stays open with updated state.
+    await expect(dialog).toBeVisible()
+  })
 })

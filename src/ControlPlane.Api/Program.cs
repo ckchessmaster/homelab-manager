@@ -339,6 +339,7 @@ app.MapWorkloadEndpoints();
 app.MapDiscoveryEndpoints();
 app.MapSecurityEndpoints();
 app.MapSecurityAuditEndpoints();
+app.MapHostSbomEndpoints();
 app.MapOrchestrationSettingsEndpoints();
 app.MapApiTokenEndpoints();
 app.MapPushNotificationEndpoints();

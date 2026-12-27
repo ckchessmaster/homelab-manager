@@ -42,4 +42,19 @@ public class AgentState
     public string? SecurityPackagesJson { get; set; }
 
     public DateTimeOffset? LastSecurityScanAt { get; set; }
+
+    /// <summary>
+    /// Per-host opt-out for scoped syft SBOM collection (default enabled).
+    /// </summary>
+    public bool SbomScanEnabled { get; set; } = true;
+
+    /// <summary>
+    /// syft version reported by the agent's last SBOM upload (null when never collected).
+    /// </summary>
+    public string? SyftVersion { get; set; }
+
+    /// <summary>
+    /// Timestamp of the most recent SBOM upload received from this host.
+    /// </summary>
+    public DateTimeOffset? LastSbomUploadedAt { get; set; }
 }

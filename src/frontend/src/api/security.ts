@@ -10,7 +10,9 @@ export type SecuritySeverity = 'Critical' | 'High' | 'Medium' | 'Low' | 'Unknown
 export type FindingStatus = 'Open' | 'Resolved' | 'Ignored'
 export type ScanStatus = 'Running' | 'Completed' | 'Failed'
 export type ScanTrigger = 'Scheduled' | 'Manual' | 'Demo'
-export type ScanScope = 'all' | 'hosts' | 'kubernetes' | 'appliances'
+export type ScanScope = 'all' | 'hosts' | 'kubernetes' | 'appliances' | 'sbom' | 'misconfigs'
+export type SecurityFindingType = 'vulnerability' | 'misconfiguration'
+export type SuppressionMatchType = 'fingerprint' | 'cve' | 'advisory' | 'package'
 
 export const SECURITY_SEVERITIES: readonly SecuritySeverity[] = [
   'Critical',
@@ -25,6 +27,11 @@ export const SECURITY_ASSET_TYPES: readonly SecurityAssetType[] = [
   'workload',
   'helm_release',
   'appliance',
+]
+
+export const SECURITY_FINDING_TYPES: readonly SecurityFindingType[] = [
+  'vulnerability',
+  'misconfiguration',
 ]
 
 export interface SecurityFindingDto {
@@ -48,6 +55,21 @@ export interface SecurityFindingDto {
   lastSeenAt: string
   resolvedAt: string | null
   isNew: boolean
+  // --- Trivy Security Scanning Enhancements (optional for backward compat) ---
+  findingType?: SecurityFindingType
+  isKev?: boolean
+  kevDueDate?: string | null
+  epssScore?: number | null
+  epssPercentile?: number | null
+  riskScore?: number
+  cvssSource?: string | null
+  enrichedAt?: string | null
+  isInternetFacing?: boolean
+  exposedHostnames?: string[] | null
+  suppressedByRuleId?: string | null
+  suppressionReason?: string | null
+  /** Serialized scanner metadata (trivy k8s resolution/message, OSV references, pkgPath). */
+  metadataJson?: string | null
 }
 
 export interface SecurityScanRunDto {
@@ -76,6 +98,10 @@ export interface SecuritySummaryDto {
   newSinceLastScan: number
   affectedAssets: number
   fixAvailableCount: number
+  kevCount?: number
+  internetFacingCount?: number
+  misconfigCount?: number
+  suppressedCount?: number
   lastScan: SecurityScanRunDto | null
 }
 
@@ -97,6 +123,11 @@ export interface SecurityAuditSettingsDto {
   intervalHours: number
   notifyCriticalHigh: boolean
   minSeverityToReport: SecuritySeverity
+  enableSbomScanning?: boolean
+  enableK8sMisconfigScanning?: boolean
+  enableNvdEnrichment?: boolean
+  enableMsrcEnrichment?: boolean
+  autoResurfaceSuppressedOnKev?: boolean
 }
 
 export interface SecurityFindingsQuery {
@@ -106,6 +137,10 @@ export interface SecurityFindingsQuery {
   status?: FindingStatus
   search?: string
   fixAvailable?: boolean
+  findingType?: SecurityFindingType
+  isKev?: boolean
+  isInternetFacing?: boolean
+  includeSuppressed?: boolean
   page?: number
   pageSize?: number
 }
@@ -126,6 +161,71 @@ export interface TriggerScanResponse {
   message: string
 }
 
+// ---------------------------------------------------------------------------
+// Suppression rules
+// ---------------------------------------------------------------------------
+
+export interface SecuritySuppressionRuleDto {
+  id: string
+  matchType: SuppressionMatchType
+  matchValue: string
+  assetId: string | null
+  reason: string
+  createdBy: string
+  createdAt: string
+  expiresAt: string | null
+  isActive: boolean
+}
+
+export interface CreateSuppressionRuleRequest {
+  matchType: SuppressionMatchType
+  matchValue: string
+  assetId?: string | null
+  reason: string
+  expiresAt?: string | null
+}
+
+export interface UpdateSuppressionRuleRequest {
+  reason?: string
+  expiresAt?: string | null
+  isActive?: boolean
+  /** Set true to clear an existing expiry (a JSON null expiresAt alone cannot express it). */
+  clearExpiresAt?: boolean
+}
+
+export interface SuppressionRuleApplyResult {
+  rule: SecuritySuppressionRuleDto
+  suppressedFindings: number
+}
+
+// ---------------------------------------------------------------------------
+// Host SBOMs
+// ---------------------------------------------------------------------------
+
+export interface HostSbomStatusDto {
+  hostId: string
+  hostname: string
+  friendlyName: string | null
+  sbomScanEnabled: boolean
+  syftVersion: string | null
+  hasSbom: boolean
+  packageCount: number
+  compressedBytes: number
+  uncompressedBytes: number
+  uploadedAt: string | null
+  lastScannedAt: string | null
+  sha256: string | null
+}
+
+export interface HostSbomListResponse {
+  hosts: HostSbomStatusDto[]
+}
+
+export interface CollectSbomResponse {
+  dispatched: boolean
+  message: string
+}
+
 function buildFindingsQuery(params?: SecurityFindingsQuery): string {
   const query = new URLSearchParams()
   if (params?.assetType) query.set('assetType', params.assetType)
@@ -140,6 +240,12 @@ function buildFindingsQuery(params?: SecurityFindingsQuery): string {
   if (params?.fixAvailable !== undefined) {
     query.set('fixAvailable', String(params.fixAvailable))
   }
+  if (params?.findingType) query.set('findingType', params.findingType)
+  if (params?.isKev !== undefined) query.set('isKev', String(params.isKev))
+  if (params?.isInternetFacing !== undefined) {
+    query.set('isInternetFacing', String(params.isInternetFacing))
+  }
+  if (params?.includeSuppressed) query.set('includeSuppressed', 'true')
   if (params?.page !== undefined) query.set('page', String(params.page))
   if (params?.pageSize !== undefined) query.set('pageSize', String(params.pageSize))
   return query.toString()
@@ -179,11 +285,12 @@ export async function triggerSecurityScan(scope: ScanScope = 'all'): Promise<Tri
 
 export async function updateSecurityFindingStatus(
   id: string,
-  status: FindingStatus
+  status: FindingStatus,
+  reason?: string
 ): Promise<SecurityFindingDto> {
   return apiClient<SecurityFindingDto>(`/api/v1/security/findings/${encodeURIComponent(id)}`, {
     method: 'PATCH',
-    body: JSON.stringify({ status }),
+    body: JSON.stringify(reason ? { status, reason } : { status }),
   })
 }
 
@@ -198,6 +305,71 @@ export async function updateSecurityAuditSettings(
     method: 'PUT',
     body: JSON.stringify(payload),
   })
+}
+
+// ---------------------------------------------------------------------------
+// Suppression rules client
+// ---------------------------------------------------------------------------
+
+export async function fetchSuppressionRules(
+  includeInactive = false
+): Promise<SecuritySuppressionRuleDto[]> {
+  return apiClient<SecuritySuppressionRuleDto[]>(
+    `/api/v1/security/suppression-rules?includeInactive=${includeInactive}`
+  )
+}
+
+export async function createSuppressionRule(
+  payload: CreateSuppressionRuleRequest
+): Promise<SuppressionRuleApplyResult> {
+  return apiClient<SuppressionRuleApplyResult>('/api/v1/security/suppression-rules', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function updateSuppressionRule(
+  id: string,
+  payload: UpdateSuppressionRuleRequest
+): Promise<SecuritySuppressionRuleDto> {
+  return apiClient<SecuritySuppressionRuleDto>(
+    `/api/v1/security/suppression-rules/${encodeURIComponent(id)}`,
+    { method: 'PATCH', body: JSON.stringify(payload) }
+  )
+}
+
+export async function deleteSuppressionRule(
+  id: string
+): Promise<{ id: string; deleted: boolean; reopenedFindings: number }> {
+  return apiClient<{ id: string; deleted: boolean; reopenedFindings: number }>(
+    `/api/v1/security/suppression-rules/${encodeURIComponent(id)}`,
+    { method: 'DELETE' }
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Host SBOM client
+// ---------------------------------------------------------------------------
+
+export async function fetchHostSboms(): Promise<HostSbomListResponse> {
+  return apiClient<HostSbomListResponse>('/api/v1/security/sboms')
+}
+
+export async function collectHostSbom(hostId: string): Promise<CollectSbomResponse> {
+  return apiClient<CollectSbomResponse>(
+    `/api/v1/security/sboms/${encodeURIComponent(hostId)}/collect`,
+    { method: 'POST' }
+  )
+}
+
+export async function updateHostSbomSettings(
+  hostId: string,
+  sbomScanEnabled: boolean
+): Promise<{ hostId: string; sbomScanEnabled: boolean }> {
+  return apiClient<{ hostId: string; sbomScanEnabled: boolean }>(
+    `/api/v1/hosts/${encodeURIComponent(hostId)}/sbom-settings`,
+    { method: 'PATCH', body: JSON.stringify({ sbomScanEnabled }) }
+  )
 }
 
 /**

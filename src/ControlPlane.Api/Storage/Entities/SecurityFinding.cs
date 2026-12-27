@@ -80,4 +80,70 @@ public class SecurityFinding
     /// Serialized extra metadata (CVSS vector, registry digest, advisory references, etc.).
     /// </summary>
     public string? MetadataJson { get; set; }
+
+    // ------------------------------------------------------------------
+    // Trivy Security Scanning Enhancements (enrichment, exposure, suppression)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Finding classification: 'vulnerability' (default) or 'misconfiguration' (trivy k8s).
+    /// </summary>
+    public string FindingType { get; set; } = "vulnerability";
+
+    /// <summary>
+    /// True when the CVE is listed in the CISA Known Exploited Vulnerabilities catalog.
+    /// </summary>
+    public bool IsKev { get; set; }
+
+    /// <summary>
+    /// CISA KEV remediation due date (when the catalog entry provides one).
+    /// </summary>
+    public DateTime? KevDueDate { get; set; }
+
+    /// <summary>
+    /// FIRST.org EPSS exploitation probability (0.0-1.0), when available.
+    /// </summary>
+    public double? EpssScore { get; set; }
+
+    /// <summary>
+    /// FIRST.org EPSS percentile rank (0.0-1.0), when available.
+    /// </summary>
+    public double? EpssPercentile { get; set; }
+
+    /// <summary>
+    /// Composite TruRisk-style exploitability score (0-100): CVSS base + EPSS +
+    /// KEV bonus + internet-exposure modifiers. Recomputed on every scan.
+    /// </summary>
+    public int RiskScore { get; set; }
+
+    /// <summary>
+    /// Origin of the persisted CVSS score: 'osv', 'trivy', 'nvd', 'msrc', or 'heuristic'.
+    /// </summary>
+    public string? CvssSource { get; set; }
+
+    /// <summary>
+    /// Timestamp of the last enrichment pass (KEV/EPSS/NVD/MSRC) for this finding.
+    /// </summary>
+    public DateTimeOffset? EnrichedAt { get; set; }
+
+    /// <summary>
+    /// True when the finding's asset correlates with a cached Cloudflare-proxied
+    /// DNS record or public K8s Ingress hostname.
+    /// </summary>
+    public bool IsInternetFacing { get; set; }
+
+    /// <summary>
+    /// JSON array of public hostnames matched during exposure correlation.
+    /// </summary>
+    public string? ExposedHostnamesJson { get; set; }
+
+    /// <summary>
+    /// Active suppression rule that moved this finding to 'Ignored' (null for manual ignores).
+    /// </summary>
+    public Guid? SuppressedByRuleId { get; set; }
+
+    /// <summary>
+    /// Snapshot of the suppression/manual-ignore reason at the time the status changed.
+    /// </summary>
+    public string? SuppressionReason { get; set; }
 }

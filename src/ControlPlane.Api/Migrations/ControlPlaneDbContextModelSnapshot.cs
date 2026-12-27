@@ -353,6 +353,56 @@ namespace ControlPlane.Api.Migrations
                     b.ToTable("hosts", "controlplane");
                 });
 
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.HostSbom", b =>
+                {
+                    b.Property<Guid>("HostId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("host_id");
+
+                    b.Property<byte[]>("ContentGzip")
+                        .IsRequired()
+                        .HasColumnType("bytea")
+                        .HasColumnName("content_gzip");
+
+                    b.Property<string>("Format")
+                        .IsRequired()
+                        .HasMaxLength(40)
+                        .HasColumnType("character varying(40)")
+                        .HasColumnName("format");
+
+                    b.Property<string>("Generator")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("generator");
+
+                    b.Property<DateTimeOffset?>("LastScannedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_scanned_at");
+
+                    b.Property<int>("PackageCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("package_count");
+
+                    b.Property<string>("Sha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("sha256");
+
+                    b.Property<long>("UncompressedBytes")
+                        .HasColumnType("bigint")
+                        .HasColumnName("uncompressed_bytes");
+
+                    b.Property<DateTimeOffset>("UploadedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("uploaded_at");
+
+                    b.HasKey("HostId")
+                        .HasName("pk_host_sboms");
+
+                    b.ToTable("host_sboms", "controlplane");
+                });
+
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.PushSubscription", b =>
                 {
                     b.Property<Guid>("Id")
@@ -480,6 +530,35 @@ namespace ControlPlane.Api.Migrations
                         .HasColumnType("double precision")
                         .HasColumnName("cvss_score");
 
+                    b.Property<string>("CvssSource")
+                        .HasMaxLength(40)
+                        .HasColumnType("character varying(40)")
+                        .HasColumnName("cvss_source");
+
+                    b.Property<DateTimeOffset?>("EnrichedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("enriched_at");
+
+                    b.Property<double?>("EpssPercentile")
+                        .HasColumnType("double precision")
+                        .HasColumnName("epss_percentile");
+
+                    b.Property<double?>("EpssScore")
+                        .HasColumnType("double precision")
+                        .HasColumnName("epss_score");
+
+                    b.Property<string>("ExposedHostnamesJson")
+                        .HasColumnType("text")
+                        .HasColumnName("exposed_hostnames_json");
+
+                    b.Property<string>("FindingType")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(30)
+                        .HasColumnType("character varying(30)")
+                        .HasDefaultValue("vulnerability")
+                        .HasColumnName("finding_type");
+
                     b.Property<string>("Fingerprint")
                         .IsRequired()
                         .HasMaxLength(512)
@@ -504,9 +583,21 @@ namespace ControlPlane.Api.Migrations
                         .HasColumnType("character varying(128)")
                         .HasColumnName("installed_version");
 
+                    b.Property<bool>("IsInternetFacing")
+                        .HasColumnType("boolean")
+                        .HasColumnName("is_internet_facing");
+
+                    b.Property<bool>("IsKev")
+                        .HasColumnType("boolean")
+                        .HasColumnName("is_kev");
+
                     b.Property<bool>("IsNew")
                         .HasColumnType("boolean")
                         .HasColumnName("is_new");
+
+                    b.Property<DateTime?>("KevDueDate")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("kev_due_date");
 
                     b.Property<DateTimeOffset>("LastSeenAt")
                         .HasColumnType("timestamp with time zone")
@@ -525,6 +616,10 @@ namespace ControlPlane.Api.Migrations
                     b.Property<DateTimeOffset?>("ResolvedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("resolved_at");
+
+                    b.Property<int>("RiskScore")
+                        .HasColumnType("integer")
+                        .HasColumnName("risk_score");
 
                     b.Property<Guid?>("ScanRunId")
                         .HasColumnType("uuid")
@@ -548,6 +643,15 @@ namespace ControlPlane.Api.Migrations
                         .HasColumnType("character varying(20)")
                         .HasColumnName("status");
 
+                    b.Property<Guid?>("SuppressedByRuleId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("suppressed_by_rule_id");
+
+                    b.Property<string>("SuppressionReason")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("suppression_reason");
+
                     b.Property<string>("Title")
                         .IsRequired()
                         .HasMaxLength(512)
@@ -557,8 +661,17 @@ namespace ControlPlane.Api.Migrations
                     b.HasKey("Id")
                         .HasName("pk_security_findings");
 
+                    b.HasIndex("CveId")
+                        .HasDatabaseName("ix_security_findings_cve_id");
+
+                    b.HasIndex("FindingType")
+                        .HasDatabaseName("ix_security_findings_finding_type");
+
                     b.HasIndex("Fingerprint")
                         .HasDatabaseName("ix_security_findings_fingerprint");
+
+                    b.HasIndex("IsInternetFacing")
+                        .HasDatabaseName("ix_security_findings_is_internet_facing");
 
                     b.HasIndex("Severity")
                         .HasDatabaseName("ix_security_findings_severity");
@@ -568,6 +681,9 @@ namespace ControlPlane.Api.Migrations
 
                     b.HasIndex("AssetType", "AssetId")
                         .HasDatabaseName("ix_security_findings_asset_type_asset_id");
+
+                    b.HasIndex("Status", "IsKev", "RiskScore")
+                        .HasDatabaseName("ix_security_findings_status_is_kev_risk_score");
 
                     b.ToTable("security_findings", "controlplane");
                 });
@@ -641,6 +757,63 @@ namespace ControlPlane.Api.Migrations
                         .HasDatabaseName("ix_security_scan_runs_started_at");
 
                     b.ToTable("security_scan_runs", "controlplane");
+                });
+
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.SecuritySuppressionRule", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<string>("AssetId")
+                        .HasMaxLength(255)
+                        .HasColumnType("character varying(255)")
+                        .HasColumnName("asset_id");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("CreatedBy")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("created_by");
+
+                    b.Property<DateTimeOffset?>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("expires_at");
+
+                    b.Property<bool>("IsActive")
+                        .HasColumnType("boolean")
+                        .HasColumnName("is_active");
+
+                    b.Property<string>("MatchType")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("character varying(30)")
+                        .HasColumnName("match_type");
+
+                    b.Property<string>("MatchValue")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)")
+                        .HasColumnName("match_value");
+
+                    b.Property<string>("Reason")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("reason");
+
+                    b.HasKey("Id")
+                        .HasName("pk_security_suppression_rules");
+
+                    b.HasIndex("IsActive", "MatchType")
+                        .HasDatabaseName("ix_security_suppression_rules_is_active_match_type");
+
+                    b.ToTable("security_suppression_rules", "controlplane");
                 });
 
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.StepLog", b =>
@@ -791,6 +964,10 @@ namespace ControlPlane.Api.Migrations
                                 .HasColumnType("boolean")
                                 .HasColumnName("agent_installed");
 
+                            b1.Property<DateTimeOffset?>("LastSbomUploadedAt")
+                                .HasColumnType("timestamp with time zone")
+                                .HasColumnName("agent_sbom_last_uploaded_at");
+
                             b1.Property<DateTimeOffset?>("LastSecurityScanAt")
                                 .HasColumnType("timestamp with time zone")
                                 .HasColumnName("agent_last_security_scan_at");
@@ -818,6 +995,12 @@ namespace ControlPlane.Api.Migrations
                                 .HasColumnType("boolean")
                                 .HasColumnName("pending_reboot");
 
+                            b1.Property<bool>("SbomScanEnabled")
+                                .ValueGeneratedOnAdd()
+                                .HasColumnType("boolean")
+                                .HasDefaultValue(true)
+                                .HasColumnName("agent_sbom_scan_enabled");
+
                             b1.Property<int>("SecurityPackagesCount")
                                 .HasColumnType("integer")
                                 .HasColumnName("security_packages_count");
@@ -825,6 +1008,11 @@ namespace ControlPlane.Api.Migrations
                             b1.Property<string>("SecurityPackagesJson")
                                 .HasColumnType("text")
                                 .HasColumnName("security_packages_json");
+
+                            b1.Property<string>("SyftVersion")
+                                .HasMaxLength(64)
+                                .HasColumnType("character varying(64)")
+                                .HasColumnName("agent_syft_version");
 
                             b1.Property<int>("UpgradablePackagesCount")
                                 .HasColumnType("integer")
@@ -955,6 +1143,18 @@ namespace ControlPlane.Api.Migrations
                     b.Navigation("NetworkPort");
 
                     b.Navigation("Proxmox");
+                });
+
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.HostSbom", b =>
+                {
+                    b.HasOne("ControlPlane.Api.Storage.Entities.Host", "Host")
+                        .WithOne()
+                        .HasForeignKey("ControlPlane.Api.Storage.Entities.HostSbom", "HostId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_host_sboms_hosts_host_id");
+
+                    b.Navigation("Host");
                 });
 
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.StepLog", b =>

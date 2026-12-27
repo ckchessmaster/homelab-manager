@@ -60,6 +60,19 @@ public class SecurityFindingConfiguration : IEntityTypeConfiguration<SecurityFin
             .HasMaxLength(512)
             .IsRequired();
 
+        builder.Property(f => f.FindingType)
+            .HasMaxLength(30)
+            .IsRequired()
+            .HasDefaultValue("vulnerability");
+
+        builder.Property(f => f.CvssSource)
+            .HasMaxLength(40);
+
+        builder.Property(f => f.SuppressionReason)
+            .HasMaxLength(500);
+
+        builder.Property(f => f.ExposedHostnamesJson);
+
         builder.HasIndex(f => f.Fingerprint);
 
         builder.HasIndex(f => new { f.AssetType, f.AssetId });
@@ -67,5 +80,13 @@ public class SecurityFindingConfiguration : IEntityTypeConfiguration<SecurityFin
         builder.HasIndex(f => f.Severity);
 
         builder.HasIndex(f => f.Status);
+
+        builder.HasIndex(f => new { f.Status, f.IsKev, f.RiskScore });
+
+        builder.HasIndex(f => f.FindingType);
+
+        builder.HasIndex(f => f.IsInternetFacing);
+
+        builder.HasIndex(f => f.CveId);
     }
 }

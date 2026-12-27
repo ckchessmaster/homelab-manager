@@ -14,6 +14,15 @@ public static class SecurityAssetTypes
 }
 
 /// <summary>
+/// Finding classification dimension (SecurityFinding.FindingType).
+/// </summary>
+public static class SecurityFindingTypes
+{
+    public const string Vulnerability = "vulnerability";
+    public const string Misconfiguration = "misconfiguration";
+}
+
+/// <summary>
 /// Normalized finding lifecycle states.
 /// </summary>
 public static class SecurityFindingStatuses
@@ -21,6 +30,18 @@ public static class SecurityFindingStatuses
     public const string Open = "Open";
     public const string Resolved = "Resolved";
     public const string Ignored = "Ignored";
+}
+
+/// <summary>
+/// CVSS score provenance recorded on enrichment (SecurityFinding.CvssSource).
+/// </summary>
+public static class CvssSources
+{
+    public const string Osv = "osv";
+    public const string Trivy = "trivy";
+    public const string Nvd = "nvd";
+    public const string Msrc = "msrc";
+    public const string Heuristic = "heuristic";
 }
 
 /// <summary>
@@ -46,6 +67,32 @@ public class SecurityAuditSettings
     /// Minimum severity to persist as findings: 'Low', 'Medium', 'High', or 'Critical'.
     /// </summary>
     public string MinSeverityToReport { get; set; } = "Low";
+
+    /// <summary>
+    /// Collect scoped syft SBOMs from managed hosts and scan them centrally with `trivy sbom`.
+    /// </summary>
+    public bool EnableSbomScanning { get; set; } = true;
+
+    /// <summary>
+    /// Run `trivy k8s --scanners misconfig` against configured clusters during K8s scans.
+    /// </summary>
+    public bool EnableK8sMisconfigScanning { get; set; } = true;
+
+    /// <summary>
+    /// Query NVD API v2 for findings that still lack a CVSS score or report Unknown severity.
+    /// </summary>
+    public bool EnableNvdEnrichment { get; set; } = true;
+
+    /// <summary>
+    /// Expand Windows KB advisories via the Microsoft MSRC CVRF v3.0 feed.
+    /// </summary>
+    public bool EnableMsrcEnrichment { get; set; } = true;
+
+    /// <summary>
+    /// Never suppress CISA KEV findings; resurface previously rule-suppressed
+    /// findings once their CVE enters the KEV catalog.
+    /// </summary>
+    public bool AutoResurfaceSuppressedOnKev { get; set; } = true;
 }
 
 public record SecurityScanRunDto(
@@ -84,7 +131,20 @@ public record SecurityFindingDto(
     DateTimeOffset FirstDetectedAt,
     DateTimeOffset LastSeenAt,
     DateTimeOffset? ResolvedAt,
-    bool IsNew
+    bool IsNew,
+    string FindingType = "vulnerability",
+    bool IsKev = false,
+    DateTime? KevDueDate = null,
+    double? EpssScore = null,
+    double? EpssPercentile = null,
+    int RiskScore = 0,
+    string? CvssSource = null,
+    DateTimeOffset? EnrichedAt = null,
+    bool IsInternetFacing = false,
+    IReadOnlyList<string>? ExposedHostnames = null,
+    Guid? SuppressedByRuleId = null,
+    string? SuppressionReason = null,
+    string? MetadataJson = null
 );
 
 public record PagedSecurityFindingsDto(
@@ -119,6 +179,10 @@ public record SecuritySummaryDto(
     int NewSinceLastScan,
     int AffectedAssets,
     int FixAvailableCount,
+    int KevCount,
+    int InternetFacingCount,
+    int MisconfigCount,
+    int SuppressedCount,
     SecurityScanRunDto? LastScan
 );
 
@@ -128,18 +192,101 @@ public record StartSecurityScanRequest(
 
 public record StartSecurityScanResponse(SecurityScanRunDto Run, string Message);
 
-public record UpdateSecurityFindingStatusRequest(string Status);
+public record UpdateSecurityFindingStatusRequest(string Status, string? Reason = null);
 
 public record SecurityAuditSettingsDto(
     bool Enabled,
     int IntervalHours,
     bool NotifyCriticalHigh,
-    string MinSeverityToReport
+    string MinSeverityToReport,
+    bool EnableSbomScanning = true,
+    bool EnableK8sMisconfigScanning = true,
+    bool EnableNvdEnrichment = true,
+    bool EnableMsrcEnrichment = true,
+    bool AutoResurfaceSuppressedOnKev = true
 );
 
 public record UpdateSecurityAuditSettingsRequest(
     bool? Enabled = null,
     int? IntervalHours = null,
     bool? NotifyCriticalHigh = null,
-    string? MinSeverityToReport = null
+    string? MinSeverityToReport = null,
+    bool? EnableSbomScanning = null,
+    bool? EnableK8sMisconfigScanning = null,
+    bool? EnableNvdEnrichment = null,
+    bool? EnableMsrcEnrichment = null,
+    bool? AutoResurfaceSuppressedOnKev = null
+);
+
+// ---------------------------------------------------------------------------
+// Suppression rules
+// ---------------------------------------------------------------------------
+
+public record SecuritySuppressionRuleDto(
+    Guid Id,
+    string MatchType,
+    string MatchValue,
+    string? AssetId,
+    string Reason,
+    string CreatedBy,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? ExpiresAt,
+    bool IsActive
+);
+
+public record CreateSuppressionRuleRequest(
+    string MatchType,
+    string MatchValue,
+    string? AssetId = null,
+    string? Reason = null,
+    DateTimeOffset? ExpiresAt = null
+);
+
+/// <summary>
+/// Partial update for a suppression rule. <see cref="ClearExpiresAt"/> exists because a
+/// JSON null for ExpiresAt is indistinguishable from an omitted property: set it to true
+/// to remove an existing expiry instead.
+/// </summary>
+public record UpdateSuppressionRuleRequest(
+    string? Reason = null,
+    DateTimeOffset? ExpiresAt = null,
+    bool? IsActive = null,
+    bool? ClearExpiresAt = null
+);
+
+public record SuppressionRuleApplyResultDto(
+    SecuritySuppressionRuleDto Rule,
+    int SuppressedFindings
+);
+
+// ---------------------------------------------------------------------------
+// Host SBOMs
+// ---------------------------------------------------------------------------
+
+public record HostSbomStatusDto(
+    Guid HostId,
+    string Hostname,
+    string? FriendlyName,
+    bool SbomScanEnabled,
+    string? SyftVersion,
+    bool HasSbom,
+    int PackageCount,
+    long CompressedBytes,
+    long UncompressedBytes,
+    DateTimeOffset? UploadedAt,
+    DateTimeOffset? LastScannedAt,
+    string? Sha256
+);
+
+public record HostSbomListDto(List<HostSbomStatusDto> Hosts);
+
+public record UpdateHostSbomSettingsRequest(bool SbomScanEnabled);
+
+public record CollectSbomResponse(bool Dispatched, string Message);
+
+public record SbomUploadAcceptedResponse(
+    bool Received,
+    int PackageCount,
+    long CompressedBytes,
+    string Sha256
 );
