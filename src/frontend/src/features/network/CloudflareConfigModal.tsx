@@ -84,7 +84,7 @@ export function CloudflareConfigModal({ open, onClose, config, onSaved }: Cloudf
             <DialogTitle>Configure Cloudflare API Token</DialogTitle>
           </div>
           <DialogDescription>
-            Store one scoped API token encrypted with AES-256-GCM in PostgreSQL. Recommended scopes: Zone:Read, DNS:Read, DNS:Edit, Analytics:Read, Cache Purge:Purge, SSL &amp; Certificates:Read.
+            Store one scoped User or Account API token encrypted with AES-256-GCM in PostgreSQL. Recommended scopes: Zone:Read, DNS:Read, DNS:Edit, Analytics:Read, Cache Purge:Purge, SSL &amp; Certificates:Read.
           </DialogDescription>
         </DialogHeader>
 
