@@ -53,9 +53,33 @@ public class HostUpgradeWorkflow : IHostUpgradeWorkflow
     [WorkflowQuery]
     public HostUpgradeWorkflowState GetWorkflowState() => _state;
 
+    /// <summary>
+    /// Deterministically resolves the package upgrade deadline (in minutes) from workflow input.
+    /// Never reads the database inside the workflow (Temporal replay safety): the configuring
+    /// endpoint snapshots the global orchestration setting into the workflow input at start time.
+    /// Non-positive or out-of-range values fall back to the default and are clamped to 10..360.
+    /// </summary>
+    public static int ResolveUpgradeTimeoutMinutes(int configuredMinutes)
+    {
+        var minutes = configuredMinutes > 0
+            ? configuredMinutes
+            : OrchestrationSettings.DefaultUpgradeTimeoutMinutes;
+
+        return Math.Clamp(
+            minutes,
+            OrchestrationSettings.MinUpgradeTimeoutMinutes,
+            OrchestrationSettings.MaxUpgradeTimeoutMinutes);
+    }
+
     [WorkflowRun]
     public async Task<HostUpgradeWorkflowResult> RunAsync(HostUpgradeWorkflowInput input)
     {
+        // Resolved once from workflow input so the detached polling deadline and the legacy
+        // activity StartToClose timeout always agree (historically hardcoded to 35/30 minutes,
+        // which cut off ~57-minute Windows Server 2025 cumulative updates mid-install).
+        var upgradeTimeoutMinutes = ResolveUpgradeTimeoutMinutes(input.UpgradeTimeoutMinutes);
+        var upgradeTimeout = TimeSpan.FromMinutes(upgradeTimeoutMinutes);
+
         var defaultOptions = new ActivityOptions
         {
             StartToCloseTimeout = TimeSpan.FromMinutes(1),
@@ -147,7 +171,7 @@ public class HostUpgradeWorkflow : IHostUpgradeWorkflow
         };
         var legacyUpgradeOptions = new ActivityOptions
         {
-            StartToCloseTimeout = TimeSpan.FromMinutes(30),
+            StartToCloseTimeout = upgradeTimeout,
             HeartbeatTimeout = TimeSpan.FromMinutes(2),
             RetryPolicy = new RetryPolicy { MaximumAttempts = 1 }
         };
@@ -466,7 +490,7 @@ public class HostUpgradeWorkflow : IHostUpgradeWorkflow
             else if (!string.Equals(startResult.State, "completed", StringComparison.OrdinalIgnoreCase))
             {
                 var upgradeStart = Workflow.UtcNow;
-                var upgradeDeadline = upgradeStart.AddMinutes(35);
+                var upgradeDeadline = upgradeStart.Add(upgradeTimeout);
                 long logOffset = 0;
 
                 while (true)
@@ -504,7 +528,9 @@ public class HostUpgradeWorkflow : IHostUpgradeWorkflow
 
                     if (Workflow.UtcNow >= upgradeDeadline)
                     {
-                        throw new ApplicationFailureException("Package upgrade timed out after 35 minutes.", nonRetryable: true);
+                        throw new ApplicationFailureException(
+                            $"Package upgrade timed out after {upgradeTimeoutMinutes} minutes.",
+                            nonRetryable: true);
                     }
                 }
             }

@@ -21,7 +21,18 @@ export function useTemporalWorkflow(workflowId?: string | null) {
       const data = query.state.data
       if (!data) return false
       const status = data.executionStatus?.toLowerCase()
-      if (status === 'completed' || status === 'failed' || status === 'terminated' || status === 'timedout' || status === 'canceled') {
+      // 'notfound'/'expired': the workflow no longer exists in Temporal (retention or reset)
+      // and the backend reconciles the orphaned DB job — stop polling instead of 500-looping.
+      if (
+        status === 'completed' ||
+        status === 'failed' ||
+        status === 'terminated' ||
+        status === 'timedout' ||
+        status === 'canceled' ||
+        status === 'cancelled' ||
+        status === 'notfound' ||
+        status === 'expired'
+      ) {
         return false
       }
       return 2000
