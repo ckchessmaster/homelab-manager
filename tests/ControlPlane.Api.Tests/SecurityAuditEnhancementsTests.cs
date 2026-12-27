@@ -641,9 +641,39 @@ public class SecurityAuditEnhancementsTests
         Assert.Equal(12, log4j.DueDate.Value.Month);
         Assert.Equal(24, log4j.DueDate.Value.Day);
 
+        // Npgsql maps SecurityFinding.KevDueDate to a PostgreSQL 'timestamp with time
+        // zone' column and rejects DateTimeKind.Unspecified — the parser must always
+        // produce Utc values.
+        Assert.Equal(DateTimeKind.Utc, log4j.DueDate.Value.Kind);
+
         var panos = catalog["CVE-2024-0001"];
         Assert.False(panos.KnownRansomwareCampaignUse);
         Assert.Null(panos.DueDate);
+    }
+
+    [Theory]
+    [InlineData("2021-12-24", 2021, 12, 24)]
+    [InlineData("2027-01-15T00:00:00Z", 2027, 1, 15)]
+    [InlineData("2027-01-15T12:00:00+02:00", 2027, 1, 15)]
+    public void CisaKev_ParseKeDueDate_AlwaysProducesUtcKind(string raw, int year, int month, int day)
+    {
+        var parsed = CisaKevClient.ParseKeDueDate(raw);
+
+        Assert.NotNull(parsed);
+        Assert.Equal(DateTimeKind.Utc, parsed!.Value.Kind);
+        Assert.Equal(year, parsed.Value.Year);
+        Assert.Equal(month, parsed.Value.Month);
+        Assert.Equal(day, parsed.Value.Day);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(null)]
+    [InlineData("   ")]
+    [InlineData("not-a-date")]
+    public void CisaKev_ParseKeDueDate_InvalidInputReturnsNull(string? raw)
+    {
+        Assert.Null(CisaKevClient.ParseKeDueDate(raw));
     }
 
     [Fact]
@@ -1298,5 +1328,228 @@ public class SecurityAuditEnhancementsTests
         Assert.Equal(cluster, parts!.Value.ClusterId);
         Assert.Equal(ns, parts.Value.Namespace);
         Assert.Equal(name, parts.Value.Name);
+    }
+
+    [Fact]
+    public void Exposure_AddDnsRecordName_WildcardBecomesSingleDotSuffix()
+    {
+        var exact = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var wildcards = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // Regression: '*.zone.com' previously produced '..zone.com' (double dot), so
+        // wildcard Cloudflare records never matched any hostname.
+        CloudflareExposureSnapshotService.AddDnsRecordName("*.ChrisKingdon.com", exact, wildcards);
+        CloudflareExposureSnapshotService.AddDnsRecordName("app.chriskingdon.com", exact, wildcards);
+        CloudflareExposureSnapshotService.AddDnsRecordName("  ", exact, wildcards);
+
+        Assert.DoesNotContain("..chriskingdon.com", wildcards);
+        Assert.Contains(".chriskingdon.com", wildcards);
+        Assert.Contains("app.chriskingdon.com", exact);
+
+        // Wildcard suffix now matches subdomains AND the bare zone apex.
+        Assert.True(CloudflareExposureSnapshotService.IsPublicHostname("manage.chriskingdon.com", exact, wildcards));
+        Assert.True(CloudflareExposureSnapshotService.IsPublicHostname("chriskingdon.com", exact, wildcards));
+        Assert.False(CloudflareExposureSnapshotService.IsPublicHostname("notchriskingdon.com.evil.test", exact, wildcards));
+    }
+
+    [Fact]
+    public void Exposure_GetNamespaceKeyForFinding_OnlyCompositeIds()
+    {
+        Assert.Equal("home/kube-system", CloudflareExposureSnapshotService.GetNamespaceKeyForFinding("home/kube-system/coredns"));
+        Assert.Equal(string.Empty, CloudflareExposureSnapshotService.GetNamespaceKeyForFinding("host-guid"));
+        Assert.Equal(string.Empty, CloudflareExposureSnapshotService.GetNamespaceKeyForFinding("a/b"));
+    }
+
+    [Fact]
+    public void Exposure_ShouldClearExposureStamp_OnlyWhenClusterSucceededAndNamespaceGone()
+    {
+        var succeeded = new HashSet<string>(StringComparer.Ordinal) { "home" };
+        var exposed = new Dictionary<string, List<string>>(StringComparer.Ordinal)
+        {
+            ["home/kube-system"] = new List<string> { "app.chriskingdon.com" }
+        };
+
+        // Still exposed -> never clear.
+        Assert.False(CloudflareExposureSnapshotService.ShouldClearExposureStamp(
+            "home/kube-system/coredns", true, succeeded, exposed));
+
+        // Cluster ingress listing FAILED -> conservative: never clear (transient outage
+        // must not wipe previously stamped exposure).
+        Assert.False(CloudflareExposureSnapshotService.ShouldClearExposureStamp(
+            "other/kube-system/coredns", true, succeeded, exposed));
+
+        // Cluster succeeded but the namespace lost its public hostnames -> clear.
+        Assert.True(CloudflareExposureSnapshotService.ShouldClearExposureStamp(
+            "home/default/internal-web", true, succeeded, exposed));
+
+        // Not currently stamped -> nothing to clear.
+        Assert.False(CloudflareExposureSnapshotService.ShouldClearExposureStamp(
+            "home/default/internal-web", false, succeeded, exposed));
+
+        // Non-composite asset id -> never clear.
+        Assert.False(CloudflareExposureSnapshotService.ShouldClearExposureStamp(
+            "host-guid", true, succeeded, exposed));
+    }
+
+    [Fact]
+    public void Exposure_RiskModifierIsDeterministicAcrossRescans()
+    {
+        // The exposure stage recomputes the score from persisted components every scan;
+        // the internet-facing modifier must therefore be idempotent (never compounded,
+        // never lost when IsInternetFacing was already true).
+        const double cvss = 7.5;
+        const double epss = 0.4;
+
+        var withoutExposure = VulnerabilityEnrichmentService.ComputeRiskScore(
+            cvss, SecuritySeverity.High, epss, isKev: false, fixAvailable: true, isInternetFacing: false);
+        var withExposure = VulnerabilityEnrichmentService.ComputeRiskScore(
+            cvss, SecuritySeverity.High, epss, isKev: false, fixAvailable: true, isInternetFacing: true);
+
+        // Recomputing twice yields the identical score (no +10 accumulation).
+        var again = VulnerabilityEnrichmentService.ComputeRiskScore(
+            cvss, SecuritySeverity.High, epss, isKev: false, fixAvailable: true, isInternetFacing: true);
+
+        Assert.Equal(withoutExposure + 10, withExposure);
+        Assert.Equal(withExposure, again);
+    }
+
+    // -----------------------------------------------------------------
+    // trivy k8s misconfig scan ordering (failed runs must not auto-resolve)
+    // -----------------------------------------------------------------
+
+    /// <summary>
+    /// Scanner test double: all heavy dependencies are unused because every I/O seam
+    /// (trivy availability, kubeconfig resolution, trivy execution, stale-asset loading)
+    /// is overridden.
+    /// </summary>
+    private sealed class TestMisconfigScanner : KubernetesVulnerabilityScanner
+    {
+        private readonly (string? Json, string? Error) _runResult;
+        private readonly List<string> _staleAssetIds;
+
+        public TestMisconfigScanner((string? Json, string? Error) runResult, List<string>? staleAssetIds)
+            : base(
+                null!, null!, null!, null!, null!,
+                Options.Create(new SecurityAuditOptions { TrivyPath = "trivy" }),
+                NullLogger<KubernetesVulnerabilityScanner>.Instance,
+                db: null)
+        {
+            _runResult = runResult;
+            _staleAssetIds = staleAssetIds ?? new List<string>();
+        }
+
+        internal override bool IsTrivyAvailable(string trivyPath) => true;
+
+        internal override Task<string?> ResolveKubeConfigContentAsync(string clusterId, CancellationToken ct) =>
+            Task.FromResult<string?>(null);
+
+        internal override Task<(string? Json, string? Error)> RunTrivyK8sAsync(string trivyPath, string? kubeConfigFile, CancellationToken ct) =>
+            Task.FromResult(_runResult);
+
+        internal override Task<List<string>> LoadOpenSyntheticMisconfigAssetIdsAsync(string clusterId, CancellationToken ct) =>
+            Task.FromResult(_staleAssetIds);
+    }
+
+    [Fact]
+    public async Task MisconfigScan_FailedTrivyRunDoesNotMarkStaleAssetsAsScanned()
+    {
+        // Regression: stale synthetic asset ids used to be added to scannedAssets BEFORE
+        // the trivy run, so an RBAC/timeout failure silently auto-resolved every open
+        // misconfiguration finding for the cluster.
+        var scanner = new TestMisconfigScanner(
+            (null, "forbidden (user cannot list clusterroles)"),
+            new List<string> { "home/misconfig/old-deployment" });
+
+        var scanned = new HashSet<string>(StringComparer.Ordinal);
+        var diagnostics = new List<string>();
+
+        var findings = await scanner.ScanMisconfigurationsAsync(
+            "home", Array.Empty<WorkloadSummaryDto>(), scanned, diagnostics, CancellationToken.None);
+
+        Assert.Empty(findings);
+        Assert.Empty(scanned);
+        Assert.Contains(diagnostics, d => d.Contains("misconfig scan failed"));
+    }
+
+    [Fact]
+    public async Task MisconfigScan_SuccessfulRunMarksStaleSyntheticAssetsAndParsesResults()
+    {
+        var scanner = new TestMisconfigScanner(
+            ("""{"SchemaVersion":5,"Results":[]}""", null),
+            new List<string> { "home/misconfig/old-deployment" });
+
+        var scanned = new HashSet<string>(StringComparer.Ordinal);
+        var diagnostics = new List<string>();
+
+        var findings = await scanner.ScanMisconfigurationsAsync(
+            "home", new List<WorkloadSummaryDto>(), scanned, diagnostics, CancellationToken.None);
+
+        Assert.Empty(findings);
+        // Successful run: stale synthetic assets are marked so fixed misconfigs auto-resolve.
+        Assert.Contains("home/misconfig/old-deployment", scanned);
+        Assert.DoesNotContain(diagnostics, d => d.Contains("misconfig scan failed"));
+    }
+
+    [Fact]
+    public async Task MisconfigScan_SuccessfulRunRegistersNewSyntheticAssetsAsScanned()
+    {
+        var json = """
+        {
+          "SchemaVersion": 5,
+          "Results": [
+            {
+              "Target": "daemonset kube-system/unknown-agent",
+              "Misconfigurations": [
+                { "ID": "KSV001", "AVDID": "AVD-KSV-001", "Severity": "HIGH", "Title": "Privileged container" }
+              ]
+            }
+          ]
+        }
+        """;
+
+        var scanner = new TestMisconfigScanner((json, null), null);
+        var scanned = new HashSet<string>(StringComparer.Ordinal);
+        var diagnostics = new List<string>();
+
+        var findings = await scanner.ScanMisconfigurationsAsync(
+            "home", new List<WorkloadSummaryDto>(), scanned, diagnostics, CancellationToken.None);
+
+        Assert.Single(findings);
+        Assert.Contains(findings[0].AssetId, scanned);
+    }
+
+    // -----------------------------------------------------------------
+    // Suppression rule expiry clearing
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void Suppression_ResolveExpiry_ClearFlagWinsOverExplicitValue()
+    {
+        var current = new DateTimeOffset(2027, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var newDate = new DateTimeOffset(2028, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+        // Regression: the UI sends expiresAt: null to clear an expiry, which previously
+        // was ignored by HasValue — clearing silently failed while reporting success.
+        Assert.Null(SecurityAuditService.ResolveSuppressionExpiry(current, new UpdateSuppressionRuleRequest { ClearExpiresAt = true }));
+        Assert.Null(SecurityAuditService.ResolveSuppressionExpiry(current, new UpdateSuppressionRuleRequest
+        {
+            ExpiresAt = null,
+            ClearExpiresAt = true
+        }));
+
+        // Explicit new date wins over the current value.
+        Assert.Equal(newDate, SecurityAuditService.ResolveSuppressionExpiry(current, new UpdateSuppressionRuleRequest { ExpiresAt = newDate }));
+        Assert.Equal(newDate, SecurityAuditService.ResolveSuppressionExpiry(current, new UpdateSuppressionRuleRequest
+        {
+            ExpiresAt = newDate,
+            ClearExpiresAt = false
+        }));
+
+        // Omitting both preserves the current expiry (e.g. Pause/Resume sends isActive only).
+        Assert.Equal(current, SecurityAuditService.ResolveSuppressionExpiry(current, new UpdateSuppressionRuleRequest { IsActive = false }));
+        Assert.Equal(current, SecurityAuditService.ResolveSuppressionExpiry(current, new UpdateSuppressionRuleRequest()));
+
+        // Null current + clear flag stays null.
+        Assert.Null(SecurityAuditService.ResolveSuppressionExpiry(null, new UpdateSuppressionRuleRequest { ClearExpiresAt = true }));
     }
 }

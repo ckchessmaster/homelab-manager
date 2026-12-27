@@ -189,6 +189,8 @@ export interface UpdateSuppressionRuleRequest {
   reason?: string
   expiresAt?: string | null
   isActive?: boolean
+  /** Set true to clear an existing expiry (a JSON null expiresAt alone cannot express it). */
+  clearExpiresAt?: boolean
 }
 
 export interface SuppressionRuleApplyResult {

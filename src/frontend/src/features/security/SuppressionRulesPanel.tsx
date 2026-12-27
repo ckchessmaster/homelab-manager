@@ -133,12 +133,16 @@ export function SuppressionRulesPanel({
 
     if (form.id) {
       // Edit mode: reason/expiry/active only (match fields are immutable).
+      // clearExpiresAt tells the API to remove an existing expiry when the
+      // operator blanks the date (expiresAt: null alone is indistinguishable
+      // from an omitted property after JSON serialization).
       updateMutation.mutate(
         {
           id: form.id,
           payload: {
             reason: form.reason.trim() || undefined,
             expiresAt: expiresIso ?? null,
+            clearExpiresAt: !expiresIso,
             isActive: form.isActive,
           },
         },

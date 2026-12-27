@@ -242,10 +242,16 @@ public record CreateSuppressionRuleRequest(
     DateTimeOffset? ExpiresAt = null
 );
 
+/// <summary>
+/// Partial update for a suppression rule. <see cref="ClearExpiresAt"/> exists because a
+/// JSON null for ExpiresAt is indistinguishable from an omitted property: set it to true
+/// to remove an existing expiry instead.
+/// </summary>
 public record UpdateSuppressionRuleRequest(
     string? Reason = null,
     DateTimeOffset? ExpiresAt = null,
-    bool? IsActive = null
+    bool? IsActive = null,
+    bool? ClearExpiresAt = null
 );
 
 public record SuppressionRuleApplyResultDto(

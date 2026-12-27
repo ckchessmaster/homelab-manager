@@ -133,11 +133,12 @@ public class CisaKevClient : ICisaKevClient
                 dateAdded = ParseKeDateString(addedProp.GetString());
             }
 
+            // KevDueDate persists to a PostgreSQL 'timestamp with time zone' column,
+            // so the DateTime must carry DateTimeKind.Utc (Npgsql rejects Unspecified).
             DateTime? dueDate = null;
             if (vuln.TryGetProperty("dueDate", out var dueProp))
             {
-                var parsed = ParseKeDateString(dueProp.GetString());
-                dueDate = parsed?.DateTime;
+                dueDate = ParseKeDueDate(dueProp.GetString());
             }
 
             var ransomware = false;
@@ -169,6 +170,29 @@ public class CisaKevClient : ICisaKevClient
         return DateTimeOffset.TryParse(raw.Trim(), CultureInfo.InvariantCulture,
             DateTimeStyles.None, out var parsed)
             ? parsed
+            : null;
+    }
+
+    /// <summary>
+    /// Parses a KEV date-only field into a <see cref="DateTimeKind.Utc"/> <see cref="DateTime"/>.
+    /// Npgsql requires Utc (or Local) kind for 'timestamp with time zone' columns; date-only
+    /// strings parsed with DateTimeStyles.None would yield Unspecified and throw on save.
+    /// </summary>
+    internal static DateTime? ParseKeDueDate(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+
+        var trimmed = raw.Trim();
+
+        if (DateTimeOffset.TryParseExact(trimmed, "yyyy-MM-dd", CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal, out var exact))
+        {
+            return exact.UtcDateTime; // Kind=Utc
+        }
+
+        return DateTimeOffset.TryParse(trimmed, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal, out var parsed)
+            ? parsed.UtcDateTime // Kind=Utc
             : null;
     }
 }

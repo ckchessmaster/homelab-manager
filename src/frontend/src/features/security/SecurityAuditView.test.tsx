@@ -539,6 +539,46 @@ describe('SecurityAuditView', () => {
     )
   })
 
+  it('sends clearExpiresAt when an edited suppression rule has its expiry blanked', async () => {
+    vi.mocked(securityApi.fetchSuppressionRules).mockResolvedValue([
+      {
+        id: 'rule-1',
+        matchType: 'cve',
+        matchValue: 'CVE-2026-0001',
+        assetId: null,
+        reason: 'Temporary suppression',
+        createdBy: 'admin',
+        createdAt: new Date().toISOString(),
+        expiresAt: '2027-06-01T00:00:00.000Z',
+        isActive: true,
+      },
+    ])
+
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByTestId('security-tab-rules'))
+    const panel = await screen.findByTestId('suppression-rules-panel')
+    expect(await within(panel).findByText('CVE-2026-0001')).toBeInTheDocument()
+
+    // Open the edit form for the expiring rule.
+    fireEvent.click(within(panel).getByRole('button', { name: /Edit rule CVE-2026-0001/i }))
+    const form = await within(panel).findByTestId('rule-form')
+    expect(within(form).getByTestId('form-expires')).toHaveValue('2027-06-01')
+
+    // Blank the expiry and save: the payload must carry clearExpiresAt so the API
+    // actually removes the date (expiresAt: null alone is indistinguishable from omitted).
+    fireEvent.change(within(form).getByTestId('form-expires'), { target: { value: '' } })
+    fireEvent.click(within(form).getByTestId('form-save'))
+
+    await waitFor(() =>
+      expect(securityApi.updateSuppressionRule).toHaveBeenCalledWith(
+        'rule-1',
+        expect.objectContaining({ clearExpiresAt: true, expiresAt: null })
+      )
+    )
+  })
+
   it('creates a suppression rule from the inspector shortcut', async () => {
     renderWithProviders(<SecurityAuditView />)
     await waitFor(() =>

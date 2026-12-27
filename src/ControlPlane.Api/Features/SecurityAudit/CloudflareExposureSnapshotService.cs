@@ -1,5 +1,6 @@
 using System.Text.Json;
 using ControlPlane.Api.Features.Adapters.Cloudflare;
+using ControlPlane.Api.Features.SecurityAudit.Enrichment;
 using ControlPlane.Api.Features.Workloads;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
@@ -86,15 +87,7 @@ public class CloudflareExposureSnapshotService : ICloudflareExposureSnapshotServ
                     if (string.IsNullOrWhiteSpace(record.Name)) continue;
                     if (!PublicRecordTypes.Contains(record.Type)) continue;
 
-                    var name = record.Name.Trim().ToLowerInvariant();
-                    if (name.StartsWith("*."))
-                    {
-                        wildcardSuffixes.Add("." + name[1..]); // "*.zone.com" -> ".zone.com"
-                    }
-                    else
-                    {
-                        exactHostnames.Add(name);
-                    }
+                    AddDnsRecordName(record.Name, exactHostnames, wildcardSuffixes);
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -105,7 +98,10 @@ public class CloudflareExposureSnapshotService : ICloudflareExposureSnapshotServ
 
         // 2) Kubernetes Ingress hostnames per (cluster, namespace) — read-only list calls.
         var exposedByNamespace = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        var ingressHostCount = 0;
+
+        // Clusters whose ingress listing succeeded this pass. Exposure stamps are only
+        // cleared for these clusters, so a transient k8s outage never wipes exposure data.
+        var succeededClusterIds = new HashSet<string>(StringComparer.Ordinal);
 
         try
         {
@@ -116,12 +112,13 @@ public class CloudflareExposureSnapshotService : ICloudflareExposureSnapshotServ
                 try
                 {
                     var ingresses = await _workloadService.ListIngressesAsync(clusterId, namespaceName: null, ct);
+                    succeededClusterIds.Add(clusterId);
+
                     foreach (var ingress in ingresses)
                     {
                         foreach (var host in ingress.Hosts.Concat(ingress.TlsHosts ?? new List<string>()))
                         {
                             if (string.IsNullOrWhiteSpace(host)) continue;
-                            ingressHostCount++;
 
                             var normalized = host.Trim().ToLowerInvariant();
                             if (!IsPublicHostname(normalized, exactHostnames, wildcardSuffixes)) continue;
@@ -151,46 +148,70 @@ public class CloudflareExposureSnapshotService : ICloudflareExposureSnapshotServ
             _logger.LogDebug(ex, "Workload aggregation failed; exposure correlation limited to Cloudflare DNS.");
         }
 
-        // 3) Stamp open workload/helm findings matched to exposed namespaces.
+        // 3) Stamp/clear exposure on open workload/helm findings.
         var openFindings = await _db.SecurityFindings
             .Where(f => f.Status == SecurityFindingStatuses.Open &&
                         (f.AssetType == SecurityAssetTypes.Workload || f.AssetType == SecurityAssetTypes.HelmRelease))
             .ToListAsync(ct);
 
         var matched = 0;
+        var cleared = 0;
         var criticalOrKevExposed = 0;
 
         foreach (var finding in openFindings)
         {
-            var parts = SplitAssetId(finding.AssetId);
-            if (parts is null) continue;
-
-            var key = BuildNamespaceKey(parts.Value.ClusterId, parts.Value.Namespace);
-            if (!exposedByNamespace.TryGetValue(key, out var hostnames) || hostnames.Count == 0) continue;
-
-            var exposed = hostnames
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .Take(MaxExposedHostnamesPerFinding)
-                .ToList();
-
-            var newlyExposed = !finding.IsInternetFacing;
-            finding.IsInternetFacing = true;
-            finding.ExposedHostnamesJson = JsonSerializer.Serialize(exposed, JsonOptions);
-
-            if (newlyExposed)
+            if (exposedByNamespace.TryGetValue(GetNamespaceKeyForFinding(finding.AssetId), out var hostnames) &&
+                hostnames.Count > 0)
             {
-                // +10 internet-facing modifier (capped at 100), applied once per stamp.
-                finding.RiskScore = Math.Min(100, finding.RiskScore + 10);
+                var exposed = hostnames
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(MaxExposedHostnamesPerFinding)
+                    .ToList();
+
+                finding.IsInternetFacing = true;
+                finding.ExposedHostnamesJson = JsonSerializer.Serialize(exposed, JsonOptions);
+
+                // Deterministically recompute the risk score with the +10 internet-facing
+                // modifier so it survives rescans: the enrichment stage recomputes the
+                // base score WITHOUT exposure knowledge on every scan, and a transition
+                // gate would drop the modifier once IsInternetFacing was already true.
+                finding.RiskScore = VulnerabilityEnrichmentService.ComputeRiskScore(
+                    finding.CvssScore,
+                    finding.Severity,
+                    finding.EpssScore,
+                    finding.IsKev,
+                    finding.FixAvailable,
+                    isInternetFacing: true);
+
+                matched++;
+                if (finding.Severity == SecuritySeverity.Critical || finding.IsKev)
+                {
+                    criticalOrKevExposed++;
+                }
             }
-
-            matched++;
-            if (finding.Severity == SecuritySeverity.Critical || finding.IsKev)
+            else if (ShouldClearExposureStamp(
+                         finding.AssetId,
+                         finding.IsInternetFacing,
+                         succeededClusterIds,
+                         exposedByNamespace))
             {
-                criticalOrKevExposed++;
+                // Exposure was removed (ingress deleted / hostname no longer public) and
+                // the owning cluster's ingress listing succeeded: clear the stamp and
+                // recompute the score without the modifier.
+                finding.IsInternetFacing = false;
+                finding.ExposedHostnamesJson = null;
+                finding.RiskScore = VulnerabilityEnrichmentService.ComputeRiskScore(
+                    finding.CvssScore,
+                    finding.Severity,
+                    finding.EpssScore,
+                    finding.IsKev,
+                    finding.FixAvailable,
+                    isInternetFacing: false);
+                cleared++;
             }
         }
 
-        if (matched > 0)
+        if (matched > 0 || cleared > 0)
         {
             await _db.SaveChangesAsync(ct);
         }
@@ -224,10 +245,67 @@ public class CloudflareExposureSnapshotService : ICloudflareExposureSnapshotServ
         }
 
         _logger.LogInformation(
-            "Exposure correlation stamped {Matched} finding(s) across {Namespaces} namespace(s) ({Hostnames} public hostnames, {CriticalOrKev} critical/KEV exposed).",
-            matched, exposedByNamespace.Count, snapshot.PublicHostnameCount, criticalOrKevExposed);
+            "Exposure correlation stamped {Matched} finding(s) and cleared {Cleared} stale stamp(s) across {Namespaces} namespace(s) ({Hostnames} public hostnames, {CriticalOrKev} critical/KEV exposed).",
+            matched, cleared, exposedByNamespace.Count, snapshot.PublicHostnameCount, criticalOrKevExposed);
 
         return snapshot;
+    }
+
+    /// <summary>
+    /// Classifies one cached Cloudflare DNS record name: wildcard records ('*.zone.com')
+    /// become suffixes ('.zone.com') matched against hostnames; all other records are
+    /// stored as exact lowercased hostnames. Pure function exposed for unit tests.
+    /// </summary>
+    internal static void AddDnsRecordName(
+        string rawName,
+        HashSet<string> exactHostnames,
+        HashSet<string> wildcardSuffixes)
+    {
+        var name = rawName.Trim().ToLowerInvariant();
+        if (name.Length == 0) return;
+
+        if (name.StartsWith("*."))
+        {
+            // "*.zone.com" -> ".zone.com" (strip only the leading '*'; the dot stays).
+            wildcardSuffixes.Add(name[1..]);
+        }
+        else
+        {
+            exactHostnames.Add(name);
+        }
+    }
+
+    /// <summary>
+    /// Resolves the 'clusterId/namespace' exposure key for a finding asset id, or an
+    /// empty string (which never matches a key) for non-composite ids.
+    /// </summary>
+    internal static string GetNamespaceKeyForFinding(string assetId)
+    {
+        var parts = SplitAssetId(assetId);
+        return parts is null ? string.Empty : BuildNamespaceKey(parts.Value.ClusterId, parts.Value.Namespace);
+    }
+
+    /// <summary>
+    /// Decides whether a previously internet-facing finding must have its exposure stamp
+    /// cleared: the asset must be a composite workload/helm id, its cluster must have
+    /// succeeded ingress listing this pass (a failed listing must never clear stamps),
+    /// and its namespace must no longer carry any public hostname. Pure function exposed
+    /// for unit tests.
+    /// </summary>
+    internal static bool ShouldClearExposureStamp(
+        string assetId,
+        bool currentlyInternetFacing,
+        IReadOnlySet<string> succeededClusterIds,
+        IReadOnlyDictionary<string, List<string>> exposedByNamespace)
+    {
+        if (!currentlyInternetFacing) return false;
+
+        var parts = SplitAssetId(assetId);
+        if (parts is null) return false;
+        if (!succeededClusterIds.Contains(parts.Value.ClusterId)) return false;
+
+        var key = BuildNamespaceKey(parts.Value.ClusterId, parts.Value.Namespace);
+        return !exposedByNamespace.TryGetValue(key, out var hostnames) || hostnames.Count == 0;
     }
 
     internal static bool IsPublicHostname(

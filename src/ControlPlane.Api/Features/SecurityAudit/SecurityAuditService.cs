@@ -445,10 +445,10 @@ public class SecurityAuditService : ISecurityAuditService
             rule.Reason = reason;
         }
 
-        if (request.ExpiresAt.HasValue)
-        {
-            rule.ExpiresAt = request.ExpiresAt;
-        }
+        // Expiry resolution: ClearExpiresAt=true removes the expiry (the UI sends this
+        // when the operator blanks the date); an explicit ExpiresAt sets it; omitting
+        // both leaves the current value untouched.
+        rule.ExpiresAt = ResolveSuppressionExpiry(rule.ExpiresAt, request);
 
         if (request.IsActive.HasValue)
         {
@@ -1032,6 +1032,12 @@ public class SecurityAuditService : ISecurityAuditService
                 }
             }
 
+            // Persist the merged findings (and host scan stamps) BEFORE the exposure and
+            // suppression stages: both query security_findings from the database, so
+            // findings first discovered by this scan must already be committed or they
+            // would be missed on the discovery run.
+            await db.SaveChangesAsync(ct);
+
             // Phase 4: cached Cloudflare/Ingress exposure correlation for workload &
             // helm findings (+10 internet-facing risk modifier). Never runs the live
             // drift audit; only cached DNS + read-only ingress lists.
@@ -1289,6 +1295,17 @@ public class SecurityAuditService : ISecurityAuditService
     }
 
     internal static int SeverityRank(string severity) => SecuritySeverity.Rank(severity);
+
+    /// <summary>
+    /// Resolves the effective expiry for a suppression-rule update:
+    /// ClearExpiresAt=true clears the current expiry; an explicit ExpiresAt sets it;
+    /// otherwise the current value is preserved. Pure function exposed for unit tests.
+    /// </summary>
+    internal static DateTimeOffset? ResolveSuppressionExpiry(DateTimeOffset? current, UpdateSuppressionRuleRequest request)
+    {
+        if (request.ClearExpiresAt == true) return null;
+        return request.ExpiresAt ?? current;
+    }
 
     internal static string ComputeFingerprint(RawSecurityFinding finding)
     {
