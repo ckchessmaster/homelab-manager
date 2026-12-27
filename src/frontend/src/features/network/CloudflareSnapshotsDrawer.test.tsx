@@ -108,4 +108,151 @@ describe('CloudflareSnapshotsDrawer', () => {
       )
     })
   })
+
+  it('surfaces partial restore errors as an alert and notifies parent with error variant', async () => {
+    vi.mocked(cloudflareApi.restoreCloudflareSnapshot).mockResolvedValueOnce({
+      zoneId: 'zone-1',
+      snapshotId: 'snap-1',
+      createdCount: 1,
+      updatedCount: 0,
+      deletedCount: 0,
+      errors: ['Delete A stale.example.com: HTTP 403 Forbidden'],
+      initiatedBy: 'admin',
+    })
+    const onRestored = vi.fn()
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <CloudflareSnapshotsDrawer
+          open
+          zoneId="zone-1"
+          zoneName="example.com"
+          onClose={() => {}}
+          onRestored={onRestored}
+        />
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('Preview Restore')).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /Preview Restore/i }))
+    await waitFor(() => {
+      expect(screen.getByText(/Restore Preview/i)).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /Apply Restore/i }))
+    await waitFor(() => {
+      const alert = screen.getByRole('alert')
+      expect(alert).toHaveTextContent('1 error(s)')
+      expect(alert).toHaveTextContent('Delete A stale.example.com: HTTP 403 Forbidden')
+    })
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(onRestored).toHaveBeenCalledWith(
+      expect.stringContaining('Delete A stale.example.com: HTTP 403 Forbidden'),
+      'error'
+    )
+  })
+
+  it('resets diff, preview, and status state when zoneId changes or drawer reopens', async () => {
+    vi.mocked(cloudflareApi.diffCloudflareSnapshots).mockResolvedValue({
+      zoneId: 'zone-1',
+      fromLabel: 'snap-1',
+      toLabel: 'live',
+      added: [
+        {
+          recordKey: 'A|old-zone.example.com',
+          name: 'old-zone.example.com',
+          type: 'A',
+          after: {
+            id: 'r-old',
+            name: 'old-zone.example.com',
+            type: 'A',
+            content: '203.0.113.55',
+            ttl: 1,
+            proxied: false,
+            proxiable: true,
+          },
+          changes: [],
+        },
+      ],
+      removed: [],
+      modified: [],
+      zoneStateDiff: { sslModeBefore: 'strict', sslModeAfter: 'strict' },
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <CloudflareSnapshotsDrawer open zoneId="zone-1" zoneName="example.com" onClose={() => {}} />
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Compare with Live' })).toBeInTheDocument()
+    })
+
+    // Populate diff state in zone-1
+    fireEvent.click(screen.getByRole('button', { name: 'Compare with Live' }))
+    await waitFor(() => {
+      expect(screen.getByText(/old-zone\.example\.com/)).toBeInTheDocument()
+    })
+
+    // Switch to zone-2 -> stale diff must be cleared
+    vi.mocked(cloudflareApi.fetchCloudflareSnapshots).mockResolvedValueOnce([])
+    rerender(
+      <QueryClientProvider client={qc}>
+        <CloudflareSnapshotsDrawer open zoneId="zone-2" zoneName="other.example.org" onClose={() => {}} />
+      </QueryClientProvider>
+    )
+    await waitFor(() => {
+      expect(screen.getByText(/other\.example\.org/)).toBeInTheDocument()
+    })
+    expect(screen.queryByText(/old-zone\.example\.com/)).not.toBeInTheDocument()
+
+    // Load restore preview & close/reopen -> stale preview must be cleared
+    vi.mocked(cloudflareApi.fetchCloudflareSnapshots).mockResolvedValue([
+      {
+        id: 'snap-2',
+        zoneId: 'zone-2',
+        trigger: 'manual',
+        capturedAt: '2026-12-26T11:00:00Z',
+        recordCount: 1,
+        contentHash: 'fedcba0987654321',
+        sslMode: 'full',
+      },
+    ])
+    rerender(
+      <QueryClientProvider client={qc}>
+        <CloudflareSnapshotsDrawer open={false} zoneId="zone-2" zoneName="other.example.org" onClose={() => {}} />
+      </QueryClientProvider>
+    )
+    rerender(
+      <QueryClientProvider client={qc}>
+        <CloudflareSnapshotsDrawer open zoneId="zone-2" zoneName="other.example.org" onClose={() => {}} />
+      </QueryClientProvider>
+    )
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Preview Restore/i })).toBeInTheDocument()
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Preview Restore/i }))
+    await waitFor(() => {
+      expect(screen.getByText(/Restore Preview/i)).toBeInTheDocument()
+    })
+
+    rerender(
+      <QueryClientProvider client={qc}>
+        <CloudflareSnapshotsDrawer open={false} zoneId="zone-2" zoneName="other.example.org" onClose={() => {}} />
+      </QueryClientProvider>
+    )
+    rerender(
+      <QueryClientProvider client={qc}>
+        <CloudflareSnapshotsDrawer open zoneId="zone-2" zoneName="other.example.org" onClose={() => {}} />
+      </QueryClientProvider>
+    )
+    await waitFor(() => {
+      expect(screen.queryByText(/Restore Preview/i)).not.toBeInTheDocument()
+    })
+  })
 })

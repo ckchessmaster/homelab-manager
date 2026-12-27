@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { History, GitCompare, RotateCcw, CheckCircle2, AlertTriangle, RefreshCw } from 'lucide-react'
 import { Sheet, SheetHeader, SheetTitle, SheetDescription, SheetBody } from '../../components/ui/sheet'
 import { Button } from '../../components/ui/button'
@@ -18,7 +18,7 @@ interface CloudflareSnapshotsDrawerProps {
   onClose: () => void
   zoneId: string
   zoneName: string
-  onRestored?: (msg: string) => void
+  onRestored?: (msg: string, variant?: 'success' | 'error') => void
 }
 
 export function CloudflareSnapshotsDrawer({
@@ -42,30 +42,48 @@ export function CloudflareSnapshotsDrawer({
   const [deleteAdditions, setDeleteAdditions] = useState(true)
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const activeZoneRef = useRef(zoneId)
+  activeZoneRef.current = zoneId
+
+  useEffect(() => {
+    setFromId('')
+    setToId('')
+    setDiffResult(null)
+    setRestorePreview(null)
+    setSelectedKeys(new Set())
+    setDeleteAdditions(true)
+    setStatusMessage(null)
+    setErrorMsg(null)
+  }, [open, zoneId])
 
   const handleDiff = async (targetToLive = false) => {
     const sourceId = fromId || snapshots[0]?.id
     if (!sourceId) return
+    const reqZoneId = zoneId
     setErrorMsg(null)
     setRestorePreview(null)
     try {
       const res = await diffMutation.mutateAsync({
-        zoneId,
+        zoneId: reqZoneId,
         fromId: sourceId,
         toId: targetToLive ? undefined : toId || undefined,
       })
+      if (activeZoneRef.current !== reqZoneId) return
       setDiffResult(res)
     } catch (err) {
+      if (activeZoneRef.current !== reqZoneId) return
       setErrorMsg(err instanceof Error ? err.message : 'Failed to diff snapshots.')
     }
   }
 
   const handlePreviewRestore = async (snapshotId: string) => {
+    const reqZoneId = zoneId
     setErrorMsg(null)
     setStatusMessage(null)
     setDiffResult(null)
     try {
-      const preview = await previewMutation.mutateAsync({ zoneId, snapshotId })
+      const preview = await previewMutation.mutateAsync({ zoneId: reqZoneId, snapshotId })
+      if (activeZoneRef.current !== reqZoneId) return
       setRestorePreview(preview)
       const allKeys = new Set<string>([
         ...preview.diff.added.map((i) => i.recordKey),
@@ -75,6 +93,7 @@ export function CloudflareSnapshotsDrawer({
       setSelectedKeys(allKeys)
       setDeleteAdditions(true)
     } catch (err) {
+      if (activeZoneRef.current !== reqZoneId) return
       setErrorMsg(err instanceof Error ? err.message : 'Failed to load restore preview.')
     }
   }
@@ -90,22 +109,32 @@ export function CloudflareSnapshotsDrawer({
 
   const handleApplyRestore = async () => {
     if (!restorePreview) return
+    const reqZoneId = zoneId
     setErrorMsg(null)
+    setStatusMessage(null)
     try {
       const res = await restoreMutation.mutateAsync({
-        zoneId,
+        zoneId: reqZoneId,
         snapshotId: restorePreview.snapshotId,
         request: {
           includeRecordKeys: Array.from(selectedKeys),
           deleteAdditions,
         },
       })
+      if (activeZoneRef.current !== reqZoneId) return
       const summary = `Restored DNS records: +${res.createdCount} created, ~${res.updatedCount} updated, -${res.deletedCount} deleted.`
-      setStatusMessage(summary)
       setRestorePreview(null)
-      onRestored?.(summary)
+      if (res.errors && res.errors.length > 0) {
+        const errorSummary = `${summary} ${res.errors.length} error(s): ${res.errors.join('; ')}`
+        setErrorMsg(errorSummary)
+        onRestored?.(errorSummary, 'error')
+      } else {
+        setStatusMessage(summary)
+        onRestored?.(summary, 'success')
+      }
       refetch()
     } catch (err) {
+      if (activeZoneRef.current !== reqZoneId) return
       setErrorMsg(err instanceof Error ? err.message : 'Failed to apply restore.')
     }
   }
@@ -124,15 +153,15 @@ export function CloudflareSnapshotsDrawer({
 
       <SheetBody className="p-4 space-y-5">
         {statusMessage && (
-          <div className="p-3 rounded-lg bg-emerald-950/30 border border-emerald-800/50 text-xs text-emerald-300 flex items-center gap-2">
+          <div role="status" className="p-3 rounded-lg bg-emerald-950/30 border border-emerald-800/50 text-xs text-emerald-300 flex items-center gap-2">
             <CheckCircle2 className="h-4 w-4 shrink-0" />
             <span>{statusMessage}</span>
           </div>
         )}
         {errorMsg && (
-          <div className="p-3 rounded-lg bg-rose-950/30 border border-rose-800/50 text-xs text-rose-300 flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>{errorMsg}</span>
+          <div role="alert" className="p-3 rounded-lg bg-rose-950/30 border border-rose-800/50 text-xs text-rose-300 flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+            <span className="break-words">{errorMsg}</span>
           </div>
         )}
 
