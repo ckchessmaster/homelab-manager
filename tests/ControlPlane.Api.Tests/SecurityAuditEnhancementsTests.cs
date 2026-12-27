@@ -1,0 +1,1302 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using ControlPlane.Api.Features.Agents.Models;
+using ControlPlane.Api.Features.SecurityAudit;
+using ControlPlane.Api.Features.SecurityAudit.Enrichment;
+using ControlPlane.Api.Features.Workloads;
+using ControlPlane.Api.Storage.Entities;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Xunit;
+using HostEntity = ControlPlane.Api.Storage.Entities.Host;
+
+namespace ControlPlane.Api.Tests;
+
+/// <summary>
+/// Unit tests for the Trivy Security Scanning Enhancements pipeline: severity
+/// normalization (OSV CVSS v3/v4 + distro urgency), agent_native dedup, Windows
+/// Defender/MSRT heuristics, Trivy JSON CVSS extraction, trivy sbom/k8s parsing,
+/// enrichment clients (KEV/EPSS/NVD/MSRC), the composite risk score, suppression
+/// rule evaluation, and exposure correlation helpers. All tests are pure/unit
+/// level (no Docker, no network).
+/// </summary>
+public class SecurityAuditEnhancementsTests
+{
+    // -----------------------------------------------------------------
+    // Test doubles
+    // -----------------------------------------------------------------
+
+    private sealed class StubHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
+        public List<HttpRequestMessage> Requests { get; } = new();
+        public List<string> Uris { get; } = new();
+
+        public StubHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
+        {
+            _responder = responder;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            lock (Requests)
+            {
+                Requests.Add(request);
+                Uris.Add(request.RequestUri?.ToString() ?? string.Empty);
+            }
+
+            return Task.FromResult(_responder(request));
+        }
+    }
+
+    private sealed class StubHttpClientFactory : IHttpClientFactory
+    {
+        private readonly HttpMessageHandler _handler;
+        public StubHttpClientFactory(HttpMessageHandler handler) => _handler = handler;
+        public HttpClient CreateClient(string name) => new(_handler, disposeHandler: false);
+    }
+
+    private static HttpResponseMessage Json(string content, HttpStatusCode status = HttpStatusCode.OK) =>
+        new(status) { Content = new StringContent(content, Encoding.UTF8, "application/json") };
+
+    private static readonly MemoryCacheOptions CacheOptions = new();
+
+    private sealed class FakeKevClient : ICisaKevClient
+    {
+        public Dictionary<string, KevCatalogEntry> Catalog { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Task<Dictionary<string, KevCatalogEntry>> GetCatalogAsync(CancellationToken ct = default) =>
+            Task.FromResult(Catalog);
+    }
+
+    private sealed class FakeEpssClient : IEpssClient
+    {
+        public Dictionary<string, EpssScore> Scores { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Task<Dictionary<string, EpssScore>> GetScoresAsync(IReadOnlyList<string> cveIds, List<string>? diagnostics = null, CancellationToken ct = default) =>
+            Task.FromResult(Scores);
+    }
+
+    private sealed class FakeNvdClient : INvdClient
+    {
+        public Dictionary<string, NvdCvssResult> Results { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public int CallCount;
+        public Task<NvdCvssResult?> GetCvssAsync(string cveId, List<string>? diagnostics = null, CancellationToken ct = default)
+        {
+            CallCount++;
+            return Task.FromResult(Results.TryGetValue(cveId, out var r) ? r : null);
+        }
+    }
+
+    private sealed class FakeMsrcClient : IMsrcCvrfClient
+    {
+        public Dictionary<string, List<MsrcKbVulnerability>?> KbIndex { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Task<IReadOnlyList<MsrcKbVulnerability>?> ExpandKbAsync(string kbArticleId, List<string>? diagnostics = null, CancellationToken ct = default) =>
+            Task.FromResult(KbIndex.TryGetValue(kbArticleId, out var list) ? list : (IReadOnlyList<MsrcKbVulnerability>?)Array.Empty<MsrcKbVulnerability>());
+    }
+
+    private static SecurityFinding BuildFinding(
+        string assetId = "host-1",
+        string? cveId = "CVE-2026-12345",
+        string? advisoryId = "DSA-6727-2",
+        string packageName = "sudo",
+        string fingerprint = "host|host-1|CVE-2026-12345|sudo") =>
+        new()
+        {
+            AssetType = SecurityAssetTypes.Host,
+            AssetId = assetId,
+            AssetName = "proxmox",
+            Severity = SecuritySeverity.Unknown,
+            CveId = cveId,
+            AdvisoryId = advisoryId,
+            Title = "sudo security update",
+            PackageName = packageName,
+            Fingerprint = fingerprint,
+            Status = SecurityFindingStatuses.Open
+        };
+
+    // -----------------------------------------------------------------
+    // OsvClient: severity + CVSS resolution
+    // -----------------------------------------------------------------
+
+    [Theory]
+    [InlineData("high", SecuritySeverity.High)]
+    [InlineData("HIGH", SecuritySeverity.High)]
+    [InlineData("end-of-life", SecuritySeverity.High)]
+    [InlineData("medium", SecuritySeverity.Medium)]
+    [InlineData("low", SecuritySeverity.Low)]
+    [InlineData("unimportant", SecuritySeverity.Low)]
+    [InlineData("not yet assigned", SecuritySeverity.Unknown)]
+    [InlineData("", SecuritySeverity.Unknown)]
+    [InlineData(null, SecuritySeverity.Unknown)]
+    public void MapDistroUrgency_MapsDebianUrgencyValues(string? urgency, string expected)
+    {
+        Assert.Equal(expected, OsvClient.MapDistroUrgency(urgency));
+    }
+
+    private const string CvssV3_98_Vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H";
+    private const string CvssV3_75_Vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:H/A:N";
+
+    private static OsvPackageQuery SudoQuery => new("Debian:13", "sudo", "1.9.16p2-3+deb13u8");
+
+    private static string BuildOsvVulnJson(string id, string severityBlock, string extraBlock = "") =>
+        $@"{{
+            ""id"": ""{id}"",
+            ""affected"": [{{ ""package"": {{ ""name"": ""sudo"", ""ecosystem"": ""Debian:13"" }},
+                            ""ranges"": [{{ ""events"": [{{ ""fixed"": ""1.9.16p2-3+deb13u9"" }}] }}] }}],
+            {severityBlock}
+            {extraBlock}
+        }}";
+
+    [Fact]
+    public void TryParseVulnerability_ExtractsCvssV3ScoreAndSeverity()
+    {
+        var json = BuildOsvVulnJson("DSA-6727-2",
+            $@"""severity"": [{{ ""type"": ""CVSS_V3"", ""score"": ""{CvssV3_98_Vector}"" }}],
+            ""summary"": ""sudo privilege escalation""");
+
+        using var doc = JsonDocument.Parse(json);
+        var vuln = OsvClient.TryParseVulnerability(doc.RootElement, SudoQuery);
+
+        Assert.NotNull(vuln);
+        Assert.Equal("DSA-6727-2", vuln!.Id);
+        Assert.Equal(SecuritySeverity.Critical, vuln.Severity);
+        Assert.Equal(9.8, vuln.CvssScore!.Value, 1);
+        Assert.Equal("1.9.16p2-3+deb13u9", vuln.FixedVersion);
+    }
+
+    [Fact]
+    public void TryParseVulnerability_KeepsDbSeverityAndStillExtractsScore()
+    {
+        // database_specific.severity wins for the band, but the CVSS score must
+        // still be extracted (plan: 'always extract CvssScore even when severity populated').
+        var json = BuildOsvVulnJson("DEBIAN-CVE-2026-82474",
+            $@"""database_specific"": {{ ""severity"": ""Critical"" }},
+            ""severity"": [{{ ""type"": ""CVSS_V3"", ""score"": ""{CvssV3_75_Vector}"" }}]");
+
+        using var doc = JsonDocument.Parse(json);
+        var vuln = OsvClient.TryParseVulnerability(doc.RootElement, SudoQuery);
+
+        Assert.NotNull(vuln);
+        Assert.Equal(SecuritySeverity.Critical, vuln!.Severity);
+        Assert.Equal(7.5, vuln.CvssScore!.Value, 1);
+    }
+
+    [Fact]
+    public void TryParseVulnerability_ParsesNumericCvssV4()
+    {
+        var json = BuildOsvVulnJson("GHSA-v4-test",
+            @"""severity"": [{ ""type"": ""CVSS_V4"", ""score"": ""8.9"" }]");
+
+        using var doc = JsonDocument.Parse(json);
+        var vuln = OsvClient.TryParseVulnerability(doc.RootElement, SudoQuery);
+
+        Assert.NotNull(vuln);
+        Assert.Equal(SecuritySeverity.High, vuln!.Severity);
+        Assert.Equal(8.9, vuln.CvssScore!.Value, 1);
+    }
+
+    [Fact]
+    public void TryParseVulnerability_FallsBackToEcosystemUrgency()
+    {
+        var json = BuildOsvVulnJson("DEBIAN-CVE-2026-82474",
+            @"""ecosystem_specific"": { ""urgency"": ""high"" }");
+
+        using var doc = JsonDocument.Parse(json);
+        var vuln = OsvClient.TryParseVulnerability(doc.RootElement, SudoQuery);
+
+        Assert.NotNull(vuln);
+        Assert.Equal(SecuritySeverity.High, vuln!.Severity);
+        Assert.Null(vuln.CvssScore);
+    }
+
+    [Fact]
+    public void TryParseVulnerability_NotYetAssignedStaysUnknownForNvd()
+    {
+        var json = BuildOsvVulnJson("DEBIAN-CVE-2005-1119",
+            @"""ecosystem_specific"": { ""urgency"": ""not yet assigned"" }");
+
+        using var doc = JsonDocument.Parse(json);
+        var vuln = OsvClient.TryParseVulnerability(doc.RootElement, SudoQuery);
+
+        Assert.NotNull(vuln);
+        Assert.Equal(SecuritySeverity.Unknown, vuln!.Severity);
+        Assert.Null(vuln.CvssScore);
+    }
+
+    [Fact]
+    public void TryParseVulnerability_ReadsDatabaseSpecificCvssScore()
+    {
+        var json = BuildOsvVulnJson("DSA-1",
+            @"""database_specific"": { ""cvss_score"": 8.1 }",
+            extraBlock: string.Empty);
+
+        using var doc = JsonDocument.Parse(json);
+        var vuln = OsvClient.TryParseVulnerability(doc.RootElement, SudoQuery);
+
+        Assert.NotNull(vuln);
+        Assert.Equal(8.1, vuln!.CvssScore!.Value, 1);
+        // The score-derived band keeps the finding out of the Unknown bucket.
+        Assert.Equal(SecuritySeverity.High, vuln.Severity);
+    }
+
+    // -----------------------------------------------------------------
+    // HostVulnerabilityScanner: CVE normalization, dedup, Windows heuristics
+    // -----------------------------------------------------------------
+
+    [Theory]
+    [InlineData("DEBIAN-CVE-2026-82474", "CVE-2026-82474")]
+    [InlineData("UBUNTU-CVE-2026-1", "CVE-2026-1")]
+    [InlineData("CVE-2026-82474", "CVE-2026-82474")]
+    [InlineData("DSA-6727-2", null)]
+    [InlineData("USN-7000-1", null)]
+    [InlineData("", null)]
+    [InlineData(null, null)]
+    public void NormalizeCveId_StripsDistroPrefixes(string? input, string? expected)
+    {
+        Assert.Equal(expected, HostVulnerabilityScanner.NormalizeCveId(input));
+    }
+
+    [Theory]
+    [InlineData("2026-12 Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.441.1234.0)", null, true)]
+    [InlineData("Malicious Software Removal Tool x64 - v5.141 (KB890830)", null, true)]
+    [InlineData(null, "890830", true)]
+    [InlineData(null, "KB2267602", true)]
+    [InlineData(null, "KB890830", true)]
+    [InlineData("2026-12 Cumulative Update for Windows 11 (KB5143580)", "5143580", false)]
+    [InlineData(null, null, false)]
+    public void IsDefenderOrMsrtUpdate_ClassifiesInformationalUpdates(string? title, string? advisoryId, bool expected)
+    {
+        Assert.Equal(expected, HostVulnerabilityScanner.IsDefenderOrMsrtUpdate(title, advisoryId, null));
+    }
+
+    private static HostEntity BuildHost(string distro = "debian") => new()
+    {
+        Id = Guid.NewGuid(),
+        Hostname = "proxmox",
+        IpAddress = "192.168.1.10",
+        OsFamily = "linux_debian",
+        Agent = new AgentState { Installed = true, OsDistro = distro }
+    };
+
+    [Fact]
+    public void MapNativePackages_DefenderUpdateGetsLowHeuristicSeverity()
+    {
+        var host = BuildHost("windows");
+        host.Agent.OsDistro = "windows";
+
+        var packages = new List<AgentSecurityPackage>
+        {
+            new()
+            {
+                Name = "2026-12 Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.441.1234.0)",
+                Title = "2026-12 Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.441.1234.0)",
+                IsSecurity = true,
+                Severity = "",
+                AdvisoryId = "2267602"
+            }
+        };
+
+        var findings = HostVulnerabilityScanner.MapNativePackages(host, packages, "windows").ToList();
+
+        Assert.Single(findings);
+        Assert.Equal(SecuritySeverity.Low, findings[0].Severity);
+        Assert.Equal(CvssSources.Heuristic, findings[0].CvssSource);
+        Assert.Equal("agent_native", findings[0].Source);
+    }
+
+    [Fact]
+    public void MapNativePackages_OtherWindowsKbStaysUnknownForMsrcExpansion()
+    {
+        var host = BuildHost("windows");
+        host.Agent.OsDistro = "windows";
+
+        var packages = new List<AgentSecurityPackage>
+        {
+            new()
+            {
+                Name = "2026-12 Cumulative Update for Windows 11 version 24H2 (KB5143580)",
+                Title = "2026-12 Cumulative Update for Windows 11 version 24H2 (KB5143580)",
+                IsSecurity = true,
+                Severity = "",
+                AdvisoryId = "5143580"
+            }
+        };
+
+        var findings = HostVulnerabilityScanner.MapNativePackages(host, packages, "windows").ToList();
+
+        Assert.Single(findings);
+        Assert.Equal(SecuritySeverity.Unknown, findings[0].Severity);
+        Assert.Null(findings[0].CvssSource);
+    }
+
+    [Fact]
+    public void DeduplicateNativeAgainstOsv_RemovesCoveredAgentNativeRows()
+    {
+        var native = new List<RawSecurityFinding>
+        {
+            new(SecurityAssetTypes.Host, "host-1", "proxmox", SecuritySeverity.Unknown, null, null, "DSA-6727-2",
+                "sudo security update", "sudo", "1.9.16p2-3+deb13u8", "1.9.16p2-3+deb13u9", true, "agent_native"),
+            new(SecurityAssetTypes.Host, "host-1", "proxmox", SecuritySeverity.Unknown, null, null, "DSA-1111-1",
+                "other package update", "otherpkg", "1.0", "1.1", true, "agent_native")
+        };
+
+        var osv = new List<RawSecurityFinding>
+        {
+            new(SecurityAssetTypes.Host, "host-1", "proxmox", SecuritySeverity.High, 7.8, "CVE-2026-12345", "DSA-6727-2",
+                "sudo vuln", "sudo", "1.9.16p2-3+deb13u8", "1.9.16p2-3+deb13u9", true, "osv")
+        };
+
+        var deduped = HostVulnerabilityScanner.DeduplicateNativeAgainstOsv(native, osv);
+
+        Assert.Single(deduped);
+        Assert.Equal("otherpkg", deduped[0].PackageName);
+    }
+
+    [Fact]
+    public void ParseTrivySbomJson_ExtractsFindingsAndSkipsDedupedOsPackages()
+    {
+        var json = """
+        {
+          "SchemaVersion": 5,
+          "Results": [
+            {
+              "TargetName": "sbom",
+              "Vulnerabilities": [
+                {
+                  "VulnerabilityID": "CVE-2026-9999",
+                  "PkgName": "sudo",
+                  "InstalledVersion": "1.9.16p2-3+deb13u8",
+                  "FixedVersion": "1.9.16p2-3+deb13u9",
+                  "Severity": "HIGH",
+                  "Title": "sudo vuln",
+                  "CVSS": { "nvd": { "V3Score": 7.8 } }
+                },
+                {
+                  "VulnerabilityID": "CVE-2026-8888",
+                  "PkgName": "express",
+                  "InstalledVersion": "4.19.2",
+                  "Severity": "CRITICAL",
+                  "PkgPath": "/usr/lib/node_modules/express",
+                  "CVSS": { "ghsa": { "V3Score": 9.1 }, "nvd": { "V3Score": 9.8 } }
+                }
+              ]
+            }
+          ]
+        }
+        """;
+
+        var host = BuildHost();
+        var skipPackageVersion = new HashSet<string>(StringComparer.Ordinal)
+        {
+            HostVulnerabilityScanner.BuildPackageVersionKey("sudo", "1.9.16p2-3+deb13u8")
+        };
+        var skipCve = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "sudo|CVE-2026-9999"
+        };
+
+        var findings = HostVulnerabilityScanner.ParseTrivySbomJson(json, host, skipPackageVersion, skipCve);
+
+        // The deb-managed sudo finding is deduped against the native/osv passes.
+        Assert.Single(findings);
+        var finding = findings[0];
+        Assert.Equal("trivy_sbom", finding.Source);
+        Assert.Equal("CVE-2026-8888", finding.CveId);
+        Assert.Equal("express", finding.PackageName);
+        Assert.Equal(SecuritySeverity.Critical, finding.Severity);
+        Assert.Equal(9.8, finding.CvssScore!.Value, 1); // NVD preferred over GHSA
+        Assert.Equal(CvssSources.Trivy, finding.CvssSource);
+        Assert.True(finding.FixAvailable is false);
+    }
+
+    // -----------------------------------------------------------------
+    // TrivyJson CVSS extraction
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void ExtractCvssScore_PrefersNvdOverOtherSources()
+    {
+        using var doc = JsonDocument.Parse("""
+        { "CVSS": { "ghsa": { "V3Score": 9.1 }, "nvd": { "V3Score": 9.8 }, "redhat": { "V3Score": 7.5 } } }
+        """);
+
+        Assert.Equal(9.8, TrivyJson.ExtractCvssScore(doc.RootElement));
+    }
+
+    [Fact]
+    public void ExtractCvssScore_FallsBackToMaxAcrossSources()
+    {
+        using var doc = JsonDocument.Parse("""
+        { "cvss": { "ghsa": { "V3Score": 9.1 }, "redhat": { "V3Score": 7.5 } } }
+        """);
+
+        Assert.Equal(9.1, TrivyJson.ExtractCvssScore(doc.RootElement));
+    }
+
+    [Fact]
+    public void ExtractCvssScore_ReadsFlatScoreAndRejectsOutOfRange()
+    {
+        using var flat = JsonDocument.Parse("""{ "score": 7.7 }""");
+        Assert.Equal(7.7, TrivyJson.ExtractCvssScore(flat.RootElement));
+
+        using var invalid = JsonDocument.Parse("""{ "score": 42 }""");
+        Assert.Null(TrivyJson.ExtractCvssScore(invalid.RootElement));
+
+        using var none = JsonDocument.Parse("""{ "severity": "HIGH" }""");
+        Assert.Null(TrivyJson.ExtractCvssScore(none.RootElement));
+    }
+
+    // -----------------------------------------------------------------
+    // KubernetesVulnerabilityScanner: operator/CLI CVSS + k8s misconfigs
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void ParseTrivyImageJson_ExtractsCvssScore()
+    {
+        var json = """
+        {
+          "Results": [
+            {
+              "Vulnerabilities": [
+                {
+                  "VulnerabilityID": "CVE-2026-6666",
+                  "PkgName": "libssl3",
+                  "InstalledVersion": "3.0.0",
+                  "FixedVersion": "3.0.2",
+                  "Severity": "CRITICAL",
+                  "Title": "openssl vuln",
+                  "CVSS": { "nvd": { "V3Score": 9.8 }, "ghsa": { "V3Score": 9.1 } }
+                }
+              ]
+            }
+          ]
+        }
+        """;
+
+        var findings = KubernetesVulnerabilityScanner.ParseTrivyImageJson(json, "home", "nginx:1.25");
+
+        Assert.Single(findings);
+        Assert.Equal(9.8, findings[0].CvssScore!.Value, 1);
+        Assert.Equal(CvssSources.Trivy, findings[0].CvssSource);
+        Assert.Equal("trivy", findings[0].Source);
+    }
+
+    [Fact]
+    public void ParseVulnerabilityReport_ExtractsFlatOperatorScore()
+    {
+        var json = """
+        {
+          "metadata": { "name": "report-1" },
+          "report": {
+            "artifact": { "repository": "nginx", "tags": ["1.25"] },
+            "involvedObjects": {
+              "Deployment:web": { "kind": "Deployment", "namespace": "default", "name": "web" }
+            },
+            "vulnerabilities": [
+              {
+                "vulnerabilityID": "CVE-2026-7777",
+                "severity": "HIGH",
+                "packageName": "openssl",
+                "installedVersion": "3.0.0",
+                "fixedVersions": ["3.0.1"],
+                "title": "openssl vuln",
+                "score": 7.7
+              }
+            ]
+          }
+        }
+        """;
+
+        using var doc = JsonDocument.Parse(json);
+        var findings = new List<RawSecurityFinding>();
+        var scanned = new HashSet<string>(StringComparer.Ordinal);
+
+        KubernetesVulnerabilityScanner.ParseVulnerabilityReport(doc.RootElement, "home", findings, scanned);
+
+        Assert.Single(findings);
+        Assert.Equal(7.7, findings[0].CvssScore!.Value, 1);
+        Assert.Equal(CvssSources.Trivy, findings[0].CvssSource);
+        Assert.Equal("trivy_operator", findings[0].Source);
+        Assert.Contains("home/default/web", scanned);
+    }
+
+    private static WorkloadSummaryDto BuildWorkload(string clusterId, string ns, string name, string kind = "Deployment") =>
+        new(clusterId, clusterId, ns, name, 1, 1, 1, new List<string>(), null, "Running", kind);
+
+    [Fact]
+    public void ParseTrivyK8sMisconfigJson_MapsKnownWorkloadAndSyntheticTargets()
+    {
+        var json = """
+        {
+          "SchemaVersion": 5,
+          "Results": [
+            {
+              "Target": "deployment kube-system coredns",
+              "Misconfigurations": [
+                {
+                  "ID": "KSV005",
+                  "AVDID": "AVD-KSV-005",
+                  "Title": "Container is running as root",
+                  "Severity": "HIGH",
+                  "Message": "container running as root user",
+                  "Description": "Pods should not run as root",
+                  "Resolution": "Set securityContext.runAsNonRoot=true",
+                  "PrimaryURL": "https://avd.aquasec.com/misconfig/ksv005"
+                }
+              ]
+            },
+            {
+              "Target": "ingress default/public-app",
+              "Misconfigurations": [
+                { "ID": "KSV010", "Severity": "MEDIUM", "Title": "Ingress without TLS" }
+              ]
+            }
+          ]
+        }
+        """;
+
+        var workloads = new List<WorkloadSummaryDto> { BuildWorkload("home", "kube-system", "coredns") };
+        var scanned = new HashSet<string>(StringComparer.Ordinal);
+
+        var findings = KubernetesVulnerabilityScanner.ParseTrivyK8sMisconfigJson(json, "home", workloads, scanned);
+
+        Assert.Equal(2, findings.Count);
+
+        var mapped = findings.Single(f => f.AssetId == "home/kube-system/coredns");
+        Assert.Equal(SecurityFindingTypes.Misconfiguration, mapped.FindingType);
+        Assert.Equal("trivy_k8s", mapped.Source);
+        Assert.Equal("AVD-KSV-005", mapped.AdvisoryId);
+        Assert.Equal(SecuritySeverity.High, mapped.Severity);
+        Assert.True(mapped.FixAvailable);
+        Assert.Contains("runAsNonRoot", mapped.MetadataJson);
+        // Mapped workloads are not registered as scanned by the misconfig pass
+        // (vulnerability auto-resolve stays governed by the image/operator passes).
+        Assert.DoesNotContain("home/kube-system/coredns", scanned);
+
+        var synthetic = findings.Single(f => f.AssetId.StartsWith("home/misconfig/", StringComparison.Ordinal));
+        Assert.Equal(SecuritySeverity.Medium, synthetic.Severity);
+        Assert.Contains(synthetic.AssetId, scanned);
+    }
+
+    [Fact]
+    public void MapMisconfigTarget_DerivesKindAndNamespaceFromTarget()
+    {
+        var workloads = new List<WorkloadSummaryDto>();
+
+        var mapping = KubernetesVulnerabilityScanner.MapMisconfigTarget("home", "ingress default/public-app", workloads);
+
+        Assert.True(mapping.IsSynthetic);
+        Assert.Equal("Ingress", mapping.Kind);
+        Assert.Equal("default", mapping.Namespace);
+        Assert.Equal("home/misconfig/ingress/default/public-app", mapping.AssetId);
+
+        var empty = KubernetesVulnerabilityScanner.MapMisconfigTarget("home", null, workloads);
+        Assert.Equal("home/misconfig/unknown", empty.AssetId);
+    }
+
+    // -----------------------------------------------------------------
+    // CISA KEV client
+    // -----------------------------------------------------------------
+
+    private const string kevFeedJson = """
+    {
+      "title": "CISA Catalog of Known Exploited Vulnerabilities",
+      "catalogVersion": "2026.12.01",
+      "dateReleased": "2026-12-01T00:00:00",
+      "count": 2,
+      "vulnerabilities": [
+        {
+          "cveID": "CVE-2021-44228",
+          "vendorProject": "Apache",
+          "product": "Log4j",
+          "dateAdded": "2021-12-10",
+          "dueDate": "2021-12-24",
+          "knownRansomwareCampaignUse": "Known",
+          "shortDescription": "Log4Shell JNDI injection"
+        },
+        {
+          "cveID": "CVE-2024-0001",
+          "vendorProject": "Palo Alto",
+          "product": "PAN-OS",
+          "dateAdded": "2024-01-05",
+          "knownRansomwareCampaignUse": "Unknown"
+        }
+      ]
+    }
+    """;
+
+    [Fact]
+    public void CisaKev_ParseCatalogExtractsEntries()
+    {
+        var catalog = CisaKevClient.ParseCatalog(kevFeedJson);
+
+        Assert.Equal(2, catalog.Count);
+        Assert.True(catalog.ContainsKey("CVE-2021-44228"));
+
+        var log4j = catalog["CVE-2021-44228"];
+        Assert.True(log4j.KnownRansomwareCampaignUse);
+        Assert.NotNull(log4j.DueDate);
+        Assert.Equal(2021, log4j.DueDate!.Value.Year);
+        Assert.Equal(12, log4j.DueDate.Value.Month);
+        Assert.Equal(24, log4j.DueDate.Value.Day);
+
+        var panos = catalog["CVE-2024-0001"];
+        Assert.False(panos.KnownRansomwareCampaignUse);
+        Assert.Null(panos.DueDate);
+    }
+
+    [Fact]
+    public async Task CisaKevClient_CachesAndFallsBackToStaleOnFailure()
+    {
+        var cache = new MemoryCache(CacheOptions);
+        var calls = 0;
+
+        var handler = new StubHandler(_ =>
+        {
+            calls++;
+            return calls == 1
+                ? Json(kevFeedJson)
+                : Json("{}", HttpStatusCode.InternalServerError);
+        });
+
+        var client = new CisaKevClient(new StubHttpClientFactory(handler), cache, NullLogger<CisaKevClient>.Instance);
+
+        var first = await client.GetCatalogAsync();
+        Assert.Equal(2, first.Count);
+
+        // Second call served from cache (no additional HTTP request).
+        var second = await client.GetCatalogAsync();
+        Assert.Equal(2, second.Count);
+        Assert.Equal(1, calls);
+
+        // Evict the cache to force a fetch that fails -> stale fallback wins.
+        cache.Remove("kev:catalog");
+        var third = await client.GetCatalogAsync();
+        Assert.Equal(2, calls);
+        Assert.Equal(2, third.Count); // served from _lastGoodCatalog despite HTTP 500
+    }
+
+    // -----------------------------------------------------------------
+    // FIRST EPSS client
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void Epss_ParseResponseHandlesStringAndNumericValues()
+    {
+        var json = """
+        {
+          "status": "OK",
+          "total_results": 2,
+          "data": [
+            { "cve": "CVE-2026-1", "epss": "0.5", "percentile": "0.9" },
+            { "cve": "CVE-2026-2", "epss": 0.1, "percentile": 0.5 },
+            { "cve": "CVE-2026-3", "epss": "not-a-number" }
+          ]
+        }
+        """;
+
+        var parsed = EpssClient.ParseResponse(json);
+
+        Assert.Equal(2, parsed.Count);
+        Assert.Equal(0.5, parsed["CVE-2026-1"].Score);
+        Assert.Equal(0.9, parsed["CVE-2026-1"].Percentile);
+        Assert.Equal(0.1, parsed["CVE-2026-2"].Score);
+        Assert.False(parsed.ContainsKey("CVE-2026-3"));
+    }
+
+    [Fact]
+    public async Task EpssClient_BatchesBy100AndCachesPerCve()
+    {
+        var cache = new MemoryCache(CacheOptions);
+        var cveIds = Enumerable.Range(1, 150).Select(i => $"CVE-2026-{i:D4}").ToList();
+
+        var handler = new StubHandler(request =>
+        {
+            var data = string.Join(",", cveIds
+                .Where(c => request.RequestUri!.Query.Contains(Uri.EscapeDataString(c)))
+                .Select(c => $$"""{ "cve": "{{c}}", "epss": "0.25", "percentile": "0.75" }"""));
+            return Json($$"""{ "status": "OK", "data": [{{data}}] }""");
+        });
+
+        var client = new EpssClient(new StubHttpClientFactory(handler), cache, NullLogger<EpssClient>.Instance);
+
+        var scores = await client.GetScoresAsync(cveIds);
+
+        Assert.Equal(150, scores.Count);
+        Assert.Equal(2, handler.Requests.Count); // 100 + 50 batched
+
+        // Second call fully served from the per-CVE cache.
+        var scores2 = await client.GetScoresAsync(cveIds);
+        Assert.Equal(150, scores2.Count);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    // -----------------------------------------------------------------
+    // NVD client
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void Nvd_ParseCvssPrefersV31ThenV30ThenV40ThenV2()
+    {
+        var json = """
+        {
+          "resultsPerPage": 1,
+          "totalResults": 1,
+          "vulnerabilities": [
+            {
+              "cve": {
+                "id": "CVE-2026-3",
+                "metrics": {
+                  "cvssMetricV31": [ { "cvssData": { "baseScore": 7.5, "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:H/A:N", "baseSeverity": "HIGH" } } ],
+                  "cvssMetricV2": [ { "cvssData": { "baseScore": 6.8 } } ]
+                }
+              }
+            }
+          ]
+        }
+        """;
+
+        var result = NvdClient.ParseCvss(json);
+        Assert.NotNull(result);
+        Assert.Equal(7.5, result!.Score);
+        Assert.Equal("HIGH", result.Severity);
+
+        var v40Only = """
+        {
+          "vulnerabilities": [
+            { "cve": { "id": "CVE-2026-4", "metrics": { "cvssMetricV40": [ { "cvssData": { "baseScore": 8.9 } } ] } } }
+          ]
+        }
+        """;
+        var v40 = NvdClient.ParseCvss(v40Only);
+        Assert.NotNull(v40);
+        Assert.Equal(8.9, v40!.Score);
+
+        var unknown = """{ "totalResults": 0, "vulnerabilities": [] } """;
+        Assert.Null(NvdClient.ParseCvss(unknown));
+    }
+
+    [Fact]
+    public async Task NvdClient_SendsApiKeyHeaderAndCachesResult()
+    {
+        var cache = new MemoryCache(CacheOptions);
+        var nvdJson = """
+        {
+          "vulnerabilities": [
+            { "cve": { "id": "CVE-2026-5", "metrics": { "cvssMetricV31": [ { "cvssData": { "baseScore": 9.1 } } ] } } }
+          ]
+        }
+        """;
+
+        var handler = new StubHandler(_ => Json(nvdJson));
+        var options = Options.Create(new SecurityAuditOptions { NvdApiKey = "test-nvd-key" });
+        var client = new NvdClient(new StubHttpClientFactory(handler), cache, NullLogger<NvdClient>.Instance, options);
+
+        var first = await client.GetCvssAsync("CVE-2026-5");
+        Assert.NotNull(first);
+        Assert.Equal(9.1, first!.Score);
+
+        Assert.Single(handler.Requests);
+        Assert.True(handler.Requests[0].Headers.Contains("apiKey"));
+        Assert.Equal("test-nvd-key", handler.Requests[0].Headers.GetValues("apiKey").Single());
+
+        // Cached: no second HTTP request.
+        var second = await client.GetCvssAsync("CVE-2026-5");
+        Assert.Equal(9.1, second!.Score);
+        Assert.Single(handler.Requests);
+    }
+
+    // -----------------------------------------------------------------
+    // MSRC CVRF client
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void Msrc_ParseRecentDocumentIds_FiltersWindowAndCaps()
+    {
+        var now = new DateTimeOffset(2026, 12, 27, 0, 0, 0, TimeSpan.Zero);
+
+        var json = """
+        {
+          "value": [
+            { "cvrf_id": "CVRF-2026-0012", "current_release_date": "2026-12-09T00:00:00Z" },
+            { "cvrf_id": "CVRF-2026-0010", "current_release_date": "2026-10-14T00:00:00Z" },
+            { "cvrf_id": "CVRF-2026-0008", "current_release_date": "2026-08-01T00:00:00Z" },
+            { "cvrf_id": "CVRF-2025-0099", "current_release_date": "2025-01-01T00:00:00Z" },
+            { "cvrf_id": "CVRF-2026-0011", "current_release_date": "2026-11-10T00:00:00Z" }
+          ]
+        }
+        """;
+
+        var docs = MsrcCvrfClient.ParseRecentDocumentIds(json, now);
+
+        // 2026-08-01 is outside the 4-month lookback; cap keeps the 3 newest.
+        Assert.Equal(3, docs.Count);
+        Assert.Equal("CVRF-2026-0012", docs[0]);
+        Assert.Equal("CVRF-2026-0011", docs[1]);
+        Assert.Equal("CVRF-2026-0010", docs[2]);
+        Assert.DoesNotContain("CVRF-2026-0008", docs);
+    }
+
+    [Theory]
+    [InlineData("5001234", "KB5001234")]
+    [InlineData("KB5001234", "KB5001234")]
+    [InlineData("kb5001234", "KB5001234")]
+    [InlineData("CVE-2026-1", null)]
+    [InlineData("", null)]
+    [InlineData(null, null)]
+    public void Msrc_NormalizeKbId_NormalizesArticleIds(string? input, string? expected)
+    {
+        Assert.Equal(expected, MsrcCvrfClient.NormalizeKbId(input));
+    }
+
+    [Fact]
+    public void Msrc_FindKbInText_ExtractsFromTitles()
+    {
+        Assert.Equal("KB5143580", MsrcCvrfClient.FindKbInText("2026-12 Cumulative Update for Windows 11 (KB5143580)"));
+        Assert.Null(MsrcCvrfClient.FindKbInText("Security Intelligence Update for Microsoft Defender"));
+        Assert.Null(MsrcCvrfClient.FindKbInText(null));
+    }
+
+    [Fact]
+    public void Msrc_ParseDocumentVulnerabilities_ExtractsCveKbAndScore()
+    {
+        var json = """
+        {
+          "Vulnerabilities": [
+            {
+              "CVE-ID": "CVE-2026-1111",
+              "Title": "Windows Kernel Elevation of Privilege",
+              "Notes": "Affected software: KB5001234",
+              "CVSSData": { "BaseScore": 7.8 }
+            },
+            {
+              "CVE-ID": "CVE-2026-2222",
+              "Title": "Win32 Elevation of Privilege",
+              "Notes": "KB5001234, KB5005678",
+              "CVSSData": { "BaseScore": 8.8 }
+            }
+          ]
+        }
+        """;
+
+        var parsed = MsrcCvrfClient.ParseDocumentVulnerabilities(json);
+
+        Assert.Equal(2, parsed.Count);
+
+        var first = parsed[0];
+        Assert.Equal("CVE-2026-1111", first.Vulnerability.CveId);
+        Assert.Equal(7.8, first.Vulnerability.CvssScore);
+        Assert.Equal(SecuritySeverity.High, first.Vulnerability.Severity);
+        Assert.Contains("KB5001234", first.KbArticleIds);
+
+        Assert.Contains("KB5005678", parsed[1].KbArticleIds);
+    }
+
+    [Fact]
+    public async Task MsrcClient_ExpandKbIndexesRecentRollups()
+    {
+        var cache = new MemoryCache(CacheOptions);
+
+        var updatesJson = """
+        {
+          "value": [
+            { "cvrf_id": "CVRF-2026-0012", "current_release_date": "2026-12-09T00:00:00Z" }
+          ]
+        }
+        """;
+
+        var documentJson = """
+        {
+          "Vulnerabilities": [
+            {
+              "CVE-ID": "CVE-2026-1111",
+              "Title": "Windows Kernel Elevation of Privilege",
+              "Notes": "KB5001234",
+              "CVSSData": { "BaseScore": 7.8 }
+            }
+          ]
+        }
+        """;
+
+        var handler = new StubHandler(request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            if (path.EndsWith("/updates", StringComparison.Ordinal)) return Json(updatesJson);
+            if (path.Contains("CVRF-2026-0012", StringComparison.Ordinal)) return Json(documentJson);
+            return Json("{}", HttpStatusCode.NotFound);
+        });
+
+        var client = new MsrcCvrfClient(new StubHttpClientFactory(handler), cache, NullLogger<MsrcCvrfClient>.Instance);
+
+        // Bare numeric KB id (as reported by the Windows agent) resolves.
+        var expanded = await client.ExpandKbAsync("5001234");
+
+        Assert.NotNull(expanded);
+        Assert.Single(expanded!);
+        Assert.Equal("CVE-2026-1111", expanded![0].CveId);
+        Assert.Equal(7.8, expanded[0].CvssScore);
+    }
+
+    // -----------------------------------------------------------------
+    // VulnerabilityEnrichmentService
+    // -----------------------------------------------------------------
+
+    [Theory]
+    // CVSS 9.8 -> 49 base, no modifiers.
+    [InlineData(9.8, SecuritySeverity.Critical, null, false, true, false, 49)]
+    // CVSS 7.5 (37.5) + EPSS 0.5 (12.5) = 50.
+    [InlineData(7.5, SecuritySeverity.High, 0.5, false, true, false, 50)]
+    // Unknown severity band fallback 5 + EPSS 0 -> -10 unfixable/non-KEV/low-EPSS -> clamp 0.
+    [InlineData(null, SecuritySeverity.Unknown, 0.0, false, false, false, 0)]
+    // High band 37.5 + KEV 25 = 62.5 -> KEV floor 85.
+    [InlineData(null, SecuritySeverity.High, null, true, true, false, 85)]
+    // CVSS 5.0 (25) + internet-facing 10 = 35.
+    [InlineData(5.0, SecuritySeverity.Medium, null, false, true, true, 35)]
+    // Everything maxed -> clamp 100.
+    [InlineData(10.0, SecuritySeverity.Critical, 1.0, true, true, true, 100)]
+    // CVSS 9.8 (49) + EPSS 1.0 (25) = 74; high EPSS exempts the unfixable -10 penalty.
+    [InlineData(9.8, SecuritySeverity.Critical, 1.0, false, false, false, 74)]
+    // CVSS 9.8 (49) + EPSS 0 (0) - 10 unfixable/non-KEV/low-EPSS = 39.
+    [InlineData(9.8, SecuritySeverity.Critical, 0.0, false, false, false, 39)]
+    public void ComputeRiskScore_AppliesTruStyleFormula(
+        double? cvss, string severity, double? epss, bool kev, bool fixAvailable, bool internetFacing, int expected)
+    {
+        var score = VulnerabilityEnrichmentService.ComputeRiskScore(cvss, severity, epss, kev, fixAvailable, internetFacing);
+        Assert.Equal(expected, score);
+    }
+
+    private static RawSecurityFinding BuildRawFinding(
+        string source = "agent_native",
+        string? cveId = null,
+        string severity = SecuritySeverity.Unknown,
+        string packageName = "sudo",
+        string? advisoryId = null,
+        string title = "test finding") =>
+        new(SecurityAssetTypes.Host, "host-1", "proxmox", severity, null, cveId, advisoryId, title,
+            packageName, "1.0", "1.1", true, source);
+
+    [Fact]
+    public async Task EnrichAsync_MarksKevAndAppliesEpss()
+    {
+        var kev = new FakeKevClient();
+        kev.Catalog["CVE-2026-12345"] = new KevCatalogEntry("CVE-2026-12345", null, new DateTime(2027, 1, 15), true);
+
+        var epss = new FakeEpssClient();
+        epss.Scores["CVE-2026-12345"] = new EpssScore(0.6, 0.95);
+
+        var service = new VulnerabilityEnrichmentService(kev, epss, new FakeNvdClient(), new FakeMsrcClient());
+        var diagnostics = new List<string>();
+
+        var findings = new[] { BuildRawFinding(source: "osv", cveId: "CVE-2026-12345", severity: SecuritySeverity.Critical) };
+        var enriched = await service.EnrichAsync(findings, new SecurityAuditSettings(), diagnostics);
+
+        Assert.Single(enriched);
+        Assert.True(enriched[0].IsKev);
+        Assert.Equal(new DateTime(2027, 1, 15), enriched[0].KevDueDate);
+        Assert.Equal(0.6, enriched[0].EpssScore);
+        Assert.Equal(0.95, enriched[0].EpssPercentile);
+        Assert.NotNull(enriched[0].EnrichedAt);
+        // 49 (CVSS null -> Critical band 47.5) + 15 (EPSS 0.6*25) + 25 KEV -> floor 85+
+        Assert.True(enriched[0].RiskScore >= 85);
+    }
+
+    [Fact]
+    public async Task EnrichAsync_FillsMissingCvssFromNvd()
+    {
+        var nvd = new FakeNvdClient();
+        nvd.Results["CVE-2026-9999"] = new NvdCvssResult(7.5, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:H/A:N", "HIGH");
+
+        var service = new VulnerabilityEnrichmentService(new FakeKevClient(), new FakeEpssClient(), nvd, new FakeMsrcClient());
+        var diagnostics = new List<string>();
+
+        var findings = new[] { BuildRawFinding(source: "osv", cveId: "CVE-2026-9999") };
+        var enriched = await service.EnrichAsync(findings, new SecurityAuditSettings(), diagnostics);
+
+        Assert.Equal(7.5, enriched[0].CvssScore);
+        Assert.Equal(SecuritySeverity.High, enriched[0].Severity);
+        Assert.Equal(CvssSources.Nvd, enriched[0].CvssSource);
+    }
+
+    [Fact]
+    public async Task EnrichAsync_RespectsNvdLookupCap()
+    {
+        var options = Options.Create(new SecurityAuditOptions { NvdMaxLookupsPerScan = 2 });
+        var nvd = new FakeNvdClient();
+        nvd.Results["CVE-2026-A"] = new NvdCvssResult(5.0, null, "MEDIUM");
+        nvd.Results["CVE-2026-B"] = new NvdCvssResult(6.0, null, "MEDIUM");
+        nvd.Results["CVE-2026-C"] = new NvdCvssResult(7.0, null, "HIGH");
+
+        var service = new VulnerabilityEnrichmentService(
+            new FakeKevClient(), new FakeEpssClient(), nvd, new FakeMsrcClient(), options);
+        var diagnostics = new List<string>();
+
+        var findings = new[]
+        {
+            BuildRawFinding(cveId: "CVE-2026-A"),
+            BuildRawFinding(cveId: "CVE-2026-B"),
+            BuildRawFinding(cveId: "CVE-2026-C")
+        };
+
+        var enriched = await service.EnrichAsync(findings, new SecurityAuditSettings(), diagnostics);
+
+        Assert.Equal(2, nvd.CallCount);
+        Assert.NotNull(enriched[0].CvssScore);
+        Assert.NotNull(enriched[1].CvssScore);
+        Assert.Null(enriched[2].CvssScore); // capped out
+        Assert.Contains(diagnostics, d => d.Contains("NVD enrichment capped"));
+    }
+
+    [Fact]
+    public async Task EnrichAsync_ExpandsWindowsKbViaMsrc()
+    {
+        var msrc = new FakeMsrcClient();
+        msrc.KbIndex["KB5001234"] = new List<MsrcKbVulnerability>
+        {
+            new("CVE-2026-1111", "Windows Kernel Elevation of Privilege", 7.8, SecuritySeverity.High),
+            new("CVE-2026-2222", "Win32 Elevation of Privilege", 8.8, SecuritySeverity.High)
+        };
+
+        var service = new VulnerabilityEnrichmentService(new FakeKevClient(), new FakeEpssClient(), new FakeNvdClient(), msrc);
+        var diagnostics = new List<string>();
+
+        var kbFinding = new RawSecurityFinding(
+            SecurityAssetTypes.Host, "win-tita", "WIN-TITA-SERVER", SecuritySeverity.Unknown, null, null, "5001234",
+            "2026-12 Cumulative Update for Windows 11 (KB5001234)",
+            "2026-12 Cumulative Update for Windows 11 (KB5001234)", null, null, true, "agent_native");
+
+        var enriched = await service.EnrichAsync(new[] { kbFinding }, new SecurityAuditSettings(), diagnostics);
+
+        Assert.Equal(2, enriched.Count);
+        Assert.All(enriched, f =>
+        {
+            Assert.StartsWith("CVE-2026-", f.CveId);
+            Assert.Equal(CvssSources.Msrc, f.CvssSource);
+            Assert.NotEqual(SecuritySeverity.Unknown, f.Severity);
+        });
+        Assert.Contains(enriched, f => f.CveId == "CVE-2026-1111" && Math.Abs(f.CvssScore!.Value - 7.8) < 0.01);
+        Assert.Contains(enriched, f => f.CveId == "CVE-2026-2222");
+    }
+
+    [Fact]
+    public async Task EnrichAsync_UnindexedKbGetsMediumHeuristic()
+    {
+        var msrc = new FakeMsrcClient(); // empty index -> no data for any KB
+        var service = new VulnerabilityEnrichmentService(new FakeKevClient(), new FakeEpssClient(), new FakeNvdClient(), msrc);
+        var diagnostics = new List<string>();
+
+        var kbFinding = new RawSecurityFinding(
+            SecurityAssetTypes.Host, "win-tita", "WIN-TITA-SERVER", SecuritySeverity.Unknown, null, null, "5137282",
+            "2026-11 Security Update (KB5137282)", "KB5137282", null, null, true, "agent_native");
+
+        var enriched = await service.EnrichAsync(new[] { kbFinding }, new SecurityAuditSettings(), diagnostics);
+
+        Assert.Single(enriched);
+        Assert.Equal(SecuritySeverity.Medium, enriched[0].Severity);
+        Assert.Equal(CvssSources.Heuristic, enriched[0].CvssSource);
+    }
+
+    [Fact]
+    public async Task EnrichAsync_SkipsMsrcWhenDisabled()
+    {
+        var msrc = new FakeMsrcClient();
+        msrc.KbIndex["KB5001234"] = new List<MsrcKbVulnerability>
+        {
+            new("CVE-2026-1111", "EoP", 7.8, SecuritySeverity.High)
+        };
+
+        var service = new VulnerabilityEnrichmentService(new FakeKevClient(), new FakeEpssClient(), new FakeNvdClient(), msrc);
+        var settings = new SecurityAuditSettings { EnableMsrcEnrichment = false };
+
+        var kbFinding = new RawSecurityFinding(
+            SecurityAssetTypes.Host, "win-tita", "WIN-TITA-SERVER", SecuritySeverity.Unknown, null, null, "5001234",
+            "2026-12 Cumulative Update (KB5001234)", "KB5001234", null, null, true, "agent_native");
+
+        var enriched = await service.EnrichAsync(new[] { kbFinding }, settings, new List<string>());
+
+        // Expansion skipped: finding unchanged except risk scoring/timestamp.
+        Assert.Single(enriched);
+        Assert.Null(enriched[0].CveId);
+        Assert.Equal(SecuritySeverity.Unknown, enriched[0].Severity);
+    }
+
+    // -----------------------------------------------------------------
+    // Suppression rule evaluator
+    // -----------------------------------------------------------------
+
+    private static SecuritySuppressionRule BuildRule(string matchType, string matchValue, string? assetId = null, DateTimeOffset? expiresAt = null, bool isActive = true) =>
+        new()
+        {
+            MatchType = matchType,
+            MatchValue = matchValue,
+            AssetId = assetId,
+            Reason = "test suppression",
+            CreatedBy = "tester",
+            ExpiresAt = expiresAt,
+            IsActive = isActive
+        };
+
+    [Fact]
+    public void Suppression_MatchTypePrecedence_FingerprintBeatsCveBeatsAdvisoryBeatsPackage()
+    {
+        var finding = BuildFinding();
+        var now = DateTimeOffset.UtcNow;
+
+        var rules = new[]
+        {
+            BuildRule("package", "sudo"),
+            BuildRule("advisory", "DSA-6727-2"),
+            BuildRule("cve", "CVE-2026-12345"),
+            BuildRule("fingerprint", finding.Fingerprint)
+        };
+
+        var best = SuppressionRuleEvaluator.SelectBestMatch(finding, rules, now);
+        Assert.NotNull(best);
+        Assert.Equal("fingerprint", best!.MatchType);
+
+        var withoutFingerprint = SuppressionRuleEvaluator.SelectBestMatch(finding, rules.Where(r => r.MatchType != "fingerprint"), now);
+        Assert.Equal("cve", withoutFingerprint!.MatchType);
+
+        var withoutCve = SuppressionRuleEvaluator.SelectBestMatch(finding, rules.Where(r => r.MatchType is not ("fingerprint" or "cve")), now);
+        Assert.Equal("advisory", withoutCve!.MatchType);
+
+        var packageOnly = SuppressionRuleEvaluator.SelectBestMatch(finding, rules.Where(r => r.MatchType == "package"), now);
+        Assert.Equal("package", packageOnly!.MatchType);
+    }
+
+    [Fact]
+    public void Suppression_AssetScope_LimitsRuleToMatchingAsset()
+    {
+        var finding = BuildFinding(assetId: "host-1");
+        var now = DateTimeOffset.UtcNow;
+
+        var otherAssetRule = BuildRule("cve", "CVE-2026-12345", assetId: "host-2");
+        Assert.Null(SuppressionRuleEvaluator.SelectBestMatch(finding, new[] { otherAssetRule }, now));
+
+        var fleetWideRule = BuildRule("cve", "CVE-2026-12345", assetId: null);
+        Assert.NotNull(SuppressionRuleEvaluator.SelectBestMatch(finding, new[] { fleetWideRule }, now));
+
+        // Asset-scoped rule wins over fleet-wide at equal precedence.
+        var scopedRule = BuildRule("cve", "CVE-2026-12345", assetId: "host-1");
+        var best = SuppressionRuleEvaluator.SelectBestMatch(finding, new[] { fleetWideRule, scopedRule }, now);
+        Assert.Equal("host-1", best!.AssetId);
+    }
+
+    [Fact]
+    public void Suppression_ExpiryAndActivation_AreRespected()
+    {
+        var finding = BuildFinding();
+        var now = DateTimeOffset.UtcNow;
+
+        var expired = BuildRule("cve", "CVE-2026-12345", expiresAt: now.AddHours(-1));
+        Assert.False(SuppressionRuleEvaluator.IsRuleActive(expired, now));
+        Assert.Null(SuppressionRuleEvaluator.SelectBestMatch(finding, new[] { expired }, now));
+
+        var inactive = BuildRule("cve", "CVE-2026-12345", isActive: false);
+        Assert.False(SuppressionRuleEvaluator.IsRuleActive(inactive, now));
+
+        var futureExpiry = BuildRule("cve", "CVE-2026-12345", expiresAt: now.AddDays(7));
+        Assert.True(SuppressionRuleEvaluator.IsRuleActive(futureExpiry, now));
+        Assert.NotNull(SuppressionRuleEvaluator.SelectBestMatch(finding, new[] { futureExpiry }, now));
+    }
+
+    [Theory]
+    [InlineData("fingerprint", true)]
+    [InlineData("CVE", true)]
+    [InlineData("package", true)]
+    [InlineData("bogus", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void Suppression_IsValidMatchType(string? matchType, bool expected)
+    {
+        Assert.Equal(expected, SuppressionRuleEvaluator.IsValidMatchType(matchType));
+    }
+
+    // -----------------------------------------------------------------
+    // SecurityAuditService helpers
+    // -----------------------------------------------------------------
+
+    [Theory]
+    [InlineData("all", "all")]
+    [InlineData("hosts", "hosts")]
+    [InlineData("kubernetes", "kubernetes")]
+    [InlineData("appliances", "appliances")]
+    [InlineData("sbom", "sbom")]
+    [InlineData("misconfigs", "misconfigs")]
+    [InlineData("SBOM", "sbom")]
+    [InlineData("bogus", "all")]
+    [InlineData(null, "all")]
+    public void NormalizeScope_AcceptsEnhancedScopes(string? scope, string expected)
+    {
+        Assert.Equal(expected, SecurityAuditService.NormalizeScope(scope));
+    }
+
+    [Fact]
+    public void FindingDto_MapsEnrichmentFields()
+    {
+        var finding = BuildFinding();
+        finding.FindingType = SecurityFindingTypes.Misconfiguration;
+        finding.IsKev = true;
+        finding.KevDueDate = new DateTime(2027, 1, 15);
+        finding.EpssScore = 0.42;
+        finding.EpssPercentile = 0.91;
+        finding.RiskScore = 88;
+        finding.CvssSource = CvssSources.Nvd;
+        finding.EnrichedAt = DateTimeOffset.UtcNow;
+        finding.IsInternetFacing = true;
+        finding.ExposedHostnamesJson = """["app.example.com"]""";
+        finding.SuppressedByRuleId = Guid.NewGuid();
+        finding.SuppressionReason = "no fix available";
+
+        var dto = SecurityAuditService.ToDto(finding);
+
+        Assert.Equal(SecurityFindingTypes.Misconfiguration, dto.FindingType);
+        Assert.True(dto.IsKev);
+        Assert.Equal(new DateTime(2027, 1, 15), dto.KevDueDate);
+        Assert.Equal(0.42, dto.EpssScore);
+        Assert.Equal(88, dto.RiskScore);
+        Assert.Equal(CvssSources.Nvd, dto.CvssSource);
+        Assert.True(dto.IsInternetFacing);
+        Assert.NotNull(dto.ExposedHostnames);
+        Assert.Equal("app.example.com", dto.ExposedHostnames![0]);
+        Assert.Equal(finding.SuppressedByRuleId, dto.SuppressedByRuleId);
+        Assert.Equal("no fix available", dto.SuppressionReason);
+    }
+
+    // -----------------------------------------------------------------
+    // Cloudflare exposure snapshot helpers
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void Exposure_IsPublicHostname_MatchesExactAndWildcard()
+    {
+        var exact = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "app.chriskingdon.com" };
+        var wildcards = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".chriskingdon.com" };
+
+        Assert.True(CloudflareExposureSnapshotService.IsPublicHostname("app.chriskingdon.com", exact, wildcards));
+        Assert.True(CloudflareExposureSnapshotService.IsPublicHostname("manage.chriskingdon.com", exact, wildcards));
+        Assert.True(CloudflareExposureSnapshotService.IsPublicHostname("chriskingdon.com", exact, wildcards));
+        Assert.False(CloudflareExposureSnapshotService.IsPublicHostname("evil.example.com", exact, wildcards));
+        Assert.False(CloudflareExposureSnapshotService.IsPublicHostname("notchriskingdon.com", exact, wildcards));
+    }
+
+    [Theory]
+    [InlineData("home/kube-system/coredns", "home", "kube-system", "coredns")]
+    [InlineData("default/web", null, null, null)]
+    [InlineData("host-guid", null, null, null)]
+    [InlineData("", null, null, null)]
+    public void Exposure_SplitAssetId_ParsesCompositeIds(string assetId, string? cluster, string? ns, string? name)
+    {
+        var parts = CloudflareExposureSnapshotService.SplitAssetId(assetId);
+        if (cluster is null)
+        {
+            Assert.Null(parts);
+            return;
+        }
+
+        Assert.NotNull(parts);
+        Assert.Equal(cluster, parts!.Value.ClusterId);
+        Assert.Equal(ns, parts.Value.Namespace);
+        Assert.Equal(name, parts.Value.Name);
+    }
+}

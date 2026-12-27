@@ -117,6 +117,17 @@ public class HostConfiguration : IEntityTypeConfiguration<HostEntity>
 
             a.Property(x => x.LastSecurityScanAt)
                 .HasColumnName("agent_last_security_scan_at");
+
+            a.Property(x => x.SbomScanEnabled)
+                .HasColumnName("agent_sbom_scan_enabled")
+                .HasDefaultValue(true);
+
+            a.Property(x => x.SyftVersion)
+                .HasColumnName("agent_syft_version")
+                .HasMaxLength(64);
+
+            a.Property(x => x.LastSbomUploadedAt)
+                .HasColumnName("agent_sbom_last_uploaded_at");
         });
 
         builder.Property(h => h.HardwareInventoryJson)

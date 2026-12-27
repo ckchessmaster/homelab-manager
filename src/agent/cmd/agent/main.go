@@ -24,6 +24,7 @@ import (
 	"controlplane-agent/internal/metrics"
 	"controlplane-agent/internal/packages"
 	"controlplane-agent/internal/runner"
+	"controlplane-agent/internal/sbom"
 	"controlplane-agent/internal/service"
 
 	"github.com/gorilla/websocket"
@@ -568,16 +569,23 @@ func runAgentSession(
 			} else if base.Type == "EXECUTE_COMMAND" {
 				var cmd CommandEnvelope
 				if err := json.Unmarshal(message, &cmd); err == nil {
-					go func(envelope CommandEnvelope) {
-						log.Printf("[Agent] Executing command for Job %s: %s %v", envelope.JobID, envelope.Command, envelope.Args)
-						_ = procRunner.ExecuteCommand(ctx, envelope.JobID, envelope.Command, envelope.Args, func(f runner.Frame) {
-							_ = writeJSON(FrameEnvelope{
-								Type:   "FRAME",
-								NodeID: cfg.NodeID,
-								Frame:  f,
+					if cmd.Command == "collect_sbom" {
+						go func(envelope CommandEnvelope) {
+							log.Printf("[Agent] Handling collect_sbom for Job %s", envelope.JobID)
+							runSBOMCollection(ctx, cfg, envelope.JobID, writeJSON)
+						}(cmd)
+					} else {
+						go func(envelope CommandEnvelope) {
+							log.Printf("[Agent] Executing command for Job %s: %s %v", envelope.JobID, envelope.Command, envelope.Args)
+							_ = procRunner.ExecuteCommand(ctx, envelope.JobID, envelope.Command, envelope.Args, func(f runner.Frame) {
+								_ = writeJSON(FrameEnvelope{
+									Type:   "FRAME",
+									NodeID: cfg.NodeID,
+									Frame:  f,
+								})
 							})
-						})
-					}(cmd)
+						}(cmd)
+					}
 				}
 			} else if base.Type == "START_DETACHED_COMMAND" {
 				var cmd CommandEnvelope
@@ -642,6 +650,59 @@ func generateSessionID() string {
 		return hex.EncodeToString(b[:])
 	}
 	return fmt.Sprintf("%016x", time.Now().UnixNano())
+}
+
+// resolveAPIBaseURL returns the configured API base URL, falling back to the
+// WebSocket hub URL with ws:// -> http:// and wss:// -> https:// translation.
+func resolveAPIBaseURL(cfg *config.Config) string {
+	if cfg.APIBaseURL != "" {
+		return cfg.APIBaseURL
+	}
+	return sbom.DeriveAPIBaseURL(cfg.HubURL)
+}
+
+// runSBOMCollection executes the scoped syft SBOM collector for the
+// "collect_sbom" command and streams progress/completion frames back to the
+// backend using the same frame protocol as procRunner (the server completes
+// the command on a system frame containing "completed successfully" or
+// "Process error").
+func runSBOMCollection(
+	ctx context.Context,
+	cfg *config.Config,
+	jobID string,
+	writeJSON func(interface{}) error,
+) {
+	var seq int64
+	emit := func(streamType, line string) {
+		seq++
+		_ = writeJSON(FrameEnvelope{
+			Type:   "FRAME",
+			NodeID: cfg.NodeID,
+			Frame: runner.Frame{
+				JobID:      jobID,
+				SequenceID: seq,
+				StreamType: streamType,
+				LogLine:    line,
+				Timestamp:  time.Now().UTC(),
+			},
+		})
+	}
+
+	collector := &sbom.Collector{
+		APIBaseURL: resolveAPIBaseURL(cfg),
+		NodeID:     cfg.NodeID,
+		Token:      cfg.Token,
+		Insecure:   cfg.Insecure,
+	}
+
+	result, err := collector.CollectAndUpload(ctx, emit)
+	if err != nil {
+		emit("system", fmt.Sprintf("Process error: SBOM collection failed: %v", err))
+		return
+	}
+
+	emit("system", fmt.Sprintf("Process completed successfully with code 0 (syft %s, %d components, %d bytes compressed)",
+		result.SyftVersion, result.PackageCount, result.CompressedBytes))
 }
 
 func sendHeartbeat(

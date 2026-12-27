@@ -25,6 +25,13 @@ vi.mock('../../api/security', async () => {
     updateSecurityFindingStatus: vi.fn(),
     fetchSecurityAuditSettings: vi.fn(),
     updateSecurityAuditSettings: vi.fn(),
+    fetchSuppressionRules: vi.fn(),
+    createSuppressionRule: vi.fn(),
+    updateSuppressionRule: vi.fn(),
+    deleteSuppressionRule: vi.fn(),
+    fetchHostSboms: vi.fn(),
+    collectHostSbom: vi.fn(),
+    updateHostSbomSettings: vi.fn(),
   }
 })
 
@@ -73,6 +80,10 @@ const SUMMARY: SecuritySummaryDto = {
   newSinceLastScan: 3,
   affectedAssets: 5,
   fixAvailableCount: 6,
+  kevCount: 1,
+  internetFacingCount: 2,
+  misconfigCount: 1,
+  suppressedCount: 0,
   lastScan: {
     id: 'scan-1',
     startedAt: new Date(Date.now() - 3600_000).toISOString(),
@@ -144,6 +155,51 @@ describe('SecurityAuditView', () => {
       run: SCAN_RUN,
       message: 'Scan dispatched',
     })
+    vi.mocked(securityApi.fetchSuppressionRules).mockResolvedValue([])
+    vi.mocked(securityApi.createSuppressionRule).mockResolvedValue({
+      rule: {
+        id: 'rule-1',
+        matchType: 'cve',
+        matchValue: 'CVE-2026-0001',
+        assetId: null,
+        reason: 'test',
+        createdBy: 'Test Admin',
+        createdAt: new Date().toISOString(),
+        expiresAt: null,
+        isActive: true,
+      },
+      suppressedFindings: 1,
+    })
+    vi.mocked(securityApi.updateSuppressionRule).mockResolvedValue({
+      id: 'rule-1',
+      matchType: 'cve',
+      matchValue: 'CVE-2026-0001',
+      assetId: null,
+      reason: 'test',
+      createdBy: 'Test Admin',
+      createdAt: new Date().toISOString(),
+      expiresAt: null,
+      isActive: true,
+    })
+    vi.mocked(securityApi.deleteSuppressionRule).mockResolvedValue({
+      id: 'rule-1',
+      deleted: true,
+      reopenedFindings: 1,
+    })
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({ hosts: [] })
+    vi.mocked(securityApi.collectHostSbom).mockResolvedValue({
+      dispatched: true,
+      message: 'dispatched',
+    })
+    vi.mocked(securityApi.updateHostSbomSettings).mockResolvedValue({
+      hostId: 'host-1',
+      sbomScanEnabled: false,
+    })
+    vi.mocked(securityApi.updateSecurityFindingStatus).mockImplementation(async (id, status) => ({
+      ...FINDING,
+      id,
+      status,
+    }))
   })
 
   it('renders the metric strip with severity counts and affected assets', async () => {
@@ -299,6 +355,215 @@ describe('SecurityAuditView', () => {
     expect(vi.mocked(securityApi.fetchSecuritySummary).mock.calls.length).toBeGreaterThanOrEqual(2)
     expect(vi.mocked(securityApi.fetchSecurityFindings).mock.calls.length).toBeGreaterThanOrEqual(2)
   })
+
+  // -----------------------------------------------------------------
+  // Trivy Security Scanning Enhancements
+  // -----------------------------------------------------------------
+
+  const KEV_FINDING: SecurityFindingDto = {
+    ...FINDING,
+    id: 'finding-kev',
+    cveId: 'CVE-2021-44228',
+    title: 'Log4Shell JNDI injection',
+    packageName: 'log4j-core',
+    isKev: true,
+    kevDueDate: '2021-12-24T00:00:00Z',
+    epssScore: 0.975,
+    epssPercentile: 0.99,
+    riskScore: 96,
+    cvssSource: 'nvd',
+    isInternetFacing: true,
+    exposedHostnames: ['app.chriskingdon.com'],
+  }
+
+  const MISCONFIG_FINDING: SecurityFindingDto = {
+    ...FINDING,
+    id: 'finding-misconfig',
+    assetType: 'workload',
+    assetId: 'home/kube-system/coredns',
+    assetName: 'kube-system/coredns',
+    cveId: null,
+    advisoryId: 'AVD-KSV-005',
+    findingType: 'misconfiguration',
+    severity: 'High',
+    packageName: 'coredns',
+    title: 'Container is running as root',
+    metadataJson: JSON.stringify({
+      resolution: 'Set securityContext.runAsNonRoot=true',
+      message: 'container running as root',
+    }),
+  }
+
+  it('renders KEV / Internet-Facing / Misconfig KPI tiles from the summary', async () => {
+    renderWithProviders(<SecurityAuditView />)
+
+    await waitFor(() => expect(screen.getByText('KEV:')).toBeInTheDocument())
+    expect(screen.getByText('Internet-Facing:')).toBeInTheDocument()
+    expect(screen.getByText('Misconfigs:')).toBeInTheDocument()
+  })
+
+  it('passes the KEV filter chip to the findings query', async () => {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByTestId('kev-filter-chip'))
+
+    await waitFor(() => {
+      const lastCall = vi.mocked(securityApi.fetchSecurityFindings).mock.calls.at(-1)?.[0]
+      expect(lastCall?.isKev).toBe(true)
+    })
+  })
+
+  it('passes the internet-facing filter chip to the findings query', async () => {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByTestId('internet-facing-filter-chip'))
+
+    await waitFor(() => {
+      const lastCall = vi.mocked(securityApi.fetchSecurityFindings).mock.calls.at(-1)?.[0]
+      expect(lastCall?.isInternetFacing).toBe(true)
+    })
+  })
+
+  it('passes the finding type filter to the findings query', async () => {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+
+    fireEvent.change(screen.getByTestId('finding-type-filter'), {
+      target: { value: 'misconfiguration' },
+    })
+
+    await waitFor(() => {
+      const lastCall = vi.mocked(securityApi.fetchSecurityFindings).mock.calls.at(-1)?.[0]
+      expect(lastCall?.findingType).toBe('misconfiguration')
+    })
+  })
+
+  it('renders KEV, risk score, and exposure badges on enriched findings', async () => {
+    vi.mocked(securityApi.fetchSecurityFindings).mockResolvedValue({
+      items: [KEV_FINDING, MISCONFIG_FINDING],
+      totalCount: 2,
+      page: 1,
+      pageSize: 25,
+    })
+
+    renderWithProviders(<SecurityAuditView />)
+
+    await waitFor(() =>
+      expect(screen.getAllByTestId('security-finding-row')).toHaveLength(2)
+    )
+
+    expect(screen.getAllByText('KEV').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('96').length).toBeGreaterThan(0) // risk pill
+    expect(screen.getAllByText('MISCONFIG').length).toBeGreaterThan(0)
+  })
+
+  it('uses the selected scan scope when Scan Now is clicked', async () => {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+
+    fireEvent.change(screen.getByTestId('scan-scope-select'), { target: { value: 'sbom' } })
+    fireEvent.click(screen.getByRole('button', { name: /Scan Now/i }))
+
+    await waitFor(() => expect(securityApi.triggerSecurityScan).toHaveBeenCalledWith('sbom'))
+  })
+
+  it('switches to the Suppression Rules and Host SBOMs tabs', async () => {
+    vi.mocked(securityApi.fetchSuppressionRules).mockResolvedValue([
+      {
+        id: 'rule-1',
+        matchType: 'cve',
+        matchValue: 'CVE-2005-1119',
+        assetId: null,
+        reason: 'No fix available for ancient advisory',
+        createdBy: 'admin',
+        createdAt: new Date().toISOString(),
+        expiresAt: null,
+        isActive: true,
+      },
+    ])
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [
+        {
+          hostId: 'host-1',
+          hostname: 'kube-host-01',
+          friendlyName: 'kube-host-01',
+          sbomScanEnabled: true,
+          syftVersion: '1.4.1',
+          hasSbom: true,
+          packageCount: 812,
+          compressedBytes: 204800,
+          uncompressedBytes: 1048576,
+          uploadedAt: new Date().toISOString(),
+          lastScannedAt: new Date().toISOString(),
+          sha256: 'abc',
+        },
+      ],
+    })
+
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+
+    fireEvent.click(screen.getByTestId('security-tab-rules'))
+    const rulesPanel = await screen.findByTestId('suppression-rules-panel')
+    expect(await within(rulesPanel).findByText('CVE-2005-1119')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByTestId('security-tab-sboms'))
+    const sbomPanel = await screen.findByTestId('host-sbom-panel')
+    expect((await within(sbomPanel).findAllByText('kube-host-01')).length).toBeGreaterThan(0)
+    expect(within(sbomPanel).getByText('812')).toBeInTheDocument()
+  })
+
+  it('captures an ignore reason and submits it with the status change', async () => {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() =>
+      expect(screen.getAllByTestId('security-finding-row')).toHaveLength(2)
+    )
+
+    fireEvent.click(screen.getAllByTestId('security-finding-row')[0])
+    const dialog = await screen.findByRole('dialog')
+
+    fireEvent.click(within(dialog).getByTestId('ignore-button'))
+    fireEvent.change(within(dialog).getByTestId('ignore-reason-input'), {
+      target: { value: 'Ancient unfixable advisory' },
+    })
+    fireEvent.click(within(dialog).getByTestId('confirm-ignore-button'))
+
+    await waitFor(() =>
+      expect(securityApi.updateSecurityFindingStatus).toHaveBeenCalledWith(
+        'finding-1',
+        'Ignored',
+        'Ancient unfixable advisory'
+      )
+    )
+  })
+
+  it('creates a suppression rule from the inspector shortcut', async () => {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() =>
+      expect(screen.getAllByTestId('security-finding-row')).toHaveLength(2)
+    )
+
+    fireEvent.click(screen.getAllByTestId('security-finding-row')[0])
+    const dialog = await screen.findByRole('dialog')
+
+    fireEvent.click(within(dialog).getByTestId('suppress-rule-button'))
+    fireEvent.change(within(dialog).getByTestId('rule-reason'), {
+      target: { value: 'Backported distro package, no upstream fix needed' },
+    })
+    fireEvent.click(within(dialog).getByTestId('create-rule-button'))
+
+    await waitFor(() =>
+      expect(securityApi.createSuppressionRule).toHaveBeenCalledWith(
+        expect.objectContaining({
+          matchType: 'cve',
+          matchValue: 'CVE-2026-0001',
+          reason: 'Backported distro package, no upstream fix needed',
+        })
+      )
+    )
+  })
 })
 
 describe('SecurityAuditSettingsCard', () => {
@@ -360,8 +625,29 @@ describe('SecurityAuditSettingsCard', () => {
         intervalHours: 24,
         notifyCriticalHigh: true,
         minSeverityToReport: 'Low',
+        enableSbomScanning: true,
+        enableK8sMisconfigScanning: true,
+        enableNvdEnrichment: true,
+        enableMsrcEnrichment: true,
+        autoResurfaceSuppressedOnKev: true,
       })
     )
     expect(await screen.findByText('Security audit settings saved.')).toBeInTheDocument()
+  })
+
+  it('saves the enhancement toggles when flipped by an Admin', async () => {
+    renderWithProviders(<SecurityAuditSettingsCard />)
+
+    const sbomSwitch = await screen.findByRole('switch', {
+      name: /Enable host SBOM scanning/i,
+    })
+    fireEvent.click(sbomSwitch)
+    fireEvent.click(screen.getByRole('button', { name: /Save Settings/i }))
+
+    await waitFor(() =>
+      expect(securityApi.updateSecurityAuditSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ enableSbomScanning: false })
+      )
+    )
   })
 })

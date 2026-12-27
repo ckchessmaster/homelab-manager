@@ -1834,7 +1834,7 @@ public class ControlPlaneMcpTools
     // --- Security Audit Engine tools ---
 
     [McpServerTool]
-    [Description("Get a security posture summary: open Critical/High/Medium/Low vulnerability counts, affected assets, fix-available count, newly detected findings, and the latest security scan run status.")]
+    [Description("Get a security posture summary: open Critical/High/Medium/Low vulnerability counts, CISA KEV-listed count, internet-facing count, Kubernetes misconfiguration count, rule-suppressed count, affected assets, fix-available count, newly detected findings, and the latest security scan run status.")]
     public async Task<object> GetSecuritySummary(CancellationToken ct = default)
     {
         if (_securityAuditService is null)
@@ -1854,19 +1854,27 @@ public class ControlPlaneMcpTools
             summary.NewSinceLastScan,
             summary.AffectedAssets,
             summary.FixAvailableCount,
+            summary.KevCount,
+            summary.InternetFacingCount,
+            summary.MisconfigCount,
+            summary.SuppressedCount,
             LastScan = summary.LastScan,
             TopAffectedAssets = assets.Take(10)
         };
     }
 
     [McpServerTool]
-    [Description("List security vulnerability findings (CVEs) with filters by asset type ('host', 'workload', 'helm_release', 'appliance'), severity, status ('Open', 'Resolved', 'Ignored'), free-text search, and fix availability.")]
+    [Description("List security findings (vulnerabilities and Kubernetes misconfigurations) with filters by asset type ('host', 'workload', 'helm_release', 'appliance'), severity, status ('Open', 'Resolved', 'Ignored'), finding type, CISA KEV listing, internet exposure, free-text search, and fix availability. Findings are sorted KEV-first, then composite risk score, then severity.")]
     public async Task<object> ListVulnerabilities(
         [Description("Filter by asset type: host, workload, helm_release, or appliance.")] string? assetType = null,
         [Description("Filter by severity: Critical, High, Medium, Low, or Unknown (comma-separated for multiple).")] string? severity = null,
         [Description("Filter by lifecycle status: Open (default), Resolved, or Ignored.")] string? status = null,
         [Description("Free-text search across title, package, asset name, CVE id, and advisory id.")] string? search = null,
         [Description("Only return findings where a fixed version / upgrade is available.")] bool? fixAvailable = null,
+        [Description("Filter by finding type: 'vulnerability' or 'misconfiguration'.")] string? findingType = null,
+        [Description("Only return findings listed in the CISA Known Exploited Vulnerabilities catalog.")] bool? kevOnly = null,
+        [Description("Only return findings on internet-facing assets (correlated with cached Cloudflare DNS / Ingress hostnames).")] bool? internetFacingOnly = null,
+        [Description("Include findings ignored by suppression rules alongside the requested status.")] bool includeSuppressed = false,
         [Description("Maximum number of findings to return (default 25, max 200).")] int limit = 25,
         CancellationToken ct = default)
     {
@@ -1879,6 +1887,10 @@ public class ControlPlaneMcpTools
             status: status,
             search: search,
             fixAvailable: fixAvailable,
+            findingType: findingType,
+            isKev: kevOnly,
+            isInternetFacing: internetFacingOnly,
+            includeSuppressed: includeSuppressed,
             page: 1,
             pageSize: Math.Clamp(limit, 1, 200),
             ct: ct);
@@ -1893,7 +1905,7 @@ public class ControlPlaneMcpTools
     [McpServerTool]
     [Description("Trigger an on-demand security audit scan across hosts, Kubernetes workloads/images, Helm releases, and OPNsense appliances. Returns the scan run details; poll with get_security_summary for completion.")]
     public async Task<object> TriggerSecurityScan(
-        [Description("Scan scope: 'all' (default), 'hosts', 'kubernetes', or 'appliances'.")] string? scope = null,
+        [Description("Scan scope: 'all' (default), 'hosts', 'kubernetes', 'appliances', 'sbom' (host SBOM collection + central trivy sbom pass), or 'misconfigs' (trivy k8s misconfiguration pass).")] string? scope = null,
         CancellationToken ct = default)
     {
         if (_securityAuditService is null)
@@ -1922,10 +1934,11 @@ public class ControlPlaneMcpTools
     }
 
     [McpServerTool]
-    [Description("Update the lifecycle status of a security finding: 'Ignored' (triage/snooze), 'Resolved' (acknowledge remediated), or 'Open' (reopen).")]
+    [Description("Update the lifecycle status of a security finding: 'Ignored' (triage/snooze, optional reason recorded), 'Resolved' (acknowledge remediated), or 'Open' (reopen).")]
     public async Task<object> UpdateVulnerabilityStatus(
         [Description("Unique GUID of the security finding to update.")] Guid findingId,
         [Description("New status: Open, Resolved, or Ignored.")] string status = "Ignored",
+        [Description("Optional justification recorded when ignoring a finding (max 500 chars).")] string? reason = null,
         CancellationToken ct = default)
     {
         if (_securityAuditService is null)
@@ -1933,7 +1946,7 @@ public class ControlPlaneMcpTools
 
         try
         {
-            var finding = await _securityAuditService.UpdateFindingStatusAsync(findingId, status, ct);
+            var finding = await _securityAuditService.UpdateFindingStatusAsync(findingId, status, reason, ct);
             return finding is null
                 ? new { success = false, error = $"Security finding '{findingId}' not found." }
                 : new { success = true, statusUpdatedBy = "AI Agent via MCP", finding };

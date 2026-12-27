@@ -22,6 +22,10 @@ public static class SecurityAuditEndpoints
             string? status,
             string? search,
             bool? fixAvailable,
+            string? findingType,
+            bool? isKev,
+            bool? isInternetFacing,
+            bool? includeSuppressed,
             int? page,
             int? pageSize,
             CancellationToken ct) =>
@@ -32,6 +36,10 @@ public static class SecurityAuditEndpoints
                 status: status,
                 search: search,
                 fixAvailable: fixAvailable,
+                findingType: findingType,
+                isKev: isKev,
+                isInternetFacing: isInternetFacing,
+                includeSuppressed: includeSuppressed ?? false,
                 page: page ?? 1,
                 pageSize: pageSize ?? 50,
                 ct: ct);
@@ -59,6 +67,15 @@ public static class SecurityAuditEndpoints
             return run is null ? Results.NotFound(new { message = $"Scan run '{id}' not found." }) : Results.Ok(run);
         });
 
+        group.MapGet("/suppression-rules", async (
+            ISecurityAuditService service,
+            bool? includeInactive,
+            CancellationToken ct) =>
+        {
+            var rules = await service.GetSuppressionRulesAsync(includeInactive ?? false, ct);
+            return Results.Ok(rules);
+        });
+
         var operatorGroup = app.MapGroup("/api/v1/security")
             .RequireAuthorization(AuthConstants.RequireOperator);
 
@@ -81,7 +98,7 @@ public static class SecurityAuditEndpoints
         {
             try
             {
-                var finding = await service.UpdateFindingStatusAsync(id, request.Status, ct);
+                var finding = await service.UpdateFindingStatusAsync(id, request.Status, request.Reason, ct);
                 return finding is null
                     ? Results.NotFound(new { message = $"Finding '{id}' not found." })
                     : Results.Ok(finding);
@@ -89,6 +106,61 @@ public static class SecurityAuditEndpoints
             catch (ArgumentException ex)
             {
                 return Results.BadRequest(new { message = ex.Message });
+            }
+        });
+
+        operatorGroup.MapPost("/suppression-rules", async (
+            CreateSuppressionRuleRequest request,
+            ISecurityAuditService service,
+            HttpContext http,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                var createdBy = ResolveActor(http);
+                var result = await service.CreateSuppressionRuleAsync(request, createdBy, ct);
+                return Results.Created($"/api/v1/security/suppression-rules/{result.Rule.Id}", result);
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { message = ex.Message });
+            }
+        });
+
+        operatorGroup.MapPatch("/suppression-rules/{id:guid}", async (
+            Guid id,
+            UpdateSuppressionRuleRequest request,
+            ISecurityAuditService service,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                var rule = await service.UpdateSuppressionRuleAsync(id, request, ct);
+                return Results.Ok(rule);
+            }
+            catch (KeyNotFoundException ex)
+            {
+                return Results.NotFound(new { message = ex.Message });
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { message = ex.Message });
+            }
+        });
+
+        operatorGroup.MapDelete("/suppression-rules/{id:guid}", async (
+            Guid id,
+            ISecurityAuditService service,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                var reopened = await service.DeleteSuppressionRuleAsync(id, ct);
+                return Results.Ok(new { id, deleted = true, reopenedFindings = reopened });
+            }
+            catch (KeyNotFoundException ex)
+            {
+                return Results.NotFound(new { message = ex.Message });
             }
         });
 
@@ -108,5 +180,18 @@ public static class SecurityAuditEndpoints
         }).RequireAuthorization(AuthConstants.RequireAdmin);
 
         return app;
+    }
+
+    /// <summary>
+    /// Best-effort actor identity for audit trails: OIDC claim when present,
+    /// otherwise the API-key/PAT scheme marker.
+    /// </summary>
+    private static string ResolveActor(HttpContext http)
+    {
+        var name = http.User.Identity?.Name
+                   ?? http.User.FindFirst("preferred_username")?.Value
+                   ?? http.User.FindFirst("email")?.Value;
+
+        return string.IsNullOrWhiteSpace(name) ? "Authenticated User" : name;
     }
 }

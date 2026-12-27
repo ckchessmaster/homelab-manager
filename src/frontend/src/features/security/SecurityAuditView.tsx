@@ -17,6 +17,10 @@ import {
   SearchX,
   Clock,
   X,
+  Globe,
+  Wrench,
+  Ban,
+  FileArchive,
 } from 'lucide-react'
 import { MetricStrip } from '../../components/ui/metric-strip'
 import {
@@ -40,6 +44,8 @@ import { RoleGate } from '../auth/RoleGate'
 import { useIsMobile } from '../../hooks/useMediaQuery'
 import { SecuritySeverityBadge } from './SecuritySeverityBadge'
 import { VulnerabilityInspectorSheet } from './VulnerabilityInspectorSheet'
+import { SuppressionRulesPanel } from './SuppressionRulesPanel'
+import { HostSbomStatusPanel } from './HostSbomStatusPanel'
 import {
   SECURITY_ASSET_SUMMARIES_QUERY_KEY,
   SECURITY_QUERY_KEY,
@@ -54,8 +60,10 @@ import {
   SECURITY_ASSET_TYPES,
   type SecurityAssetType,
   type SecurityFindingDto,
+  type SecurityFindingType,
   type SecuritySeverity,
   type FindingStatus,
+  type ScanScope,
 } from '../../api/security'
 import type { NavTab } from '../../components/layout/AppSidebar'
 
@@ -84,6 +92,17 @@ const STATUS_BADGE_VARIANT: Record<FindingStatus, 'destructive' | 'success' | 'd
   Ignored: 'default',
 }
 
+type SecurityTab = 'findings' | 'rules' | 'sboms'
+
+const SCAN_SCOPES: { value: ScanScope; label: string }[] = [
+  { value: 'all', label: 'All' },
+  { value: 'hosts', label: 'Hosts' },
+  { value: 'kubernetes', label: 'Kubernetes' },
+  { value: 'sbom', label: 'SBOMs' },
+  { value: 'misconfigs', label: 'Misconfigs' },
+  { value: 'appliances', label: 'Appliances' },
+]
+
 function formatRelativeTime(iso?: string | null): string {
   if (!iso) return 'Never'
   try {
@@ -109,20 +128,37 @@ function useDebouncedValue<T>(value: T, delayMs = 350): T {
   return debounced
 }
 
+/** Composite risk score pill (0-100) shared by desktop rows and mobile cards. */
+function RiskPill({ score }: { score?: number }) {
+  if (score === undefined || score === null || score <= 0) return null
+  const variant = score >= 70 ? 'destructive' : score >= 40 ? 'warning' : 'info'
+  return (
+    <Badge variant={variant} className="text-[9px] px-1.5 py-0 font-mono shrink-0" title="Composite exploitability risk score">
+      {score}
+    </Badge>
+  )
+}
+
 export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
+  // Sub-view tabs
+  const [activeTab, setActiveTab] = useState<SecurityTab>('findings')
+
   // Filters
   const [searchTerm, setSearchTerm] = useState('')
   const [assetType, setAssetType] = useState<SecurityAssetType | ''>('')
   const [selectedSeverities, setSelectedSeverities] = useState<SecuritySeverity[]>([])
   const [status, setStatus] = useState<FindingStatus>('Open')
   const [fixAvailable, setFixAvailable] = useState<'' | 'true'>('')
+  const [findingType, setFindingType] = useState<SecurityFindingType | ''>('')
+  const [kevOnly, setKevOnly] = useState(false)
+  const [internetFacingOnly, setInternetFacingOnly] = useState(false)
   const [page, setPage] = useState(1)
   const [pageSize] = useState(25)
 
   const debouncedSearch = useDebouncedValue(searchTerm)
 
   // Reset to first page when filters change
-  const filterKey = `${debouncedSearch}|${assetType}|${selectedSeverities.join(',')}|${status}|${fixAvailable}|${pageSize}`
+  const filterKey = `${debouncedSearch}|${assetType}|${selectedSeverities.join(',')}|${status}|${fixAvailable}|${findingType}|${kevOnly}|${internetFacingOnly}|${pageSize}`
   const [prevFilterKey, setPrevFilterKey] = useState(filterKey)
   if (prevFilterKey !== filterKey) {
     setPrevFilterKey(filterKey)
@@ -137,6 +173,9 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
     status,
     search: debouncedSearch || undefined,
     fixAvailable: fixAvailable === 'true' ? true : undefined,
+    findingType: findingType || undefined,
+    isKev: kevOnly ? true : undefined,
+    isInternetFacing: internetFacingOnly ? true : undefined,
     page,
     pageSize,
   })
@@ -144,6 +183,7 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
   const queryClient = useQueryClient()
   const triggerScanMutation = useTriggerSecurityScan()
   const [scanNotice, setScanNotice] = useState<string | null>(null)
+  const [scanScope, setScanScope] = useState<ScanScope>('all')
 
   const summaryQuery = useSecuritySummary({
     refetchInterval: (data) => (data?.lastScan?.status === 'Running' ? 10000 : false),
@@ -205,7 +245,7 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
   const handleScanNow = async () => {
     setScanNotice(null)
     try {
-      const result = await triggerScanMutation.mutateAsync('all')
+      const result = await triggerScanMutation.mutateAsync(scanScope)
       setScanNotice(result.message || 'Security scan dispatched. Results will appear as the scan completes.')
       setTimeout(() => setScanNotice(null), 8000)
     } catch (err) {
@@ -222,10 +262,34 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
     setSelectedSeverities([])
     setStatus('Open')
     setFixAvailable('')
+    setFindingType('')
+    setKevOnly(false)
+    setInternetFacingOnly(false)
   }
 
   const hasActiveFilters =
-    Boolean(searchTerm) || Boolean(assetType) || selectedSeverities.length > 0 || fixAvailable !== '' || status !== 'Open'
+    Boolean(searchTerm) ||
+    Boolean(assetType) ||
+    selectedSeverities.length > 0 ||
+    fixAvailable !== '' ||
+    Boolean(findingType) ||
+    kevOnly ||
+    internetFacingOnly ||
+    status !== 'Open'
+
+  const kevCount = summary?.kevCount ?? 0
+  const internetFacingCount = summary?.internetFacingCount ?? 0
+  const misconfigCount = summary?.misconfigCount ?? 0
+
+  const tabs = useMemo(
+    () =>
+      [
+        { id: 'findings' as const, label: 'Findings', icon: ShieldAlert },
+        { id: 'rules' as const, label: 'Suppression Rules', icon: Ban },
+        { id: 'sboms' as const, label: 'Host SBOMs', icon: FileArchive },
+      ],
+    []
+  )
 
   return (
     <div className="space-y-4 w-full max-w-[1700px] mx-auto" data-testid="security-audit-view">
@@ -260,6 +324,36 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
             subtext: 'Open medium severity findings',
           },
           {
+            id: 'kev',
+            label: 'KEV',
+            value: kevCount,
+            icon: Flame,
+            iconColor: kevCount > 0 ? 'text-rose-400' : 'text-zinc-500',
+            badge: kevCount > 0 ? 'Exploited' : undefined,
+            badgeVariant: 'destructive',
+            badgeDot: kevCount > 0,
+            subtext: 'Open findings listed in the CISA KEV catalog',
+            onClick: kevCount > 0 ? () => { setKevOnly(true); setActiveTab('findings') } : undefined,
+          },
+          {
+            id: 'internet-facing',
+            label: 'Internet-Facing',
+            value: internetFacingCount,
+            icon: Globe,
+            iconColor: internetFacingCount > 0 ? 'text-amber-400' : 'text-zinc-500',
+            subtext: 'Open findings on publicly exposed assets',
+            onClick: internetFacingCount > 0 ? () => { setInternetFacingOnly(true); setActiveTab('findings') } : undefined,
+          },
+          {
+            id: 'misconfigs',
+            label: 'Misconfigs',
+            value: misconfigCount,
+            icon: Wrench,
+            iconColor: misconfigCount > 0 ? 'text-purple-400' : 'text-zinc-500',
+            subtext: 'Open Kubernetes misconfiguration findings',
+            onClick: misconfigCount > 0 ? () => { setFindingType('misconfiguration'); setActiveTab('findings') } : undefined,
+          },
+          {
             id: 'affected-assets',
             label: 'Affected Assets',
             value: summary?.affectedAssets ?? 0,
@@ -283,356 +377,486 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
         ]}
       />
 
-      {/* Filter Toolbar */}
-      <TableToolbar>
-        <TableToolbarGroup className="flex-1">
-          <TableToolbarSearch
-            placeholder="Search CVE, package, title, asset..."
-            value={searchTerm}
-            onChange={setSearchTerm}
-          />
-
-          <div className="w-36">
-            <Select
-              value={assetType}
-              onChange={(e) => setAssetType(e.target.value as SecurityAssetType | '')}
-              aria-label="Filter by asset type"
-              className="bg-zinc-950/80 h-9 text-xs"
+      {/* Sub-view tabs */}
+      <div className="flex items-center gap-1 border-b border-zinc-800" role="tablist" aria-label="Security audit sections">
+        {tabs.map((tab) => {
+          const TabIcon = tab.icon
+          const isActive = activeTab === tab.id
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              onClick={() => setActiveTab(tab.id)}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium border-b-2 -mb-px transition-colors cursor-pointer min-h-[44px] ${
+                isActive
+                  ? 'border-sky-500 text-sky-300'
+                  : 'border-transparent text-zinc-500 hover:text-zinc-300'
+              }`}
+              data-testid={`security-tab-${tab.id}`}
             >
-              <option value="">All Asset Types</option>
-              {SECURITY_ASSET_TYPES.map((type) => (
-                <option key={type} value={type}>
-                  {ASSET_TYPE_LABELS[type]}
-                </option>
-              ))}
-            </Select>
-          </div>
+              <TabIcon className="h-3.5 w-3.5" />
+              {tab.label}
+            </button>
+          )
+        })}
+      </div>
 
-          <div className="w-32">
-            <Select
-              value={status}
-              onChange={(e) => setStatus(e.target.value as FindingStatus)}
-              aria-label="Filter by finding status"
-              className="bg-zinc-950/80 h-9 text-xs"
-            >
-              <option value="Open">Open</option>
-              <option value="Resolved">Resolved</option>
-              <option value="Ignored">Ignored</option>
-            </Select>
-          </div>
+      {activeTab === 'rules' && <SuppressionRulesPanel />}
 
-          {/* Severity multi-select chips */}
-          <div
-            className="flex items-center gap-1 overflow-x-auto scrollbar-none max-w-full"
-            role="group"
-            aria-label="Filter by severity"
-          >
-            {SECURITY_SEVERITIES.filter((s) => s !== 'Unknown').map((severity) => {
-              const isSelected = selectedSeverities.includes(severity)
-              return (
+      {activeTab === 'sboms' && <HostSbomStatusPanel />}
+
+      {activeTab === 'findings' && (
+        <>
+          {/* Filter Toolbar */}
+          <TableToolbar>
+            <TableToolbarGroup className="flex-1">
+              <TableToolbarSearch
+                placeholder="Search CVE, package, title, asset..."
+                value={searchTerm}
+                onChange={setSearchTerm}
+              />
+
+              <div className="w-36">
+                <Select
+                  value={assetType}
+                  onChange={(e) => setAssetType(e.target.value as SecurityAssetType | '')}
+                  aria-label="Filter by asset type"
+                  className="bg-zinc-950/80 h-9 text-xs"
+                >
+                  <option value="">All Asset Types</option>
+                  {SECURITY_ASSET_TYPES.map((type) => (
+                    <option key={type} value={type}>
+                      {ASSET_TYPE_LABELS[type]}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+
+              <div className="w-32">
+                <Select
+                  value={status}
+                  onChange={(e) => setStatus(e.target.value as FindingStatus)}
+                  aria-label="Filter by finding status"
+                  className="bg-zinc-950/80 h-9 text-xs"
+                >
+                  <option value="Open">Open</option>
+                  <option value="Resolved">Resolved</option>
+                  <option value="Ignored">Ignored</option>
+                </Select>
+              </div>
+
+              <div className="w-40">
+                <Select
+                  value={findingType}
+                  onChange={(e) => setFindingType(e.target.value as SecurityFindingType | '')}
+                  aria-label="Filter by finding type"
+                  data-testid="finding-type-filter"
+                  className="bg-zinc-950/80 h-9 text-xs"
+                >
+                  <option value="">All Types</option>
+                  <option value="vulnerability">Vulnerabilities</option>
+                  <option value="misconfiguration">Misconfigurations</option>
+                </Select>
+              </div>
+
+              {/* Severity multi-select chips */}
+              <div
+                className="flex items-center gap-1 overflow-x-auto scrollbar-none max-w-full"
+                role="group"
+                aria-label="Filter by severity"
+              >
+                {SECURITY_SEVERITIES.filter((s) => s !== 'Unknown').map((severity) => {
+                  const isSelected = selectedSeverities.includes(severity)
+                  return (
+                    <button
+                      key={severity}
+                      type="button"
+                      onClick={() => handleToggleSeverity(severity)}
+                      aria-pressed={isSelected}
+                      className={`px-2.5 py-1.5 rounded-full text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap min-h-[32px] ${
+                        isSelected
+                          ? 'bg-zinc-800 text-zinc-100 border-zinc-600 shadow-xs'
+                          : 'bg-zinc-950/60 text-zinc-400 border-zinc-800 hover:text-zinc-200 hover:border-zinc-700'
+                      }`}
+                    >
+                      {severity}
+                    </button>
+                  )
+                })}
+
+                {/* Exploitability/exposure toggle chips */}
                 <button
-                  key={severity}
                   type="button"
-                  onClick={() => handleToggleSeverity(severity)}
-                  aria-pressed={isSelected}
-                  className={`px-2.5 py-1.5 rounded-full text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap min-h-[32px] ${
-                    isSelected
-                      ? 'bg-zinc-800 text-zinc-100 border-zinc-600 shadow-xs'
+                  onClick={() => setKevOnly((v) => !v)}
+                  aria-pressed={kevOnly}
+                  data-testid="kev-filter-chip"
+                  className={`px-2.5 py-1.5 rounded-full text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap min-h-[32px] inline-flex items-center gap-1 ${
+                    kevOnly
+                      ? 'bg-rose-950/60 text-rose-200 border-rose-800/80 shadow-xs'
                       : 'bg-zinc-950/60 text-zinc-400 border-zinc-800 hover:text-zinc-200 hover:border-zinc-700'
                   }`}
                 >
-                  {severity}
+                  <Flame className="h-3 w-3" />
+                  KEV
                 </button>
-              )
-            })}
-          </div>
 
-          <div className="w-36">
-            <Select
-              value={fixAvailable}
-              onChange={(e) => setFixAvailable(e.target.value as '' | 'true')}
-              aria-label="Filter by fix availability"
-              className="bg-zinc-950/80 h-9 text-xs"
-            >
-              <option value="">Fix: Any</option>
-              <option value="true">Fix Available</option>
-            </Select>
-          </div>
+                <button
+                  type="button"
+                  onClick={() => setInternetFacingOnly((v) => !v)}
+                  aria-pressed={internetFacingOnly}
+                  data-testid="internet-facing-filter-chip"
+                  className={`px-2.5 py-1.5 rounded-full text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap min-h-[32px] inline-flex items-center gap-1 ${
+                    internetFacingOnly
+                      ? 'bg-amber-950/60 text-amber-200 border-amber-800/80 shadow-xs'
+                      : 'bg-zinc-950/60 text-zinc-400 border-zinc-800 hover:text-zinc-200 hover:border-zinc-700'
+                  }`}
+                >
+                  <Globe className="h-3 w-3" />
+                  Internet-Facing
+                </button>
+              </div>
 
-          {hasActiveFilters && (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={clearFilters}
-              className="text-xs text-zinc-400 hover:text-zinc-200 h-8"
-            >
-              <X className="h-3.5 w-3.5" />
-              Clear
-            </Button>
-          )}
-        </TableToolbarGroup>
+              <div className="w-36">
+                <Select
+                  value={fixAvailable}
+                  onChange={(e) => setFixAvailable(e.target.value as '' | 'true')}
+                  aria-label="Filter by fix availability"
+                  className="bg-zinc-950/80 h-9 text-xs"
+                >
+                  <option value="">Fix: Any</option>
+                  <option value="true">Hide Unfixable</option>
+                </Select>
+              </div>
 
-        <TableToolbarActions>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              void summaryQuery.refetch()
-              void findingsQuery.refetch()
-              void scansQuery.refetch()
-            }}
-            disabled={summaryQuery.isFetching || findingsQuery.isFetching}
-            title="Refresh security audit data"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${summaryQuery.isFetching || findingsQuery.isFetching ? 'animate-spin' : ''}`}
-            />
-          </Button>
-
-          <RoleGate requiredRole="Operator" mode="disable">
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={handleScanNow}
-              isLoading={triggerScanMutation.isPending}
-              disabled={isScanRunning || triggerScanMutation.isPending}
-              className="gap-1.5 min-h-[44px] sm:min-h-0"
-              title={
-                isScanRunning
-                  ? 'A security scan is already running'
-                  : 'Trigger a full security audit scan now'
-              }
-            >
-              {isScanRunning ? (
-                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <ShieldCheck className="h-4 w-4" />
+              {hasActiveFilters && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={clearFilters}
+                  className="text-xs text-zinc-400 hover:text-zinc-200 h-8"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Clear
+                </Button>
               )}
-              <span>{isScanRunning ? 'Scanning...' : 'Scan Now'}</span>
-            </Button>
-          </RoleGate>
-        </TableToolbarActions>
-      </TableToolbar>
+            </TableToolbarGroup>
 
-      {/* Scan dispatch feedback */}
-      {scanNotice && (
-        <div className="p-3 bg-sky-950/60 border border-sky-800/80 rounded-xl text-xs text-sky-200 flex items-center justify-between gap-2 animate-in fade-in">
-          <span>{scanNotice}</span>
-          <button
-            type="button"
-            onClick={() => setScanNotice(null)}
-            className="text-sky-400 hover:text-sky-200 p-1 rounded hover:bg-sky-900/40 transition-colors min-w-[32px] min-h-[32px] flex items-center justify-center"
-            aria-label="Dismiss notice"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
+            <TableToolbarActions>
+              <div className="w-32">
+                <Select
+                  value={scanScope}
+                  onChange={(e) => setScanScope(e.target.value as ScanScope)}
+                  aria-label="Scan scope"
+                  data-testid="scan-scope-select"
+                  className="bg-zinc-950/80 h-9 text-xs"
+                  disabled={isScanRunning}
+                >
+                  {SCAN_SCOPES.map((scope) => (
+                    <option key={scope.value} value={scope.value}>
+                      Scope: {scope.label}
+                    </option>
+                  ))}
+                </Select>
+              </div>
 
-      {/* Findings List */}
-      {findingsQuery.isLoading ? (
-        <div className="p-12 text-center border border-zinc-800 rounded-xl bg-zinc-900/30">
-          <RefreshCw className="h-6 w-6 animate-spin mx-auto text-sky-400 mb-2" />
-          <p className="text-sm text-zinc-400">Loading security findings...</p>
-        </div>
-      ) : findingsQuery.isError ? (
-        <div className="p-8 text-center border border-rose-800/60 rounded-xl bg-rose-950/20 text-rose-300">
-          <ShieldAlert className="h-6 w-6 mx-auto text-rose-400 mb-2" />
-          <p className="text-sm font-medium">Failed to load security findings</p>
-          <p className="text-xs text-rose-400 mt-1">
-            {findingsQuery.error instanceof Error ? findingsQuery.error.message : 'Network error'}
-          </p>
-          <Button variant="outline" size="sm" onClick={() => void findingsQuery.refetch()} className="mt-4">
-            Try Again
-          </Button>
-        </div>
-      ) : items.length === 0 ? (
-        <div className="p-12 text-center border border-zinc-800 rounded-xl bg-zinc-900/30">
-          {hasActiveFilters ? (
-            <SearchX className="h-10 w-10 mx-auto text-zinc-600 mb-3" />
-          ) : (
-            <ShieldCheck className="h-10 w-10 mx-auto text-emerald-500/70 mb-3" />
-          )}
-          <h3 className="text-base font-medium text-zinc-200">
-            {hasActiveFilters ? 'No findings match your filters' : 'No open security findings'}
-          </h3>
-          <p className="text-xs text-zinc-400 max-w-sm mx-auto mt-1 mb-4">
-            {hasActiveFilters
-              ? 'Try broadening the severity, status, or asset type filters.'
-              : 'The fleet is clean, or no scan has completed yet. Trigger a scan to audit hosts, workloads, and appliances.'}
-          </p>
-          {hasActiveFilters && (
-            <Button variant="outline" size="sm" onClick={clearFilters}>
-              Clear Filters
-            </Button>
-          )}
-        </div>
-      ) : isMobile ? (
-        /* Mobile compact list cards (<768px) */
-        <div className="space-y-2.5 md:hidden" data-testid="security-mobile-cards">
-          {items.map((finding) => (
-            <button
-              key={finding.id}
-              type="button"
-              onClick={() => setInspectedFinding(finding)}
-              className="w-full text-left p-3.5 rounded-xl border bg-zinc-900/60 border-zinc-800/80 hover:border-zinc-700/80 active:bg-zinc-800/60 transition-all cursor-pointer space-y-2 shadow-xs min-h-[44px]"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <SecuritySeverityBadge severity={finding.severity} size="inline" />
-                  <span className="text-xs font-semibold text-zinc-100 truncate">
-                    {finding.cveId || finding.advisoryId || finding.packageName}
-                  </span>
-                  {finding.isNew && (
-                    <Badge variant="warning" className="text-[9px] px-1.5 py-0 shrink-0">
-                      NEW
-                    </Badge>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  void summaryQuery.refetch()
+                  void findingsQuery.refetch()
+                  void scansQuery.refetch()
+                }}
+                disabled={summaryQuery.isFetching || findingsQuery.isFetching}
+                title="Refresh security audit data"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${summaryQuery.isFetching || findingsQuery.isFetching ? 'animate-spin' : ''}`}
+                />
+              </Button>
+
+              <RoleGate requiredRole="Operator" mode="disable">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={handleScanNow}
+                  isLoading={triggerScanMutation.isPending}
+                  disabled={isScanRunning || triggerScanMutation.isPending}
+                  className="gap-1.5 min-h-[44px] sm:min-h-0"
+                  title={
+                    isScanRunning
+                      ? 'A security scan is already running'
+                      : 'Trigger a security audit scan now'
+                  }
+                >
+                  {isScanRunning ? (
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <ShieldCheck className="h-4 w-4" />
                   )}
-                </div>
-                <Badge variant={STATUS_BADGE_VARIANT[finding.status]} className="text-[10px] px-1.5 py-0 shrink-0">
-                  {finding.status}
-                </Badge>
-              </div>
-              <p className="text-[11px] text-zinc-300 line-clamp-2">{finding.title}</p>
-              <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-500">
-                <span className="inline-flex items-center gap-1 min-w-0">
-                  {(() => {
-                    const Icon = ASSET_TYPE_ICONS[finding.assetType]
-                    return <Icon className="h-3 w-3 shrink-0" />
-                  })()}
-                  <span className="truncate">{finding.assetName}</span>
-                </span>
-                <span className="shrink-0">{formatRelativeTime(finding.lastSeenAt)}</span>
-              </div>
-            </button>
-          ))}
-        </div>
-      ) : (
-        /* Desktop DataTable (>=768px) */
-        <div className="hidden md:block">
-          <Table containerClassName="min-h-[280px]">
-            <TableHeader>
-              <TableRow>
-                <TableHead className="w-28">Severity</TableHead>
-                <TableHead>Finding</TableHead>
-                <TableHead>Package</TableHead>
-                <TableHead>Asset</TableHead>
-                <TableHead className="w-28">Status</TableHead>
-                <TableHead className="w-32">Last Seen</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {items.map((finding) => {
-                const AssetIcon = ASSET_TYPE_ICONS[finding.assetType]
-                return (
-                  <TableRow
-                    key={finding.id}
-                    className="cursor-pointer"
-                    onClick={() => setInspectedFinding(finding)}
-                    data-testid="security-finding-row"
-                  >
-                    <TableCell>
-                      <div className="flex items-center gap-1.5">
-                        <SecuritySeverityBadge severity={finding.severity} size="inline" />
-                        {finding.isNew && (
-                          <Badge variant="warning" className="text-[9px] px-1.5 py-0">
-                            NEW
-                          </Badge>
-                        )}
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <div className="min-w-0">
-                        <div className="font-mono text-xs text-zinc-300">
-                          {finding.cveId || finding.advisoryId || '—'}
-                        </div>
-                        <div className="text-sm text-zinc-100 truncate max-w-[380px]" title={finding.title}>
-                          {finding.title}
-                        </div>
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <div className="min-w-0">
-                        <div className="font-mono text-xs text-zinc-200 truncate max-w-[180px]" title={finding.packageName}>
-                          {finding.packageName}
-                        </div>
-                        <div className="text-[11px] text-zinc-500 font-mono">
-                          {finding.installedVersion || '?'}
-                          {finding.fixedVersion && (
-                            <span className="text-emerald-400"> → {finding.fixedVersion}</span>
-                          )}
-                        </div>
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <AssetIcon className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
-                        <div className="min-w-0">
-                          <div className="text-xs text-zinc-200 truncate max-w-[160px]" title={finding.assetName}>
-                            {finding.assetName}
-                          </div>
-                          <div className="text-[10px] text-zinc-500">{ASSET_TYPE_LABELS[finding.assetType]}</div>
-                        </div>
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <Badge variant={STATUS_BADGE_VARIANT[finding.status]} className="text-[10px] px-1.5 py-0">
-                        {finding.status}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className="text-xs text-zinc-400 whitespace-nowrap">
-                      {formatRelativeTime(finding.lastSeenAt)}
-                    </TableCell>
+                  <span>{isScanRunning ? 'Scanning...' : 'Scan Now'}</span>
+                </Button>
+              </RoleGate>
+            </TableToolbarActions>
+          </TableToolbar>
+
+          {/* Scan dispatch feedback */}
+          {scanNotice && (
+            <div className="p-3 bg-sky-950/60 border border-sky-800/80 rounded-xl text-xs text-sky-200 flex items-center justify-between gap-2 animate-in fade-in">
+              <span>{scanNotice}</span>
+              <button
+                type="button"
+                onClick={() => setScanNotice(null)}
+                className="text-sky-400 hover:text-sky-200 p-1 rounded hover:bg-sky-900/40 transition-colors min-w-[32px] min-h-[32px] flex items-center justify-center"
+                aria-label="Dismiss notice"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Findings List */}
+          {findingsQuery.isLoading ? (
+            <div className="p-12 text-center border border-zinc-800 rounded-xl bg-zinc-900/30">
+              <RefreshCw className="h-6 w-6 animate-spin mx-auto text-sky-400 mb-2" />
+              <p className="text-sm text-zinc-400">Loading security findings...</p>
+            </div>
+          ) : findingsQuery.isError ? (
+            <div className="p-8 text-center border border-rose-800/60 rounded-xl bg-rose-950/20 text-rose-300">
+              <ShieldAlert className="h-6 w-6 mx-auto text-rose-400 mb-2" />
+              <p className="text-sm font-medium">Failed to load security findings</p>
+              <p className="text-xs text-rose-400 mt-1">
+                {findingsQuery.error instanceof Error ? findingsQuery.error.message : 'Network error'}
+              </p>
+              <Button variant="outline" size="sm" onClick={() => void findingsQuery.refetch()} className="mt-4">
+                Try Again
+              </Button>
+            </div>
+          ) : items.length === 0 ? (
+            <div className="p-12 text-center border border-zinc-800 rounded-xl bg-zinc-900/30">
+              {hasActiveFilters ? (
+                <SearchX className="h-10 w-10 mx-auto text-zinc-600 mb-3" />
+              ) : (
+                <ShieldCheck className="h-10 w-10 mx-auto text-emerald-500/70 mb-3" />
+              )}
+              <h3 className="text-base font-medium text-zinc-200">
+                {hasActiveFilters ? 'No findings match your filters' : 'No open security findings'}
+              </h3>
+              <p className="text-xs text-zinc-400 max-w-sm mx-auto mt-1 mb-4">
+                {hasActiveFilters
+                  ? 'Try broadening the severity, status, or asset type filters.'
+                  : 'The fleet is clean, or no scan has completed yet. Trigger a scan to audit hosts, workloads, and appliances.'}
+              </p>
+              {hasActiveFilters && (
+                <Button variant="outline" size="sm" onClick={clearFilters}>
+                  Clear Filters
+                </Button>
+              )}
+            </div>
+          ) : isMobile ? (
+            /* Mobile compact list cards (<768px) */
+            <div className="space-y-2.5 md:hidden" data-testid="security-mobile-cards">
+              {items.map((finding) => (
+                <button
+                  key={finding.id}
+                  type="button"
+                  onClick={() => setInspectedFinding(finding)}
+                  className="w-full text-left p-3.5 rounded-xl border bg-zinc-900/60 border-zinc-800/80 hover:border-zinc-700/80 active:bg-zinc-800/60 transition-all cursor-pointer space-y-2 shadow-xs min-h-[44px]"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                      <SecuritySeverityBadge severity={finding.severity} size="inline" />
+                      <RiskPill score={finding.riskScore} />
+                      <span className="text-xs font-semibold text-zinc-100 truncate">
+                        {finding.cveId || finding.advisoryId || finding.packageName}
+                      </span>
+                      {finding.isKev && (
+                        <Badge variant="destructive" className="text-[9px] px-1.5 py-0 shrink-0">
+                          KEV
+                        </Badge>
+                      )}
+                      {finding.isInternetFacing && (
+                        <Globe className="h-3 w-3 text-amber-400 shrink-0" aria-label="Internet-facing" />
+                      )}
+                      {finding.findingType === 'misconfiguration' && (
+                        <Badge variant="purple" className="text-[9px] px-1.5 py-0 shrink-0">
+                          MISCONFIG
+                        </Badge>
+                      )}
+                      {finding.isNew && (
+                        <Badge variant="warning" className="text-[9px] px-1.5 py-0 shrink-0">
+                          NEW
+                        </Badge>
+                      )}
+                    </div>
+                    <Badge variant={STATUS_BADGE_VARIANT[finding.status]} className="text-[10px] px-1.5 py-0 shrink-0">
+                      {finding.status}
+                    </Badge>
+                  </div>
+                  <p className="text-[11px] text-zinc-300 line-clamp-2">{finding.title}</p>
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-500">
+                    <span className="inline-flex items-center gap-1 min-w-0">
+                      {(() => {
+                        const Icon = ASSET_TYPE_ICONS[finding.assetType]
+                        return <Icon className="h-3 w-3 shrink-0" />
+                      })()}
+                      <span className="truncate">{finding.assetName}</span>
+                    </span>
+                    <span className="shrink-0">{formatRelativeTime(finding.lastSeenAt)}</span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          ) : (
+            /* Desktop DataTable (>=768px) */
+            <div className="hidden md:block">
+              <Table containerClassName="min-h-[280px]">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-32">Severity</TableHead>
+                    <TableHead>Finding</TableHead>
+                    <TableHead>Package</TableHead>
+                    <TableHead>Asset</TableHead>
+                    <TableHead className="w-28">Status</TableHead>
+                    <TableHead className="w-32">Last Seen</TableHead>
                   </TableRow>
-                )
-              })}
-            </TableBody>
-          </Table>
-        </div>
-      )}
+                </TableHeader>
+                <TableBody>
+                  {items.map((finding) => {
+                    const AssetIcon = ASSET_TYPE_ICONS[finding.assetType]
+                    return (
+                      <TableRow
+                        key={finding.id}
+                        className="cursor-pointer"
+                        onClick={() => setInspectedFinding(finding)}
+                        data-testid="security-finding-row"
+                      >
+                        <TableCell>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <SecuritySeverityBadge severity={finding.severity} size="inline" />
+                            <RiskPill score={finding.riskScore} />
+                            {finding.isKev && (
+                              <Badge
+                                variant="destructive"
+                                className="text-[9px] px-1.5 py-0"
+                                title="CISA Known Exploited Vulnerability"
+                              >
+                                KEV
+                              </Badge>
+                            )}
+                            {finding.isInternetFacing && (
+                              <span title="Exposed via public Cloudflare/Ingress hostname">
+                                <Globe className="h-3 w-3 text-amber-400" aria-label="Internet-facing" />
+                              </span>
+                            )}
+                            {finding.findingType === 'misconfiguration' && (
+                              <Badge variant="purple" className="text-[9px] px-1.5 py-0">
+                                MISCONFIG
+                              </Badge>
+                            )}
+                            {finding.isNew && (
+                              <Badge variant="warning" className="text-[9px] px-1.5 py-0">
+                                NEW
+                              </Badge>
+                            )}
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <div className="min-w-0">
+                            <div className="font-mono text-xs text-zinc-300">
+                              {finding.cveId || finding.advisoryId || '—'}
+                            </div>
+                            <div className="text-sm text-zinc-100 truncate max-w-[380px]" title={finding.title}>
+                              {finding.title}
+                            </div>
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <div className="min-w-0">
+                            <div className="font-mono text-xs text-zinc-200 truncate max-w-[180px]" title={finding.packageName}>
+                              {finding.packageName}
+                            </div>
+                            <div className="text-[11px] text-zinc-500 font-mono">
+                              {finding.installedVersion || '?'}
+                              {finding.fixedVersion && (
+                                <span className="text-emerald-400"> → {finding.fixedVersion}</span>
+                              )}
+                            </div>
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <AssetIcon className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+                            <div className="min-w-0">
+                              <div className="text-xs text-zinc-200 truncate max-w-[160px]" title={finding.assetName}>
+                                {finding.assetName}
+                              </div>
+                              <div className="text-[10px] text-zinc-500">{ASSET_TYPE_LABELS[finding.assetType]}</div>
+                            </div>
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant={STATUS_BADGE_VARIANT[finding.status]} className="text-[10px] px-1.5 py-0">
+                            {finding.status}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="text-xs text-zinc-400 whitespace-nowrap">
+                          {formatRelativeTime(finding.lastSeenAt)}
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })}
+                </TableBody>
+              </Table>
+            </div>
+          )}
 
-      {/* Pagination Controls */}
-      {totalCount > 0 && (
-        <div className="flex flex-col sm:flex-row items-center justify-between gap-3 px-4 py-3 bg-zinc-900/60 border border-zinc-800/80 rounded-xl text-xs text-zinc-400 backdrop-blur-sm">
-          <span>
-            Showing <strong className="text-zinc-200 font-mono">{(page - 1) * pageSize + 1}</strong> to{' '}
-            <strong className="text-zinc-200 font-mono">{Math.min(page * pageSize, totalCount)}</strong> of{' '}
-            <strong className="text-zinc-200 font-mono">{totalCount}</strong> findings
-          </span>
-          <div className="flex items-center gap-1.5">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-              disabled={page <= 1}
-              className="h-8 px-2.5 text-xs text-zinc-300 disabled:opacity-40 gap-1"
-            >
-              <ChevronLeft className="h-3.5 w-3.5" />
-              Previous
-            </Button>
-            <span className="px-2 font-mono text-zinc-300">
-              Page {page} of {totalPages}
-            </span>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              disabled={page >= totalPages}
-              className="h-8 px-2.5 text-xs text-zinc-300 disabled:opacity-40 gap-1"
-            >
-              Next
-              <ChevronRight className="h-3.5 w-3.5" />
-            </Button>
-          </div>
-        </div>
-      )}
+          {/* Pagination Controls */}
+          {totalCount > 0 && (
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 px-4 py-3 bg-zinc-900/60 border border-zinc-800/80 rounded-xl text-xs text-zinc-400 backdrop-blur-sm">
+              <span>
+                Showing <strong className="text-zinc-200 font-mono">{(page - 1) * pageSize + 1}</strong> to{' '}
+                <strong className="text-zinc-200 font-mono">{Math.min(page * pageSize, totalCount)}</strong> of{' '}
+                <strong className="text-zinc-200 font-mono">{totalCount}</strong> findings
+              </span>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  disabled={page <= 1}
+                  className="h-8 px-2.5 text-xs text-zinc-300 disabled:opacity-40 gap-1"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  Previous
+                </Button>
+                <span className="px-2 font-mono text-zinc-300">
+                  Page {page} of {totalPages}
+                </span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={page >= totalPages}
+                  className="h-8 px-2.5 text-xs text-zinc-300 disabled:opacity-40 gap-1"
+                >
+                  Next
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </div>
+          )}
 
-      {/* Scan History */}
-      <ScanHistorySection
-        scans={scansQuery.data}
-        isLoading={scansQuery.isLoading}
-        isRunning={isScanRunning}
-      />
+          {/* Scan History */}
+          <ScanHistorySection
+            scans={scansQuery.data}
+            isLoading={scansQuery.isLoading}
+            isRunning={isScanRunning}
+          />
+        </>
+      )}
 
       {/* Finding Inspector */}
       <VulnerabilityInspectorSheet

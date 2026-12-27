@@ -51,4 +51,40 @@ public class SecurityAuditOptions
     /// (e.g. after an unexpected pod restart) and automatically marked 'Failed'.
     /// </summary>
     public int StaleRunTimeoutMinutes { get; set; } = 30;
+
+    // ------------------------------------------------------------------
+    // Trivy Security Scanning Enhancements
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Optional NVD API v2 key. When set, raises the NVD rate limit from
+    /// 5 requests/30s to 50 requests/30s (faster enrichment scans).
+    /// </summary>
+    public string? NvdApiKey { get; set; }
+
+    /// <summary>
+    /// Maximum uncached NVD lookups per scan run (bounds scan duration on
+    /// rate-limited anonymous access). Excess findings retry on the next scan.
+    /// </summary>
+    public int NvdMaxLookupsPerScan { get; set; } = 40;
+
+    /// <summary>
+    /// Maximum compressed SBOM upload size accepted from agents (bytes).
+    /// </summary>
+    public int MaxSbomUploadBytes { get; set; } = 25 * 1024 * 1024;
+
+    /// <summary>
+    /// Maximum inflated (decompressed) SBOM size (bytes); guards against gzip bombs.
+    /// </summary>
+    public long MaxSbomUncompressedBytes { get; set; } = 150L * 1024 * 1024;
+
+    /// <summary>
+    /// Enable the in-app `trivy k8s` misconfiguration scan for configured clusters.
+    /// </summary>
+    public bool TrivyK8sEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Per-cluster timeout (seconds) for `trivy k8s` misconfiguration scans.
+    /// </summary>
+    public int TrivyK8sTimeoutSeconds { get; set; } = 180;
 }

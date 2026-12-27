@@ -17,7 +17,16 @@ public record RawSecurityFinding(
     string? FixedVersion,
     bool FixAvailable,
     string Source,
-    string? MetadataJson = null
+    string? MetadataJson = null,
+    // --- Enrichment fields populated by VulnerabilityEnrichmentService ---
+    string FindingType = SecurityFindingTypes.Vulnerability,
+    bool IsKev = false,
+    DateTime? KevDueDate = null,
+    double? EpssScore = null,
+    double? EpssPercentile = null,
+    int RiskScore = 0,
+    string? CvssSource = null,
+    DateTimeOffset? EnrichedAt = null
 );
 
 /// <summary>

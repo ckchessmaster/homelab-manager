@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## Unreleased
+
+### Added
+* **Trivy Security Scanning Enhancements (Phases 1-4)**:
+  * **Exploitability enrichment**: Findings are now enriched with CISA KEV catalog membership (with remediation due dates), FIRST.org EPSS probabilities/percentiles, NVD API v2 CVSS scores (rate-limited, capped per scan, optional `SecurityAudit__NvdApiKey`), and Microsoft MSRC CVRF v3.0 KB→CVE expansion for Windows advisories. Defender definition/MSRT updates classify as deterministic `Low` heuristic findings instead of `Unknown`.
+  * **Composite TruRisk-style `RiskScore` (0-100)** combining CVSS base weight, EPSS, KEV bonus (85 floor), internet-exposure modifiers, and unfixable penalties; findings sort `KEV → RiskScore → Severity → LastSeenAt` across REST API and MCP `list_vulnerabilities`.
+  * **Severity normalization fixes**: `OsvClient` now parses `CVSS_V4`, always extracts numeric CVSS scores, maps Debian/Ubuntu `ecosystem_specific.urgency`, and normalizes `DEBIAN-CVE-*`/`UBUNTU-CVE-*` ids to canonical `CVE-*`; Trivy CLI/Operator parsers extract `CvssScore` (previously hardcoded null); `agent_native` apt rows are deduplicated against OSV findings for the same package+version.
+  * **Suppression rules**: New `security_suppression_rules` table with fingerprint/cve/advisory/package matching, optional asset scoping, expiry, and required reasons; KEV findings are never suppressed and previously suppressed findings auto-resurface (with push alert) when their CVE enters the KEV catalog. Full CRUD via REST (`/api/v1/security/suppression-rules`) and a new Security Audit UI tab.
+  * **Host SBOM pipeline (Phase 2)**: `controlplane-agent` gained a scoped `syft` collector (`collect_sbom` command) streaming gzipped CycloneDX SBOMs to `POST /api/v1/agents/{hostId}/sbom` (gzip-bomb caps, node-token auth); the API scans stored SBOMs centrally with the pinned `trivy sbom`, surfacing unmanaged runtimes (nvm/volta Node.js, global npm/pip/conda, Go/Rust binaries, JARs) with OS-package dedup. New Host SBOMs UI tab with per-host toggle (Admin), on-demand collection (Operator), and freshness metadata.
+  * **Kubernetes misconfiguration scanning (Phase 3)**: In-app `trivy k8s --scanners misconfig` runs per cluster during K8s scans (`trivy_k8s` findings stored as `findingType: misconfiguration` with resolution guidance in the inspector); graceful RBAC-forbidden degradation; toggle via settings.
+  * **Cloudflare exposure correlation (Phase 4)**: Cached Cloudflare DNS records + K8s Ingress hostnames stamp `isInternetFacing`/`exposedHostnames` on workload findings (+10 risk modifier) without ever triggering a live drift audit; snapshot summary persisted under `cloudflare_exposure_snapshot`.
+  * **Scan scopes**: `POST /api/v1/security/scan` accepts `sbom` and `misconfigs` in addition to `all`/`hosts`/`kubernetes`/`appliances` (single daily schedule retained per Q6=C).
+* **Trivy supply-chain hardening**: `docker/api/Dockerfile` now downloads the pinned `v0.77.0` release tarball and verifies its SHA-256 checksum instead of piping `install.sh` into `sh` (avoids `v0.69.4` / floating `latest` per CVE-2026-33634).
+
+### Changed
+* `security_findings` schema extended (finding_type, is_kev, kev_due_date, epss_score/percentile, risk_score, cvss_source, enriched_at, is_internet_facing, exposed_hostnames_json, suppression fields) with new indexes; new `host_sboms` table; EF migration `EnhanceSecurityScanningPipeline`.
+* Security Audit settings gained toggles for SBOM scanning, K8s misconfig scanning, NVD/MSRC enrichment, and KEV auto-resurface; MCP `get_security_summary` reports KEV/internet-facing/misconfig/suppressed counts.
+
 ## v1.13.1
 
 ### Fixed

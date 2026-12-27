@@ -8,6 +8,13 @@ import {
   updateSecurityFindingStatus,
   fetchSecurityAuditSettings,
   updateSecurityAuditSettings,
+  fetchSuppressionRules,
+  createSuppressionRule,
+  updateSuppressionRule,
+  deleteSuppressionRule,
+  fetchHostSboms,
+  collectHostSbom,
+  updateHostSbomSettings,
   buildSecurityAssetIndex,
   type SecurityAssetType,
   type SecurityFindingDto,
@@ -17,12 +24,16 @@ import {
   type SecurityAuditSettingsDto,
   type SecurityScanRunDto,
   type SecuritySummaryDto,
+  type CreateSuppressionRuleRequest,
+  type UpdateSuppressionRuleRequest,
 } from '../../api/security'
 
 export const SECURITY_QUERY_KEY = ['security']
 export const SECURITY_ASSET_SUMMARIES_QUERY_KEY = [...SECURITY_QUERY_KEY, 'asset-summaries']
 export const SECURITY_SUMMARY_QUERY_KEY = [...SECURITY_QUERY_KEY, 'summary']
 export const SECURITY_SCANS_QUERY_KEY = [...SECURITY_QUERY_KEY, 'scans']
+export const SECURITY_SUPPRESSION_RULES_QUERY_KEY = [...SECURITY_QUERY_KEY, 'suppression-rules']
+export const SECURITY_SBOMS_QUERY_KEY = [...SECURITY_QUERY_KEY, 'sboms']
 
 export function useSecuritySummary(options?: {
   refetchInterval?: number | false | ((data: SecuritySummaryDto | undefined) => number | false)
@@ -93,8 +104,8 @@ export function useTriggerSecurityScan() {
 export function useUpdateFindingStatus() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: ({ id, status }: { id: string; status: FindingStatus }) =>
-      updateSecurityFindingStatus(id, status),
+    mutationFn: ({ id, status, reason }: { id: string; status: FindingStatus; reason?: string }) =>
+      updateSecurityFindingStatus(id, status, reason),
     onSuccess: (updated: SecurityFindingDto) => {
       queryClient.setQueryData(
         [...SECURITY_QUERY_KEY, 'finding', updated.id],
@@ -103,6 +114,88 @@ export function useUpdateFindingStatus() {
       queryClient.invalidateQueries({ queryKey: [...SECURITY_QUERY_KEY, 'findings'] })
       queryClient.invalidateQueries({ queryKey: SECURITY_SUMMARY_QUERY_KEY })
       queryClient.invalidateQueries({ queryKey: SECURITY_ASSET_SUMMARIES_QUERY_KEY })
+    },
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Suppression rules
+// ---------------------------------------------------------------------------
+
+export function useSuppressionRules(includeInactive = false) {
+  return useQuery({
+    queryKey: [...SECURITY_SUPPRESSION_RULES_QUERY_KEY, includeInactive],
+    queryFn: () => fetchSuppressionRules(includeInactive),
+    retry: false,
+  })
+}
+
+export function useCreateSuppressionRule() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (payload: CreateSuppressionRuleRequest) => createSuppressionRule(payload),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: SECURITY_SUPPRESSION_RULES_QUERY_KEY })
+      queryClient.invalidateQueries({ queryKey: [...SECURITY_QUERY_KEY, 'findings'] })
+      queryClient.invalidateQueries({ queryKey: SECURITY_SUMMARY_QUERY_KEY })
+    },
+  })
+}
+
+export function useUpdateSuppressionRule() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, payload }: { id: string; payload: UpdateSuppressionRuleRequest }) =>
+      updateSuppressionRule(id, payload),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: SECURITY_SUPPRESSION_RULES_QUERY_KEY })
+      queryClient.invalidateQueries({ queryKey: [...SECURITY_QUERY_KEY, 'findings'] })
+      queryClient.invalidateQueries({ queryKey: SECURITY_SUMMARY_QUERY_KEY })
+    },
+  })
+}
+
+export function useDeleteSuppressionRule() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => deleteSuppressionRule(id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: SECURITY_SUPPRESSION_RULES_QUERY_KEY })
+      queryClient.invalidateQueries({ queryKey: [...SECURITY_QUERY_KEY, 'findings'] })
+      queryClient.invalidateQueries({ queryKey: SECURITY_SUMMARY_QUERY_KEY })
+    },
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Host SBOMs
+// ---------------------------------------------------------------------------
+
+export function useHostSboms() {
+  return useQuery({
+    queryKey: SECURITY_SBOMS_QUERY_KEY,
+    queryFn: fetchHostSboms,
+    retry: false,
+  })
+}
+
+export function useCollectHostSbom() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (hostId: string) => collectHostSbom(hostId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: SECURITY_SBOMS_QUERY_KEY })
+    },
+  })
+}
+
+export function useUpdateHostSbomSettings() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ hostId, sbomScanEnabled }: { hostId: string; sbomScanEnabled: boolean }) =>
+      updateHostSbomSettings(hostId, sbomScanEnabled),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: SECURITY_SBOMS_QUERY_KEY })
     },
   })
 }
