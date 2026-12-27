@@ -188,4 +188,32 @@ public class CloudflareServicePostgresTests : IAsyncLifetime
             Assert.Equal(expectedWinner, lease.HolderIdentifier);
         }
     }
+
+    [Fact]
+    public async Task UpdateZone_AcceptsExternalAndIgnoredExposureModes_AndFiltersUnknownModes()
+    {
+        await using var db = PostgresTestFixture.CreateDbContext(_connStr);
+        var enc = MakeEncryption();
+        var client = new FakeCloudflareClient();
+        var svc = new CloudflareService(db, client, enc, NullLogger<CloudflareService>.Instance);
+        await svc.SaveConfigAsync(new SaveCloudflareConfigRequest("cf-token", 60));
+
+        var updated = await svc.UpdateZoneAsync("z1", new UpdateCloudflareZoneRequest(
+            Enabled: null,
+            ExpectedTargetIps: null,
+            ExpectedExposureOverrides: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["ha.example.com"] = "external",
+                ["old.example.com"] = "ignored",
+                ["junk.example.com"] = "not_a_mode"
+            }));
+
+        Assert.NotNull(updated);
+        Assert.Equal("external", updated.ExpectedExposureOverrides["ha.example.com"]);
+        Assert.Equal("ignored", updated.ExpectedExposureOverrides["old.example.com"]);
+        Assert.False(updated.ExpectedExposureOverrides.ContainsKey("junk.example.com"));
+
+        // Omitted fields must be preserved untouched (merge-safe triage payloads).
+        Assert.True(updated.Enabled);
+    }
 }

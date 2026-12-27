@@ -2003,7 +2003,7 @@ public class ControlPlaneMcpTools
     }
 
     [McpServerTool(Name = "cf_get_drift_audit")]
-    [Description("Run cross-layer drift and exposure audit correlating Cloudflare DNS against OPNsense firewall/NAT/WireGuard and all Kubernetes Ingresses.")]
+    [Description("Run high-signal misconfiguration & exposure audit reporting actionable findings (proxy_warning, unexpected_exposure, target_mismatch). Resolves CNAME chains across zones, honors external/ignored exposure overrides, and skips Cloudflare originless proxy placeholder IPs (192.0.2.1 / 100::) to avoid false positives.")]
     public async Task<object> cf_get_drift_audit(
         [Description("Optional Cloudflare zone ID to scope the audit.")] string? zoneId = null,
         CancellationToken ct = default)
