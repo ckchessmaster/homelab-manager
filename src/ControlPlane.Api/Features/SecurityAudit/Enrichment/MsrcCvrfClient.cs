@@ -92,17 +92,25 @@ public partial class MsrcCvrfClient : IMsrcCvrfClient
         {
             var index = await BuildKbIndexAsync(diagnostics, ct);
 
+            // Transient feed failure: do NOT negative-cache the KB (a cached empty result
+            // would misclassify real Windows KB advisories as Medium heuristic for hours).
+            if (index is null)
+            {
+                return null;
+            }
+
             IReadOnlyList<MsrcKbVulnerability> matches;
-            if (index is not null && index.TryGetValue(normalizedKb, out var vulns))
+            if (index.TryGetValue(normalizedKb, out var vulns))
             {
                 matches = vulns;
             }
             else
             {
-                // Not present in the recent rollups: cache the empty result briefly
-                // so repeat KBs are not re-scanned every pass, but do not treat it
-                // as a feed failure.
-                matches = Array.Empty<MsrcKbVulnerability>();
+                // Not present in the recent rollups: cache the empty result briefly so
+                // repeat KBs are not re-scanned every pass. NOTE: the cached value must
+                // be a List<MsrcKbVulnerability> — IMemoryCache.TryGetValue<T> matches
+                // the stored runtime type, so caching an array here would never be read.
+                matches = new List<MsrcKbVulnerability>();
                 _cache.Set(cacheKey, matches, TimeSpan.FromHours(6));
                 return matches;
             }
@@ -140,10 +148,19 @@ public partial class MsrcCvrfClient : IMsrcCvrfClient
 
         var index = new Dictionary<string, List<MsrcKbVulnerability>>(StringComparer.OrdinalIgnoreCase);
 
+        var fetchedDocs = 0;
+        var failedDocs = 0;
+
         foreach (var documentId in documents)
         {
             var docJson = await FetchDocumentAsync(documentId, ct);
-            if (docJson is null) continue;
+            if (docJson is null)
+            {
+                failedDocs++;
+                continue;
+            }
+
+            fetchedDocs++;
 
             foreach (var vuln in ParseDocumentVulnerabilities(docJson))
             {
@@ -168,8 +185,27 @@ public partial class MsrcCvrfClient : IMsrcCvrfClient
 
         if (index.Count == 0 && documents.Count > 0)
         {
-            // Feed reachable but produced no KB mappings: cache the empty index so
-            // we do not re-download documents on every finding of every scan.
+            if (fetchedDocs == 0)
+            {
+                // The updates feed was reachable but EVERY document fetch failed: treat
+                // this as a transient failure (return null, cache nothing) so KB
+                // expansions retry on the next scan instead of being misclassified as
+                // "unindexed" Medium heuristic for hours.
+                var message = $"MSRC CVRF: 0/{documents.Count} rollup documents could be fetched; KB expansion deferred to the next scan.";
+                _logger.LogWarning(message);
+                diagnostics?.Add(message);
+                return null;
+            }
+
+            if (failedDocs > 0)
+            {
+                var message = $"MSRC CVRF: {failedDocs}/{documents.Count} rollup documents failed to fetch; the KB index may be incomplete.";
+                _logger.LogWarning(message);
+                diagnostics?.Add(message);
+            }
+
+            // Feed reachable and documents parsed, but no KB mappings found: cache the
+            // empty index briefly so we do not re-download documents every scan.
             _cache.Set("msrc:kbindex", index, TimeSpan.FromHours(6));
             return index;
         }

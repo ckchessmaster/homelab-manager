@@ -5,6 +5,7 @@ using ControlPlane.Api.Features.Agents.Models;
 using ControlPlane.Api.Features.SecurityAudit;
 using ControlPlane.Api.Features.SecurityAudit.Enrichment;
 using ControlPlane.Api.Features.Workloads;
+using ControlPlane.Api.Security;
 using ControlPlane.Api.Storage.Entities;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -1461,13 +1462,16 @@ public class SecurityAuditEnhancementsTests
             new List<string> { "home/misconfig/old-deployment" });
 
         var scanned = new HashSet<string>(StringComparer.Ordinal);
+        var completedSources = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var diagnostics = new List<string>();
 
         var findings = await scanner.ScanMisconfigurationsAsync(
-            "home", Array.Empty<WorkloadSummaryDto>(), scanned, diagnostics, CancellationToken.None);
+            "home", Array.Empty<WorkloadSummaryDto>(), scanned, diagnostics, completedSources, CancellationToken.None);
 
         Assert.Empty(findings);
         Assert.Empty(scanned);
+        // Failed runs must not mark 'trivy_k8s' complete for any asset either.
+        Assert.Empty(completedSources);
         Assert.Contains(diagnostics, d => d.Contains("misconfig scan failed"));
     }
 
@@ -1479,15 +1483,45 @@ public class SecurityAuditEnhancementsTests
             new List<string> { "home/misconfig/old-deployment" });
 
         var scanned = new HashSet<string>(StringComparer.Ordinal);
+        var completedSources = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var diagnostics = new List<string>();
 
         var findings = await scanner.ScanMisconfigurationsAsync(
-            "home", new List<WorkloadSummaryDto>(), scanned, diagnostics, CancellationToken.None);
+            "home", new List<WorkloadSummaryDto>(), scanned, diagnostics, completedSources, CancellationToken.None);
 
         Assert.Empty(findings);
         // Successful run: stale synthetic assets are marked so fixed misconfigs auto-resolve.
         Assert.Contains("home/misconfig/old-deployment", scanned);
+        // ...and their 'trivy_k8s' source is recorded complete (gates auto-resolve).
+        Assert.Contains("trivy_k8s", completedSources["home/misconfig/old-deployment"]);
         Assert.DoesNotContain(diagnostics, d => d.Contains("misconfig scan failed"));
+    }
+
+    [Fact]
+    public async Task MisconfigScan_SuccessfulRunMarksClusterWorkloadsSourceCompleted()
+    {
+        // Issue: mapped trivy_k8s findings share workload asset ids with vulnerability
+        // findings; a successful cluster-wide misconfig pass must record 'trivy_k8s'
+        // completion for every workload so only verified resources can auto-resolve.
+        var scanner = new TestMisconfigScanner(
+            ("""{"SchemaVersion":5,"Results":[]}""", null),
+            null);
+
+        var scanned = new HashSet<string>(StringComparer.Ordinal);
+        var completedSources = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var diagnostics = new List<string>();
+
+        var workloads = new List<WorkloadSummaryDto>
+        {
+            BuildWorkload("home", "kube-system", "coredns"),
+            BuildWorkload("home", "default", "web")
+        };
+
+        await scanner.ScanMisconfigurationsAsync(
+            "home", workloads, scanned, diagnostics, completedSources, CancellationToken.None);
+
+        Assert.Contains("trivy_k8s", completedSources["home/kube-system/coredns"]);
+        Assert.Contains("trivy_k8s", completedSources["home/default/web"]);
     }
 
     [Fact]
@@ -1509,10 +1543,11 @@ public class SecurityAuditEnhancementsTests
 
         var scanner = new TestMisconfigScanner((json, null), null);
         var scanned = new HashSet<string>(StringComparer.Ordinal);
+        var completedSources = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var diagnostics = new List<string>();
 
         var findings = await scanner.ScanMisconfigurationsAsync(
-            "home", new List<WorkloadSummaryDto>(), scanned, diagnostics, CancellationToken.None);
+            "home", new List<WorkloadSummaryDto>(), scanned, diagnostics, completedSources, CancellationToken.None);
 
         Assert.Single(findings);
         Assert.Contains(findings[0].AssetId, scanned);
@@ -1551,5 +1586,477 @@ public class SecurityAuditEnhancementsTests
 
         // Null current + clear flag stays null.
         Assert.Null(SecurityAuditService.ResolveSuppressionExpiry(null, new UpdateSuppressionRuleRequest { ClearExpiresAt = true }));
+    }
+
+    // -----------------------------------------------------------------
+    // Review round 2: ingress listing truthfulness (issue 1)
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void Exposure_EnumerateIngressHosts_CollectsRuleAndTlsHosts()
+    {
+        var ingress = new k8s.Models.V1Ingress
+        {
+            Metadata = new k8s.Models.V1ObjectMeta { Name = "app", NamespaceProperty = "default" },
+            Spec = new k8s.Models.V1IngressSpec
+            {
+                Rules = new List<k8s.Models.V1IngressRule>
+                {
+                    new() { Host = "app.chriskingdon.com" },
+                    new() { Host = null }
+                },
+                Tls = new List<k8s.Models.V1IngressTLS>
+                {
+                    new() { Hosts = new List<string> { "secure.chriskingdon.com", "" } }
+                }
+            }
+        };
+
+        var hosts = CloudflareExposureSnapshotService.EnumerateIngressHosts(ingress).ToList();
+
+        Assert.Equal(2, hosts.Count);
+        Assert.Contains("app.chriskingdon.com", hosts);
+        Assert.Contains("secure.chriskingdon.com", hosts);
+
+        // A spec-less ingress yields no hosts and never throws.
+        Assert.Empty(CloudflareExposureSnapshotService.EnumerateIngressHosts(new k8s.Models.V1Ingress()));
+    }
+
+    // -----------------------------------------------------------------
+    // Review round 2: enrichment client DI lifetimes (issue 2)
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void EnrichmentClients_AreRegisteredAsSingletons()
+    {
+        // The KEV stale-fallback catalog, the NVD rate gate, and the shared memory
+        // caches only work when the clients live across scans/scopes.
+        var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+        services.AddSecurityAuditServices(new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build());
+
+        foreach (var serviceType in new[]
+                 {
+                     typeof(ICisaKevClient), typeof(IEpssClient), typeof(INvdClient),
+                     typeof(IMsrcCvrfClient), typeof(IVulnerabilityEnrichmentService)
+                 })
+        {
+            var descriptor = Assert.Single(services, d => d.ServiceType == serviceType);
+            Assert.Equal(Microsoft.Extensions.DependencyInjection.ServiceLifetime.Singleton, descriptor.Lifetime);
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Review round 2: MSRC negative cache + transient failure handling (issue 3)
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public async Task MsrcClient_DocumentFetchFailureIsTransientNotCached()
+    {
+        // Regression: transient document fetch failures used to cache an empty KB index
+        // for 6h, misclassifying real Windows KB advisories as Medium heuristic.
+        var cache = new MemoryCache(CacheOptions);
+        var documentCalls = 0;
+
+        var updatesJson = """
+        { "value": [ { "cvrf_id": "CVRF-2026-0012", "current_release_date": "2026-12-09T00:00:00Z" } ] }
+        """;
+
+        var handler = new StubHandler(request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            if (path.EndsWith("/updates", StringComparison.Ordinal)) return Json(updatesJson);
+            documentCalls++;
+            return Json("{}", HttpStatusCode.BadGateway); // every document fetch fails
+        });
+
+        var client = new MsrcCvrfClient(new StubHttpClientFactory(handler), cache, NullLogger<MsrcCvrfClient>.Instance);
+
+        var diagnostics = new List<string>();
+        var first = await client.ExpandKbAsync("KB5001234", diagnostics);
+        Assert.Null(first); // transient: null (NOT an empty "unindexed" result)
+        Assert.Contains(diagnostics, d => d.Contains("deferred"));
+
+        // Nothing cached: a second call retries the feed instead of serving the
+        // bogus 6h empty index.
+        diagnostics.Clear();
+        var second = await client.ExpandKbAsync("KB5001234", diagnostics);
+        Assert.Null(second);
+        Assert.Equal(2, documentCalls);
+    }
+
+    [Fact]
+    public async Task MsrcClient_UnindexedKbNegativeCacheIsReadable()
+    {
+        // Regression: the negative cache stored an ARRAY but TryGetValue asked for a
+        // LIST, so the entry never hit. The stored value must be List<...>.
+        var cache = new MemoryCache(CacheOptions);
+
+        var updatesJson = """
+        { "value": [ { "cvrf_id": "CVRF-2026-0012", "current_release_date": "2026-12-09T00:00:00Z" } ] }
+        """;
+        var docJson = """{ "Vulnerabilities": [] }"""; // parses fine, yields no KB mappings
+
+        var handler = new StubHandler(request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            if (path.EndsWith("/updates", StringComparison.Ordinal)) return Json(updatesJson);
+            return Json(docJson);
+        });
+
+        var client = new MsrcCvrfClient(new StubHttpClientFactory(handler), cache, NullLogger<MsrcCvrfClient>.Instance);
+
+        var first = await client.ExpandKbAsync("KB5001234");
+        Assert.NotNull(first);
+        Assert.Empty(first);
+        Assert.IsType<List<MsrcKbVulnerability>>(first); // cache-readable runtime type
+
+        var requestsAfterFirst = handler.Requests.Count;
+        var second = await client.ExpandKbAsync("KB5001234");
+        Assert.NotNull(second);
+        Assert.Empty(second);
+        Assert.Equal(requestsAfterFirst, handler.Requests.Count); // served from cache, no refetch
+    }
+
+    // -----------------------------------------------------------------
+    // Review round 2: OSV urgency location + Ubuntu scale (issue 4)
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void TryParseVulnerability_ReadsUrgencyFromAffectedEntry()
+    {
+        // Real Debian/Ubuntu OSV records nest ecosystem_specific.urgency INSIDE the
+        // matching affected[] entry — the root-level lookup never matched.
+        var json = """
+        {
+          "id": "DEBIAN-CVE-2026-82474",
+          "affected": [
+            {
+              "package": { "name": "sudo", "ecosystem": "Debian:13" },
+              "ecosystem_specific": { "urgency": "high" },
+              "ranges": [ { "events": [ { "fixed": "1.9.16p2-3+deb13u9" } ] } ]
+            }
+          ]
+        }
+        """;
+
+        using var doc = JsonDocument.Parse(json);
+        var vuln = OsvClient.TryParseVulnerability(doc.RootElement, SudoQuery);
+
+        Assert.NotNull(vuln);
+        Assert.Equal(SecuritySeverity.High, vuln!.Severity);
+        Assert.Equal("1.9.16p2-3+deb13u9", vuln.FixedVersion);
+    }
+
+    [Fact]
+    public void TryParseVulnerability_UrgencyInNonMatchingAffectedEntryIsIgnored()
+    {
+        // Urgency must come from the entry that matched the queried package.
+        var json = """
+        {
+          "id": "DSA-1",
+          "affected": [
+            {
+              "package": { "name": "otherpkg", "ecosystem": "Debian:13" },
+              "ecosystem_specific": { "urgency": "high" }
+            },
+            {
+              "package": { "name": "sudo", "ecosystem": "Debian:13" },
+              "ecosystem_specific": { "urgency": "medium" },
+              "ranges": [ { "events": [ { "fixed": "1.9.16p2-3+deb13u9" } ] } ]
+            }
+          ]
+        }
+        """;
+
+        using var doc = JsonDocument.Parse(json);
+        var vuln = OsvClient.TryParseVulnerability(doc.RootElement, SudoQuery);
+
+        Assert.NotNull(vuln);
+        Assert.Equal(SecuritySeverity.Medium, vuln!.Severity);
+    }
+
+    // -----------------------------------------------------------------
+    // Review round 2: source-scoped auto-resolve (issue 5)
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void AutoResolve_ClassicSourcesResolveOnAssetScan()
+    {
+        // osv/agent_native/trivy findings keep the classic behavior.
+        Assert.True(SecurityAuditService.CanAutoResolveFinding("osv", "host-1", assetScanned: true, fingerprintPresent: false, completedSourcesByAsset: null));
+        Assert.True(SecurityAuditService.CanAutoResolveFinding("agent_native", "host-1", assetScanned: true, fingerprintPresent: false, completedSourcesByAsset: null));
+        Assert.False(SecurityAuditService.CanAutoResolveFinding("osv", "host-1", assetScanned: false, fingerprintPresent: false, completedSourcesByAsset: null));
+        Assert.False(SecurityAuditService.CanAutoResolveFinding("osv", "host-1", assetScanned: true, fingerprintPresent: true, completedSourcesByAsset: null));
+    }
+
+    [Fact]
+    public void AutoResolve_TrivySourcesRequireCompletedSourceForAsset()
+    {
+        var completed = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+        {
+            ["host-2"] = new HashSet<string>(StringComparer.Ordinal) { "trivy_sbom" },
+            ["home/ns/web"] = new HashSet<string>(StringComparer.Ordinal) { "osv" } // not trivy_k8s
+        };
+
+        // Failed/disabled trivy_sbom pass: host scanned (native path) but source not
+        // completed -> open trivy_sbom findings must NOT auto-resolve.
+        Assert.False(SecurityAuditService.CanAutoResolveFinding("trivy_sbom", "host-1", assetScanned: true, fingerprintPresent: false, completedSourcesByAsset: completed));
+        Assert.False(SecurityAuditService.CanAutoResolveFinding("trivy_sbom", "host-1", assetScanned: true, fingerprintPresent: false, completedSourcesByAsset: null));
+
+        // Successful trivy_sbom pass -> resolve.
+        Assert.True(SecurityAuditService.CanAutoResolveFinding("trivy_sbom", "host-2", assetScanned: true, fingerprintPresent: false, completedSourcesByAsset: completed));
+
+        // Failed trivy_k8s pass on a cluster whose workloads were image-scanned.
+        Assert.False(SecurityAuditService.CanAutoResolveFinding("trivy_k8s", "home/ns/web", assetScanned: true, fingerprintPresent: false, completedSourcesByAsset: completed));
+
+        // Successful trivy_k8s pass -> resolve.
+        completed["home/ns/web"].Add("trivy_k8s");
+        Assert.True(SecurityAuditService.CanAutoResolveFinding("trivy_k8s", "home/ns/web", assetScanned: true, fingerprintPresent: false, completedSourcesByAsset: completed));
+    }
+
+    [Fact]
+    public void MarkSourceCompleted_AccumulatesSourcesPerAsset()
+    {
+        var completed = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+
+        HostVulnerabilityScanner.MarkSourceCompleted(completed, "host-1", "trivy_sbom");
+        HostVulnerabilityScanner.MarkSourceCompleted(completed, "host-1", "trivy_k8s");
+        HostVulnerabilityScanner.MarkSourceCompleted(completed, "host-2", "trivy_sbom");
+
+        Assert.Equal(2, completed.Count);
+        Assert.Contains("trivy_sbom", completed["host-1"]);
+        Assert.Contains("trivy_k8s", completed["host-1"]);
+        Assert.DoesNotContain("trivy_k8s", completed["host-2"]);
+    }
+
+    // -----------------------------------------------------------------
+    // Review round 2: risk score recomputed from merged state (issue 6)
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void RiskScore_RecomputePreservesStickyKevAndExposureAcrossRescans()
+    {
+        // Simulates a rescan whose KEV/EPSS feeds were down: the raw observation would
+        // compute 49, but persistence recomputes from the MERGED entity state (sticky
+        // IsKev/Epss + standing internet-facing stamp) so the score never drops.
+        var finding = new SecurityFinding
+        {
+            Severity = SecuritySeverity.Critical,
+            CvssScore = 9.8,
+            EpssScore = 0.6,
+            IsKev = true,
+            FixAvailable = true,
+            IsInternetFacing = true,
+            RiskScore = 99
+        };
+
+        // 49 (CVSS) + 15 (EPSS) + 25 (KEV) + 10 (exposure) = 99
+        Assert.Equal(99, SecurityAuditService.RecomputeFindingRiskScore(finding));
+
+        // Unexposed rescan (exposure not re-stamped this pass) still keeps +10 because
+        // the standing stamp is part of the merged state.
+        Assert.Equal(99, SecurityAuditService.RecomputeFindingRiskScore(finding));
+
+        // Non-KEV finding without exposure: plain CVSS+EPSS math (37.5 + 10 = 47.5 -> 48).
+        var plain = new SecurityFinding
+        {
+            Severity = SecuritySeverity.High,
+            CvssScore = 7.5,
+            EpssScore = 0.4,
+            FixAvailable = true
+        };
+        Assert.Equal(48, SecurityAuditService.RecomputeFindingRiskScore(plain));
+    }
+
+    // -----------------------------------------------------------------
+    // Review round 2: temp file hygiene (issue 7)
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void TempFiles_GetTempFileNameIsOwnerOnlyAndTryMakeFilePrivateEnforces0600()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        // Both scanners now create temp files via Path.GetTempFileName(), which must
+        // yield owner-only (0600) permissions atomically — no world-readable window.
+        var path = Path.GetTempFileName();
+        try
+        {
+            var expected = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            Assert.Equal(expected, File.GetUnixFileMode(path));
+
+            HostVulnerabilityScanner.TryMakeFilePrivate(path);
+            Assert.Equal(expected, File.GetUnixFileMode(path));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void TempFiles_SbomAndKubeconfigScannersDoNotUsePredictableNames()
+    {
+        // Guard against regressing to predictable /tmp names (symlink pre-creation risk).
+        var scannerSource = File.ReadAllText(FindRepoFile("src/ControlPlane.Api/Features/SecurityAudit/HostVulnerabilityScanner.cs"));
+        Assert.DoesNotContain("controlplane-sbom-", scannerSource);
+        Assert.Contains("Path.GetTempFileName()", scannerSource);
+
+        var k8sSource = File.ReadAllText(FindRepoFile("src/ControlPlane.Api/Features/SecurityAudit/KubernetesVulnerabilityScanner.cs"));
+        Assert.DoesNotContain("controlplane-kubeconfig-", k8sSource);
+        Assert.Contains("Path.GetTempFileName()", k8sSource);
+    }
+
+    private static string FindRepoFile(string relativePath)
+    {
+        var dir = AppContext.BaseDirectory;
+        while (dir is not null && !File.Exists(Path.Combine(dir, relativePath)))
+        {
+            dir = Path.GetDirectoryName(dir);
+        }
+
+        Assert.NotNull(dir);
+        return Path.Combine(dir!, relativePath);
+    }
+
+    // -----------------------------------------------------------------
+    // Review round 2: SBOM upload endpoint hardening (issue 8)
+    // -----------------------------------------------------------------
+
+    private sealed class FixedOptionsMonitor : Microsoft.Extensions.Options.IOptionsMonitor<ApiKeyAuthenticationOptions>
+    {
+        public ApiKeyAuthenticationOptions CurrentValue { get; set; } = new();
+        public ApiKeyAuthenticationOptions Get(string? name) => CurrentValue;
+        public IDisposable? OnChange(Action<ApiKeyAuthenticationOptions, string?> listener) => null;
+    }
+
+    private static Microsoft.AspNetCore.Http.DefaultHttpContext HttpContextWithBearer(string? token)
+    {
+        var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        if (token is not null)
+        {
+            http.Request.Headers["Authorization"] = $"Bearer {token}";
+        }
+
+        return http;
+    }
+
+    [Fact]
+    public void SbomAuth_RequiresApiKeyWhenConfigured_RejectsHostGuid()
+    {
+        var host = new HostEntity { Id = Guid.NewGuid(), Hostname = "kube-host-01" };
+
+        // API key configured: the key is required; the non-secret host GUID must NOT
+        // authorize (regression: any Viewer could overwrite a host's SBOM).
+        var monitor = new FixedOptionsMonitor { CurrentValue = new ApiKeyAuthenticationOptions { ApiKey = "secret-key" } };
+
+        Assert.True(HostSbomEndpoints.IsAgentAuthorized(HttpContextWithBearer("secret-key"), host, monitor));
+        Assert.False(HostSbomEndpoints.IsAgentAuthorized(HttpContextWithBearer(host.Id.ToString()), host, monitor));
+        Assert.False(HostSbomEndpoints.IsAgentAuthorized(HttpContextWithBearer("wrong-key"), host, monitor));
+        Assert.False(HostSbomEndpoints.IsAgentAuthorized(HttpContextWithBearer(null), host, monitor));
+    }
+
+    [Fact]
+    public void SbomAuth_HostGuidTokenAcceptedOnlyWhenNoApiKeyConfigured()
+    {
+        var host = new HostEntity { Id = Guid.NewGuid(), Hostname = "kube-host-01" };
+
+        // No API key configured: the host GUID node token is the platform credential.
+        var monitor = new FixedOptionsMonitor { CurrentValue = new ApiKeyAuthenticationOptions() };
+        Assert.True(HostSbomEndpoints.IsAgentAuthorized(HttpContextWithBearer(host.Id.ToString()), host, monitor));
+        Assert.False(HostSbomEndpoints.IsAgentAuthorized(HttpContextWithBearer("someone-else"), host, monitor));
+
+        // AUTH_BYPASS (local dev) accepts anything.
+        var bypass = new FixedOptionsMonitor { CurrentValue = new ApiKeyAuthenticationOptions { BypassAuth = true } };
+        Assert.True(HostSbomEndpoints.IsAgentAuthorized(HttpContextWithBearer(null), host, bypass));
+    }
+
+    [Fact]
+    public void SbomAuth_FixedTimeEquals_Basics()
+    {
+        Assert.True(HostSbomEndpoints.FixedTimeEquals("same-token", "same-token"));
+        Assert.False(HostSbomEndpoints.FixedTimeEquals("same-token", "other-token"));
+        Assert.False(HostSbomEndpoints.FixedTimeEquals("short", "a-much-longer-token"));
+        Assert.False(HostSbomEndpoints.FixedTimeEquals("", "x"));
+    }
+
+    [Fact]
+    public void SbomValidation_AcceptsCycloneDxAndCountsComponents()
+    {
+        var json = """
+        {"bomFormat":"CycloneDX","specVersion":"1.6",
+         "components":[{"type":"library","name":"express","version":"4.19.2"},
+                       {"type":"library","name":"lodash","version":"4.17.21"}]}
+        """;
+
+        Assert.Equal(2, HostSbomEndpoints.ValidateCycloneDxAndCountComponents(Encoding.UTF8.GetBytes(json)));
+
+        // Valid CycloneDX without components counts zero.
+        var minimal = """{"bomFormat":"CycloneDX","specVersion":"1.6"}""";
+        Assert.Equal(0, HostSbomEndpoints.ValidateCycloneDxAndCountComponents(Encoding.UTF8.GetBytes(minimal)));
+    }
+
+    [Theory]
+    [InlineData("{}")]                                            // empty object: no bomFormat
+    [InlineData("""{"bomFormat":"SPDX"}""")]                     // wrong format
+    [InlineData("[]")]                                            // array root
+    [InlineData("""{"bomFormat":"CycloneDX","components":"nope"}""")] // components not an array -> count 0, still valid
+    public void SbomValidation_RejectsOrToleratesNonCycloneDxShapes(string json)
+    {
+        if (json.Contains("\"components\":\"nope\""))
+        {
+            // A non-array components value is tolerated (counted as 0) as long as
+            // bomFormat is CycloneDX — the strict failure modes are covered separately.
+            Assert.Equal(0, HostSbomEndpoints.ValidateCycloneDxAndCountComponents(Encoding.UTF8.GetBytes(json)));
+            return;
+        }
+
+        Assert.Throws<InvalidDataException>(
+            () => HostSbomEndpoints.ValidateCycloneDxAndCountComponents(Encoding.UTF8.GetBytes(json)));
+    }
+
+    private static byte[] Gzip(string content)
+    {
+        using var ms = new MemoryStream();
+        using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+        {
+            gz.Write(Encoding.UTF8.GetBytes(content));
+        }
+
+        return ms.ToArray();
+    }
+
+    [Fact]
+    public void SbomUpload_DecompressValidateCount_EndToEnd()
+    {
+        var json = """{"bomFormat":"CycloneDX","components":[{"name":"a"},{"name":"b"},{"name":"c"}]}""";
+        var (count, bytes) = HostSbomEndpoints.DecompressValidateAndCount(Gzip(json), 1024 * 1024);
+        Assert.Equal(3, count);
+        Assert.Equal(json.Length, bytes);
+
+        // Malformed JSON inside a valid gzip -> InvalidDataException.
+        Assert.Throws<InvalidDataException>(
+            () => HostSbomEndpoints.DecompressValidateAndCount(Gzip("not json"), 1024 * 1024));
+
+        // Non-CycloneDX JSON -> InvalidDataException.
+        Assert.Throws<InvalidDataException>(
+            () => HostSbomEndpoints.DecompressValidateAndCount(Gzip("""{"hello":"world"}"""), 1024 * 1024));
+
+        // Gzip bomb: inflated payload over the cap -> InvalidDataException.
+        var bomb = Gzip(new string('a', 64 * 1024));
+        Assert.Throws<InvalidDataException>(
+            () => HostSbomEndpoints.DecompressValidateAndCount(bomb, 1024));
+    }
+
+    // -----------------------------------------------------------------
+    // Review round 2: MapDistroUrgency Ubuntu scale
+    // -----------------------------------------------------------------
+
+    [Theory]
+    [InlineData("critical", SecuritySeverity.Critical)]
+    [InlineData("negligible", SecuritySeverity.Low)]
+    public void MapDistroUrgency_CoversUbuntuScale(string urgency, string expected)
+    {
+        Assert.Equal(expected, OsvClient.MapDistroUrgency(urgency));
     }
 }

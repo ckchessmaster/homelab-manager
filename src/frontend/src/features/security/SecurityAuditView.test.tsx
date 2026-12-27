@@ -603,6 +603,43 @@ describe('SecurityAuditView', () => {
         })
       )
     )
+
+    // Regression: the confirmation used to render INSIDE the form block and vanished
+    // the moment the form closed on success. It must stay visible after closing.
+    const notice = await screen.findByTestId('rule-notice')
+    expect(notice).toHaveTextContent('Suppression rule created')
+    expect(screen.queryByTestId('suppression-rule-form')).not.toBeInTheDocument()
+  })
+
+  it('syncs the open inspector after a status mutation', async () => {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() =>
+      expect(screen.getAllByTestId('security-finding-row')).toHaveLength(2)
+    )
+
+    fireEvent.click(screen.getAllByTestId('security-finding-row')[0])
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).queryByRole('button', { name: /Reopen/i })).not.toBeInTheDocument()
+
+    // Simulate the server reflecting the ignore once the mutation's invalidation
+    // refetches the list; the open sheet must update instead of staying stale.
+    vi.mocked(securityApi.fetchSecurityFindings).mockResolvedValue({
+      items: [{ ...FINDING, status: 'Ignored' as const }, FINDING_2],
+      totalCount: 2,
+      page: 1,
+      pageSize: 25,
+    })
+
+    fireEvent.click(within(dialog).getByTestId('ignore-button'))
+    fireEvent.change(within(dialog).getByTestId('ignore-reason-input'), {
+      target: { value: 'Triaged: no action needed' },
+    })
+    fireEvent.click(within(dialog).getByTestId('confirm-ignore-button'))
+
+    // The synced sheet now shows the Ignored state (Reopen action appears).
+    await waitFor(() =>
+      expect(within(dialog).getByRole('button', { name: /Reopen/i })).toBeInTheDocument()
+    )
   })
 })
 

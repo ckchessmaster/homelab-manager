@@ -236,6 +236,28 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
   const totalCount = findings?.totalCount ?? 0
   const totalPages = Math.max(1, Math.ceil(totalCount / pageSize))
 
+  // Keep the open inspector in sync after status/rule mutations: the mutation
+  // caches the updated finding immediately, and the findings list refresh is
+  // the fallback source. Without this the sheet stays stale until reopened.
+  useEffect(() => {
+    if (!inspectedFinding) return
+
+    const cached = queryClient.getQueryData<SecurityFindingDto>([
+      ...SECURITY_QUERY_KEY,
+      'finding',
+      inspectedFinding.id,
+    ])
+    if (cached && cached !== inspectedFinding) {
+      setInspectedFinding(cached)
+      return
+    }
+
+    const refreshed = items.find((f) => f.id === inspectedFinding.id)
+    if (refreshed && refreshed !== inspectedFinding) {
+      setInspectedFinding(refreshed)
+    }
+  }, [items, inspectedFinding, queryClient])
+
   const handleToggleSeverity = (severity: SecuritySeverity) => {
     setSelectedSeverities((prev) =>
       prev.includes(severity) ? prev.filter((s) => s !== severity) : [...prev, severity]

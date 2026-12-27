@@ -493,6 +493,12 @@ public class OsvClient : IOsvClient
         // Confirm the vulnerability actually affects the queried package.
         var affectsPackage = false;
         string? fixedVersion = null;
+
+        // Debian/Ubuntu OSV records nest the distro severity signal inside the matching
+        // affected[] entry: affected[i].ecosystem_specific.urgency. Capture it while we
+        // know which entry matched the queried package.
+        string? affectedUrgency = null;
+
         if (vulnEl.TryGetProperty("affected", out var affectedProp) && affectedProp.ValueKind == JsonValueKind.Array)
         {
             foreach (var affected in affectedProp.EnumerateArray())
@@ -505,6 +511,14 @@ public class OsvClient : IOsvClient
                 }
 
                 affectsPackage = true;
+
+                if (affectedUrgency is null &&
+                    affected.TryGetProperty("ecosystem_specific", out var affectedEco) &&
+                    affectedEco.ValueKind == JsonValueKind.Object &&
+                    affectedEco.TryGetProperty("urgency", out var affectedUrgencyProp))
+                {
+                    affectedUrgency = affectedUrgencyProp.GetString();
+                }
 
                 if (fixedVersion is null &&
                     affected.TryGetProperty("ranges", out var rangesProp) &&
@@ -639,11 +653,23 @@ public class OsvClient : IOsvClient
             }
         }
 
-        if (severity == SecuritySeverity.Unknown &&
-            vulnEl.TryGetProperty("ecosystem_specific", out var ecoSpecific) && ecoSpecific.ValueKind == JsonValueKind.Object &&
-            ecoSpecific.TryGetProperty("urgency", out var urgencyProp))
+        if (severity == SecuritySeverity.Unknown)
         {
-            severity = MapDistroUrgency(urgencyProp.GetString());
+            // Prefer the urgency carried by the matched affected[] entry (real Debian/
+            // Ubuntu OSV shape); fall back to a root-level ecosystem_specific for
+            // records that surface urgency there.
+            var urgency = affectedUrgency;
+            if (urgency is null &&
+                vulnEl.TryGetProperty("ecosystem_specific", out var ecoSpecific) && ecoSpecific.ValueKind == JsonValueKind.Object &&
+                ecoSpecific.TryGetProperty("urgency", out var urgencyProp))
+            {
+                urgency = urgencyProp.GetString();
+            }
+
+            if (urgency is not null)
+            {
+                severity = MapDistroUrgency(urgency);
+            }
         }
 
         // Last resort: derive the band from any extracted numeric score so findings
@@ -665,17 +691,20 @@ public class OsvClient : IOsvClient
 
     /// <summary>
     /// Maps Debian/Ubuntu OSV ecosystem_specific.urgency onto normalized severities.
-    /// 'not yet assigned' (and unknown values) stay Unknown so NVD enrichment can
-    /// fill the gap on a later pass.
+    /// Covers both Debian ('unimportant'…'end-of-life') and Ubuntu ('negligible'…
+    /// 'critical') scales. 'not yet assigned' (and unknown values) stay Unknown so
+    /// NVD enrichment can fill the gap on a later pass.
     /// </summary>
     internal static string MapDistroUrgency(string? urgency) =>
         urgency?.Trim().ToLowerInvariant() switch
         {
+            "critical" => SecuritySeverity.Critical,
             "high" => SecuritySeverity.High,
             "end-of-life" => SecuritySeverity.High,
             "medium" => SecuritySeverity.Medium,
             "low" => SecuritySeverity.Low,
             "unimportant" => SecuritySeverity.Low,
+            "negligible" => SecuritySeverity.Low,
             _ => SecuritySeverity.Unknown
         };
 

@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using ControlPlane.Api.Features.Agents;
 using ControlPlane.Api.Security;
@@ -23,6 +24,15 @@ namespace ControlPlane.Api.Features.SecurityAudit;
 /// </summary>
 public static class HostSbomEndpoints
 {
+    /// <summary>
+    /// Bounds concurrent upload processing (each can hold up to MaxSbomUploadBytes
+    /// compressed + MaxSbomUncompressedBytes inflated transiently) so a burst of
+    /// agent uploads cannot exhaust pod memory.
+    /// </summary>
+    private static readonly SemaphoreSlim UploadThrottle = new(2, 2);
+
+    private static readonly TimeSpan UploadThrottleWait = TimeSpan.FromSeconds(60);
+
     public static IEndpointRouteBuilder MapHostSbomEndpoints(this IEndpointRouteBuilder app)
     {
         // --- Agent SBOM upload (node-token authenticated, outside the JWT group) ---
@@ -40,84 +50,93 @@ public static class HostSbomEndpoints
                 return Results.NotFound(new { message = $"Host '{hostId}' not found." });
             }
 
-            if (!await IsAgentAuthorizedAsync(http, host, apiKeyOptions, ct))
+            if (!IsAgentAuthorized(http, host, apiKeyOptions))
             {
                 return Results.Unauthorized();
             }
 
-            var maxCompressed = Math.Max(1024, options.Value.MaxSbomUploadBytes);
-            var maxUncompressed = Math.Max(maxCompressed, options.Value.MaxSbomUncompressedBytes);
-
-            byte[] gzip;
-            try
-            {
-                gzip = await ReadBodyWithCapAsync(http.Request.Body, maxCompressed, ct);
-            }
-            catch (InvalidDataException)
+            if (!await UploadThrottle.WaitAsync(UploadThrottleWait, ct))
             {
                 return Results.Json(
-                    new { message = $"SBOM upload exceeds the {maxCompressed} byte compressed cap." },
-                    statusCode: StatusCodes.Status413PayloadTooLarge);
+                    new { message = "Too many concurrent SBOM uploads in progress; retry shortly." },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
             }
 
-            if (gzip.Length < 2 || gzip[0] != 0x1f || gzip[1] != 0x8b)
-            {
-                return Results.BadRequest(new { message = "SBOM payload is not gzip-compressed (expected Content-Encoding: gzip)." });
-            }
-
-            // Inflate with a hard cap (gzip-bomb guard) and validate CycloneDX JSON.
-            byte[] uncompressed;
-            int packageCount;
             try
             {
-                (uncompressed, packageCount) = DecompressAndCountComponents(gzip, maxUncompressed);
+                var maxCompressed = Math.Max(1024, options.Value.MaxSbomUploadBytes);
+                var maxUncompressed = Math.Max(maxCompressed, options.Value.MaxSbomUncompressedBytes);
+
+                byte[] gzip;
+                try
+                {
+                    gzip = await ReadBodyWithCapAsync(http.Request.Body, maxCompressed, ct);
+                }
+                catch (InvalidDataException)
+                {
+                    return Results.Json(
+                        new { message = $"SBOM upload exceeds the {maxCompressed} byte compressed cap." },
+                        statusCode: StatusCodes.Status413PayloadTooLarge);
+                }
+
+                if (gzip.Length < 2 || gzip[0] != 0x1f || gzip[1] != 0x8b)
+                {
+                    return Results.BadRequest(new { message = "SBOM payload is not gzip-compressed (expected Content-Encoding: gzip)." });
+                }
+
+                // Inflate under a hard cap (gzip-bomb guard), then validate as CycloneDX
+                // (bomFormat must be "CycloneDX") and count components with a streaming
+                // Utf8JsonReader pass — no JsonDocument DOM is materialized.
+                int packageCount;
+                long uncompressedBytes;
+                try
+                {
+                    (packageCount, uncompressedBytes) = DecompressValidateAndCount(gzip, maxUncompressed);
+                }
+                catch (InvalidDataException ex)
+                {
+                    return Results.BadRequest(new { message = ex.Message });
+                }
+
+                var sha256 = Convert.ToHexString(SHA256.HashData(gzip)).ToLowerInvariant();
+
+                var syftVersion = http.Request.Headers["X-Syft-Version"].FirstOrDefault();
+                if (!string.IsNullOrWhiteSpace(syftVersion) && syftVersion.Length > 64)
+                {
+                    syftVersion = syftVersion[..64];
+                }
+
+                var now = DateTimeOffset.UtcNow;
+                var sbom = await db.HostSboms.FirstOrDefaultAsync(s => s.HostId == hostId, ct);
+                if (sbom is null)
+                {
+                    sbom = new HostSbom { HostId = hostId };
+                    db.HostSboms.Add(sbom);
+                }
+
+                sbom.Format = "cyclonedx-json";
+                sbom.Generator = syftVersion;
+                sbom.ContentGzip = gzip;
+                sbom.UncompressedBytes = uncompressedBytes;
+                sbom.PackageCount = packageCount;
+                sbom.Sha256 = sha256;
+                sbom.UploadedAt = now;
+
+                host.Agent.SyftVersion = syftVersion;
+                host.Agent.LastSbomUploadedAt = now;
+
+                await db.SaveChangesAsync(ct);
+
+                return Results.Ok(new SbomUploadAcceptedResponse(
+                    Received: true,
+                    PackageCount: packageCount,
+                    CompressedBytes: gzip.Length,
+                    Sha256: sha256));
             }
-            catch (InvalidDataException ex)
+            finally
             {
-                return Results.BadRequest(new { message = ex.Message });
+                UploadThrottle.Release();
             }
-
-            var sha256 = Convert.ToHexString(SHA256.HashData(gzip)).ToLowerInvariant();
-
-            var syftVersion = http.Request.Headers["X-Syft-Version"].FirstOrDefault();
-            if (!string.IsNullOrWhiteSpace(syftVersion) && syftVersion.Length > 64)
-            {
-                syftVersion = syftVersion[..64];
-            }
-
-            long? declaredUncompressed = null;
-            var headerValue = http.Request.Headers["X-Uncompressed-Bytes"].FirstOrDefault();
-            if (!string.IsNullOrWhiteSpace(headerValue) && long.TryParse(headerValue, out var parsed))
-            {
-                declaredUncompressed = parsed;
-            }
-
-            var now = DateTimeOffset.UtcNow;
-            var sbom = await db.HostSboms.FirstOrDefaultAsync(s => s.HostId == hostId, ct);
-            if (sbom is null)
-            {
-                sbom = new HostSbom { HostId = hostId };
-                db.HostSboms.Add(sbom);
-            }
-
-            sbom.Format = "cyclonedx-json";
-            sbom.Generator = syftVersion;
-            sbom.ContentGzip = gzip;
-            sbom.UncompressedBytes = uncompressed.LongLength;
-            sbom.PackageCount = packageCount;
-            sbom.Sha256 = sha256;
-            sbom.UploadedAt = now;
-
-            host.Agent.SyftVersion = syftVersion;
-            host.Agent.LastSbomUploadedAt = now;
-
-            await db.SaveChangesAsync(ct);
-
-            return Results.Ok(new SbomUploadAcceptedResponse(
-                Received: true,
-                PackageCount: packageCount,
-                CompressedBytes: gzip.Length,
-                Sha256: sha256));
         });
 
         // --- Viewer: per-host SBOM status ---
@@ -273,29 +292,47 @@ public static class HostSbomEndpoints
     }
 
     /// <summary>
-    /// Mirrors AgentHubMiddleware token semantics for HTTP uploads: the node token may
-    /// be the host's own GUID (primary agent authentication path) or the configured
-    /// shared API key; AUTH_BYPASS accepts any request in local development.
+    /// Agent upload authorization:
+    ///  - AUTH_BYPASS (local development) accepts any request.
+    ///  - When a shared API key IS configured it is REQUIRED (constant-time compare):
+    ///    the host GUID is not a secret — any Viewer can read it from the inventory
+    ///    API — so accepting it would let any caller overwrite a host's SBOM. Agents
+    ///    are provisioned with the API key as their node token whenever one exists
+    ///    (NodeAdoptionService: token = ApiKey ?? hostId).
+    ///  - With no API key configured, the host GUID node token is the platform's node
+    ///    credential (mirrors unattended-agent deployments and AgentHubMiddleware
+    ///    semantics for keyless setups).
     /// </summary>
-    internal static Task<bool> IsAgentAuthorizedAsync(
+    internal static bool IsAgentAuthorized(
         HttpContext http,
         HostEntity host,
-        IOptionsMonitor<ApiKeyAuthenticationOptions> apiKeyOptions,
-        CancellationToken ct)
+        IOptionsMonitor<ApiKeyAuthenticationOptions> apiKeyOptions)
     {
         var opts = apiKeyOptions.CurrentValue;
-        if (opts.BypassAuth) return Task.FromResult(true);
+        if (opts.BypassAuth) return true;
 
         var token = ExtractBearerToken(http)
                     ?? http.Request.Query["token"].ToString();
 
-        if (!string.IsNullOrWhiteSpace(opts.ApiKey) &&
-            string.Equals(token, opts.ApiKey, StringComparison.Ordinal))
+        if (string.IsNullOrWhiteSpace(token)) return false;
+
+        if (!string.IsNullOrWhiteSpace(opts.ApiKey))
         {
-            return Task.FromResult(true);
+            return FixedTimeEquals(token, opts.ApiKey);
         }
 
-        return Task.FromResult(string.Equals(token, host.Id.ToString(), StringComparison.Ordinal));
+        return string.Equals(token, host.Id.ToString(), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Constant-time credential comparison (avoids leaking the API key via
+    /// comparison timing).
+    /// </summary>
+    internal static bool FixedTimeEquals(string a, string b)
+    {
+        var left = Encoding.UTF8.GetBytes(a);
+        var right = Encoding.UTF8.GetBytes(b);
+        return left.Length == right.Length && CryptographicOperations.FixedTimeEquals(left, right);
     }
 
     private static string? ExtractBearerToken(HttpContext http)
@@ -330,11 +367,13 @@ public static class HostSbomEndpoints
     }
 
     /// <summary>
-    /// Decompresses the gzip payload under a hard inflated-size cap, validates it as
-    /// CycloneDX JSON, and counts components. Throws InvalidDataException on bomb
-    /// overflow or malformed JSON.
+    /// Decompresses the gzip payload under a hard inflated-size cap (gzip-bomb guard),
+    /// validates it as a CycloneDX document (root object with bomFormat == "CycloneDX"),
+    /// and counts components — all with a streaming <see cref="Utf8JsonReader"/> pass
+    /// so no JsonDocument DOM is materialized. Throws InvalidDataException on bomb
+    /// overflow, malformed JSON, or a non-CycloneDX payload.
     /// </summary>
-    internal static (byte[] Uncompressed, int PackageCount) DecompressAndCountComponents(byte[] gzip, long maxUncompressedBytes)
+    internal static (int PackageCount, long UncompressedBytes) DecompressValidateAndCount(byte[] gzip, long maxUncompressedBytes)
     {
         using var input = new GZipStream(new MemoryStream(gzip, writable: false), CompressionMode.Decompress);
         using var output = new MemoryStream();
@@ -355,23 +394,104 @@ public static class HostSbomEndpoints
 
         var bytes = output.ToArray();
 
-        int packageCount;
         try
         {
-            using var doc = JsonDocument.Parse(bytes);
-            packageCount = 0;
-            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
-                doc.RootElement.TryGetProperty("components", out var components) &&
-                components.ValueKind == JsonValueKind.Array)
-            {
-                packageCount = components.GetArrayLength();
-            }
+            var packageCount = ValidateCycloneDxAndCountComponents(bytes);
+            return (packageCount, bytes.LongLength);
         }
         catch (JsonException)
         {
-            throw new InvalidDataException("SBOM payload is not valid CycloneDX JSON.");
+            throw new InvalidDataException("SBOM payload is not valid JSON.");
+        }
+    }
+
+    /// <summary>
+    /// Streaming CycloneDX validation + component count over a contiguous JSON buffer.
+    /// The root must be an object whose "bomFormat" is "CycloneDX"; component elements
+    /// are counted at the direct-child depth of the root "components" array. Pure
+    /// function exposed for unit tests.
+    /// </summary>
+    internal static int ValidateCycloneDxAndCountComponents(byte[] json)
+    {
+        var reader = new Utf8JsonReader(json);
+
+        var sawRootObject = false;
+        var sawBomFormat = false;
+        var bomFormatValid = false;
+        var componentsCount = 0;
+
+        var expectBomFormatValue = false;
+        var expectComponentsArray = false;
+        var inComponentsArray = false;
+        const int ComponentElementDepth = 2; // root object (0) -> components array (1) -> element (2)
+
+        while (reader.Read())
+        {
+            var depth = reader.CurrentDepth;
+
+            if (reader.TokenType == JsonTokenType.PropertyName)
+            {
+                if (depth == 1)
+                {
+                    var name = reader.GetString();
+                    if (string.Equals(name, "bomFormat", StringComparison.Ordinal))
+                    {
+                        expectBomFormatValue = true;
+                    }
+                    else if (string.Equals(name, "components", StringComparison.Ordinal))
+                    {
+                        expectComponentsArray = true;
+                    }
+                }
+
+                continue;
+            }
+
+            if (expectBomFormatValue)
+            {
+                expectBomFormatValue = false;
+                sawBomFormat = true;
+                bomFormatValid = reader.TokenType == JsonTokenType.String &&
+                                 string.Equals(reader.GetString(), "CycloneDX", StringComparison.OrdinalIgnoreCase);
+                continue;
+            }
+
+            if (expectComponentsArray)
+            {
+                expectComponentsArray = false;
+                if (reader.TokenType == JsonTokenType.StartArray && depth == 1)
+                {
+                    inComponentsArray = true;
+                }
+
+                continue;
+            }
+
+            if (inComponentsArray)
+            {
+                if (depth == 1 && reader.TokenType == JsonTokenType.EndArray)
+                {
+                    inComponentsArray = false;
+                }
+                else if (depth == ComponentElementDepth && reader.TokenType != JsonTokenType.EndObject)
+                {
+                    componentsCount++;
+                }
+
+                continue;
+            }
+
+            if (!sawRootObject && depth == 0 && reader.TokenType == JsonTokenType.StartObject)
+            {
+                sawRootObject = true;
+            }
         }
 
-        return (bytes, packageCount);
+        if (!sawRootObject || !sawBomFormat || !bomFormatValid)
+        {
+            throw new InvalidDataException("SBOM payload is not a valid CycloneDX document (bomFormat must be \"CycloneDX\").");
+        }
+
+        return componentsCount;
     }
 }

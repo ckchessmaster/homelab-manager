@@ -1,9 +1,12 @@
 using System.Text.Json;
 using ControlPlane.Api.Features.Adapters.Cloudflare;
+using ControlPlane.Api.Features.Adapters.Kubernetes;
 using ControlPlane.Api.Features.SecurityAudit.Enrichment;
 using ControlPlane.Api.Features.Workloads;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
+using k8s;
+using k8s.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -49,17 +52,20 @@ public class CloudflareExposureSnapshotService : ICloudflareExposureSnapshotServ
     private readonly ControlPlaneDbContext _db;
     private readonly ICloudflareService _cloudflareService;
     private readonly IWorkloadService _workloadService;
+    private readonly IKubernetesClientFactory _kubernetesClientFactory;
     private readonly ILogger<CloudflareExposureSnapshotService> _logger;
 
     public CloudflareExposureSnapshotService(
         ControlPlaneDbContext db,
         ICloudflareService cloudflareService,
         IWorkloadService workloadService,
+        IKubernetesClientFactory kubernetesClientFactory,
         ILogger<CloudflareExposureSnapshotService> logger)
     {
         _db = db;
         _cloudflareService = cloudflareService;
         _workloadService = workloadService;
+        _kubernetesClientFactory = kubernetesClientFactory;
         _logger = logger;
     }
 
@@ -111,19 +117,27 @@ public class CloudflareExposureSnapshotService : ICloudflareExposureSnapshotServ
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    var ingresses = await _workloadService.ListIngressesAsync(clusterId, namespaceName: null, ct);
+                    // IMPORTANT: use the raw Kubernetes client instead of
+                    // IWorkloadService.ListIngressesAsync — the workload service (and the
+                    // adapter behind it) swallow list failures and return empty lists,
+                    // which would mark failed clusters as "succeeded" and let a transient
+                    // k8s outage wipe every exposure stamp for that cluster. Raw client
+                    // calls propagate exceptions, so succeededClusterIds stays truthful.
+                    var client = await _kubernetesClientFactory.CreateClientAsync(clusterId, ct);
+                    var ingresses = await client.NetworkingV1.ListIngressForAllNamespacesAsync(cancellationToken: ct);
                     succeededClusterIds.Add(clusterId);
 
-                    foreach (var ingress in ingresses)
+                    foreach (var ingress in ingresses?.Items ?? Enumerable.Empty<V1Ingress>())
                     {
-                        foreach (var host in ingress.Hosts.Concat(ingress.TlsHosts ?? new List<string>()))
-                        {
-                            if (string.IsNullOrWhiteSpace(host)) continue;
+                        var ns = ingress.Metadata?.NamespaceProperty;
+                        if (string.IsNullOrWhiteSpace(ns)) continue;
 
+                        foreach (var host in EnumerateIngressHosts(ingress))
+                        {
                             var normalized = host.Trim().ToLowerInvariant();
                             if (!IsPublicHostname(normalized, exactHostnames, wildcardSuffixes)) continue;
 
-                            var key = BuildNamespaceKey(clusterId, ingress.Namespace);
+                            var key = BuildNamespaceKey(clusterId, ns);
                             if (!exposedByNamespace.TryGetValue(key, out var hostnames))
                             {
                                 hostnames = new List<string>();
@@ -139,7 +153,9 @@ public class CloudflareExposureSnapshotService : ICloudflareExposureSnapshotServ
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    _logger.LogDebug(ex, "Ingress hostname collection failed for cluster {ClusterId}.", clusterId);
+                    // Cluster ingress listing failed: do NOT record success — existing
+                    // exposure stamps for this cluster are preserved untouched.
+                    _logger.LogDebug(ex, "Ingress hostname collection failed for cluster {ClusterId}; its exposure stamps are preserved.", clusterId);
                 }
             }
         }
@@ -283,6 +299,37 @@ public class CloudflareExposureSnapshotService : ICloudflareExposureSnapshotServ
     {
         var parts = SplitAssetId(assetId);
         return parts is null ? string.Empty : BuildNamespaceKey(parts.Value.ClusterId, parts.Value.Namespace);
+    }
+
+    /// <summary>
+    /// Collects every hostname referenced by a Kubernetes Ingress (spec.rules hosts
+    /// plus spec.tls hosts). Pure projection over the k8s model, exposed for tests.
+    /// </summary>
+    internal static IEnumerable<string> EnumerateIngressHosts(V1Ingress ingress)
+    {
+        var hosts = new List<string>();
+
+        if (ingress.Spec?.Rules != null)
+        {
+            foreach (var rule in ingress.Spec.Rules)
+            {
+                if (!string.IsNullOrWhiteSpace(rule.Host)) hosts.Add(rule.Host);
+            }
+        }
+
+        if (ingress.Spec?.Tls != null)
+        {
+            foreach (var tls in ingress.Spec.Tls)
+            {
+                if (tls.Hosts == null) continue;
+                foreach (var host in tls.Hosts)
+                {
+                    if (!string.IsNullOrWhiteSpace(host)) hosts.Add(host);
+                }
+            }
+        }
+
+        return hosts;
     }
 
     /// <summary>

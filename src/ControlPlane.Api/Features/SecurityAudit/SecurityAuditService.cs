@@ -892,11 +892,32 @@ public class SecurityAuditService : ISecurityAuditService
 
         var rawFindings = new List<RawSecurityFinding>();
         var scannedByType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var completedSourcesByAsset = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
 
         void Merge(ScannerOutput output, string defaultAssetType, ref int scannedCount)
         {
             rawFindings.AddRange(output.Findings);
             diagnostics.AddRange(output.Diagnostics);
+
+            // Per-asset detection sources that completed a full scan pass this run;
+            // asset-scoped sources (trivy_sbom/trivy_k8s) only auto-resolve their own
+            // findings when listed here, so failed/disabled passes never resolve them.
+            if (output.CompletedSourcesByAsset is { Count: > 0 })
+            {
+                foreach (var (assetId, sources) in output.CompletedSourcesByAsset)
+                {
+                    if (!completedSourcesByAsset.TryGetValue(assetId, out var set))
+                    {
+                        set = new HashSet<string>(StringComparer.Ordinal);
+                        completedSourcesByAsset[assetId] = set;
+                    }
+
+                    foreach (var source in sources)
+                    {
+                        set.Add(source);
+                    }
+                }
+            }
 
             if (output.ScannedAssetsByType is { Count: > 0 })
             {
@@ -1011,7 +1032,7 @@ public class SecurityAuditService : ISecurityAuditService
                 }
             }
 
-            var (newFindings, upserted, autoResolved) = await PersistFindingsAsync(db, run, rawFindings, scannedByType, settings, ct);
+            var (newFindings, upserted, autoResolved) = await PersistFindingsAsync(db, run, rawFindings, scannedByType, completedSourcesByAsset, settings, ct);
 
             // Stamp hosts that were actively scanned this run.
             if (scannedByType.TryGetValue(SecurityAssetTypes.Host, out var scannedHostIds) && scannedHostIds.Count > 0)
@@ -1093,6 +1114,7 @@ public class SecurityAuditService : ISecurityAuditService
         SecurityScanRun run,
         IReadOnlyList<RawSecurityFinding> rawFindings,
         IReadOnlyDictionary<string, HashSet<string>> scannedByType,
+        IReadOnlyDictionary<string, HashSet<string>>? completedSourcesByAsset,
         SecurityAuditSettings settings,
         CancellationToken ct)
     {
@@ -1163,9 +1185,15 @@ public class SecurityAuditService : ISecurityAuditService
 
                 if (raw.EnrichedAt.HasValue)
                 {
-                    existing.RiskScore = raw.RiskScore;
                     existing.EnrichedAt = raw.EnrichedAt;
                 }
+
+                // Recompute the composite score from the MERGED (sticky) enrichment state
+                // rather than copying raw.RiskScore: a transient KEV/EPSS feed outage or
+                // an unexposed rescan must never drop the KEV floor, previously earned
+                // scores, or a standing internet-facing modifier. The exposure stage
+                // re-stamps +10 afterwards for findings matched this pass.
+                existing.RiskScore = RecomputeFindingRiskScore(existing);
 
                 // Re-open resolved findings that reappear; Ignored findings keep their status.
                 if (existing.Status == SecurityFindingStatuses.Resolved)
@@ -1220,19 +1248,72 @@ public class SecurityAuditService : ISecurityAuditService
 
         foreach (var finding in openFindings)
         {
-            if (scannedByType.TryGetValue(finding.AssetType, out var scannedIds) &&
-                scannedIds.Contains(finding.AssetId) &&
-                !deduped.ContainsKey(finding.Fingerprint))
+            var assetScanned = scannedByType.TryGetValue(finding.AssetType, out var scannedIds) &&
+                               scannedIds.Contains(finding.AssetId);
+
+            if (!CanAutoResolveFinding(
+                    finding.Source,
+                    finding.AssetId,
+                    assetScanned,
+                    deduped.ContainsKey(finding.Fingerprint),
+                    completedSourcesByAsset))
             {
-                finding.Status = SecurityFindingStatuses.Resolved;
-                finding.ResolvedAt = now;
-                finding.IsNew = false;
-                autoResolved++;
+                continue;
             }
+
+            finding.Status = SecurityFindingStatuses.Resolved;
+            finding.ResolvedAt = now;
+            finding.IsNew = false;
+            autoResolved++;
         }
 
         return (newFindings, deduped.Count, autoResolved);
     }
+
+    /// <summary>
+    /// Detection sources whose findings are only auto-resolved when that source
+    /// completed a successful scan pass for the asset this run. Without this
+    /// scoping, a failed/disabled `trivy sbom` or `trivy k8s` pass would silently
+    /// resolve every open finding it never re-verified (the asset is still marked
+    /// scanned by the host/cluster passes).
+    /// </summary>
+    internal static readonly IReadOnlySet<string> SourceScopedDetectionSources =
+        new HashSet<string>(StringComparer.Ordinal) { "trivy_sbom", "trivy_k8s" };
+
+    /// <summary>
+    /// Pure auto-resolve decision: the asset must have been scanned, the fingerprint
+    /// must be absent from this run's deduplicated results, and source-scoped
+    /// detections (trivy_sbom/trivy_k8s) additionally require their source to be
+    /// listed as completed for the asset.
+    /// </summary>
+    internal static bool CanAutoResolveFinding(
+        string source,
+        string assetId,
+        bool assetScanned,
+        bool fingerprintPresent,
+        IReadOnlyDictionary<string, HashSet<string>>? completedSourcesByAsset)
+    {
+        if (!assetScanned || fingerprintPresent) return false;
+
+        if (!SourceScopedDetectionSources.Contains(source)) return true;
+
+        return completedSourcesByAsset is not null &&
+               completedSourcesByAsset.TryGetValue(assetId, out var completed) &&
+               completed.Contains(source);
+    }
+
+    /// <summary>
+    /// Recomputes a persisted finding's composite risk score from its merged entity
+    /// state (sticky KEV/EPSS/CVSS/fix data + standing internet-facing stamp).
+    /// </summary>
+    internal static int RecomputeFindingRiskScore(SecurityFinding finding) =>
+        VulnerabilityEnrichmentService.ComputeRiskScore(
+            finding.CvssScore,
+            finding.Severity,
+            finding.EpssScore,
+            finding.IsKev,
+            finding.FixAvailable,
+            finding.IsInternetFacing);
 
     private async Task NotifyNewCriticalFindingsAsync(
         ControlPlaneDbContext db,
