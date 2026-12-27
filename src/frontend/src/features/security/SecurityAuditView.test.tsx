@@ -6,6 +6,7 @@ import { AuthContext } from '../auth/AuthContext'
 import type { AuthState } from '../auth/AuthTypes'
 import { SecurityAuditView } from './SecurityAuditView'
 import { SecurityAuditSettingsCard } from './SecurityAuditSettingsCard'
+import { VulnerabilityInspectorSheet } from './VulnerabilityInspectorSheet'
 import * as securityApi from '../../api/security'
 import type {
   SecurityFindingDto,
@@ -764,5 +765,116 @@ describe('SecurityAuditSettingsCard', () => {
         expect.objectContaining({ enableSbomScanning: false })
       )
     )
+  })
+})
+describe('VulnerabilityInspectorSheet transient state across refetches', () => {
+  // Regression coverage: SecurityAuditView syncs the open sheet to a REFRESHED
+  // list object on every findings refetch (same id, new reference). Transient
+  // state (rule-confirmation banner, in-progress ignore/rule form input) must
+  // survive that reference change and only reset when the finding ID changes.
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(securityApi.updateSecurityFindingStatus).mockImplementation(async (id, status) => ({
+      ...FINDING,
+      id,
+      status,
+    }))
+    vi.mocked(securityApi.createSuppressionRule).mockResolvedValue({
+      rule: {
+        id: 'rule-1',
+        matchType: 'cve',
+        matchValue: 'CVE-2026-0001',
+        assetId: null,
+        reason: 'test',
+        createdBy: 'Test Admin',
+        createdAt: new Date().toISOString(),
+        expiresAt: null,
+        isActive: true,
+      },
+      suppressedFindings: 1,
+    })
+  })
+
+  function inspectorElement(finding: SecurityFindingDto | null, queryClient: QueryClient): ReactElement {
+    return (
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider value={createMockAuth()}>
+          <VulnerabilityInspectorSheet finding={finding} open onClose={vi.fn()} />
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    )
+  }
+
+  function freshQueryClient(): QueryClient {
+    return new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+  }
+
+  it('keeps the rule-creation notice when the same finding id arrives with a new object reference', async () => {
+    const queryClient = freshQueryClient()
+    const { rerender } = render(inspectorElement(FINDING, queryClient))
+
+    fireEvent.click(screen.getByTestId('suppress-rule-button'))
+    const form = await screen.findByTestId('suppression-rule-form')
+    fireEvent.change(within(form).getByTestId('rule-reason'), {
+      target: { value: 'Backported distro package' },
+    })
+    fireEvent.click(within(form).getByTestId('create-rule-button'))
+
+    const notice = await screen.findByTestId('rule-notice')
+    expect(notice).toHaveTextContent('Suppression rule created')
+
+    // Production sync: a findings refetch replaces the sheet's finding object
+    // (same id, NEW reference). The confirmation banner must survive.
+    rerender(inspectorElement({ ...FINDING }, queryClient))
+
+    expect(screen.getByTestId('rule-notice')).toBeInTheDocument()
+    expect(screen.queryByTestId('suppression-rule-form')).not.toBeInTheDocument()
+  })
+
+  it('keeps in-progress ignore and rule form input across a same-id object refresh', async () => {
+    const queryClient = freshQueryClient()
+    const { rerender } = render(inspectorElement(FINDING, queryClient))
+
+    // Start the ignore flow with a draft reason.
+    fireEvent.click(screen.getByTestId('ignore-button'))
+    fireEvent.change(screen.getByTestId('ignore-reason-input'), {
+      target: { value: 'draft ignore reason' },
+    })
+
+    // Also open the suppression-rule form with a draft reason.
+    fireEvent.click(screen.getByTestId('suppress-rule-button'))
+    const form = await screen.findByTestId('suppression-rule-form')
+    fireEvent.change(within(form).getByTestId('rule-reason'), {
+      target: { value: 'draft rule reason' },
+    })
+
+    // Same finding id, refreshed object reference.
+    rerender(inspectorElement({ ...FINDING }, queryClient))
+
+    expect(screen.getByTestId('ignore-reason-input')).toHaveValue('draft ignore reason')
+    const stillOpen = screen.getByTestId('suppression-rule-form')
+    expect(within(stillOpen).getByTestId('rule-reason')).toHaveValue('draft rule reason')
+  })
+
+  it('still resets transient state when switching to a different finding id', async () => {
+    const otherFinding: SecurityFindingDto = { ...FINDING, id: 'finding-2', cveId: 'CVE-2026-0002' }
+    const queryClient = freshQueryClient()
+    const { rerender } = render(inspectorElement(FINDING, queryClient))
+
+    fireEvent.click(screen.getByTestId('suppress-rule-button'))
+    const form = await screen.findByTestId('suppression-rule-form')
+    fireEvent.change(within(form).getByTestId('rule-reason'), {
+      target: { value: 'draft for finding-1' },
+    })
+
+    // Switching findings MUST reset the transient flows.
+    rerender(inspectorElement(otherFinding, queryClient))
+    expect(screen.queryByTestId('suppression-rule-form')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByTestId('suppress-rule-button'))
+    const freshForm = await screen.findByTestId('suppression-rule-form')
+    expect(within(freshForm).getByTestId('rule-reason')).toHaveValue('')
+    // Prefill tracks the new finding's CVE id.
+    expect(within(freshForm).getByTestId('rule-match-value')).toHaveValue('CVE-2026-0002')
   })
 })
