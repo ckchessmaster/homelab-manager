@@ -87,7 +87,7 @@ public class CloudflareSyncWorker : BackgroundService
             return;
         }
 
-        if (!await TryAcquireLeaseAsync(db, now, ct))
+        if (!await TryAcquireLeaseAsync(db, HolderIdentifier, now, ct))
         {
             _logger.LogDebug("Cloudflare sync lease held by another replica; skipping tick.");
             return;
@@ -100,32 +100,44 @@ public class CloudflareSyncWorker : BackgroundService
         }
     }
 
-    private static async Task<bool> TryAcquireLeaseAsync(ControlPlaneDbContext db, DateTimeOffset now, CancellationToken ct)
+    internal static async Task<bool> TryAcquireLeaseAsync(
+        ControlPlaneDbContext db,
+        string holderIdentifier,
+        DateTimeOffset now,
+        CancellationToken ct)
     {
-        var lease = await db.ClusterLeases
-            .FirstOrDefaultAsync(l => l.LeaseKey == CloudflareConstants.SyncLockLeaseKey, ct);
+        var expiresAt = now.Add(LeaseDuration);
 
-        if (lease != null && lease.ExpiresAt > now && lease.HolderIdentifier != HolderIdentifier)
+        // Atomically claim an expired lease or renew our own lease via a single conditional UPDATE
+        // so concurrent replicas cannot both observe an expired row and acquire simultaneously.
+        var updated = await db.ClusterLeases
+            .Where(l => l.LeaseKey == CloudflareConstants.SyncLockLeaseKey &&
+                        (l.ExpiresAt <= now || l.HolderIdentifier == holderIdentifier))
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(l => l.HolderIdentifier, holderIdentifier)
+                .SetProperty(l => l.AcquiredAt, now)
+                .SetProperty(l => l.ExpiresAt, expiresAt), ct);
+
+        if (updated > 0)
+        {
+            return true;
+        }
+
+        var exists = await db.ClusterLeases
+            .AsNoTracking()
+            .AnyAsync(l => l.LeaseKey == CloudflareConstants.SyncLockLeaseKey, ct);
+        if (exists)
         {
             return false;
         }
 
-        if (lease == null)
+        db.ClusterLeases.Add(new ClusterLease
         {
-            db.ClusterLeases.Add(new ClusterLease
-            {
-                LeaseKey = CloudflareConstants.SyncLockLeaseKey,
-                HolderIdentifier = HolderIdentifier,
-                AcquiredAt = now,
-                ExpiresAt = now.Add(LeaseDuration)
-            });
-        }
-        else
-        {
-            lease.HolderIdentifier = HolderIdentifier;
-            lease.AcquiredAt = now;
-            lease.ExpiresAt = now.Add(LeaseDuration);
-        }
+            LeaseKey = CloudflareConstants.SyncLockLeaseKey,
+            HolderIdentifier = holderIdentifier,
+            AcquiredAt = now,
+            ExpiresAt = expiresAt
+        });
 
         try
         {
@@ -134,6 +146,7 @@ public class CloudflareSyncWorker : BackgroundService
         }
         catch (DbUpdateException)
         {
+            db.ChangeTracker.Clear();
             return false;
         }
     }

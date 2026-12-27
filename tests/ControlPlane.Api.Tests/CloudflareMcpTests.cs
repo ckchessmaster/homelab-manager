@@ -190,4 +190,44 @@ public class CloudflareMcpTests
         Assert.Equal("full", diff.ZoneStateDiff?.SslModeBefore);
         Assert.Equal("strict", diff.ZoneStateDiff?.SslModeAfter);
     }
+
+    [Fact]
+    public void SnapshotDiff_TransitionsBetweenSingleAndMultiValueRecordSets_WithoutChurn()
+    {
+        var existing = new CloudflareDnsRecordDto("id-existing", "app.example.com", "A", "203.0.113.10", 1, false, true, null, null, null);
+        // Sorts lexicographically BEFORE 203.0.113.10 to verify index shifts don't churn unchanged records.
+        var earlierIp = new CloudflareDnsRecordDto("id-earlier", "app.example.com", "A", "198.51.100.1", 1, false, true, null, null, null);
+
+        // 1 -> 2 records: only the new record is Added
+        var addDiff = CloudflareService.ComputeSnapshotDiff("z1", "single", "multi", [existing], [earlierIp, existing], null, null);
+        Assert.Single(addDiff.Added);
+        Assert.Equal("198.51.100.1", addDiff.Added[0].After?.Content);
+        Assert.Empty(addDiff.Removed);
+        Assert.Empty(addDiff.Modified);
+
+        // 2 -> 1 records: only the removed record is Removed
+        var removeDiff = CloudflareService.ComputeSnapshotDiff("z1", "multi", "single", [earlierIp, existing], [existing], null, null);
+        Assert.Empty(removeDiff.Added);
+        Assert.Single(removeDiff.Removed);
+        Assert.Equal("198.51.100.1", removeDiff.Removed[0].Before?.Content);
+        Assert.Empty(removeDiff.Modified);
+
+        // Same content with recreated ID: unchanged record is still matched by (content, priority)
+        var recreatedExisting = existing with { Id = "id-recreated" };
+        var idChangeDiff = CloudflareService.ComputeSnapshotDiff("z1", "single", "multi-new-id", [existing], [earlierIp, recreatedExisting], null, null);
+        Assert.Single(idChangeDiff.Added);
+        Assert.Equal("198.51.100.1", idChangeDiff.Added[0].After?.Content);
+        Assert.Empty(idChangeDiff.Removed);
+        Assert.Empty(idChangeDiff.Modified);
+
+        // Editing TTL on existing record while adding an earlier-sorting sibling reports only the TTL edit + the add
+        var editedExisting = existing with { Ttl = 300 };
+        var editAndAddDiff = CloudflareService.ComputeSnapshotDiff("z1", "single", "multi-edit", [existing], [earlierIp, editedExisting], null, null);
+        Assert.Single(editAndAddDiff.Added);
+        Assert.Equal("198.51.100.1", editAndAddDiff.Added[0].After?.Content);
+        Assert.Empty(editAndAddDiff.Removed);
+        var mod = Assert.Single(editAndAddDiff.Modified);
+        Assert.Equal("id-existing", mod.RecordId);
+        Assert.Contains(mod.Changes, c => c.Field == "ttl" && c.Before == "1" && c.After == "300");
+    }
 }

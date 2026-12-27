@@ -147,4 +147,45 @@ public class CloudflareServicePostgresTests : IAsyncLifetime
         Assert.Equal(0, client.MutationOrPurgeCallCount);
         Assert.Equal(0, client.ListRecordsCallCount);
     }
+
+    [Fact]
+    public async Task SyncWorkerLease_AtomicAcquisition_PreventsDuplicateClaimsOnMissingAndExpiredLeases()
+    {
+        var now = DateTimeOffset.UtcNow;
+
+        // 1. Concurrent claim on missing lease: exactly one replica wins
+        await using (var dbA = PostgresTestFixture.CreateDbContext(_connStr))
+        await using (var dbB = PostgresTestFixture.CreateDbContext(_connStr))
+        {
+            var results = await Task.WhenAll(
+                CloudflareSyncWorker.TryAcquireLeaseAsync(dbA, "replica-a", now, CancellationToken.None),
+                CloudflareSyncWorker.TryAcquireLeaseAsync(dbB, "replica-b", now, CancellationToken.None));
+            Assert.Equal(1, results.Count(r => r));
+        }
+
+        // 2. Active lease blocks a different holder, but allows the owner to renew
+        await using (var dbCheck = PostgresTestFixture.CreateDbContext(_connStr))
+        {
+            var current = dbCheck.ClusterLeases.Single(l => l.LeaseKey == CloudflareConstants.SyncLockLeaseKey);
+            var other = current.HolderIdentifier == "replica-a" ? "replica-b" : "replica-a";
+            Assert.False(await CloudflareSyncWorker.TryAcquireLeaseAsync(dbCheck, other, now.AddMinutes(1), CancellationToken.None));
+            Assert.True(await CloudflareSyncWorker.TryAcquireLeaseAsync(dbCheck, current.HolderIdentifier, now.AddMinutes(1), CancellationToken.None));
+        }
+
+        // 3. Concurrent claim on expired lease: conditional UPDATE lets exactly one replica win
+        var afterExpiry = now.AddMinutes(20);
+        await using (var dbC = PostgresTestFixture.CreateDbContext(_connStr))
+        await using (var dbD = PostgresTestFixture.CreateDbContext(_connStr))
+        {
+            var results = await Task.WhenAll(
+                CloudflareSyncWorker.TryAcquireLeaseAsync(dbC, "replica-c", afterExpiry, CancellationToken.None),
+                CloudflareSyncWorker.TryAcquireLeaseAsync(dbD, "replica-d", afterExpiry, CancellationToken.None));
+            Assert.Equal(1, results.Count(r => r));
+
+            await using var verifyDb = PostgresTestFixture.CreateDbContext(_connStr);
+            var lease = verifyDb.ClusterLeases.Single(l => l.LeaseKey == CloudflareConstants.SyncLockLeaseKey);
+            var expectedWinner = results[0] ? "replica-c" : "replica-d";
+            Assert.Equal(expectedWinner, lease.HolderIdentifier);
+        }
+    }
 }

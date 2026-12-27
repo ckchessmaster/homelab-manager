@@ -678,32 +678,102 @@ public class CloudflareService : ICloudflareService
         CloudflareZoneStateDto? fromState,
         CloudflareZoneStateDto? toState)
     {
-        var fromMap = BuildRecordMap(fromRecords);
-        var toMap = BuildRecordMap(toRecords);
-
         var added = new List<CloudflareRecordDiffItem>();
         var removed = new List<CloudflareRecordDiffItem>();
         var modified = new List<CloudflareRecordDiffItem>();
 
-        foreach (var (key, toRec) in toMap)
+        var fromGroups = fromRecords
+            .GroupBy(r => BuildGroupKey(r), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+
+        var toGroups = toRecords
+            .GroupBy(r => BuildGroupKey(r), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+
+        var allGroupKeys = fromGroups.Keys
+            .Union(toGroups.Keys, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(k => k, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var groupKey in allGroupKeys)
         {
-            if (!fromMap.TryGetValue(key, out var fromRec))
+            var remainingFrom = fromGroups.TryGetValue(groupKey, out var fList)
+                ? OrderRecordsDeterministically(fList)
+                : [];
+            var remainingTo = toGroups.TryGetValue(groupKey, out var tList)
+                ? OrderRecordsDeterministically(tList)
+                : [];
+
+            var pairs = new List<(CloudflareDnsRecordDto From, CloudflareDnsRecordDto To)>();
+
+            // Pass 1: Match by Cloudflare record ID so edits/proxy flips track the same live record.
+            var toById = remainingTo
+                .Where(r => !string.IsNullOrWhiteSpace(r.Id))
+                .GroupBy(r => r.Id, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+
+            for (int i = remainingFrom.Count - 1; i >= 0; i--)
             {
+                var fromRec = remainingFrom[i];
+                if (!string.IsNullOrWhiteSpace(fromRec.Id) && toById.Remove(fromRec.Id, out var matchedTo))
+                {
+                    pairs.Add((fromRec, matchedTo));
+                    remainingFrom.RemoveAt(i);
+                    remainingTo.Remove(matchedTo);
+                }
+            }
+
+            // Pass 2: Match remaining records by exact (content, priority) so unchanged records
+            // are never deleted/recreated when transitioning between 1 and 2+ records or when IDs change.
+            for (int i = remainingFrom.Count - 1; i >= 0; i--)
+            {
+                var fromRec = remainingFrom[i];
+                var exactIdx = remainingTo.FindIndex(t =>
+                    string.Equals(t.Content, fromRec.Content, StringComparison.Ordinal) &&
+                    t.Priority == fromRec.Priority &&
+                    CompareRecordFields(fromRec, t).Count == 0);
+
+                if (exactIdx < 0)
+                {
+                    exactIdx = remainingTo.FindIndex(t =>
+                        string.Equals(t.Content, fromRec.Content, StringComparison.Ordinal) &&
+                        t.Priority == fromRec.Priority);
+                }
+
+                if (exactIdx >= 0)
+                {
+                    pairs.Add((fromRec, remainingTo[exactIdx]));
+                    remainingFrom.RemoveAt(i);
+                    remainingTo.RemoveAt(exactIdx);
+                }
+            }
+
+            // Pass 3: If a singleton record remains on both sides (content and ID both changed), pair as Modified.
+            if (remainingFrom.Count == 1 && remainingTo.Count == 1)
+            {
+                pairs.Add((remainingFrom[0], remainingTo[0]));
+                remainingFrom.Clear();
+                remainingTo.Clear();
+            }
+
+            foreach (var (fromRec, toRec) in pairs)
+            {
+                var changes = CompareRecordFields(fromRec, toRec);
+                if (changes.Count > 0)
+                {
+                    var key = BuildStableRecordKey(groupKey, fromRec);
+                    modified.Add(new CloudflareRecordDiffItem(key, fromRec.Id, fromRec.Name, fromRec.Type, fromRec, toRec, changes));
+                }
+            }
+
+            foreach (var toRec in remainingTo)
+            {
+                var key = BuildStableRecordKey(groupKey, toRec);
                 added.Add(new CloudflareRecordDiffItem(key, toRec.Id, toRec.Name, toRec.Type, null, toRec, []));
-                continue;
             }
 
-            var changes = CompareRecordFields(fromRec, toRec);
-            if (changes.Count > 0)
+            foreach (var fromRec in remainingFrom)
             {
-                modified.Add(new CloudflareRecordDiffItem(key, fromRec.Id, fromRec.Name, fromRec.Type, fromRec, toRec, changes));
-            }
-        }
-
-        foreach (var (key, fromRec) in fromMap)
-        {
-            if (!toMap.ContainsKey(key))
-            {
+                var key = BuildStableRecordKey(groupKey, fromRec);
                 removed.Add(new CloudflareRecordDiffItem(key, fromRec.Id, fromRec.Name, fromRec.Type, fromRec, null, []));
             }
         }
@@ -722,33 +792,33 @@ public class CloudflareService : ICloudflareService
             zoneId,
             fromLabel,
             toLabel,
-            added.OrderBy(i => i.Name).ThenBy(i => i.Type).ToList(),
-            removed.OrderBy(i => i.Name).ThenBy(i => i.Type).ToList(),
-            modified.OrderBy(i => i.Name).ThenBy(i => i.Type).ToList(),
+            added.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ThenBy(i => i.Type, StringComparer.OrdinalIgnoreCase).ThenBy(i => i.RecordKey, StringComparer.OrdinalIgnoreCase).ToList(),
+            removed.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ThenBy(i => i.Type, StringComparer.OrdinalIgnoreCase).ThenBy(i => i.RecordKey, StringComparer.OrdinalIgnoreCase).ToList(),
+            modified.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ThenBy(i => i.Type, StringComparer.OrdinalIgnoreCase).ThenBy(i => i.RecordKey, StringComparer.OrdinalIgnoreCase).ToList(),
             stateDiff);
     }
 
-    private static Dictionary<string, CloudflareDnsRecordDto> BuildRecordMap(List<CloudflareDnsRecordDto> records)
+    private static string BuildGroupKey(CloudflareDnsRecordDto record) =>
+        $"{record.Type.ToUpperInvariant()}|{record.Name.ToLowerInvariant()}";
+
+    private static string BuildStableRecordKey(string groupKey, CloudflareDnsRecordDto record)
     {
-        var map = new Dictionary<string, CloudflareDnsRecordDto>(StringComparer.OrdinalIgnoreCase);
-        // Group by (type, name); disambiguate multi-value record sets deterministically by id or sorted index.
-        foreach (var grp in records.GroupBy(r => $"{r.Type.ToUpperInvariant()}|{r.Name.ToLowerInvariant()}", StringComparer.OrdinalIgnoreCase))
+        if (!string.IsNullOrWhiteSpace(record.Id))
         {
-            var ordered = grp.OrderBy(r => r.Content, StringComparer.Ordinal).ThenBy(r => r.Id, StringComparer.Ordinal).ToList();
-            if (ordered.Count == 1)
-            {
-                map[grp.Key] = ordered[0];
-            }
-            else
-            {
-                for (int i = 0; i < ordered.Count; i++)
-                {
-                    map[$"{grp.Key}#{i}"] = ordered[i];
-                }
-            }
+            return $"{groupKey}|{record.Id}";
         }
-        return map;
+
+        var contentHash = Convert.ToHexString(
+            SHA256.HashData(Encoding.UTF8.GetBytes($"{record.Content}|{record.Priority?.ToString() ?? ""}")))[..12].ToLowerInvariant();
+        return $"{groupKey}|h:{contentHash}";
     }
+
+    private static List<CloudflareDnsRecordDto> OrderRecordsDeterministically(List<CloudflareDnsRecordDto> records) =>
+        records
+            .OrderBy(r => r.Content, StringComparer.Ordinal)
+            .ThenBy(r => r.Priority ?? -1)
+            .ThenBy(r => r.Id, StringComparer.Ordinal)
+            .ToList();
 
     private static List<CloudflareRecordFieldChange> CompareRecordFields(CloudflareDnsRecordDto a, CloudflareDnsRecordDto b)
     {
