@@ -29,6 +29,10 @@ public class ControlPlaneDbContext : DbContext
 
     public DbSet<SecurityFinding> SecurityFindings => Set<SecurityFinding>();
 
+    public DbSet<SecuritySuppressionRule> SecuritySuppressionRules => Set<SecuritySuppressionRule>();
+
+    public DbSet<HostSbom> HostSboms => Set<HostSbom>();
+
     public DbSet<CloudflareConfig> CloudflareConfigs => Set<CloudflareConfig>();
 
     public DbSet<CloudflareZone> CloudflareZones => Set<CloudflareZone>();

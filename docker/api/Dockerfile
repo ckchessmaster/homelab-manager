@@ -27,13 +27,38 @@ RUN dotnet publish src/ControlPlane.Api/ControlPlane.Api.csproj \
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 WORKDIR /app
 
+# Supply-chain pin: Trivy must stay on an explicit known-good version.
+# Never use the floating `latest` tag, and never v0.69.4 (CVE-2026-33634).
+# The binary is fetched from the official GitHub release tarball and its
+# SHA-256 checksum is verified before installation (instead of piping a
+# remote install.sh into sh).
+ARG TRIVY_VERSION=0.77.0
+
 # Install minimal curl, ca-certificates, helm CLI, ipmitool, and the trivy CLI
 # (container image vulnerability scanning), then purge apt cache
 RUN apt-get update && \
     apt-get install -y --no-install-recommends curl ca-certificates ipmitool && \
     curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash && \
-    curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | \
-        sh -s -- -b /usr/local/bin v0.77.0 && \
+    case "$(uname -m)" in \
+        x86_64) TRIVY_ARCH=64bit ;; \
+        aarch64|arm64) TRIVY_ARCH=ARM64 ;; \
+        armv7l) TRIVY_ARCH=ARM ;; \
+        s390x) TRIVY_ARCH=s390x ;; \
+        ppc64le) TRIVY_ARCH=ppc64le ;; \
+        riscv64) TRIVY_ARCH=riscv64 ;; \
+        *) echo "unsupported architecture: $(uname -m)" && exit 1 ;; \
+    esac && \
+    curl -fsSLo /tmp/trivy.tar.gz \
+        "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-${TRIVY_ARCH}.tar.gz" && \
+    curl -fsSLo /tmp/trivy-checksums.txt \
+        "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_checksums.txt" && \
+    expected_checksum=$(grep " trivy_${TRIVY_VERSION}_Linux-${TRIVY_ARCH}.tar.gz\$" /tmp/trivy-checksums.txt | awk '{print $1}') && \
+    actual_checksum=$(sha256sum /tmp/trivy.tar.gz | awk '{print $1}') && \
+    [ -n "$expected_checksum" ] && [ "$expected_checksum" = "$actual_checksum" ] && \
+    tar -xzf /tmp/trivy.tar.gz -C /tmp trivy && \
+    install -m 0755 /tmp/trivy /usr/local/bin/trivy && \
+    rm -f /tmp/trivy.tar.gz /tmp/trivy-checksums.txt /tmp/trivy && \
+    trivy --version && \
     rm -rf /var/lib/apt/lists/*
 
 # Copy published binaries from build stage

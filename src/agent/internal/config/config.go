@@ -12,6 +12,7 @@ import (
 type Config struct {
 	HubURL            string
 	StandbyHubURL     string
+	APIBaseURL        string
 	Token             string
 	NodeID            string
 	HeartbeatInterval time.Duration
@@ -41,6 +42,7 @@ func LoadConfig(version string) (*Config, error) {
 
 	flag.StringVar(&cfg.HubURL, "hub-url", getEnv("CONTROLPLANE_HUB_URL", "ws://localhost:5000/agent-hub"), "WebSocket URL of the ControlPlane hub")
 	flag.StringVar(&cfg.StandbyHubURL, "standby-hub-url", getEnv("CONTROLPLANE_STANDBY_HUB_URL", ""), "Fallback WebSocket URL of the Standby runner")
+	flag.StringVar(&cfg.APIBaseURL, "api-url", getEnv("CONTROLPLANE_API_URL", ""), "Optional HTTP(S) base URL of the ControlPlane API for SBOM uploads (defaults to the hub URL with ws->http / wss->https)")
 	flag.StringVar(&cfg.Token, "token", getEnv("CONTROLPLANE_TOKEN", ""), "Authentication node token")
 	flag.StringVar(&cfg.NodeID, "node-id", getEnv("CONTROLPLANE_NODE_ID", ""), "Persistent Node ID (UUID)")
 	flag.IntVar(&intervalSec, "heartbeat-interval", 10, "Heartbeat interval in seconds")

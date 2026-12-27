@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using ControlPlane.Api.Features.Notifications;
+using ControlPlane.Api.Features.SecurityAudit.Enrichment;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using Microsoft.EntityFrameworkCore;
@@ -18,22 +19,35 @@ public interface ISecurityAuditService
         string? status = null,
         string? search = null,
         bool? fixAvailable = null,
+        string? findingType = null,
+        bool? isKev = null,
+        bool? isInternetFacing = null,
+        bool includeSuppressed = false,
         int page = 1,
         int pageSize = 50,
         CancellationToken ct = default);
     Task<List<SecurityAssetSummaryDto>> GetAssetSummariesAsync(string? assetType = null, CancellationToken ct = default);
     Task<List<SecurityScanRunDto>> GetRecentScansAsync(int take = 10, CancellationToken ct = default);
     Task<StartSecurityScanResponse?> StartScanAsync(string? scope = null, string triggeredBy = "Manual", CancellationToken ct = default);
-    Task<SecurityFindingDto?> UpdateFindingStatusAsync(Guid id, string status, CancellationToken ct = default);
+    Task<SecurityFindingDto?> UpdateFindingStatusAsync(Guid id, string status, string? reason = null, CancellationToken ct = default);
     Task<SecurityAuditSettingsDto> GetSettingsAsync(CancellationToken ct = default);
     Task<SecurityAuditSettingsDto> UpdateSettingsAsync(UpdateSecurityAuditSettingsRequest request, CancellationToken ct = default);
     Task<SecurityScanRunDto?> GetRunAsync(Guid id, CancellationToken ct = default);
+
+    // Suppression rules
+    Task<List<SecuritySuppressionRuleDto>> GetSuppressionRulesAsync(bool includeInactive = false, CancellationToken ct = default);
+    Task<SuppressionRuleApplyResultDto> CreateSuppressionRuleAsync(CreateSuppressionRuleRequest request, string createdBy, CancellationToken ct = default);
+    Task<SecuritySuppressionRuleDto> UpdateSuppressionRuleAsync(Guid id, UpdateSuppressionRuleRequest request, CancellationToken ct = default);
+    Task<int> DeleteSuppressionRuleAsync(Guid id, CancellationToken ct = default);
 }
 
 /// <summary>
 /// Orchestrates security audit scans across hosts, Kubernetes workloads, and appliances;
-/// persists unified findings with fingerprint-based lifecycle tracking; alerts on newly
-/// detected Critical/High vulnerabilities via Web Push; and serves query APIs for the UI/MCP.
+/// persists unified findings with fingerprint-based lifecycle tracking; enriches findings
+/// with CISA KEV / FIRST EPSS / NVD / MSRC CVRF exploitability data and a composite
+/// TruRisk-style risk score; correlates findings against cached Cloudflare exposure;
+/// applies operator suppression rules (with KEV auto-resurface); alerts on newly detected
+/// Critical/High vulnerabilities via Web Push; and serves query APIs for the UI/MCP.
 /// </summary>
 public class SecurityAuditService : ISecurityAuditService
 {
@@ -68,8 +82,12 @@ public class SecurityAuditService : ISecurityAuditService
         var open = await db.SecurityFindings
             .AsNoTracking()
             .Where(f => f.Status == SecurityFindingStatuses.Open)
-            .Select(f => new { f.Severity, f.IsNew, f.FixAvailable, f.AssetType, f.AssetId })
+            .Select(f => new { f.Severity, f.IsNew, f.FixAvailable, f.AssetType, f.AssetId, f.IsKev, f.FindingType, f.IsInternetFacing })
             .ToListAsync(ct);
+
+        var suppressedCount = await db.SecurityFindings
+            .AsNoTracking()
+            .CountAsync(f => f.Status == SecurityFindingStatuses.Ignored && f.SuppressedByRuleId != null, ct);
 
         var lastScan = await db.SecurityScanRuns
             .AsNoTracking()
@@ -86,6 +104,10 @@ public class SecurityAuditService : ISecurityAuditService
             NewSinceLastScan: open.Count(f => f.IsNew),
             AffectedAssets: open.Select(f => (f.AssetType, f.AssetId)).Distinct().Count(),
             FixAvailableCount: open.Count(f => f.FixAvailable),
+            KevCount: open.Count(f => f.IsKev),
+            InternetFacingCount: open.Count(f => f.IsInternetFacing),
+            MisconfigCount: open.Count(f => f.FindingType == SecurityFindingTypes.Misconfiguration),
+            SuppressedCount: suppressedCount,
             LastScan: lastScan is null ? null : ToDto(lastScan));
     }
 
@@ -95,6 +117,10 @@ public class SecurityAuditService : ISecurityAuditService
         string? status = null,
         string? search = null,
         bool? fixAvailable = null,
+        string? findingType = null,
+        bool? isKev = null,
+        bool? isInternetFacing = null,
+        bool includeSuppressed = false,
         int page = 1,
         int pageSize = 50,
         CancellationToken ct = default)
@@ -124,9 +150,36 @@ public class SecurityAuditService : ISecurityAuditService
         }
 
         // Default to open findings unless an explicit status filter is supplied.
-        query = query.Where(f => f.Status == (string.IsNullOrWhiteSpace(status)
+        var effectiveStatus = string.IsNullOrWhiteSpace(status)
             ? SecurityFindingStatuses.Open
-            : status));
+            : status;
+
+        if (includeSuppressed)
+        {
+            // Include findings ignored by an active/expired suppression rule alongside
+            // the requested status so triage views stay complete.
+            query = query.Where(f => f.Status == effectiveStatus || f.SuppressedByRuleId != null);
+        }
+        else
+        {
+            query = query.Where(f => f.Status == effectiveStatus);
+        }
+
+        if (!string.IsNullOrWhiteSpace(findingType))
+        {
+            var normalizedType = findingType.Trim().ToLowerInvariant();
+            query = query.Where(f => f.FindingType == normalizedType);
+        }
+
+        if (isKev.HasValue)
+        {
+            query = query.Where(f => f.IsKev == isKev.Value);
+        }
+
+        if (isInternetFacing.HasValue)
+        {
+            query = query.Where(f => f.IsInternetFacing == isInternetFacing.Value);
+        }
 
         if (!string.IsNullOrWhiteSpace(search))
         {
@@ -146,9 +199,13 @@ public class SecurityAuditService : ISecurityAuditService
 
         var totalCount = await query.CountAsync(ct);
 
-        // Portable severity ranking (translates to CASE WHEN on PostgreSQL).
+        // Exploitability-first ordering (portable LINQ; translates to ORDER BY on
+        // both PostgreSQL and SQLite): KEV first, then composite risk score, then
+        // severity band, then freshness.
         query = query
-            .OrderByDescending(f => f.Severity == SecuritySeverity.Critical ? 4
+            .OrderByDescending(f => f.IsKev)
+            .ThenByDescending(f => f.RiskScore)
+            .ThenByDescending(f => f.Severity == SecuritySeverity.Critical ? 4
                 : f.Severity == SecuritySeverity.High ? 3
                 : f.Severity == SecuritySeverity.Medium ? 2
                 : f.Severity == SecuritySeverity.Low ? 1
@@ -240,7 +297,7 @@ public class SecurityAuditService : ISecurityAuditService
         return run is null ? null : ToDto(run);
     }
 
-    public async Task<SecurityFindingDto?> UpdateFindingStatusAsync(Guid id, string status, CancellationToken ct = default)
+    public async Task<SecurityFindingDto?> UpdateFindingStatusAsync(Guid id, string status, string? reason = null, CancellationToken ct = default)
     {
         var normalized = status?.Trim();
         if (normalized is not (SecurityFindingStatuses.Open or SecurityFindingStatuses.Resolved or SecurityFindingStatuses.Ignored))
@@ -261,12 +318,313 @@ public class SecurityAuditService : ISecurityAuditService
             finding.IsNew = false;
         }
 
+        if (normalized == SecurityFindingStatuses.Ignored)
+        {
+            // Manual ignore records an optional reason and clears any rule linkage.
+            finding.SuppressionReason = Truncate(reason, 500);
+            finding.SuppressedByRuleId = null;
+        }
+        else if (normalized == SecurityFindingStatuses.Open)
+        {
+            finding.SuppressionReason = null;
+            finding.SuppressedByRuleId = null;
+        }
+
         await db.SaveChangesAsync(ct);
 
         _logger.LogInformation("Security finding {FindingId} ({Cve}) status changed to {Status}.",
             finding.Id, finding.CveId ?? finding.AdvisoryId ?? finding.Title, normalized);
 
         return ToDto(finding);
+    }
+
+    // ---------------------------------------------------------------------
+    // Suppression rules
+    // ---------------------------------------------------------------------
+
+    public async Task<List<SecuritySuppressionRuleDto>> GetSuppressionRulesAsync(bool includeInactive = false, CancellationToken ct = default)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+
+        var query = db.SecuritySuppressionRules.AsNoTracking().AsQueryable();
+        if (!includeInactive)
+        {
+            query = query.Where(r => r.IsActive);
+        }
+
+        var rules = await query
+            .OrderByDescending(r => r.CreatedAt)
+            .ToListAsync(ct);
+
+        return rules.Select(ToDto).ToList();
+    }
+
+    public async Task<SuppressionRuleApplyResultDto> CreateSuppressionRuleAsync(
+        CreateSuppressionRuleRequest request,
+        string createdBy,
+        CancellationToken ct = default)
+    {
+        var matchType = request.MatchType?.Trim().ToLowerInvariant();
+        if (!SuppressionRuleEvaluator.IsValidMatchType(matchType))
+        {
+            throw new ArgumentException(
+                $"Invalid matchType '{request.MatchType}'. Expected fingerprint, cve, advisory, or package.",
+                nameof(request.MatchType));
+        }
+
+        var matchValue = request.MatchValue?.Trim();
+        if (string.IsNullOrWhiteSpace(matchValue))
+        {
+            throw new ArgumentException("matchValue is required.", nameof(request.MatchValue));
+        }
+
+        if (matchValue.Length > 512)
+        {
+            throw new ArgumentException("matchValue must be 512 characters or fewer.", nameof(request.MatchValue));
+        }
+
+        var reason = request.Reason?.Trim();
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            throw new ArgumentException("A suppression reason is required (operator justification).", nameof(request.Reason));
+        }
+
+        if (reason.Length > 500)
+        {
+            throw new ArgumentException("reason must be 500 characters or fewer.", nameof(request.Reason));
+        }
+
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+
+        var rule = new SecuritySuppressionRule
+        {
+            MatchType = matchType!,
+            MatchValue = matchValue!,
+            AssetId = string.IsNullOrWhiteSpace(request.AssetId) ? null : request.AssetId.Trim(),
+            Reason = reason!,
+            CreatedBy = string.IsNullOrWhiteSpace(createdBy) ? "Unknown" : createdBy.Trim(),
+            CreatedAt = DateTimeOffset.UtcNow,
+            ExpiresAt = request.ExpiresAt,
+            IsActive = true
+        };
+
+        db.SecuritySuppressionRules.Add(rule);
+        await db.SaveChangesAsync(ct);
+
+        // Apply immediately so the UI reflects the rule without waiting for the next scan.
+        var (suppressed, _, _) = await ApplySuppressionRulesAsync(db, ct);
+
+        _logger.LogInformation(
+            "Suppression rule {RuleId} created ({MatchType}={MatchValue}, asset={AssetId}, expires={ExpiresAt}) suppressing {Count} open finding(s).",
+            rule.Id, rule.MatchType, rule.MatchValue, rule.AssetId ?? "fleet-wide", rule.ExpiresAt?.ToString("O") ?? "never", suppressed);
+
+        return new SuppressionRuleApplyResultDto(ToDto(rule), suppressed);
+    }
+
+    public async Task<SecuritySuppressionRuleDto> UpdateSuppressionRuleAsync(Guid id, UpdateSuppressionRuleRequest request, CancellationToken ct = default)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+
+        var rule = await db.SecuritySuppressionRules.FirstOrDefaultAsync(r => r.Id == id, ct);
+        if (rule is null)
+        {
+            throw new KeyNotFoundException($"Suppression rule '{id}' not found.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Reason))
+        {
+            var reason = request.Reason.Trim();
+            if (reason.Length > 500)
+            {
+                throw new ArgumentException("reason must be 500 characters or fewer.", nameof(request.Reason));
+            }
+
+            rule.Reason = reason;
+        }
+
+        // Expiry resolution: ClearExpiresAt=true removes the expiry (the UI sends this
+        // when the operator blanks the date); an explicit ExpiresAt sets it; omitting
+        // both leaves the current value untouched.
+        rule.ExpiresAt = ResolveSuppressionExpiry(rule.ExpiresAt, request);
+
+        if (request.IsActive.HasValue)
+        {
+            rule.IsActive = request.IsActive.Value;
+        }
+
+        await db.SaveChangesAsync(ct);
+
+        // Re-evaluate findings: pausing/deleting coverage resurfaces previously
+        // suppressed findings; reactivating suppresses new matches.
+        await ApplySuppressionRulesAsync(db, ct);
+
+        _logger.LogInformation("Suppression rule {RuleId} updated (IsActive={IsActive}, ExpiresAt={ExpiresAt}).",
+            rule.Id, rule.IsActive, rule.ExpiresAt?.ToString("O") ?? "never");
+
+        return ToDto(rule);
+    }
+
+    public async Task<int> DeleteSuppressionRuleAsync(Guid id, CancellationToken ct = default)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+
+        var rule = await db.SecuritySuppressionRules.FirstOrDefaultAsync(r => r.Id == id, ct);
+        if (rule is null)
+        {
+            throw new KeyNotFoundException($"Suppression rule '{id}' not found.");
+        }
+
+        db.SecuritySuppressionRules.Remove(rule);
+
+        // Reopen findings that were suppressed solely by this rule.
+        var reopened = await db.SecurityFindings
+            .Where(f => f.SuppressedByRuleId == id && f.Status == SecurityFindingStatuses.Ignored)
+            .ToListAsync(ct);
+
+        var now = DateTimeOffset.UtcNow;
+        foreach (var finding in reopened)
+        {
+            finding.Status = SecurityFindingStatuses.Open;
+            finding.ResolvedAt = null;
+            finding.SuppressedByRuleId = null;
+            finding.SuppressionReason = null;
+        }
+
+        await db.SaveChangesAsync(ct);
+
+        _logger.LogInformation("Suppression rule {RuleId} deleted; {Count} finding(s) reopened.", id, reopened.Count);
+
+        return reopened.Count;
+    }
+
+    /// <summary>
+    /// Evaluates active suppression rules against open findings and resurfaces
+    /// findings whose suppression no longer holds (rule deleted/inactive/expired,
+    /// or KEV auto-resurface). Returns (suppressed, resurfacedOnKev, reopened).
+    /// </summary>
+    internal async Task<(int Suppressed, int ResurfacedOnKev, int Reopened)> ApplySuppressionRulesAsync(
+        ControlPlaneDbContext db,
+        CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var settings = await LoadSettingsAsync(db, ct);
+
+        var allRules = await db.SecuritySuppressionRules
+            .AsNoTracking()
+            .Where(r => r.IsActive)
+            .ToListAsync(ct);
+
+        var activeRules = allRules
+            .Where(r => SuppressionRuleEvaluator.IsRuleActive(r, now))
+            .ToList();
+
+        var openFindings = await db.SecurityFindings
+            .Where(f => f.Status == SecurityFindingStatuses.Open)
+            .ToListAsync(ct);
+
+        var suppressedFindings = await db.SecurityFindings
+            .Where(f => f.Status == SecurityFindingStatuses.Ignored && f.SuppressedByRuleId != null)
+            .ToListAsync(ct);
+
+        var suppressedCount = 0;
+        var resurfacedCount = 0;
+        var reopenedCount = 0;
+        var resurfacedFindings = new List<SecurityFinding>();
+
+        // 1) Suppress matching open findings (never KEV when auto-resurface is on).
+        foreach (var finding in openFindings)
+        {
+            var match = SuppressionRuleEvaluator.SelectBestMatch(finding, activeRules, now);
+            if (match is null) continue;
+
+            if (finding.IsKev && settings.AutoResurfaceSuppressedOnKev)
+            {
+                continue;
+            }
+
+            finding.Status = SecurityFindingStatuses.Ignored;
+            finding.ResolvedAt = now;
+            finding.IsNew = false;
+            finding.SuppressedByRuleId = match.Id;
+            finding.SuppressionReason = Truncate(match.Reason, 500);
+            suppressedCount++;
+        }
+
+        // 2) KEV auto-resurface + 3) reopen findings whose rule no longer applies.
+        foreach (var finding in suppressedFindings)
+        {
+            if (finding.IsKev && settings.AutoResurfaceSuppressedOnKev)
+            {
+                finding.Status = SecurityFindingStatuses.Open;
+                finding.ResolvedAt = null;
+                finding.SuppressedByRuleId = null;
+                finding.SuppressionReason = null;
+                resurfacedCount++;
+                resurfacedFindings.Add(finding);
+                continue;
+            }
+
+            var rule = allRules.FirstOrDefault(r => r.Id == finding.SuppressedByRuleId);
+            if (rule is null || !SuppressionRuleEvaluator.IsRuleActive(rule, now))
+            {
+                finding.Status = SecurityFindingStatuses.Open;
+                finding.ResolvedAt = null;
+                finding.SuppressedByRuleId = null;
+                finding.SuppressionReason = null;
+                reopenedCount++;
+            }
+        }
+
+        await db.SaveChangesAsync(ct);
+
+        if (resurfacedFindings.Count > 0)
+        {
+            await NotifyKevResurfacedAsync(resurfacedFindings, ct);
+        }
+
+        if (suppressedCount > 0 || resurfacedCount > 0 || reopenedCount > 0)
+        {
+            _logger.LogInformation(
+                "Suppression evaluation: {Suppressed} suppressed, {Resurfaced} resurfaced on KEV, {Reopened} reopened (rule inactive/expired/deleted).",
+                suppressedCount, resurfacedCount, reopenedCount);
+        }
+
+        return (suppressedCount, resurfacedCount, reopenedCount);
+    }
+
+    private async Task NotifyKevResurfacedAsync(IReadOnlyList<SecurityFinding> findings, CancellationToken ct)
+    {
+        try
+        {
+            using var notifyScope = _scopeFactory.CreateScope();
+            var pushService = notifyScope.ServiceProvider.GetService<IPushNotificationService>();
+            if (pushService is null) return;
+
+            var summary = string.Join(", ", findings
+                .Take(3)
+                .Select(f => $"{f.CveId ?? f.AdvisoryId ?? f.Title} on {f.AssetName}"));
+
+            await pushService.NotifyAsync(
+                PushNotificationCategory.CriticalSecurityFinding,
+                new PushNotificationPayload(
+                    Title: findings.Count == 1
+                        ? "Suppressed finding resurfaced: now CISA KEV-listed"
+                        : $"{findings.Count} suppressed findings resurfaced: now CISA KEV-listed",
+                    Body: summary,
+                    Url: "/?tab=security",
+                    Tag: $"security-kev-resurface-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}"),
+                ct);
+
+            _logger.LogWarning("{Count} previously suppressed finding(s) resurfaced after entering the CISA KEV catalog.", findings.Count);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "KEV resurface push notification failed.");
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -298,6 +656,12 @@ public class SecurityAuditService : ISecurityAuditService
                 : normalizedSeverity;
         }
 
+        if (request.EnableSbomScanning.HasValue) settings.EnableSbomScanning = request.EnableSbomScanning.Value;
+        if (request.EnableK8sMisconfigScanning.HasValue) settings.EnableK8sMisconfigScanning = request.EnableK8sMisconfigScanning.Value;
+        if (request.EnableNvdEnrichment.HasValue) settings.EnableNvdEnrichment = request.EnableNvdEnrichment.Value;
+        if (request.EnableMsrcEnrichment.HasValue) settings.EnableMsrcEnrichment = request.EnableMsrcEnrichment.Value;
+        if (request.AutoResurfaceSuppressedOnKev.HasValue) settings.AutoResurfaceSuppressedOnKev = request.AutoResurfaceSuppressedOnKev.Value;
+
         var entity = await db.SystemSettings.FirstOrDefaultAsync(s => s.Key == SecurityAuditSettings.SettingKey, ct);
         if (entity is null)
         {
@@ -309,8 +673,10 @@ public class SecurityAuditService : ISecurityAuditService
         entity.UpdatedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(ct);
 
-        _logger.LogInformation("Security audit settings updated: Enabled={Enabled}, IntervalHours={Interval}, Notify={Notify}, MinSeverity={Min}",
-            settings.Enabled, settings.IntervalHours, settings.NotifyCriticalHigh, settings.MinSeverityToReport);
+        _logger.LogInformation("Security audit settings updated: Enabled={Enabled}, IntervalHours={Interval}, Notify={Notify}, MinSeverity={Min}, Sbom={Sbom}, K8sMisconfig={Misconfig}, Nvd={Nvd}, Msrc={Msrc}, KevResurface={Resurface}",
+            settings.Enabled, settings.IntervalHours, settings.NotifyCriticalHigh, settings.MinSeverityToReport,
+            settings.EnableSbomScanning, settings.EnableK8sMisconfigScanning, settings.EnableNvdEnrichment,
+            settings.EnableMsrcEnrichment, settings.AutoResurfaceSuppressedOnKev);
 
         return ToDto(settings);
     }
@@ -319,7 +685,12 @@ public class SecurityAuditService : ISecurityAuditService
         Enabled: settings.Enabled,
         IntervalHours: settings.IntervalHours,
         NotifyCriticalHigh: settings.NotifyCriticalHigh,
-        MinSeverityToReport: settings.MinSeverityToReport);
+        MinSeverityToReport: settings.MinSeverityToReport,
+        EnableSbomScanning: settings.EnableSbomScanning,
+        EnableK8sMisconfigScanning: settings.EnableK8sMisconfigScanning,
+        EnableNvdEnrichment: settings.EnableNvdEnrichment,
+        EnableMsrcEnrichment: settings.EnableMsrcEnrichment,
+        AutoResurfaceSuppressedOnKev: settings.AutoResurfaceSuppressedOnKev);
 
     internal static async Task<SecurityAuditSettings> LoadSettingsAsync(ControlPlaneDbContext db, CancellationToken ct)
     {
@@ -497,8 +868,10 @@ public class SecurityAuditService : ISecurityAuditService
     }
 
     /// <summary>
-    /// Executes a previously created scan run: invokes the requested scanners, merges findings
-    /// by fingerprint, auto-resolves stale findings, updates run statistics, and raises push
+    /// Executes a previously created scan run: invokes the requested scanners, enriches
+    /// raw findings (MSRC KB expansion, KEV, EPSS, NVD, composite risk score), merges
+    /// findings by fingerprint, auto-resolves stale findings, stamps cached Cloudflare
+    /// exposure, applies suppression rules, updates run statistics, and raises push
     /// alerts for newly detected Critical/High vulnerabilities.
     /// </summary>
     internal async Task RunScanCoreAsync(Guid runId, CancellationToken ct)
@@ -519,11 +892,32 @@ public class SecurityAuditService : ISecurityAuditService
 
         var rawFindings = new List<RawSecurityFinding>();
         var scannedByType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var completedSourcesByAsset = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
 
         void Merge(ScannerOutput output, string defaultAssetType, ref int scannedCount)
         {
             rawFindings.AddRange(output.Findings);
             diagnostics.AddRange(output.Diagnostics);
+
+            // Per-asset detection sources that completed a full scan pass this run;
+            // asset-scoped sources (trivy_sbom/trivy_k8s) only auto-resolve their own
+            // findings when listed here, so failed/disabled passes never resolve them.
+            if (output.CompletedSourcesByAsset is { Count: > 0 })
+            {
+                foreach (var (assetId, sources) in output.CompletedSourcesByAsset)
+                {
+                    if (!completedSourcesByAsset.TryGetValue(assetId, out var set))
+                    {
+                        set = new HashSet<string>(StringComparer.Ordinal);
+                        completedSourcesByAsset[assetId] = set;
+                    }
+
+                    foreach (var source in sources)
+                    {
+                        set.Add(source);
+                    }
+                }
+            }
 
             if (output.ScannedAssetsByType is { Count: > 0 })
             {
@@ -566,8 +960,11 @@ public class SecurityAuditService : ISecurityAuditService
         {
             try
             {
-                var includeHosts = run.Scope is "all" or "hosts";
-                var includeK8s = run.Scope is "all" or "kubernetes";
+                // 'sbom' rides the host scanner (central trivy sbom pass); 'misconfigs'
+                // rides the Kubernetes scanner (trivy k8s pass). Both keep the single
+                // daily 'all' schedule (Q6=C) while allowing targeted manual runs.
+                var includeHosts = run.Scope is "all" or "hosts" or "sbom";
+                var includeK8s = run.Scope is "all" or "kubernetes" or "misconfigs";
                 var includeAppliances = run.Scope is "all" or "appliances";
 
                 if (includeHosts)
@@ -619,7 +1016,23 @@ public class SecurityAuditService : ISecurityAuditService
                 _logger.LogInformation("Security scan {RunId} diagnostics: {Diagnostics}", runId, string.Join(" | ", diagnostics.Take(10)));
             }
 
-            var (newFindings, upserted, autoResolved) = await PersistFindingsAsync(db, run, rawFindings, scannedByType, settings, ct);
+            // Enrichment stage: MSRC KB expansion, CISA KEV, FIRST EPSS, NVD CVSS
+            // fill-in, and composite risk scoring (all feeds degrade gracefully).
+            var enrichment = scope.ServiceProvider.GetService<IVulnerabilityEnrichmentService>();
+            if (enrichment is not null)
+            {
+                try
+                {
+                    rawFindings = await enrichment.EnrichAsync(rawFindings, settings, diagnostics, ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "Security scan {RunId} enrichment stage failed; persisting unenriched findings.", runId);
+                    diagnostics.Add($"Enrichment stage failed: {ex.Message}");
+                }
+            }
+
+            var (newFindings, upserted, autoResolved) = await PersistFindingsAsync(db, run, rawFindings, scannedByType, completedSourcesByAsset, settings, ct);
 
             // Stamp hosts that were actively scanned this run.
             if (scannedByType.TryGetValue(SecurityAssetTypes.Host, out var scannedHostIds) && scannedHostIds.Count > 0)
@@ -638,6 +1051,42 @@ public class SecurityAuditService : ISecurityAuditService
                         host.Agent.LastSecurityScanAt = DateTimeOffset.UtcNow;
                     }
                 }
+            }
+
+            // Persist the merged findings (and host scan stamps) BEFORE the exposure and
+            // suppression stages: both query security_findings from the database, so
+            // findings first discovered by this scan must already be committed or they
+            // would be missed on the discovery run.
+            await db.SaveChangesAsync(ct);
+
+            // Phase 4: cached Cloudflare/Ingress exposure correlation for workload &
+            // helm findings (+10 internet-facing risk modifier). Never runs the live
+            // drift audit; only cached DNS + read-only ingress lists.
+            if (run.Scope is "all" or "kubernetes" or "misconfigs")
+            {
+                var exposure = scope.ServiceProvider.GetService<ICloudflareExposureSnapshotService>();
+                if (exposure is not null)
+                {
+                    try
+                    {
+                        await exposure.StampExposureAsync(ct);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger.LogWarning(ex, "Security scan {RunId} exposure correlation failed; continuing.", runId);
+                        diagnostics.Add($"Exposure correlation failed: {ex.Message}");
+                    }
+                }
+            }
+
+            // Suppression rules (including KEV auto-resurface) applied post-persist.
+            try
+            {
+                await ApplySuppressionRulesAsync(db, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Security scan {RunId} suppression evaluation failed; continuing.", runId);
             }
 
             run.Status = "Completed";
@@ -665,6 +1114,7 @@ public class SecurityAuditService : ISecurityAuditService
         SecurityScanRun run,
         IReadOnlyList<RawSecurityFinding> rawFindings,
         IReadOnlyDictionary<string, HashSet<string>> scannedByType,
+        IReadOnlyDictionary<string, HashSet<string>>? completedSourcesByAsset,
         SecurityAuditSettings settings,
         CancellationToken ct)
     {
@@ -712,12 +1162,38 @@ public class SecurityAuditService : ISecurityAuditService
                 if (SecuritySeverity.Rank(raw.Severity) >= SecuritySeverity.Rank(existing.Severity))
                 {
                     existing.Severity = raw.Severity;
-                    existing.CvssScore = raw.CvssScore ?? existing.CvssScore;
                 }
+
+                existing.CvssScore = raw.CvssScore ?? existing.CvssScore;
 
                 existing.FixedVersion = raw.FixedVersion ?? existing.FixedVersion;
                 existing.FixAvailable = existing.FixAvailable || raw.FixAvailable;
                 existing.InstalledVersion = raw.InstalledVersion ?? existing.InstalledVersion;
+
+                // Enrichment fields: KEV is sticky (a transient feed outage must not
+                // clear it); scores/sources/timestamps refresh when enrichment ran.
+                if (!string.IsNullOrWhiteSpace(raw.FindingType))
+                {
+                    existing.FindingType = raw.FindingType;
+                }
+
+                existing.IsKev = existing.IsKev || raw.IsKev;
+                existing.KevDueDate = raw.KevDueDate ?? existing.KevDueDate;
+                existing.EpssScore = raw.EpssScore ?? existing.EpssScore;
+                existing.EpssPercentile = raw.EpssPercentile ?? existing.EpssPercentile;
+                existing.CvssSource = raw.CvssSource ?? existing.CvssSource;
+
+                if (raw.EnrichedAt.HasValue)
+                {
+                    existing.EnrichedAt = raw.EnrichedAt;
+                }
+
+                // Recompute the composite score from the MERGED (sticky) enrichment state
+                // rather than copying raw.RiskScore: a transient KEV/EPSS feed outage or
+                // an unexposed rescan must never drop the KEV floor, previously earned
+                // scores, or a standing internet-facing modifier. The exposure stage
+                // re-stamps +10 afterwards for findings matched this pass.
+                existing.RiskScore = RecomputeFindingRiskScore(existing);
 
                 // Re-open resolved findings that reappear; Ignored findings keep their status.
                 if (existing.Status == SecurityFindingStatuses.Resolved)
@@ -750,7 +1226,15 @@ public class SecurityAuditService : ISecurityAuditService
                 IsNew = true,
                 FirstDetectedAt = now,
                 LastSeenAt = now,
-                MetadataJson = raw.MetadataJson
+                MetadataJson = raw.MetadataJson,
+                FindingType = string.IsNullOrWhiteSpace(raw.FindingType) ? SecurityFindingTypes.Vulnerability : raw.FindingType,
+                IsKev = raw.IsKev,
+                KevDueDate = raw.KevDueDate,
+                EpssScore = raw.EpssScore,
+                EpssPercentile = raw.EpssPercentile,
+                RiskScore = raw.RiskScore,
+                CvssSource = raw.CvssSource,
+                EnrichedAt = raw.EnrichedAt
             });
 
             newFindings++;
@@ -764,19 +1248,72 @@ public class SecurityAuditService : ISecurityAuditService
 
         foreach (var finding in openFindings)
         {
-            if (scannedByType.TryGetValue(finding.AssetType, out var scannedIds) &&
-                scannedIds.Contains(finding.AssetId) &&
-                !deduped.ContainsKey(finding.Fingerprint))
+            var assetScanned = scannedByType.TryGetValue(finding.AssetType, out var scannedIds) &&
+                               scannedIds.Contains(finding.AssetId);
+
+            if (!CanAutoResolveFinding(
+                    finding.Source,
+                    finding.AssetId,
+                    assetScanned,
+                    deduped.ContainsKey(finding.Fingerprint),
+                    completedSourcesByAsset))
             {
-                finding.Status = SecurityFindingStatuses.Resolved;
-                finding.ResolvedAt = now;
-                finding.IsNew = false;
-                autoResolved++;
+                continue;
             }
+
+            finding.Status = SecurityFindingStatuses.Resolved;
+            finding.ResolvedAt = now;
+            finding.IsNew = false;
+            autoResolved++;
         }
 
         return (newFindings, deduped.Count, autoResolved);
     }
+
+    /// <summary>
+    /// Detection sources whose findings are only auto-resolved when that source
+    /// completed a successful scan pass for the asset this run. Without this
+    /// scoping, a failed/disabled `trivy sbom` or `trivy k8s` pass would silently
+    /// resolve every open finding it never re-verified (the asset is still marked
+    /// scanned by the host/cluster passes).
+    /// </summary>
+    internal static readonly IReadOnlySet<string> SourceScopedDetectionSources =
+        new HashSet<string>(StringComparer.Ordinal) { "trivy_sbom", "trivy_k8s" };
+
+    /// <summary>
+    /// Pure auto-resolve decision: the asset must have been scanned, the fingerprint
+    /// must be absent from this run's deduplicated results, and source-scoped
+    /// detections (trivy_sbom/trivy_k8s) additionally require their source to be
+    /// listed as completed for the asset.
+    /// </summary>
+    internal static bool CanAutoResolveFinding(
+        string source,
+        string assetId,
+        bool assetScanned,
+        bool fingerprintPresent,
+        IReadOnlyDictionary<string, HashSet<string>>? completedSourcesByAsset)
+    {
+        if (!assetScanned || fingerprintPresent) return false;
+
+        if (!SourceScopedDetectionSources.Contains(source)) return true;
+
+        return completedSourcesByAsset is not null &&
+               completedSourcesByAsset.TryGetValue(assetId, out var completed) &&
+               completed.Contains(source);
+    }
+
+    /// <summary>
+    /// Recomputes a persisted finding's composite risk score from its merged entity
+    /// state (sticky KEV/EPSS/CVSS/fix data + standing internet-facing stamp).
+    /// </summary>
+    internal static int RecomputeFindingRiskScore(SecurityFinding finding) =>
+        VulnerabilityEnrichmentService.ComputeRiskScore(
+            finding.CvssScore,
+            finding.Severity,
+            finding.EpssScore,
+            finding.IsKev,
+            finding.FixAvailable,
+            finding.IsInternetFacing);
 
     private async Task NotifyNewCriticalFindingsAsync(
         ControlPlaneDbContext db,
@@ -790,20 +1327,21 @@ public class SecurityAuditService : ISecurityAuditService
             .AsNoTracking()
             .Where(f => f.IsNew &&
                         f.Status == SecurityFindingStatuses.Open &&
-                        (f.Severity == SecuritySeverity.Critical || f.Severity == SecuritySeverity.High))
+                        (f.Severity == SecuritySeverity.Critical || f.Severity == SecuritySeverity.High || f.IsKev))
             .ToListAsync(ct);
 
         if (allNewCriticalHigh.Count == 0) return;
 
         var totalNew = allNewCriticalHigh.Count;
         var criticalHigh = allNewCriticalHigh
-            .OrderByDescending(f => SecuritySeverity.Rank(f.Severity))
+            .OrderByDescending(f => f.IsKev)
+            .ThenByDescending(f => SecuritySeverity.Rank(f.Severity))
             .ThenByDescending(f => f.LastSeenAt)
             .Take(5)
             .ToList();
 
         var summary = string.Join(", ", criticalHigh
-            .Select(f => $"{f.Severity}: {f.CveId ?? f.AdvisoryId ?? f.Title} on {f.AssetName}")
+            .Select(f => $"{(f.IsKev ? "KEV " : string.Empty)}{f.Severity}: {f.CveId ?? f.AdvisoryId ?? f.Title} on {f.AssetName}")
             .Take(3));
 
         using var notifyScope = _scopeFactory.CreateScope();
@@ -832,10 +1370,23 @@ public class SecurityAuditService : ISecurityAuditService
     internal static string NormalizeScope(string? scope)
     {
         var normalized = scope?.Trim().ToLowerInvariant();
-        return normalized is "hosts" or "kubernetes" or "appliances" ? normalized : "all";
+        return normalized is "hosts" or "kubernetes" or "appliances" or "sbom" or "misconfigs"
+            ? normalized
+            : "all";
     }
 
     internal static int SeverityRank(string severity) => SecuritySeverity.Rank(severity);
+
+    /// <summary>
+    /// Resolves the effective expiry for a suppression-rule update:
+    /// ClearExpiresAt=true clears the current expiry; an explicit ExpiresAt sets it;
+    /// otherwise the current value is preserved. Pure function exposed for unit tests.
+    /// </summary>
+    internal static DateTimeOffset? ResolveSuppressionExpiry(DateTimeOffset? current, UpdateSuppressionRuleRequest request)
+    {
+        if (request.ClearExpiresAt == true) return null;
+        return request.ExpiresAt ?? current;
+    }
 
     internal static string ComputeFingerprint(RawSecurityFinding finding)
     {
@@ -865,6 +1416,17 @@ public class SecurityAuditService : ISecurityAuditService
         run.DurationSeconds,
         run.Error);
 
+    internal static SecuritySuppressionRuleDto ToDto(SecuritySuppressionRule rule) => new(
+        rule.Id,
+        rule.MatchType,
+        rule.MatchValue,
+        rule.AssetId,
+        rule.Reason,
+        rule.CreatedBy,
+        rule.CreatedAt,
+        rule.ExpiresAt,
+        rule.IsActive);
+
     internal static SecurityFindingDto ToDto(SecurityFinding f) => new(
         f.Id,
         f.ScanRunId,
@@ -885,7 +1447,33 @@ public class SecurityAuditService : ISecurityAuditService
         f.FirstDetectedAt,
         f.LastSeenAt,
         f.ResolvedAt,
-        f.IsNew);
+        f.IsNew,
+        FindingType: f.FindingType,
+        IsKev: f.IsKev,
+        KevDueDate: f.KevDueDate,
+        EpssScore: f.EpssScore,
+        EpssPercentile: f.EpssPercentile,
+        RiskScore: f.RiskScore,
+        CvssSource: f.CvssSource,
+        EnrichedAt: f.EnrichedAt,
+        IsInternetFacing: f.IsInternetFacing,
+        ExposedHostnames: DeserializeHostnames(f.ExposedHostnamesJson),
+        SuppressedByRuleId: f.SuppressedByRuleId,
+        SuppressionReason: f.SuppressionReason,
+        MetadataJson: f.MetadataJson);
+
+    internal static List<string>? DeserializeHostnames(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            return JsonSerializer.Deserialize<List<string>>(json);
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     private static string Truncate(string? value, int max) =>
         string.IsNullOrWhiteSpace(value) || value.Length <= max ? value ?? string.Empty : value[..max];
