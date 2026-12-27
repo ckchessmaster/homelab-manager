@@ -105,7 +105,11 @@ public static class TemporalWorkflowEndpoints
             [FromBody] StartWorkflowRequest request,
             ControlPlaneDbContext db,
             IOptions<TemporalOptions> options,
-            [FromServices] ITemporalClient? temporalClient = null) =>
+            IOrchestrationSettingsService settingsService,
+            IHubContext<JobLogHub, IJobClient> hubContext,
+            CancellationToken ct,
+            [FromServices] ITemporalClient? temporalClient = null,
+            [FromServices] TemporalJobReconciler? reconciler = null) =>
         {
             if (temporalClient == null)
             {
@@ -115,14 +119,21 @@ public static class TemporalWorkflowEndpoints
                 );
             }
 
-            var host = await db.Hosts.AsNoTracking().FirstOrDefaultAsync(h => h.Id == request.HostId);
+            var host = await db.Hosts.AsNoTracking().FirstOrDefaultAsync(h => h.Id == request.HostId, ct);
             if (host == null)
             {
                 return Results.NotFound(new { error = $"Target host '{request.HostId}' not found." });
             }
 
             var activeStatuses = new[] { "Pending", "Running", "Verifying", "AwaitingReconnect", "AwaitingApproval" };
-            var hasActiveJob = await db.UpdateJobs.AnyAsync(j => j.TargetHostId == host.Id && activeStatuses.Contains(j.Status));
+            var hasActiveJob = await db.UpdateJobs.AnyAsync(j => j.TargetHostId == host.Id && activeStatuses.Contains(j.Status), ct);
+            if (hasActiveJob && reconciler != null)
+            {
+                // An orphaned standalone job whose Temporal workflow no longer exists must not
+                // permanently block new upgrades on this host with a 409; reconcile it first.
+                await reconciler.ReconcileOrphanedJobsForHostAsync(host.Id, db, hubContext, ct);
+                hasActiveJob = await db.UpdateJobs.AnyAsync(j => j.TargetHostId == host.Id && activeStatuses.Contains(j.Status), ct);
+            }
             if (hasActiveJob)
             {
                 return Results.Conflict(new { error = $"Host '{host.Hostname}' already has an active update workflow in progress." });
@@ -138,7 +149,11 @@ public static class TemporalWorkflowEndpoints
                 StartedAt = DateTimeOffset.UtcNow
             };
             db.UpdateJobs.Add(job);
-            await db.SaveChangesAsync();
+            await db.SaveChangesAsync(ct);
+
+            // Snapshot the global orchestration timeout into the workflow input at start time so
+            // the workflow never reads the database (Temporal replay safety).
+            var orchestrationSettings = await settingsService.GetSettingsAsync(ct);
 
             var workflowId = $"host-upgrade-{job.Id}";
             var workflowInput = new HostUpgradeWorkflowInput(
@@ -151,16 +166,44 @@ public static class TemporalWorkflowEndpoints
                 AlwaysReboot: request.AlwaysReboot,
                 ProbeUrls: request.ProbeUrls,
                 SnapshotName: request.SnapshotName,
-                K8sNodeName: request.K8sNodeName
+                K8sNodeName: request.K8sNodeName,
+                UpgradeTimeoutMinutes: orchestrationSettings.UpgradeTimeoutMinutes
             );
 
             var taskQueue = options.Value.TaskQueue;
-            var handle = await temporalClient.StartWorkflowAsync(
-                (IHostUpgradeWorkflow w) => w.RunAsync(workflowInput),
-                new WorkflowOptions(workflowId, taskQueue)
-            );
+            try
+            {
+                var handle = await temporalClient.StartWorkflowAsync(
+                    (IHostUpgradeWorkflow w) => w.RunAsync(workflowInput),
+                    new WorkflowOptions(workflowId, taskQueue)
+                );
 
-            return Results.Ok(new StartWorkflowResponse(handle.Id, handle.ResultRunId, job.Id, host.Id));
+                return Results.Ok(new StartWorkflowResponse(handle.Id, handle.ResultRunId, job.Id, host.Id));
+            }
+            catch (Exception ex)
+            {
+                // Never leave the freshly created job stuck in Pending: mark it Failed, broadcast
+                // the status change, and surface 503 so the operator can retry immediately.
+                var startFailureReason = $"Failed to start Temporal workflow: {ex.Message}";
+                if (reconciler != null)
+                {
+                    await reconciler.MarkJobOrphanedAsync(job.Id, startFailureReason, db, hubContext, ct);
+                }
+                else
+                {
+                    job.Status = UpdateJobState.Failed;
+                    job.FailureReason = startFailureReason;
+                    job.CompletedAt = DateTimeOffset.UtcNow;
+                    job.ActiveStep = null;
+                    await db.SaveChangesAsync(ct);
+                    _ = hubContext.Clients.Group(job.Id.ToString()).JobStatusChanged(job.Id, UpdateJobState.Failed, startFailureReason);
+                }
+
+                return Results.Problem(
+                    $"Failed to start Temporal workflow for host '{host.Hostname}': {ex.Message}",
+                    statusCode: StatusCodes.Status503ServiceUnavailable
+                );
+            }
         })
         .RequireAuthorization(AuthConstants.RequireOperator);
 
@@ -238,7 +281,11 @@ public static class TemporalWorkflowEndpoints
 
         group.MapGet("/{workflowId}/status", async (
             string workflowId,
-            [FromServices] ITemporalClient? temporalClient = null) =>
+            ControlPlaneDbContext db,
+            IHubContext<JobLogHub, IJobClient> hubContext,
+            CancellationToken ct,
+            [FromServices] ITemporalClient? temporalClient = null,
+            [FromServices] TemporalJobReconciler? reconciler = null) =>
         {
             if (temporalClient == null)
             {
@@ -249,7 +296,35 @@ public static class TemporalWorkflowEndpoints
             }
 
             var handle = temporalClient.GetWorkflowHandle<IHostUpgradeWorkflow>(workflowId);
-            var describe = await handle.DescribeAsync();
+
+            Temporalio.Client.WorkflowExecutionDescription describe;
+            try
+            {
+                describe = await handle.DescribeAsync();
+            }
+            catch (RpcException rpcEx) when (rpcEx.Code == RpcException.StatusCode.NotFound)
+            {
+                // Workflow no longer exists in Temporal (retention expired or reset). Reconcile
+                // the orphaned standalone DB job (if any) and return a clean 404 instead of 500.
+                Guid? reconciledJobId = null;
+                const string prefix = "host-upgrade-";
+                if (workflowId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                    Guid.TryParse(workflowId[prefix.Length..], out var orphanJobId) &&
+                    reconciler != null &&
+                    await reconciler.TryReconcileIfNotFoundAsync(orphanJobId, workflowId, db, hubContext, ct))
+                {
+                    reconciledJobId = orphanJobId;
+                }
+
+                return Results.NotFound(new
+                {
+                    error = $"Workflow '{workflowId}' was not found in Temporal.",
+                    workflowId,
+                    executionStatus = "NotFound",
+                    reconciledJobId
+                });
+            }
+
             HostUpgradeWorkflowState? state = null;
 
             try
@@ -299,6 +374,8 @@ public static class TemporalWorkflowEndpoints
             [FromBody] StartRollingUpgradeRequest request,
             ControlPlaneDbContext db,
             IOptions<TemporalOptions> options,
+            IOrchestrationSettingsService settingsService,
+            CancellationToken ct,
             [FromServices] ITemporalClient? temporalClient = null) =>
         {
             if (temporalClient == null)
@@ -334,6 +411,10 @@ public static class TemporalWorkflowEndpoints
             var batchId = Guid.NewGuid();
             var workflowId = $"rolling-upgrade-{batchId}";
 
+            // Snapshot the global orchestration timeout so child host-upgrade workflows inherit
+            // it deterministically (workflows never read the database).
+            var orchestrationSettings = await settingsService.GetSettingsAsync(ct);
+
             var workflowInput = new RollingUpgradeWorkflowInput(
                 BatchId: batchId,
                 TargetHosts: targets,
@@ -345,7 +426,8 @@ public static class TemporalWorkflowEndpoints
                 ProbeUrls: request.ProbeUrls,
                 SnapshotPrefix: request.SnapshotPrefix,
                 InitiatedBy: request.InitiatedBy,
-                ActiveOrchestratorNode: Environment.GetEnvironmentVariable("KUBERNETES_NODE_NAME")
+                ActiveOrchestratorNode: Environment.GetEnvironmentVariable("KUBERNETES_NODE_NAME"),
+                UpgradeTimeoutMinutes: orchestrationSettings.UpgradeTimeoutMinutes
             );
 
             var taskQueue = options.Value.TaskQueue;

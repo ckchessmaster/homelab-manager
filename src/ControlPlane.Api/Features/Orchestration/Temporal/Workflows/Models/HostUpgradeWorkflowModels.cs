@@ -13,7 +13,10 @@ public record HostUpgradeWorkflowInput(
     string? SnapshotName = null,
     string? K8sNodeName = null,
     int PostDrainReadyTimeoutSeconds = 90,
-    int ProbeTimeoutSeconds = 15);
+    int ProbeTimeoutSeconds = 15,
+    // Optional trailing parameter appended for replay safety: in-flight workflow histories
+    // decoded without this field fall back to the 90-minute default.
+    int UpgradeTimeoutMinutes = OrchestrationSettings.DefaultUpgradeTimeoutMinutes);
 
 public record HostUpgradeWorkflowResult(
     bool Success,

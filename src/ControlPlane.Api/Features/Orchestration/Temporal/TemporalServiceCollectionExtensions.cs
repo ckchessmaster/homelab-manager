@@ -134,6 +134,11 @@ public static class TemporalServiceCollectionExtensions
 
         services.AddHealthChecks().AddCheck<TemporalHealthCheck>("temporal", tags: ["dependencies"]);
 
+        // Orphaned workflow reconciliation: fails DB jobs whose Temporal workflow vanished
+        // (retention expiry / failed start) so hosts are never permanently blocked by 409s.
+        services.AddScoped<TemporalJobReconciler>();
+        services.AddHostedService<TemporalOrphanReconciliationWorker>();
+
         return services;
     }
 }

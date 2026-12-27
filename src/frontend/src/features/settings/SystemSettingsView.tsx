@@ -12,6 +12,7 @@ import {
   HardDrive,
   Sliders,
   Bell,
+  Timer,
 } from 'lucide-react'
 import { SystemLogsView } from '../system/SystemLogsView'
 import { PersonalAccessTokensCard } from '../auth/PersonalAccessTokensCard'
@@ -20,13 +21,14 @@ import { AgentBinariesCard } from './AgentBinariesCard'
 import { HardwareThresholdsCard } from './HardwareThresholdsCard'
 import { NotificationsSettingsCard } from './NotificationsSettingsCard'
 import { IntegrationsSettingsTab } from './IntegrationsSettingsTab'
+import { OrchestrationSettingsCard } from './OrchestrationSettingsCard'
 import { useAuthUser } from '../auth/useAuthUser'
 import { getApiKey } from '../../api/client'
 import { fetchSystemInfo, type SystemInfoDto } from '../../api/system'
 import { Badge } from '../../components/ui/badge'
 import { useAppVersion } from '../../hooks/useAppVersion'
 
-export type SettingsSubTab = 'logs' | 'security' | 'integrations' | 'agents' | 'hardware' | 'storage' | 'notifications'
+export type SettingsSubTab = 'logs' | 'security' | 'integrations' | 'agents' | 'hardware' | 'orchestration' | 'storage' | 'notifications'
 
 export function SystemSettingsView({ initialSubTab }: { initialSubTab?: SettingsSubTab }) {
   const [activeSubTab, setActiveSubTab] = useState<SettingsSubTab>(initialSubTab ?? 'logs')
@@ -156,6 +158,19 @@ export function SystemSettingsView({ initialSubTab }: { initialSubTab?: Settings
 
           <button
             type="button"
+            onClick={() => setActiveSubTab('orchestration')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              activeSubTab === 'orchestration'
+                ? 'bg-sky-500 text-zinc-950 font-semibold shadow-xs'
+                : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
+            }`}
+          >
+            <Timer className="w-3.5 h-3.5" />
+            <span>Orchestration</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setActiveSubTab('storage')}
             className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
               activeSubTab === 'storage'
@@ -217,6 +232,13 @@ export function SystemSettingsView({ initialSubTab }: { initialSubTab?: Settings
       {activeSubTab === 'hardware' && (
         <div className="max-w-4xl mx-auto">
           <HardwareThresholdsCard />
+        </div>
+      )}
+
+      {/* Tab: Global Orchestration Settings */}
+      {activeSubTab === 'orchestration' && (
+        <div className="max-w-4xl mx-auto">
+          <OrchestrationSettingsCard />
         </div>
       )}
 

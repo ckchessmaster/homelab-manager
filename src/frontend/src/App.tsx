@@ -44,6 +44,7 @@ const VALID_SETTINGS_TABS: readonly SettingsSubTab[] = [
   'integrations',
   'agents',
   'hardware',
+  'orchestration',
   'storage',
   'notifications',
 ]

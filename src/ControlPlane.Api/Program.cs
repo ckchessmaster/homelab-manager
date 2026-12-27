@@ -76,6 +76,7 @@ builder.Services.Configure<AgentBinarySyncOptions>(builder.Configuration.GetSect
 builder.Services.AddSingleton<AgentBinaryService>();
 builder.Services.AddSingleton<IAgentBinarySyncService, AgentBinarySyncService>();
 builder.Services.AddHostedService<AgentBinaryBackgroundService>();
+builder.Services.AddScoped<IOrchestrationSettingsService, OrchestrationSettingsService>();
 builder.Services.AddScoped<MassAgentUpdateService>();
 builder.Services.AddScoped<ProxmoxProbeService>();
 builder.Services.Configure<ProxmoxOptions>(builder.Configuration.GetSection(ProxmoxOptions.SectionName));
@@ -338,6 +339,7 @@ app.MapWorkloadEndpoints();
 app.MapDiscoveryEndpoints();
 app.MapSecurityEndpoints();
 app.MapSecurityAuditEndpoints();
+app.MapOrchestrationSettingsEndpoints();
 app.MapApiTokenEndpoints();
 app.MapPushNotificationEndpoints();
 app.MapSystemEndpoints();

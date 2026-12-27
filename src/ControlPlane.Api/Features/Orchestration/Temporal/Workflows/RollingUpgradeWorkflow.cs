@@ -178,6 +178,35 @@ public class RollingUpgradeWorkflow : IRollingUpgradeWorkflow
         );
     }
 
+    /// <summary>
+    /// Pure construction of a child host-upgrade workflow input from rolling batch input.
+    /// Extracted so the <see cref="RollingUpgradeWorkflowInput.UpgradeTimeoutMinutes"/> forwarding
+    /// contract is unit-testable without a Temporal test environment.
+    /// </summary>
+    public static HostUpgradeWorkflowInput BuildChildWorkflowInput(
+        RollingHostTarget target,
+        RollingUpgradeWorkflowInput input,
+        Guid childJobId)
+    {
+        var snapshotName = !string.IsNullOrWhiteSpace(input.SnapshotPrefix)
+            ? $"{input.SnapshotPrefix}-{target.Hostname}"
+            : null;
+
+        return new HostUpgradeWorkflowInput(
+            JobId: childJobId,
+            HostId: target.HostId,
+            Hostname: target.Hostname,
+            TargetType: target.TargetType,
+            OsFamily: target.OsFamily,
+            RequireApprovalBeforeReboot: input.RequireApprovalBeforeReboot,
+            AlwaysReboot: input.AlwaysReboot,
+            ProbeUrls: input.ProbeUrls,
+            SnapshotName: snapshotName,
+            K8sNodeName: target.K8sNodeName ?? target.Hostname,
+            UpgradeTimeoutMinutes: input.UpgradeTimeoutMinutes
+        );
+    }
+
     private async Task<(bool Success, string Hostname, string? ErrorMessage)> ProcessHostAsync(
         RollingHostTarget target,
         RollingUpgradeWorkflowInput input)
@@ -194,22 +223,7 @@ public class RollingUpgradeWorkflow : IRollingUpgradeWorkflow
         var childWorkflowId = $"host-upgrade-{target.HostId}-{input.BatchId}";
         progress.ChildWorkflowId = childWorkflowId;
 
-        var snapshotName = !string.IsNullOrWhiteSpace(input.SnapshotPrefix)
-            ? $"{input.SnapshotPrefix}-{target.Hostname}"
-            : null;
-
-        var childInput = new HostUpgradeWorkflowInput(
-            JobId: childJobId,
-            HostId: target.HostId,
-            Hostname: target.Hostname,
-            TargetType: target.TargetType,
-            OsFamily: target.OsFamily,
-            RequireApprovalBeforeReboot: input.RequireApprovalBeforeReboot,
-            AlwaysReboot: input.AlwaysReboot,
-            ProbeUrls: input.ProbeUrls,
-            SnapshotName: snapshotName,
-            K8sNodeName: target.K8sNodeName ?? target.Hostname
-        );
+        var childInput = BuildChildWorkflowInput(target, input, childJobId);
 
         try
         {

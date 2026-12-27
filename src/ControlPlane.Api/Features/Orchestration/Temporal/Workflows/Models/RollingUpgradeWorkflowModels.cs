@@ -18,7 +18,10 @@ public record RollingUpgradeWorkflowInput(
     List<string>? ProbeUrls = null,
     string? SnapshotPrefix = null,
     string InitiatedBy = "Operator",
-    string? ActiveOrchestratorNode = null);
+    string? ActiveOrchestratorNode = null,
+    // Optional trailing parameter appended for replay safety: in-flight workflow histories
+    // decoded without this field fall back to the 90-minute default and are forwarded to child workflows.
+    int UpgradeTimeoutMinutes = OrchestrationSettings.DefaultUpgradeTimeoutMinutes);
 
 public class RollingHostProgress
 {
