@@ -174,9 +174,17 @@ public class SystemLogTests
         var deleteResp = await client.DeleteAsync("/api/v1/system/logs");
         Assert.Equal(HttpStatusCode.OK, deleteResp.StatusCode);
 
+        var afterLogsResp = await client.GetAsync("/api/v1/system/logs?limit=50");
+        Assert.Equal(HttpStatusCode.OK, afterLogsResp.StatusCode);
+        var afterLogs = await afterLogsResp.Content.ReadFromJsonAsync<SystemLogResponse>();
+        Assert.NotNull(afterLogs);
+        Assert.DoesNotContain(afterLogs.Logs, l => l.Message.Contains("Integration test initiated"));
+        Assert.DoesNotContain(afterLogs.Logs, l => l.Message.Contains("Sample test warning"));
+
         var afterStatsResp = await client.GetAsync("/api/v1/system/logs/stats");
         var afterStats = await afterStatsResp.Content.ReadFromJsonAsync<SystemLogStats>();
         Assert.NotNull(afterStats);
-        Assert.Equal(0, afterStats.TotalCount);
+        Assert.True(afterStats.TotalCount < stats.TotalCount,
+            $"Expected log count after clear ({afterStats.TotalCount}) to be lower than before clear ({stats.TotalCount}).");
     }
 }

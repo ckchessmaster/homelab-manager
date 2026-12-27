@@ -16,6 +16,7 @@ public class PostgresAgentMessageBus : IAgentMessageBus, IHostedService
     private readonly JsonSerializerOptions _jsonOptions = new(JsonSerializerDefaults.Web);
     private CancellationTokenSource? _listenerCts;
     private Task? _listenerTask;
+    private int _stopped;
 
     public string PodId { get; }
 
@@ -271,18 +272,38 @@ public class PostgresAgentMessageBus : IAgentMessageBus, IHostedService
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
+        Volatile.Write(ref _stopped, 0);
         _logger.LogInformation("Starting PostgreSQL inter-pod bus listener on pod {PodId}...", PodId);
-        _listenerCts = new CancellationTokenSource();
-        _listenerTask = ListenLoopAsync(_listenerCts.Token);
+        var cts = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref _listenerCts, cts);
+        previous?.Dispose();
+        _listenerTask = ListenLoopAsync(cts.Token);
         return Task.CompletedTask;
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
-        _logger.LogInformation("Stopping PostgreSQL inter-pod bus listener on pod {PodId}...", PodId);
-        if (_listenerCts != null)
+        if (Interlocked.Exchange(ref _stopped, 1) != 0)
         {
-            _listenerCts.Cancel();
+            return;
+        }
+
+        _logger.LogInformation("Stopping PostgreSQL inter-pod bus listener on pod {PodId}...", PodId);
+        var cts = Interlocked.Exchange(ref _listenerCts, null);
+        if (cts != null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (AggregateException ex)
+            {
+                _logger.LogDebug(ex, "Ignored cancellation callback error while stopping PostgreSQL bus listener on pod {PodId}", PodId);
+            }
+
             if (_listenerTask != null)
             {
                 try
@@ -291,7 +312,14 @@ public class PostgresAgentMessageBus : IAgentMessageBus, IHostedService
                 }
                 catch { }
             }
-            _listenerCts.Dispose();
+
+            try
+            {
+                cts.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
         await _dataSource.DisposeAsync();
     }

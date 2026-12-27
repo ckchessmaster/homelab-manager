@@ -451,4 +451,18 @@ public class ActiveActiveAgentBusTests
         Assert.Equal(22.0, payload!.Metrics!.CpuUsagePct);
         Assert.Equal(50.0, payload.Metrics.GpuUsagePct);
     }
+
+    [Fact]
+    public async Task PostgresAgentMessageBus_StopAsync_IsIdempotent()
+    {
+        var bus = new PostgresAgentMessageBus(
+            "Host=127.0.0.1;Port=1;Database=none;Username=none;Password=none;Timeout=1",
+            NullLogger<PostgresAgentMessageBus>.Instance);
+
+        await bus.StartAsync(CancellationToken.None);
+        await Task.WhenAll(
+            bus.StopAsync(CancellationToken.None),
+            bus.StopAsync(CancellationToken.None));
+        await bus.StopAsync(CancellationToken.None);
+    }
 }
