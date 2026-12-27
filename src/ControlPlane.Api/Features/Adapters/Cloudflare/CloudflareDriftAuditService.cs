@@ -236,8 +236,35 @@ public class CloudflareDriftAuditService : ICloudflareDriftAuditService
             .Distinct()
             .ToList();
 
-        var hasWgKeywords = wgPeers.Count > 0;
-        var hasNatRules = natRules.Any(r => r.Enabled);
+        // Cross-zone name lookup so CNAME chains can be resolved across all loaded zones.
+        // Only address/alias records participate in resolution — coexisting TXT/MX/NS/CAA records
+        // at a target name must never shadow or break chain walking.
+        var recordsByName = new Dictionary<string, List<CloudflareDnsRecordDto>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (_, records) in zoneRecords)
+        {
+            foreach (var r in records)
+            {
+                var recType = r.Type.Trim().ToUpperInvariant();
+                if (recType is not ("A" or "AAAA" or "CNAME"))
+                {
+                    continue;
+                }
+
+                var key = NormalizeHostName(r.Name);
+                if (key.Length == 0)
+                {
+                    continue;
+                }
+
+                if (!recordsByName.TryGetValue(key, out var bucket))
+                {
+                    bucket = [];
+                    recordsByName[key] = bucket;
+                }
+
+                bucket.Add(r);
+            }
+        }
 
         foreach (var (zone, records) in zoneRecords)
         {
@@ -257,12 +284,20 @@ public class CloudflareDriftAuditService : ICloudflareDriftAuditService
 
                 var host = rec.Name.Trim().ToLowerInvariant();
                 zone.ExpectedExposureOverrides.TryGetValue(host, out var exposureOverride);
+
+                // Records triaged as external third-party or intentionally ignored are excluded from all drift checks.
+                if (exposureOverride is "ignored" or "external")
+                {
+                    continue;
+                }
+
+                var (terminals, isExternal) = ResolveTerminalRecords(rec, recordsByName);
                 var matchesIngress = MatchesAnyHostPattern(host, ingressHosts);
                 var matchesWgHint = IsVpnOrUdpHostname(host) ||
                     wgPeers.Any(p => !string.IsNullOrWhiteSpace(p.Endpoint) && p.Endpoint.Contains(host, StringComparison.OrdinalIgnoreCase));
 
                 // 1. Proxy warning (UDP/VPN hostnames proxied via Cloudflare HTTP edge)
-                if (rec.Proxied && (exposureOverride == "public_dns_only_vpn" || matchesWgHint))
+                if (rec.Proxied && (exposureOverride == "public_dns_only_vpn" || (!isExternal && matchesWgHint)))
                 {
                     findings.Add(new DriftFindingDto(
                         Id: $"proxy:{zone.ZoneId}:{rec.Id}",
@@ -281,10 +316,12 @@ public class CloudflareDriftAuditService : ICloudflareDriftAuditService
                         Recommendation: "Switch proxy state to DNS-only (grey cloud) so direct UDP/VPN traffic reaches OPNsense."));
                 }
 
-                // 2. Target mismatch for A/AAAA against configured override or detected OPNsense WAN IP
-                if (type == "A" && expectedIps.Count > 0 && IPAddress.TryParse(rec.Content, out var ipAddr) && !IsPrivateIp(ipAddr) && !expectedIps.Contains(rec.Content))
+                // 2. Target mismatch for A records against configured override or detected OPNsense WAN IP.
+                // Emitted on the A record itself only — CNAME aliases pointing at it are not duplicated.
+                if (type == "A" && expectedIps.Count > 0 && IPAddress.TryParse(rec.Content, out var ipAddr)
+                    && !IsPrivateIp(ipAddr) && !IsOriginlessPlaceholder(ipAddr, rec.Proxied) && !expectedIps.Contains(rec.Content))
                 {
-                    // Skip CNAME or intentionally external records marked public_proxied unless mismatched against zone override
+                    // Skip intentionally external records marked public_proxied unless mismatched against zone override
                     if (exposureOverride != "public_proxied" || zone.ExpectedTargetIps.Count > 0)
                     {
                         findings.Add(new DriftFindingDto(
@@ -305,8 +342,13 @@ public class CloudflareDriftAuditService : ICloudflareDriftAuditService
                     }
                 }
 
-                // 3. Unexpected public exposure
-                if (exposureOverride == "internal_only" && (rec.Proxied || matchesIngress || (IPAddress.TryParse(rec.Content, out var parsedPub) && !IsPrivateIp(parsedPub))))
+                // 3. Unexpected public exposure — internal_only records that are proxied, Ingress-bound,
+                // CNAME'd to an external target, or resolving (via CNAME chain) to any public IP.
+                // Round-robin target sets are checked exhaustively so a private first record can never
+                // mask a publicly routed sibling.
+                if (exposureOverride == "internal_only" &&
+                    (rec.Proxied || matchesIngress || isExternal ||
+                     terminals.Any(t => IPAddress.TryParse(t.Content, out var parsedPub) && !IsPrivateIp(parsedPub) && !IsOriginlessPlaceholder(parsedPub, t.Proxied))))
                 {
                     findings.Add(new DriftFindingDto(
                         Id: $"exposure:{zone.ZoneId}:{rec.Id}",
@@ -319,31 +361,8 @@ public class CloudflareDriftAuditService : ICloudflareDriftAuditService
                         CurrentTarget: rec.Content,
                         ExpectedTarget: "internal_only",
                         Proxied: rec.Proxied,
-                        Evidence: "Hostname is tagged internal_only yet is publicly routed, proxied, or bound to a Kubernetes Ingress.",
+                        Evidence: "Hostname is tagged internal_only yet is publicly routed, proxied, externally CNAME'd, or bound to a Kubernetes Ingress.",
                         Recommendation: "Remove public DNS/Ingress route or update expectedExposure tag."));
-                }
-
-                // 4. Orphaned DNS — ONLY emit when upstream Kubernetes layer succeeded so outages never cause false positives
-                if (statuses.Kubernetes.Status == CloudflareSourceStatus.Ok &&
-                    !matchesIngress &&
-                    !matchesWgHint &&
-                    string.IsNullOrEmpty(exposureOverride) &&
-                    !(hasNatRules && type == "A" && expectedIps.Contains(rec.Content)) &&
-                    !(hasWgKeywords && matchesWgHint))
-                {
-                    findings.Add(new DriftFindingDto(
-                        Id: $"orphan:{zone.ZoneId}:{rec.Id}",
-                        ZoneId: zone.ZoneId,
-                        ZoneName: zone.Name,
-                        Category: "orphaned_dns",
-                        Severity: "info",
-                        Hostname: rec.Name,
-                        RecordType: type,
-                        CurrentTarget: rec.Content,
-                        ExpectedTarget: null,
-                        Proxied: rec.Proxied,
-                        Evidence: "No matching Kubernetes Ingress host or WireGuard/exposure override found across connected clusters.",
-                        Recommendation: "Confirm record is still needed, remove it, or assign an expectedExposure tag in Zone Settings."));
                 }
             }
         }
@@ -353,6 +372,80 @@ public class CloudflareDriftAuditService : ICloudflareDriftAuditService
             .ThenBy(f => f.Hostname, StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
+
+    /// <summary>
+    /// Follows CNAME chains (across all loaded zones) to the terminal records, guarding against cycles
+    /// and bounding chain depth. The lookup must contain only A/AAAA/CNAME records. Returns every
+    /// terminal record — all A/AAAA records when the final hop is a round-robin set — and whether
+    /// resolution left the managed zones (no in-zone address record was reached and a CNAME pointed
+    /// at an external third-party target).
+    /// </summary>
+    public static (List<CloudflareDnsRecordDto> Terminals, bool IsExternal) ResolveTerminalRecords(
+        CloudflareDnsRecordDto start,
+        IReadOnlyDictionary<string, List<CloudflareDnsRecordDto>> byName)
+    {
+        var current = new List<CloudflareDnsRecordDto> { start };
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { NormalizeHostName(start.Name) };
+        var depth = 0;
+        var leftZones = false;
+
+        while (depth < 8 && current.Any(r => string.Equals(r.Type, "CNAME", StringComparison.OrdinalIgnoreCase)))
+        {
+            var next = new List<CloudflareDnsRecordDto>();
+            foreach (var rec in current)
+            {
+                if (!string.Equals(rec.Type, "CNAME", StringComparison.OrdinalIgnoreCase))
+                {
+                    next.Add(rec);
+                    continue;
+                }
+
+                var target = NormalizeHostName(rec.Content);
+                if (target.Length == 0 || !visited.Add(target))
+                {
+                    // Empty target or CNAME loop — stop here without classifying as external.
+                    next.Add(rec);
+                    continue;
+                }
+
+                if (byName.TryGetValue(target, out var targets) && targets.Count > 0)
+                {
+                    next.AddRange(targets);
+                }
+                else
+                {
+                    // Target is not managed by any loaded zone — this branch left the zones.
+                    leftZones = true;
+                    next.Add(rec);
+                }
+            }
+
+            current = next;
+            depth++;
+        }
+
+        var reachedInZoneAddress = current.Any(r => !string.Equals(r.Type, "CNAME", StringComparison.OrdinalIgnoreCase));
+        return (current, IsExternal: leftZones && !reachedInZoneAddress);
+    }
+
+    /// <summary>
+    /// Cloudflare's documented originless dummy origin IPs used by Redirect Rules, Page Rules, and
+    /// Workers when a proxied record has no real origin. Only recognized while the record is proxied.
+    /// </summary>
+    public static bool IsOriginlessPlaceholder(IPAddress ip, bool proxied)
+    {
+        if (!proxied)
+        {
+            return false;
+        }
+
+        return ip.Equals(IPOriginlessPlaceholderV4) || ip.Equals(IPOriginlessPlaceholderV6);
+    }
+
+    private static readonly IPAddress IPOriginlessPlaceholderV4 = IPAddress.Parse("192.0.2.1");
+    private static readonly IPAddress IPOriginlessPlaceholderV6 = IPAddress.Parse("100::");
+
+    private static string NormalizeHostName(string name) => name.Trim().TrimEnd('.');
 
     public static bool MatchesAnyHostPattern(string hostname, IEnumerable<string> patterns)
     {

@@ -9,21 +9,41 @@ import {
   AlertTriangle,
   Info,
   ShieldAlert,
+  Search,
+  Tags,
+  EyeOff,
 } from 'lucide-react'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
-import { useNetworkOverview } from './useCloudflare'
-import type { DriftFindingDto, NetworkOverviewLayerCardDto } from '../../api/cloudflare'
+import {
+  Dialog,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+  DialogBody,
+  DialogFooter,
+} from '../../components/ui/dialog'
+import { Select } from '../../components/ui/select'
+import { useAuthUser } from '../auth/useAuthUser'
+import { useCloudflareZones, useNetworkOverview, useUpdateCloudflareZone } from './useCloudflare'
+import { CLOUDFLARE_EXPOSURE_MODES } from '../../api/cloudflare'
+import type { CloudflareZoneDto, DriftFindingDto, NetworkOverviewLayerCardDto } from '../../api/cloudflare'
 
 interface NetworkOverviewViewProps {
   onSelectFindingHostname?: (hostname: string) => void
 }
 
-type CategoryFilter = 'all' | 'orphaned_dns' | 'target_mismatch' | 'unexpected_exposure' | 'proxy_warning'
+type CategoryFilter = 'all' | 'target_mismatch' | 'unexpected_exposure' | 'proxy_warning'
 
 export function NetworkOverviewView({ onSelectFindingHostname }: NetworkOverviewViewProps) {
   const { data: overview, isLoading, isFetching, refetch } = useNetworkOverview()
+  const { data: zones } = useCloudflareZones()
+  const updateZoneMutation = useUpdateCloudflareZone()
+  const auth = useAuthUser()
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all')
+  const [toast, setToast] = useState<{ message: string; variant: 'success' | 'error' } | null>(null)
+  const [classifyTarget, setClassifyTarget] = useState<DriftFindingDto | null>(null)
+  const [classifyMode, setClassifyMode] = useState<string>('ignored')
 
   const findings = useMemo(() => overview?.driftAudit?.findings ?? [], [overview])
   const filteredFindings = useMemo(() => {
@@ -33,11 +53,77 @@ export function NetworkOverviewView({ onSelectFindingHostname }: NetworkOverview
 
   const categories: { id: CategoryFilter; label: string; count: number }[] = [
     { id: 'all', label: 'All', count: findings.length },
-    { id: 'orphaned_dns', label: 'Orphaned', count: findings.filter((f) => f.category === 'orphaned_dns').length },
     { id: 'target_mismatch', label: 'Target Mismatch', count: findings.filter((f) => f.category === 'target_mismatch').length },
     { id: 'unexpected_exposure', label: 'Exposure', count: findings.filter((f) => f.category === 'unexpected_exposure').length },
     { id: 'proxy_warning', label: 'Proxy Warning', count: findings.filter((f) => f.category === 'proxy_warning').length },
   ]
+
+  const zoneByCloudflareId = useMemo(() => {
+    const map = new Map<string, CloudflareZoneDto>()
+    // Defensive: tolerate non-array payloads (e.g. proxy/error responses) so triage never crashes the overview.
+    const list = Array.isArray(zones) ? zones : []
+    for (const z of list) map.set(z.zoneId, z)
+    return map
+  }, [zones])
+
+  const findZone = (finding: DriftFindingDto): CloudflareZoneDto | null =>
+    zoneByCloudflareId.get(finding.zoneId) ?? null
+
+  const zonesReady = Boolean(zones)
+  const triageBusy = updateZoneMutation.isPending
+
+  const applyOverride = async (finding: DriftFindingDto, mode: string): Promise<boolean> => {
+    const zone = findZone(finding)
+    if (!zone) {
+      setToast({
+        message: `Zone ${finding.zoneName} is still loading — try again in a moment.`,
+        variant: 'error',
+      })
+      return false
+    }
+    try {
+      await updateZoneMutation.mutateAsync({
+        zoneId: zone.zoneId,
+        request: {
+          expectedExposureOverrides: {
+            ...(zone.expectedExposureOverrides ?? {}),
+            [finding.hostname.toLowerCase()]: mode,
+          },
+        },
+      })
+      setToast({
+        message:
+          mode === 'ignored'
+            ? `Ignoring ${finding.hostname} — drift checks suppressed for this record.`
+            : `Classified ${finding.hostname} as "${mode}".`,
+        variant: 'success',
+      })
+      return true
+    } catch (err) {
+      setToast({
+        message: err instanceof Error ? err.message : 'Failed to update zone exposure overrides.',
+        variant: 'error',
+      })
+      return false
+    }
+  }
+
+  const handleIgnore = (finding: DriftFindingDto) => void applyOverride(finding, 'ignored')
+
+  const openClassify = (finding: DriftFindingDto) => {
+    const zone = findZone(finding)
+    const current = zone?.expectedExposureOverrides?.[finding.hostname.toLowerCase()]
+    setClassifyMode(
+      CLOUDFLARE_EXPOSURE_MODES.some((m) => m.value === current) ? (current as string) : 'ignored'
+    )
+    setClassifyTarget(finding)
+  }
+
+  const handleClassifySave = async () => {
+    if (!classifyTarget) return
+    const ok = await applyOverride(classifyTarget, classifyMode)
+    if (ok) setClassifyTarget(null)
+  }
 
   if (isLoading) {
     return (
@@ -49,6 +135,19 @@ export function NetworkOverviewView({ onSelectFindingHostname }: NetworkOverview
 
   return (
     <div className="space-y-6">
+      {toast && (
+        <div
+          role={toast.variant === 'error' ? 'alert' : 'status'}
+          className={`p-3 rounded-xl border text-xs ${
+            toast.variant === 'error'
+              ? 'bg-rose-950/30 border-rose-800/50 text-rose-300'
+              : 'bg-emerald-950/30 border-emerald-800/50 text-emerald-300'
+          }`}
+        >
+          {toast.message}
+        </div>
+      )}
+
       {/* Option A: Unified Traffic Path Overview */}
       <div className="space-y-3">
         <div className="flex items-center justify-between">
@@ -87,7 +186,8 @@ export function NetworkOverviewView({ onSelectFindingHostname }: NetworkOverview
           <div>
             <h3 className="text-sm font-semibold text-zinc-100">Drift &amp; Exposure Audit</h3>
             <p className="text-xs text-zinc-400">
-              Cross-layer correlation across Cloudflare DNS, OPNsense firewall/NAT/WireGuard, and all Kubernetes Ingresses.
+              Actionable misconfiguration &amp; exposure checks across Cloudflare DNS, OPNsense firewall/NAT/WireGuard, and Kubernetes Ingresses.
+              CNAME chains, external SaaS targets, and originless proxy placeholders are excluded automatically.
             </p>
           </div>
           {overview?.driftAudit?.detectedWanIp && (
@@ -137,35 +237,76 @@ export function NetworkOverviewView({ onSelectFindingHostname }: NetworkOverview
                 <th className="py-2.5 px-3 font-medium">Hostname</th>
                 <th className="py-2.5 px-3 font-medium">Target</th>
                 <th className="py-2.5 px-3 font-medium">Evidence &amp; Recommendation</th>
+                <th className="py-2.5 px-3 font-medium">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-800/60">
               {filteredFindings.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="p-8 text-center text-zinc-500">
-                    No drift or exposure findings in this category.
+                  <td colSpan={6} className="p-8 text-center text-zinc-500">
+                    No actionable misconfiguration findings in this category.
                   </td>
                 </tr>
               ) : (
-                filteredFindings.map((f) => (
-                  <tr
-                    key={f.id}
-                    onClick={() => onSelectFindingHostname?.(f.hostname)}
-                    className="hover:bg-zinc-800/40 transition-colors cursor-pointer"
-                  >
-                    <td className="py-2.5 px-3"><SeverityBadge severity={f.severity} /></td>
-                    <td className="py-2.5 px-3 font-mono text-[11px] text-zinc-300">{f.category}</td>
-                    <td className="py-2.5 px-3 font-mono text-zinc-100">{f.hostname}</td>
-                    <td className="py-2.5 px-3 font-mono text-zinc-400">
-                      {f.currentTarget || '—'}
-                      {f.expectedTarget ? ` → ${f.expectedTarget}` : ''}
-                    </td>
-                    <td className="py-2.5 px-3 text-zinc-300">
-                      <div>{f.evidence}</div>
-                      <div className="text-[11px] text-zinc-500 mt-0.5">{f.recommendation}</div>
-                    </td>
-                  </tr>
-                ))
+                filteredFindings.map((f) => {
+                  const zone = findZone(f)
+                  const triageDisabled = !zonesReady || !zone || triageBusy
+                  return (
+                    <tr key={f.id} className="hover:bg-zinc-800/40 transition-colors">
+                      <td className="py-2.5 px-3"><SeverityBadge severity={f.severity} /></td>
+                      <td className="py-2.5 px-3 font-mono text-[11px] text-zinc-300">{f.category}</td>
+                      <td className="py-2.5 px-3 font-mono text-zinc-100">{f.hostname}</td>
+                      <td className="py-2.5 px-3 font-mono text-zinc-400">
+                        {f.currentTarget || '—'}
+                        {f.expectedTarget ? ` → ${f.expectedTarget}` : ''}
+                      </td>
+                      <td className="py-2.5 px-3 text-zinc-300">
+                        <div>{f.evidence}</div>
+                        <div className="text-[11px] text-zinc-500 mt-0.5">{f.recommendation}</div>
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="min-h-[36px] md:min-h-0 px-2"
+                            title={`View DNS record for ${f.hostname}`}
+                            aria-label={`View DNS for ${f.hostname}`}
+                            onClick={() => onSelectFindingHostname?.(f.hostname)}
+                          >
+                            <Search className="h-3.5 w-3.5" />
+                          </Button>
+                          {auth.isOperator && (
+                            <>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="min-h-[36px] md:min-h-0 px-2"
+                                title={`Classify ${f.hostname}`}
+                                aria-label={`Classify ${f.hostname}`}
+                                disabled={triageDisabled}
+                                onClick={() => openClassify(f)}
+                              >
+                                <Tags className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="min-h-[36px] md:min-h-0 px-2 text-rose-400"
+                                title={`Ignore ${f.hostname}`}
+                                aria-label={`Ignore ${f.hostname}`}
+                                disabled={triageDisabled}
+                                onClick={() => handleIgnore(f)}
+                              >
+                                <EyeOff className="h-3.5 w-3.5" />
+                              </Button>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })
               )}
             </tbody>
           </table>
@@ -175,15 +316,85 @@ export function NetworkOverviewView({ onSelectFindingHostname }: NetworkOverview
         <div className="md:hidden space-y-2">
           {filteredFindings.length === 0 ? (
             <div className="p-6 text-center text-xs text-zinc-500 border border-dashed border-zinc-800 rounded-xl">
-              No drift or exposure findings in this category.
+              No actionable misconfiguration findings in this category.
             </div>
           ) : (
-            filteredFindings.map((f) => (
-              <MobileFindingCard key={f.id} finding={f} onClick={() => onSelectFindingHostname?.(f.hostname)} />
-            ))
+            filteredFindings.map((f) => {
+              const zone = findZone(f)
+              const triageDisabled = !zonesReady || !zone || triageBusy
+              return (
+                <MobileFindingCard
+                  key={f.id}
+                  finding={f}
+                  canTriage={auth.isOperator}
+                  triageDisabled={triageDisabled}
+                  onViewDns={() => onSelectFindingHostname?.(f.hostname)}
+                  onClassify={() => openClassify(f)}
+                  onIgnore={() => handleIgnore(f)}
+                />
+              )
+            })
           )}
         </div>
       </div>
+
+      {/* Inline Classify Dialog */}
+      <Dialog open={classifyTarget !== null} onClose={() => setClassifyTarget(null)} maxWidth="md">
+        <DialogHeader onClose={() => setClassifyTarget(null)}>
+          <div className="flex items-center gap-2">
+            <Tags className="h-4 w-4 text-sky-400" />
+            <DialogTitle>Classify Finding</DialogTitle>
+          </div>
+          <DialogDescription>
+            Assign an exposure classification to suppress or re-tune drift checks for this hostname.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody className="space-y-4">
+          {classifyTarget && (
+            <>
+              <div className="p-3 rounded-lg bg-zinc-950/60 border border-zinc-800 space-y-1">
+                <div className="font-mono text-xs text-zinc-100 break-all">
+                  {classifyTarget.hostname}
+                  <span className="text-zinc-500"> · {classifyTarget.zoneName}</span>
+                </div>
+                <div className="text-[11px] text-zinc-400">
+                  <Badge variant={classifyTarget.severity === 'critical' ? 'destructive' : 'warning'} className="text-[10px] mr-1.5">
+                    {classifyTarget.category}
+                  </Badge>
+                  {classifyTarget.evidence}
+                </div>
+              </div>
+              <Select
+                label="Exposure Classification"
+                value={classifyMode}
+                onChange={(e) => setClassifyMode(e.target.value)}
+                helperText="'Ignored' and 'External / Third-party' records are excluded from all drift checks."
+              >
+                {CLOUDFLARE_EXPOSURE_MODES.map((mode) => (
+                  <option key={mode.value} value={mode.value}>
+                    {mode.label}
+                  </option>
+                ))}
+              </Select>
+            </>
+          )}
+        </DialogBody>
+        <DialogFooter>
+          <Button type="button" variant="outline" size="sm" className="min-h-[44px] md:min-h-0" onClick={() => setClassifyTarget(null)}>
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            className="min-h-[44px] md:min-h-0"
+            disabled={triageBusy}
+            onClick={() => void handleClassifySave()}
+          >
+            {triageBusy ? 'Saving...' : 'Save Classification'}
+          </Button>
+        </DialogFooter>
+      </Dialog>
     </div>
   )
 }
@@ -258,13 +469,18 @@ function SeverityBadge({ severity }: { severity: string }) {
   )
 }
 
-function MobileFindingCard({ finding, onClick }: { finding: DriftFindingDto; onClick: () => void }) {
+interface MobileFindingCardProps {
+  finding: DriftFindingDto
+  canTriage: boolean
+  triageDisabled: boolean
+  onViewDns: () => void
+  onClassify: () => void
+  onIgnore: () => void
+}
+
+function MobileFindingCard({ finding, canTriage, triageDisabled, onViewDns, onClassify, onIgnore }: MobileFindingCardProps) {
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="w-full text-left p-3 rounded-xl bg-zinc-950/60 border border-zinc-800 space-y-1.5 min-h-[44px] cursor-pointer"
-    >
+    <div className="w-full text-left p-3 rounded-xl bg-zinc-950/60 border border-zinc-800 space-y-1.5">
       <div className="flex items-center justify-between gap-2">
         <SeverityBadge severity={finding.severity} />
         <span className="font-mono text-[10px] text-zinc-400">{finding.category}</span>
@@ -272,6 +488,44 @@ function MobileFindingCard({ finding, onClick }: { finding: DriftFindingDto; onC
       <div className="font-mono text-xs font-medium text-zinc-100 break-all">{finding.hostname}</div>
       <div className="text-[11px] text-zinc-400">{finding.evidence}</div>
       <div className="text-[11px] text-sky-400/90">{finding.recommendation}</div>
-    </button>
+      <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-zinc-800/60">
+        <Button
+          variant="outline"
+          size="sm"
+          className="min-h-[44px] gap-1.5"
+          aria-label={`View DNS for ${finding.hostname}`}
+          onClick={onViewDns}
+        >
+          <Search className="h-3.5 w-3.5" />
+          View DNS
+        </Button>
+        {canTriage && (
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              className="min-h-[44px] gap-1.5"
+              aria-label={`Classify ${finding.hostname}`}
+              disabled={triageDisabled}
+              onClick={onClassify}
+            >
+              <Tags className="h-3.5 w-3.5" />
+              Classify
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="min-h-[44px] gap-1.5 text-rose-400"
+              aria-label={`Ignore ${finding.hostname}`}
+              disabled={triageDisabled}
+              onClick={onIgnore}
+            >
+              <EyeOff className="h-3.5 w-3.5" />
+              Ignore
+            </Button>
+          </>
+        )}
+      </div>
+    </div>
   )
 }

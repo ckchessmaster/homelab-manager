@@ -212,7 +212,7 @@ export interface DriftFindingDto {
   id: string
   zoneId: string
   zoneName: string
-  category: 'orphaned_dns' | 'target_mismatch' | 'unexpected_exposure' | 'proxy_warning' | string
+  category: 'target_mismatch' | 'unexpected_exposure' | 'proxy_warning' | string
   severity: 'critical' | 'warning' | 'info' | string
   hostname: string
   recordType?: string | null
@@ -246,6 +246,16 @@ export interface NetworkOverviewDto {
 
 export const CLOUDFLARE_RECORD_TYPES = ['A', 'AAAA', 'CNAME', 'TXT', 'MX', 'SRV', 'CAA', 'NS'] as const
 export const PROXIABLE_RECORD_TYPES = ['A', 'AAAA', 'CNAME'] as const
+
+export const CLOUDFLARE_EXPOSURE_MODES = [
+  { value: 'public_proxied', label: 'Public (Proxied)' },
+  { value: 'public_dns_only_vpn', label: 'Public DNS-only (VPN / UDP)' },
+  { value: 'internal_only', label: 'Internal Only' },
+  { value: 'external', label: 'External / Third-party' },
+  { value: 'ignored', label: 'Ignored' },
+] as const
+
+export type CloudflareExposureMode = (typeof CLOUDFLARE_EXPOSURE_MODES)[number]['value']
 
 export const fetchNetworkOverview = () =>
   apiClient<NetworkOverviewDto>('/api/v1/network/overview')

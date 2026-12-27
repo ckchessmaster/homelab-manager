@@ -21,6 +21,7 @@ import {
   updateCloudflareZone,
   type CloudflarePurgeCacheRequest,
   type CloudflareRestoreRequest,
+  type CloudflareZoneDto,
   type SaveCloudflareConfigRequest,
   type UpdateCloudflareZoneRequest,
   type UpsertCloudflareDnsRecordRequest,
@@ -123,11 +124,26 @@ export function useUpdateCloudflareZone() {
   return useMutation({
     mutationFn: ({ zoneId, request }: { zoneId: string; request: UpdateCloudflareZoneRequest }) =>
       updateCloudflareZone(zoneId, request),
-    onSuccess: (_, vars) => {
-      qc.invalidateQueries({ queryKey: networkKeys.zones })
-      qc.invalidateQueries({ queryKey: networkKeys.zoneStatus(vars.zoneId) })
-      qc.invalidateQueries({ queryKey: ['cloudflare', 'drift'] })
-      qc.invalidateQueries({ queryKey: networkKeys.overview })
+    onSuccess: async (updatedZone, vars) => {
+      // The PATCH endpoint replaces the entire expectedExposureOverrides map server-side,
+      // so apply the authoritative zone response to the zones cache synchronously. Without
+      // this, back-to-back triage actions on different findings in the same zone could merge
+      // from a stale cache entry and silently drop the previously applied override.
+      if (updatedZone) {
+        qc.setQueryData<CloudflareZoneDto[]>(networkKeys.zones, (old) =>
+          old?.map((z) => (z.zoneId === updatedZone.zoneId ? updatedZone : z)) ?? old
+        )
+      }
+      // Await reconciliation before the mutation settles: TanStack Query clears isPending only
+      // after onSuccess resolves, so triage buttons stay disabled until the refreshed cache is
+      // visible to the next merge. invalidateQueries swallows refetch errors, so this can never
+      // mark a successfully applied update as failed.
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: networkKeys.zones }),
+        qc.invalidateQueries({ queryKey: networkKeys.zoneStatus(vars.zoneId) }),
+        qc.invalidateQueries({ queryKey: ['cloudflare', 'drift'] }),
+        qc.invalidateQueries({ queryKey: networkKeys.overview }),
+      ])
     },
   })
 }

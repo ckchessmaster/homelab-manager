@@ -5,6 +5,7 @@ import { Button } from '../../components/ui/button'
 import { Input } from '../../components/ui/input'
 import { Select } from '../../components/ui/select'
 import { useUpdateCloudflareZone } from './useCloudflare'
+import { CLOUDFLARE_EXPOSURE_MODES } from '../../api/cloudflare'
 import type { CloudflareZoneDto } from '../../api/cloudflare'
 
 interface CloudflareZoneSettingsModalProps {
@@ -150,9 +151,11 @@ export function CloudflareZoneSettingsModal({ open, onClose, zone, onSaved }: Cl
                       }}
                       className="sm:w-48 h-9 text-xs"
                     >
-                      <option value="public_proxied">public_proxied</option>
-                      <option value="public_dns_only_vpn">public_dns_only_vpn</option>
-                      <option value="internal_only">internal_only</option>
+                      {CLOUDFLARE_EXPOSURE_MODES.map((mode) => (
+                        <option key={mode.value} value={mode.value}>
+                          {mode.label}
+                        </option>
+                      ))}
                     </Select>
                     <Button
                       type="button"

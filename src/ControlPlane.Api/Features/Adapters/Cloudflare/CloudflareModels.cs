@@ -23,7 +23,9 @@ public static class CloudflareConstants
     [
         "internal_only",
         "public_proxied",
-        "public_dns_only_vpn"
+        "public_dns_only_vpn",
+        "external",
+        "ignored"
     ];
 }
 
