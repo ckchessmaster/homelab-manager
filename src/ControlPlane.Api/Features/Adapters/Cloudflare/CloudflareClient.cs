@@ -51,43 +51,100 @@ public class CloudflareClient : ICloudflareClient
             return new CloudflareTestTokenResultDto(false, null, 0, [], [], "API token is required.");
         }
 
+        var trimmedToken = apiToken.Trim();
+        var isAccountPrefix = trimmedToken.StartsWith("cfat_", StringComparison.OrdinalIgnoreCase);
+
         try
         {
             var client = CreateClient();
-            using var verifyReq = CreateRequest(HttpMethod.Get, "user/tokens/verify", apiToken);
-            using var verifyResp = await client.SendAsync(verifyReq, ct);
-            var verifyBody = await verifyResp.Content.ReadAsStringAsync(ct);
-
             string? tokenStatus = null;
             var scopes = new List<string>();
-            if (verifyResp.IsSuccessStatusCode)
+            string? userVerifyError = null;
+
+            // User API tokens verify against /user/tokens/verify; Account API tokens (cfat_*)
+            // must be verified via /accounts/{account_id}/tokens/verify or by probing /zones.
+            if (!isAccountPrefix)
             {
-                using var doc = JsonDocument.Parse(verifyBody);
-                if (doc.RootElement.TryGetProperty("result", out var res) && res.ValueKind == JsonValueKind.Object)
+                using var verifyReq = CreateRequest(HttpMethod.Get, "user/tokens/verify", trimmedToken);
+                using var verifyResp = await client.SendAsync(verifyReq, ct);
+                var verifyBody = await verifyResp.Content.ReadAsStringAsync(ct);
+
+                if (verifyResp.IsSuccessStatusCode)
                 {
-                    if (res.TryGetProperty("status", out var st)) tokenStatus = st.GetString();
+                    using var doc = JsonDocument.Parse(verifyBody);
+                    if (doc.RootElement.TryGetProperty("result", out var res) && res.ValueKind == JsonValueKind.Object &&
+                        res.TryGetProperty("status", out var st))
+                    {
+                        tokenStatus = st.GetString();
+                    }
+
+                    AppendScopesFromHeader(verifyResp, scopes);
+
+                    var (userZones, _) = await ListZonesWithMetadataAsync(trimmedToken, ct);
+                    return new CloudflareTestTokenResultDto(
+                        Success: true,
+                        TokenStatus: tokenStatus ?? "active",
+                        DiscoveredZonesCount: userZones.Count,
+                        ZoneNames: userZones.Select(z => z.Name).OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList(),
+                        TokenScopes: scopes,
+                        Message: $"Token verified ({tokenStatus ?? "active"}). Discovered {userZones.Count} zone(s)."
+                    );
                 }
+
+                userVerifyError = ExtractErrorMessage(verifyBody) ?? $"HTTP {(int)verifyResp.StatusCode} {verifyResp.ReasonPhrase}";
             }
-            else
+
+            // Account API token fallback: discover zones directly (which also returns account.id),
+            // then best-effort verify against /accounts/{accountId}/tokens/verify for status & scopes.
+            try
             {
-                var err = ExtractErrorMessage(verifyBody) ?? $"HTTP {(int)verifyResp.StatusCode} {verifyResp.ReasonPhrase}";
+                var (zones, firstAccountId) = await ListZonesWithMetadataAsync(trimmedToken, ct);
+                var accountId = firstAccountId ?? await TryGetFirstAccountIdAsync(client, trimmedToken, ct);
+                if (!string.IsNullOrWhiteSpace(accountId))
+                {
+                    var (acctStatus, acctScopes) = await TryVerifyAccountTokenAsync(client, trimmedToken, accountId, ct);
+                    if (!string.IsNullOrWhiteSpace(acctStatus))
+                    {
+                        tokenStatus = acctStatus;
+                    }
+                    if (acctScopes.Count > 0)
+                    {
+                        scopes.AddRange(acctScopes);
+                    }
+                }
+
+                return new CloudflareTestTokenResultDto(
+                    Success: true,
+                    TokenStatus: tokenStatus ?? "active",
+                    DiscoveredZonesCount: zones.Count,
+                    ZoneNames: zones.Select(z => z.Name).OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList(),
+                    TokenScopes: scopes,
+                    Message: $"Account token verified ({tokenStatus ?? "active"}). Discovered {zones.Count} zone(s)."
+                );
+            }
+            catch (HttpRequestException zoneEx)
+            {
+                // If /zones failed (e.g., missing Zone:Read), check whether the account token itself is active.
+                var fallbackAccountId = await TryGetFirstAccountIdAsync(client, trimmedToken, ct);
+                if (!string.IsNullOrWhiteSpace(fallbackAccountId))
+                {
+                    var (acctStatus, acctScopes) = await TryVerifyAccountTokenAsync(client, trimmedToken, fallbackAccountId, ct);
+                    if (string.Equals(acctStatus, "active", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return new CloudflareTestTokenResultDto(
+                            Success: false,
+                            TokenStatus: acctStatus,
+                            DiscoveredZonesCount: 0,
+                            ZoneNames: [],
+                            TokenScopes: acctScopes,
+                            Message: $"Account API token is active, but listing zones failed ({zoneEx.Message}). Grant Zone:Read permission."
+                        );
+                    }
+                }
+
+                var err = userVerifyError ?? zoneEx.Message;
                 return new CloudflareTestTokenResultDto(false, "invalid", 0, [], [], err);
             }
-
-            if (verifyResp.Headers.TryGetValues("X-Auth-Scopes", out var scopeHeaders))
-            {
-                scopes.AddRange(scopeHeaders.SelectMany(h => h.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)));
-            }
-
-            var zones = await ListZonesAsync(apiToken, ct);
-            return new CloudflareTestTokenResultDto(
-                Success: true,
-                TokenStatus: tokenStatus ?? "active",
-                DiscoveredZonesCount: zones.Count,
-                ZoneNames: zones.Select(z => z.Name).OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList(),
-                TokenScopes: scopes,
-                Message: $"Token verified ({tokenStatus ?? "active"}). Discovered {zones.Count} zone(s)."
-            );
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -96,10 +153,83 @@ public class CloudflareClient : ICloudflareClient
         }
     }
 
+    private static void AppendScopesFromHeader(HttpResponseMessage resp, List<string> scopes)
+    {
+        if (resp.Headers.TryGetValues("X-Auth-Scopes", out var scopeHeaders))
+        {
+            scopes.AddRange(scopeHeaders.SelectMany(h => h.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)));
+        }
+    }
+
+    private static async Task<string?> TryGetFirstAccountIdAsync(HttpClient client, string apiToken, CancellationToken ct)
+    {
+        try
+        {
+            using var req = CreateRequest(HttpMethod.Get, "accounts?page=1&per_page=1", apiToken);
+            using var resp = await client.SendAsync(req, ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty("result", out var results) &&
+                results.ValueKind == JsonValueKind.Array &&
+                results.GetArrayLength() > 0 &&
+                results[0].TryGetProperty("id", out var idProp) &&
+                idProp.ValueKind == JsonValueKind.String)
+            {
+                return idProp.GetString();
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Best-effort account discovery for account-scoped token verification.
+        }
+        return null;
+    }
+
+    private static async Task<(string? Status, List<string> Scopes)> TryVerifyAccountTokenAsync(
+        HttpClient client, string apiToken, string accountId, CancellationToken ct)
+    {
+        var scopes = new List<string>();
+        try
+        {
+            using var req = CreateRequest(HttpMethod.Get, $"accounts/{Uri.EscapeDataString(accountId)}/tokens/verify", apiToken);
+            using var resp = await client.SendAsync(req, ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                return (null, scopes);
+            }
+
+            AppendScopesFromHeader(resp, scopes);
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty("result", out var res) && res.ValueKind == JsonValueKind.Object &&
+                res.TryGetProperty("status", out var st))
+            {
+                return (st.GetString(), scopes);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Best-effort status/scope enrichment.
+        }
+        return (null, scopes);
+    }
+
     public async Task<List<CloudflareRemoteZone>> ListZonesAsync(string apiToken, CancellationToken ct = default)
+    {
+        var (zones, _) = await ListZonesWithMetadataAsync(apiToken.Trim(), ct);
+        return zones;
+    }
+
+    private async Task<(List<CloudflareRemoteZone> Zones, string? FirstAccountId)> ListZonesWithMetadataAsync(string apiToken, CancellationToken ct = default)
     {
         var client = CreateClient();
         var zones = new List<CloudflareRemoteZone>();
+        string? firstAccountId = null;
         var page = 1;
         const int perPage = 50;
 
@@ -125,6 +255,12 @@ public class CloudflareClient : ICloudflareClient
                 var id = z.TryGetProperty("id", out var idProp) ? idProp.GetString() : null;
                 var name = z.TryGetProperty("name", out var nameProp) ? nameProp.GetString() : null;
                 var status = z.TryGetProperty("status", out var stProp) ? stProp.GetString() ?? "active" : "active";
+                if (firstAccountId == null &&
+                    z.TryGetProperty("account", out var acctProp) && acctProp.ValueKind == JsonValueKind.Object &&
+                    acctProp.TryGetProperty("id", out var acctIdProp) && acctIdProp.ValueKind == JsonValueKind.String)
+                {
+                    firstAccountId = acctIdProp.GetString();
+                }
                 string? planName = null;
                 if (z.TryGetProperty("plan", out var planProp) && planProp.ValueKind == JsonValueKind.Object &&
                     planProp.TryGetProperty("name", out var pn))
@@ -145,7 +281,7 @@ public class CloudflareClient : ICloudflareClient
             page++;
         }
 
-        return zones;
+        return (zones, firstAccountId);
     }
 
     public async Task<List<CloudflareDnsRecordDto>> ListDnsRecordsAsync(string apiToken, string zoneId, CancellationToken ct = default)

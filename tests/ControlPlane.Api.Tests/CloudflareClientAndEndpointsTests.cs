@@ -207,4 +207,107 @@ public class CloudflareClientAndEndpointsTests
         Assert.Equal(HttpStatusCode.BadGateway, (await client.PostAsJsonAsync($"/api/v1/network/cloudflare/zones/z1/snapshots/{snapId}/restore", new CloudflareRestoreRequest())).StatusCode);
         Assert.Equal(HttpStatusCode.BadGateway, (await client.PostAsJsonAsync("/api/v1/network/cloudflare/zones/z1/purge-cache", new CloudflarePurgeCacheRequest(true))).StatusCode);
     }
+
+    [Fact]
+    public async Task VerifyTokenAndListZonesAsync_SupportsAccountApiTokenWithoutUserVerify()
+    {
+        var handler = new RecordingHandler((req, _) =>
+        {
+            var url = req.RequestUri!.ToString();
+            if (url.EndsWith("/user/tokens/verify", StringComparison.Ordinal))
+            {
+                return JsonResponse(HttpStatusCode.Unauthorized, """{"success":false,"errors":[{"code":1000,"message":"Invalid API Token"}]}""");
+            }
+            if (url.Contains("/zones?", StringComparison.Ordinal))
+            {
+                return JsonResponse(HttpStatusCode.OK, """
+                    {"success":true,"result":[{"id":"z1","name":"example.com","status":"active","account":{"id":"acct-123"},"plan":{"name":"Free"}}],"result_info":{"total_pages":1}}
+                    """);
+            }
+            if (url.EndsWith("/accounts/acct-123/tokens/verify", StringComparison.Ordinal))
+            {
+                var ok = JsonResponse(HttpStatusCode.OK, """{"success":true,"result":{"id":"tok-1","status":"active"}}""");
+                ok.Headers.Add("X-Auth-Scopes", "dns:edit,zone:read");
+                return ok;
+            }
+            return JsonResponse(HttpStatusCode.NotFound, """{"success":false}""");
+        });
+
+        var client = new CloudflareClient(new StubHttpClientFactory(handler), NullLogger<CloudflareClient>.Instance);
+        var result = await client.VerifyTokenAndListZonesAsync("  cfat_dummy_test_token_value  ");
+
+        Assert.True(result.Success);
+        Assert.Equal("active", result.TokenStatus);
+        Assert.Equal(1, result.DiscoveredZonesCount);
+        Assert.Equal(["example.com"], result.ZoneNames);
+        Assert.Equal(["dns:edit", "zone:read"], result.TokenScopes);
+        Assert.DoesNotContain(handler.Requests, r => r.Url.EndsWith("/user/tokens/verify", StringComparison.Ordinal));
+        Assert.Contains(handler.Requests, r => r.Url.EndsWith("/accounts/acct-123/tokens/verify", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task VerifyTokenAndListZonesAsync_FallsBackForNonPrefixedAccountToken_AndRejectsInvalidTokens()
+    {
+        var nonPrefixedHandler = new RecordingHandler((req, _) =>
+        {
+            var url = req.RequestUri!.ToString();
+            if (url.EndsWith("/user/tokens/verify", StringComparison.Ordinal))
+            {
+                return JsonResponse(HttpStatusCode.Unauthorized, """{"success":false,"errors":[{"code":1000,"message":"Invalid API Token"}]}""");
+            }
+            if (url.Contains("/zones?", StringComparison.Ordinal))
+            {
+                return JsonResponse(HttpStatusCode.OK, """
+                    {"success":true,"result":[{"id":"z2","name":"example.org","status":"active","account":{"id":"acct-999"}}],"result_info":{"total_pages":1}}
+                    """);
+            }
+            if (url.EndsWith("/accounts/acct-999/tokens/verify", StringComparison.Ordinal))
+            {
+                return JsonResponse(HttpStatusCode.OK, """{"success":true,"result":{"status":"active"}}""");
+            }
+            return JsonResponse(HttpStatusCode.Unauthorized, """{"success":false}""");
+        });
+
+        var okClient = new CloudflareClient(new StubHttpClientFactory(nonPrefixedHandler), NullLogger<CloudflareClient>.Instance);
+        var okRes = await okClient.VerifyTokenAndListZonesAsync("opaque_account_token");
+        Assert.True(okRes.Success);
+        Assert.Equal(["example.org"], okRes.ZoneNames);
+
+        var invalidHandler = new RecordingHandler((_, _) =>
+            JsonResponse(HttpStatusCode.Unauthorized, """{"success":false,"errors":[{"code":1000,"message":"Invalid API Token"}]}"""));
+        var badClient = new CloudflareClient(new StubHttpClientFactory(invalidHandler), NullLogger<CloudflareClient>.Instance);
+        var badRes = await badClient.VerifyTokenAndListZonesAsync("bad_token");
+        Assert.False(badRes.Success);
+        Assert.Equal("invalid", badRes.TokenStatus);
+        Assert.Contains("Invalid API Token", badRes.Message);
+    }
+
+    [Fact]
+    public async Task VerifyTokenAndListZonesAsync_ActiveAccountTokenWithoutZoneRead_ReturnsActionableError()
+    {
+        var handler = new RecordingHandler((req, _) =>
+        {
+            var url = req.RequestUri!.ToString();
+            if (url.Contains("/zones?", StringComparison.Ordinal))
+            {
+                return JsonResponse(HttpStatusCode.Forbidden, """{"success":false,"errors":[{"code":9109,"message":"Unauthorized to access requested resource"}]}""");
+            }
+            if (url.Contains("/accounts?", StringComparison.Ordinal))
+            {
+                return JsonResponse(HttpStatusCode.OK, """{"success":true,"result":[{"id":"acct-555"}]}""");
+            }
+            if (url.EndsWith("/accounts/acct-555/tokens/verify", StringComparison.Ordinal))
+            {
+                return JsonResponse(HttpStatusCode.OK, """{"success":true,"result":{"status":"active"}}""");
+            }
+            return JsonResponse(HttpStatusCode.Unauthorized, """{"success":false}""");
+        });
+
+        var client = new CloudflareClient(new StubHttpClientFactory(handler), NullLogger<CloudflareClient>.Instance);
+        var res = await client.VerifyTokenAndListZonesAsync("cfat_no_zone_read");
+
+        Assert.False(res.Success);
+        Assert.Equal("active", res.TokenStatus);
+        Assert.Contains("Zone:Read", res.Message);
+    }
 }
