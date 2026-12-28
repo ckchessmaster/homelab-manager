@@ -184,6 +184,13 @@ export function useHostSboms() {
   return useQuery({
     queryKey: SECURITY_SBOMS_QUERY_KEY,
     queryFn: fetchHostSboms,
+    // Poll every 5s ONLY while at least one host is mid-collection so the panel
+    // flips to Collected/Failed without a manual refresh; idle panels stay quiet.
+    refetchInterval: (query) => {
+      const hosts = query.state.data?.hosts
+      const collecting = hosts?.some((h) => h.lastCollectStatus === 'Collecting') ?? false
+      return collecting ? 5000 : false
+    },
     retry: false,
   })
 }

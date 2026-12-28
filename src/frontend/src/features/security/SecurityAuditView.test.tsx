@@ -516,6 +516,123 @@ describe('SecurityAuditView', () => {
     expect(within(sbomPanel).getByText('812')).toBeInTheDocument()
   })
 
+  it('renders the Collecting badge and disables Collect while an SBOM collection is in flight', async () => {
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [
+        {
+          hostId: 'host-1',
+          hostname: 'kube-host-01',
+          friendlyName: 'kube-host-01',
+          sbomScanEnabled: true,
+          syftVersion: null,
+          hasSbom: false,
+          packageCount: 0,
+          compressedBytes: 0,
+          uncompressedBytes: 0,
+          uploadedAt: null,
+          lastScannedAt: null,
+          sha256: null,
+          lastCollectAttemptAt: new Date().toISOString(),
+          lastCollectStatus: 'Collecting',
+          lastCollectError: null,
+        },
+      ],
+    })
+
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('security-tab-sboms'))
+
+    const sbomPanel = await screen.findByTestId('host-sbom-panel')
+    expect(await within(sbomPanel).findByTestId('sbom-status-collecting-host-1')).toBeInTheDocument()
+    expect(within(sbomPanel).getAllByText('Collecting…').length).toBeGreaterThan(0)
+
+    const collectButton = within(sbomPanel).getByTestId('collect-sbom-host-1')
+    expect(collectButton).toBeDisabled()
+    expect(collectButton).toHaveAttribute('title', 'SBOM collection already in progress…')
+  })
+
+  it('renders the Failed badge with the collection error diagnostic', async () => {
+    const errorMessage = 'syft is not installed or not on PATH; install syft or disable SBOM scanning'
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [
+        {
+          hostId: 'host-1',
+          hostname: 'kube-host-01',
+          friendlyName: 'kube-host-01',
+          sbomScanEnabled: true,
+          syftVersion: null,
+          hasSbom: false,
+          packageCount: 0,
+          compressedBytes: 0,
+          uncompressedBytes: 0,
+          uploadedAt: null,
+          lastScannedAt: null,
+          sha256: null,
+          lastCollectAttemptAt: new Date(Date.now() - 120_000).toISOString(),
+          lastCollectStatus: 'Failed',
+          lastCollectError: errorMessage,
+        },
+      ],
+    })
+
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('security-tab-sboms'))
+
+    const sbomPanel = await screen.findByTestId('host-sbom-panel')
+    expect(await within(sbomPanel).findByTestId('sbom-status-failed-host-1')).toBeInTheDocument()
+    expect(within(sbomPanel).getByText('Failed')).toBeInTheDocument()
+
+    const errorLine = within(sbomPanel).getByTestId('sbom-error-host-1')
+    expect(errorLine).toHaveTextContent(errorMessage)
+    expect(errorLine).toHaveAttribute('title', errorMessage)
+
+    // Failed does not lock the button: a retry is allowed.
+    expect(within(sbomPanel).getByTestId('collect-sbom-host-1')).not.toBeDisabled()
+  })
+
+  it('dispatches SBOM collection and toggles per-host SBOM scanning', async () => {
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [
+        {
+          hostId: 'host-1',
+          hostname: 'kube-host-01',
+          friendlyName: 'kube-host-01',
+          sbomScanEnabled: true,
+          syftVersion: '1.58.0',
+          hasSbom: true,
+          packageCount: 812,
+          compressedBytes: 204800,
+          uncompressedBytes: 1048576,
+          uploadedAt: new Date().toISOString(),
+          lastScannedAt: new Date().toISOString(),
+          sha256: 'abc',
+          lastCollectStatus: 'Succeeded',
+          lastCollectError: null,
+        },
+      ],
+    })
+
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('security-tab-sboms'))
+
+    const sbomPanel = await screen.findByTestId('host-sbom-panel')
+    expect(await within(sbomPanel).findByText('Collected')).toBeInTheDocument()
+
+    // Collect dispatch -> mutation + dispatched notice.
+    fireEvent.click(within(sbomPanel).getByTestId('collect-sbom-host-1'))
+    await waitFor(() => expect(securityApi.collectHostSbom).toHaveBeenCalledWith('host-1'))
+    expect(await within(sbomPanel).findByText(/SBOM collection dispatched to kube-host-01/)).toBeInTheDocument()
+
+    // Toggle -> PATCH with the flipped value.
+    fireEvent.click(within(sbomPanel).getByTestId('sbom-toggle-host-1'))
+    await waitFor(() =>
+      expect(securityApi.updateHostSbomSettings).toHaveBeenCalledWith('host-1', false)
+    )
+  })
+
   it('captures an ignore reason and submits it with the status change', async () => {
     renderWithProviders(<SecurityAuditView />)
     await waitFor(() =>

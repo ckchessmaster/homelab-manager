@@ -275,7 +275,11 @@ public record HostSbomStatusDto(
     long UncompressedBytes,
     DateTimeOffset? UploadedAt,
     DateTimeOffset? LastScannedAt,
-    string? Sha256
+    string? Sha256,
+    // Trailing optional fields keep existing constructor call sites source-compatible.
+    DateTimeOffset? LastCollectAttemptAt = null,
+    string? LastCollectStatus = null,
+    string? LastCollectError = null
 );
 
 public record HostSbomListDto(List<HostSbomStatusDto> Hosts);

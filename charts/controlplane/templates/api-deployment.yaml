@@ -54,6 +54,10 @@ spec:
               value: {{ .Values.securityAudit.maxImagesPerScan | default 40 | quote }}
             - name: SecurityAudit__TrivyTimeoutSeconds
               value: {{ .Values.securityAudit.trivyTimeoutSeconds | default 240 | quote }}
+            - name: SecurityAudit__SyftCacheDir
+              value: {{ .Values.securityAudit.syftCache.mountPath | default "/app/syft-cache" | quote }}
+            - name: SecurityAudit__SyftVersion
+              value: {{ .Values.securityAudit.syftVersion | default "1.58.0" | quote }}
             # Redirect Helm & kubectl caches into the writable /tmp emptyDir
             # so the read-only root filesystem is never touched.
             - name: HELM_CACHE_HOME
@@ -147,6 +151,10 @@ spec:
             - name: trivy-cache
               mountPath: {{ .Values.securityAudit.trivyCache.mountPath | default "/app/trivy-cache" }}
             {{- end }}
+            {{- if and .Values.securityAudit .Values.securityAudit.syftCache .Values.securityAudit.syftCache.enabled }}
+            - name: syft-cache
+              mountPath: {{ .Values.securityAudit.syftCache.mountPath | default "/app/syft-cache" }}
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir:
@@ -162,6 +170,16 @@ spec:
           {{- else }}
           emptyDir:
             sizeLimit: {{ .Values.securityAudit.trivyCache.sizeLimit | default "2Gi" }}
+          {{- end }}
+        {{- end }}
+        {{- if and .Values.securityAudit .Values.securityAudit.syftCache .Values.securityAudit.syftCache.enabled }}
+        - name: syft-cache
+          {{- if .Values.securityAudit.syftCache.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.securityAudit.syftCache.existingClaim }}
+          {{- else }}
+          emptyDir:
+            sizeLimit: {{ .Values.securityAudit.syftCache.sizeLimit | default "512Mi" }}
           {{- end }}
         {{- end }}
       {{- with .Values.api.nodeSelector }}

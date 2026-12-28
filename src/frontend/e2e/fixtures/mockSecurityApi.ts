@@ -101,6 +101,47 @@ export const MOCK_HOST_SBOM = {
   uploadedAt: new Date(Date.now() - 1800_000).toISOString(),
   lastScannedAt: new Date(Date.now() - 1500_000).toISOString(),
   sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+  lastCollectAttemptAt: new Date(Date.now() - 1800_000).toISOString(),
+  lastCollectStatus: 'Succeeded',
+  lastCollectError: null,
+}
+
+/** Host whose most recent SBOM collection attempt failed (diagnostics visible in UI). */
+export const MOCK_HOST_SBOM_FAILED = {
+  hostId: '22222222-2222-2222-2222-222222222222',
+  hostname: 'edge-proxy-02',
+  friendlyName: 'edge-proxy-02',
+  sbomScanEnabled: true,
+  syftVersion: null,
+  hasSbom: false,
+  packageCount: 0,
+  compressedBytes: 0,
+  uncompressedBytes: 0,
+  uploadedAt: null,
+  lastScannedAt: null,
+  sha256: null,
+  lastCollectAttemptAt: new Date(Date.now() - 120_000).toISOString(),
+  lastCollectStatus: 'Failed',
+  lastCollectError: 'syft is not installed or not on PATH; install syft or disable SBOM scanning',
+}
+
+/** Host with an SBOM collection currently in flight (Collecting badge + disabled button). */
+export const MOCK_HOST_SBOM_COLLECTING = {
+  hostId: '33333333-3333-3333-3333-333333333333',
+  hostname: 'kube-host-07',
+  friendlyName: 'kube-host-07',
+  sbomScanEnabled: true,
+  syftVersion: null,
+  hasSbom: false,
+  packageCount: 0,
+  compressedBytes: 0,
+  uncompressedBytes: 0,
+  uploadedAt: null,
+  lastScannedAt: null,
+  sha256: null,
+  lastCollectAttemptAt: new Date(Date.now() - 15_000).toISOString(),
+  lastCollectStatus: 'Collecting',
+  lastCollectError: null,
 }
 
 /**
@@ -212,7 +253,7 @@ export async function mockSecurityApi(page: Page) {
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify({ hosts: [MOCK_HOST_SBOM] }),
+      body: JSON.stringify({ hosts: [MOCK_HOST_SBOM, MOCK_HOST_SBOM_FAILED, MOCK_HOST_SBOM_COLLECTING] }),
     })
   })
 

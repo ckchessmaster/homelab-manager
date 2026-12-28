@@ -215,6 +215,12 @@ export interface HostSbomStatusDto {
   uploadedAt: string | null
   lastScannedAt: string | null
   sha256: string | null
+  /** Timestamp of the most recent collection attempt dispatched to this host. */
+  lastCollectAttemptAt?: string | null
+  /** Lifecycle state of the most recent attempt: 'Collecting' | 'Succeeded' | 'Failed'. */
+  lastCollectStatus?: 'Collecting' | 'Succeeded' | 'Failed' | string | null
+  /** Truncated diagnostic for the most recent failed attempt. */
+  lastCollectError?: string | null
 }
 
 export interface HostSbomListResponse {

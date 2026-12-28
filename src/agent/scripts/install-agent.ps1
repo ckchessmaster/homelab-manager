@@ -23,6 +23,9 @@
 
 .PARAMETER ServiceName
     Windows Service identifier name. Defaults to 'ControlPlaneAgent'.
+
+.PARAMETER SkipSyft
+    Skip installing the syft SBOM companion binary alongside the agent.
 #>
 
 [CmdletBinding()]
@@ -46,7 +49,10 @@ param (
     [string]$ServiceName = "ControlPlaneAgent",
 
     [Parameter(Mandatory = $false)]
-    [switch]$Insecure
+    [switch]$Insecure,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$SkipSyft
 )
 
 $ErrorActionPreference = "Stop"
@@ -72,17 +78,18 @@ Write-Host "Hub URL:         $HubUrl"
 Write-Host "Install Dir:     $InstallDir"
 Write-Host ""
 
-# 2. Derive BinaryUrl if not specified
-if ([string]::IsNullOrWhiteSpace($BinaryUrl)) {
-    $httpBase = $HubUrl
-    if ($httpBase.StartsWith("wss://", [System.StringComparison]::OrdinalIgnoreCase)) {
-        $httpBase = "https://" + $httpBase.Substring(6)
-    } elseif ($httpBase.StartsWith("ws://", [System.StringComparison]::OrdinalIgnoreCase)) {
-        $httpBase = "http://" + $httpBase.Substring(5)
-    }
+# 2. Derive the API base URL from the hub URL (ws:// -> http://, wss:// -> https://)
+$httpBase = $HubUrl
+if ($httpBase.StartsWith("wss://", [System.StringComparison]::OrdinalIgnoreCase)) {
+    $httpBase = "https://" + $httpBase.Substring(6)
+} elseif ($httpBase.StartsWith("ws://", [System.StringComparison]::OrdinalIgnoreCase)) {
+    $httpBase = "http://" + $httpBase.Substring(5)
+}
 
-    $uri = [System.Uri]$httpBase
-    $baseHost = "$($uri.Scheme)://$($uri.Authority)"
+$uri = [System.Uri]$httpBase
+$baseHost = "$($uri.Scheme)://$($uri.Authority)"
+
+if ([string]::IsNullOrWhiteSpace($BinaryUrl)) {
     $BinaryUrl = "$baseHost/api/v1/agents/binaries/windows-amd64"
 }
 
@@ -121,6 +128,46 @@ if (Test-Path $exePath) {
 }
 
 Move-Item -Path $tempExe -Destination $exePath -Force
+
+# 5b. Best-effort syft companion binary (SBOM collection support).
+# Downloaded from the ControlPlane API (which caches and checksum-verifies the
+# pinned anchore/syft release) so this host needs no direct internet egress.
+#
+# FAIL CLOSED: syft is installed only when its SHA-256 matches the digest the
+# API returns for that exact download (X-Syft-Sha256 header on the GET
+# response). If the header is missing or the digest mismatches, no unverified
+# binary is placed where the agent would execute it; the agent then
+# auto-installs a SHA-256-verified copy on its first 'collect_sbom' command,
+# so SBOM collection still works.
+$syftPath = Join-Path $InstallDir "syft.exe"
+if ($SkipSyft) {
+    Write-Host "Skipping syft installation (-SkipSyft)."
+} else {
+    $syftUrl = "$baseHost/api/v1/agents/tools/syft/windows-amd64"
+    $tempSyft = Join-Path $InstallDir "syft.tmp.exe"
+    Write-Host "Downloading syft companion binary from $syftUrl..."
+    try {
+        $syftResponse = Invoke-WebRequest -Uri $syftUrl -OutFile $tempSyft -UseBasicParsing -PassThru
+        # X-Syft-Sha256 is a single value on PowerShell 7+; an array on Windows PowerShell 5.1.
+        $expectedSha = @($syftResponse.Headers['X-Syft-Sha256']) | Select-Object -First 1
+        if ([string]::IsNullOrWhiteSpace($expectedSha)) {
+            Write-Warning "syft download succeeded but the API returned no X-Syft-Sha256 header; not installing an unverified binary. The agent will auto-install a SHA-256-verified syft on its first SBOM collection."
+            Remove-Item $tempSyft -Force -ErrorAction SilentlyContinue
+        } else {
+            $actualSha = (Get-FileHash -Path $tempSyft -Algorithm SHA256).Hash
+            if ($actualSha -ne $expectedSha.Trim()) {
+                Write-Warning "syft SHA-256 mismatch (expected $($expectedSha.Trim()), got $actualSha); not installing an unverified binary."
+                Remove-Item $tempSyft -Force -ErrorAction SilentlyContinue
+            } else {
+                Move-Item -Path $tempSyft -Destination $syftPath -Force
+                Write-Host "syft installed to $syftPath (SHA-256 verified)"
+            }
+        }
+    } catch {
+        Write-Warning "Failed to download syft from '$syftUrl': $($_.Exception.Message). SBOM collection will auto-install a verified syft on first use."
+        Remove-Item $tempSyft -Force -ErrorAction SilentlyContinue
+    }
+}
 
 # 6. Configure Windows Service
 $fullCmdLine = '"{0}" --hub-url "{1}" --token "{2}" --node-id "{3}"' -f $exePath, $HubUrl, $Token, $NodeId

@@ -87,4 +87,32 @@ public class SecurityAuditOptions
     /// Per-cluster timeout (seconds) for `trivy k8s` misconfiguration scans.
     /// </summary>
     public int TrivyK8sTimeoutSeconds { get; set; } = 180;
+
+    // ------------------------------------------------------------------
+    // Managed syft provisioning (SBOM collection companion binary)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Pinned anchore/syft release version downloaded, checksum-verified, cached,
+    /// and served to agents from GET /api/v1/agents/tools/syft/{arch}. Must be a
+    /// strict semantic version (X.Y.Z); supply-chain pin — never a floating tag.
+    /// </summary>
+    public string SyftVersion { get; set; } = "1.58.0";
+
+    /// <summary>
+    /// Directory where verified syft binaries are cached (dedicated writable
+    /// volume in-cluster; separate from the size-limited agent-dist volume).
+    /// </summary>
+    public string SyftCacheDir { get; set; } = "/app/syft-cache";
+
+    /// <summary>
+    /// Base URL for anchore/syft GitHub release archives
+    /// ({base}/v{version}/syft_{version}_{os}_{arch}.{tar.gz|zip}).
+    /// </summary>
+    public string SyftReleaseBaseUrl { get; set; } = "https://github.com/anchore/syft/releases/download";
+
+    /// <summary>
+    /// Timeout for upstream syft archive downloads (checksums + archive).
+    /// </summary>
+    public int SyftDownloadTimeoutSeconds { get; set; } = 180;
 }

@@ -1,4 +1,5 @@
 using ControlPlane.Api.Features.Agents.Models;
+using ControlPlane.Api.Features.SecurityAudit;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 
@@ -19,6 +20,77 @@ public static class AgentManagementEndpoints
 
             var filename = Path.GetFileName(binaryPath);
             return Results.File(binaryPath, "application/octet-stream", fileDownloadName: filename, enableRangeProcessing: true);
+        }).AllowAnonymous();
+
+        // --- Managed syft companion binary distribution (anonymous; the Go agent,
+        // install-agent.sh, and install-agent.ps1 all fetch through here so managed
+        // hosts never need direct internet egress to github.com) ---
+        // HEAD is explicitly allowed alongside GET: installers/debug tooling may
+        // probe the verification headers (X-Syft-Sha256) without pulling the
+        // ~60-90 MB body. Minimal APIs do not match HEAD on MapGet (405), so the
+        // method list must be declared. The Kestrel/TestServer layer suppresses
+        // the response body for HEAD requests.
+        app.MapMethods("/api/v1/agents/tools/syft/{arch}", ["GET", "HEAD"], async (
+            HttpContext http,
+            string arch,
+            ISyftBinaryService syftService,
+            CancellationToken ct) =>
+        {
+            SyftBinaryInfo info;
+            try
+            {
+                info = await syftService.GetOrDownloadAsync(arch, ct);
+            }
+            catch (NotSupportedException ex)
+            {
+                return Results.BadRequest(new { message = ex.Message });
+            }
+            catch (Exception ex) when (ex is HttpRequestException or InvalidDataException or IOException)
+            {
+                return Results.Json(
+                    new { message = $"Failed to provision syft {arch}: {ex.Message}" },
+                    statusCode: StatusCodes.Status502BadGateway);
+            }
+
+            // Supply-chain metadata for fail-closed client verification (the agent
+            // and installer scripts reject payloads whose X-Syft-Sha256 is missing
+            // or does not match the downloaded bytes).
+            http.Response.Headers["X-Syft-Version"] = info.Version;
+            http.Response.Headers["X-Syft-Sha256"] = info.Sha256;
+            http.Response.Headers["Cache-Control"] = "public, max-age=86400";
+
+            return Results.File(info.FilePath, "application/octet-stream", fileDownloadName: info.FileName, enableRangeProcessing: true);
+        }).AllowAnonymous();
+
+        app.MapGet("/api/v1/agents/tools/syft/{arch}/checksum", async (
+            string arch,
+            ISyftBinaryService syftService,
+            CancellationToken ct) =>
+        {
+            SyftBinaryInfo info;
+            try
+            {
+                info = await syftService.GetOrDownloadAsync(arch, ct);
+            }
+            catch (NotSupportedException ex)
+            {
+                return Results.BadRequest(new { message = ex.Message });
+            }
+            catch (Exception ex) when (ex is HttpRequestException or InvalidDataException or IOException)
+            {
+                return Results.Json(
+                    new { message = $"Failed to provision syft {arch}: {ex.Message}" },
+                    statusCode: StatusCodes.Status502BadGateway);
+            }
+
+            return Results.Ok(new
+            {
+                version = info.Version,
+                arch = info.Arch,
+                fileName = info.FileName,
+                sha256 = info.Sha256,
+                sizeBytes = info.SizeBytes,
+            });
         }).AllowAnonymous();
 
         // Anonymous PowerShell bootstrap script download endpoint
@@ -136,7 +208,9 @@ public static class AgentManagementEndpoints
         return FallbackInstallScript;
     }
 
-    private const string FallbackInstallScript = @"
+    // internal (not private) so the test suite can assert the fallback ships the
+    // same fail-closed syft provisioning logic as src/agent/scripts/install-agent.ps1.
+    internal const string FallbackInstallScript = @"
 [CmdletBinding()]
 param (
     [Parameter(Mandatory = $true)][string]$HubUrl,
@@ -145,7 +219,8 @@ param (
     [Parameter(Mandatory = $false)][string]$BinaryUrl = """",
     [Parameter(Mandatory = $false)][string]$InstallDir = ""C:\Program Files\ControlPlaneAgent"",
     [Parameter(Mandatory = $false)][string]$ServiceName = ""ControlPlaneAgent"",
-    [Parameter(Mandatory = $false)][switch]$Insecure
+    [Parameter(Mandatory = $false)][switch]$Insecure,
+    [Parameter(Mandatory = $false)][switch]$SkipSyft
 )
 $ErrorActionPreference = ""Stop""
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -158,15 +233,16 @@ if ($Insecure) {
     Write-Host ""Insecure mode active: Bypassing SSL/TLS certificate verification."" -ForegroundColor Yellow
     [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
 }
+$httpBase = $HubUrl
+if ($httpBase.StartsWith(""wss://"", [System.StringComparison]::OrdinalIgnoreCase)) {
+    $httpBase = ""https://"" + $httpBase.Substring(6)
+} elseif ($httpBase.StartsWith(""ws://"", [System.StringComparison]::OrdinalIgnoreCase)) {
+    $httpBase = ""http://"" + $httpBase.Substring(5)
+}
+$uri = [System.Uri]$httpBase
+$baseHost = ""$($uri.Scheme)://$($uri.Authority)""
 if ([string]::IsNullOrWhiteSpace($BinaryUrl)) {
-    $httpBase = $HubUrl
-    if ($httpBase.StartsWith(""wss://"", [System.StringComparison]::OrdinalIgnoreCase)) {
-        $httpBase = ""https://"" + $httpBase.Substring(6)
-    } elseif ($httpBase.StartsWith(""ws://"", [System.StringComparison]::OrdinalIgnoreCase)) {
-        $httpBase = ""http://"" + $httpBase.Substring(5)
-    }
-    $uri = [System.Uri]$httpBase
-    $BinaryUrl = ""$($uri.Scheme)://$($uri.Authority)/api/v1/agents/binaries/windows-amd64""
+    $BinaryUrl = ""$baseHost/api/v1/agents/binaries/windows-amd64""
 }
 if (-not (Test-Path -Path $InstallDir)) {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
@@ -192,6 +268,34 @@ if (Test-Path $exePath) {
     Rename-Item -Path $exePath -NewName ""controlplane-agent.old.exe"" -Force -ErrorAction SilentlyContinue
 }
 Move-Item -Path $tempExe -Destination $exePath -Force
+$syftPath = Join-Path $InstallDir ""syft.exe""
+if ($SkipSyft) {
+    Write-Host ""Skipping syft installation (-SkipSyft).""
+} else {
+    $syftUrl = ""$baseHost/api/v1/agents/tools/syft/windows-amd64""
+    $tempSyft = Join-Path $InstallDir ""syft.tmp.exe""
+    Write-Host ""Downloading syft companion binary from $syftUrl...""
+    try {
+        $syftResponse = Invoke-WebRequest -Uri $syftUrl -OutFile $tempSyft -UseBasicParsing -PassThru
+        $expectedSha = @($syftResponse.Headers['X-Syft-Sha256']) | Select-Object -First 1
+        if ([string]::IsNullOrWhiteSpace($expectedSha)) {
+            Write-Warning ""syft download succeeded but the API returned no X-Syft-Sha256 header; not installing an unverified binary. The agent will auto-install a SHA-256-verified syft on its first SBOM collection.""
+            Remove-Item $tempSyft -Force -ErrorAction SilentlyContinue
+        } else {
+            $actualSha = (Get-FileHash -Path $tempSyft -Algorithm SHA256).Hash
+            if ($actualSha -ne $expectedSha.Trim()) {
+                Write-Warning ""syft SHA-256 mismatch (expected $($expectedSha.Trim()), got $actualSha); not installing an unverified binary.""
+                Remove-Item $tempSyft -Force -ErrorAction SilentlyContinue
+            } else {
+                Move-Item -Path $tempSyft -Destination $syftPath -Force
+                Write-Host ""syft installed to $syftPath (SHA-256 verified)""
+            }
+        }
+    } catch {
+        Write-Warning ""Failed to download syft from '$syftUrl': $($_.Exception.Message). SBOM collection will auto-install a verified syft on first use.""
+        Remove-Item $tempSyft -Force -ErrorAction SilentlyContinue
+    }
+}
 $fullCmdLine = '""{0}"" --hub-url ""{1}"" --token ""{2}"" --node-id ""{3}""' -f $exePath, $HubUrl, $Token, $NodeId
 if ($Insecure) {
     $fullCmdLine += "" --insecure""
@@ -241,7 +345,9 @@ if ($finalStatus -eq ""Running"") {
         return FallbackLinuxInstallScript;
     }
 
-    private const string FallbackLinuxInstallScript = """"
+    // internal (not private) so the test suite can assert the fallback ships the
+    // same fail-closed syft provisioning logic as src/agent/scripts/install-agent.sh.
+    internal const string FallbackLinuxInstallScript = """"
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -252,6 +358,7 @@ BINARY_URL=""
 INSTALL_DIR="/usr/local/bin"
 SERVICE_NAME="controlplane-agent"
 INSECURE=false
+SKIP_SYFT=false
 
 usage() {
     cat <<EOF
@@ -267,6 +374,7 @@ Options:
   --install-dir <dir>   Installation directory (default: /usr/local/bin)
   --service-name <name> Systemd service name (default: controlplane-agent)
   --insecure            Bypass TLS/SSL certificate verification
+  --skip-syft           Skip installing the syft SBOM companion binary
   -h, --help            Show this help message
 EOF
     exit 1
@@ -281,6 +389,7 @@ while [[ $# -gt 0 ]]; do
         --install-dir) INSTALL_DIR="$2"; shift 2 ;;
         --service-name) SERVICE_NAME="$2"; shift 2 ;;
         --insecure) INSECURE=true; shift ;;
+        --skip-syft) SKIP_SYFT=true; shift ;;
         -h|--help) usage ;;
         *) echo "Unknown option: $1" >&2; usage ;;
     esac
@@ -304,24 +413,26 @@ case "$UNAME_M" in
     *) echo "Error: Unsupported CPU architecture '$UNAME_M'." >&2; exit 1 ;;
 esac
 
-if [ -z "$BINARY_URL" ]; then
-    HTTP_BASE="$HUB_URL"
+HTTP_BASE="$HUB_URL"
+SCHEME="http"
+if [[ "$HTTP_BASE" =~ ^wss:// ]]; then
+    SCHEME="https"
+    HOST_PORT="${HTTP_BASE#wss://}"
+elif [[ "$HTTP_BASE" =~ ^ws:// ]]; then
     SCHEME="http"
-    if [[ "$HTTP_BASE" =~ ^wss:// ]]; then
-        SCHEME="https"
-        HOST_PORT="${HTTP_BASE#wss://}"
-    elif [[ "$HTTP_BASE" =~ ^ws:// ]]; then
-        SCHEME="http"
-        HOST_PORT="${HTTP_BASE#ws://}"
-    elif [[ "$HTTP_BASE" =~ ^https:// ]]; then
-        SCHEME="https"
-        HOST_PORT="${HTTP_BASE#https://}"
-    else
-        SCHEME="http"
-        HOST_PORT="${HTTP_BASE#http://}"
-    fi
-    HOST_PORT="${HOST_PORT%%/*}"
-    BINARY_URL="${SCHEME}://${HOST_PORT}/api/v1/agents/binaries/${ARCH}"
+    HOST_PORT="${HTTP_BASE#ws://}"
+elif [[ "$HTTP_BASE" =~ ^https:// ]]; then
+    SCHEME="https"
+    HOST_PORT="${HTTP_BASE#https://}"
+else
+    SCHEME="http"
+    HOST_PORT="${HTTP_BASE#http://}"
+fi
+HOST_PORT="${HOST_PORT%%/*}"
+API_BASE="${SCHEME}://${HOST_PORT}"
+
+if [ -z "$BINARY_URL" ]; then
+    BINARY_URL="${API_BASE}/api/v1/agents/binaries/${ARCH}"
 fi
 
 mkdir -p "$INSTALL_DIR"
@@ -360,6 +471,63 @@ fi
 
 mv -f "$TEMP_BIN" "$DEST_BIN"
 chmod +x "$DEST_BIN"
+
+# Best-effort syft companion binary (SBOM collection support).
+# FAIL CLOSED: syft is installed only when its SHA-256 matches the digest the
+# API publishes (GET .../tools/syft/{arch}/checksum — plain GETs only). Any
+# failure skips the install; the agent then auto-installs a SHA-256-verified
+# copy on its first 'collect_sbom' command.
+SYFT_DEST="${INSTALL_DIR}/syft"
+if [ "$SKIP_SYFT" = true ]; then
+    echo "Skipping syft installation (--skip-syft)."
+elif [ "$ARCH" = "linux-armv7" ]; then
+    echo "Warning: no syft companion binary is published for linux-armv7; SBOM collection will be unavailable on this host." >&2
+elif ! command -v sha256sum >/dev/null 2>&1; then
+    echo "Warning: 'sha256sum' is not available; not installing an unverified syft binary." >&2
+    echo "The agent will auto-install a SHA-256-verified syft on its first SBOM collection." >&2
+else
+    SYFT_URL="${API_BASE}/api/v1/agents/tools/syft/${ARCH}"
+    SYFT_CHECKSUM_URL="${API_BASE}/api/v1/agents/tools/syft/${ARCH}/checksum"
+    TEMP_SYFT="/tmp/controlplane-syft-$$.tmp"
+    TEMP_SHA="/tmp/controlplane-syft-sha-$$.tmp"
+    rm -f "$TEMP_SYFT" "$TEMP_SHA"
+
+    echo "Downloading syft companion binary from $SYFT_URL..."
+    SYFT_OK=false
+    if command -v curl >/dev/null 2>&1; then
+        if curl -fsSL $CURL_EXTRA "$SYFT_URL" -o "$TEMP_SYFT" &&
+           curl -fsSL $CURL_EXTRA "$SYFT_CHECKSUM_URL" -o "$TEMP_SHA"; then
+            SYFT_OK=true
+        fi
+    elif command -v wget >/dev/null 2>&1; then
+        if wget -q $WGET_EXTRA -O "$TEMP_SYFT" "$SYFT_URL" &&
+           wget -q $WGET_EXTRA -O "$TEMP_SHA" "$SYFT_CHECKSUM_URL"; then
+            SYFT_OK=true
+        fi
+    else
+        echo "Warning: neither 'curl' nor 'wget' found; skipping syft installation." >&2
+    fi
+
+    if [ "$SYFT_OK" = true ] && [ -s "$TEMP_SYFT" ]; then
+        # Extract the 64-hex-digit digest from the API's checksum JSON (no jq needed).
+        EXPECTED_SHA=$(sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{64\}\)".*/\1/p' "$TEMP_SHA" | head -1)
+        EXPECTED_SHA=$(printf '%s' "$EXPECTED_SHA" | tr 'A-F' 'a-f')
+        ACTUAL_SHA=$(sha256sum "$TEMP_SYFT" | awk '{print $1}')
+        if [ -z "$EXPECTED_SHA" ]; then
+            echo "Warning: the API did not publish a SHA-256 for syft; not installing an unverified binary." >&2
+            echo "The agent will auto-install a SHA-256-verified syft on its first SBOM collection." >&2
+        elif [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+            echo "Warning: syft SHA-256 mismatch (expected $EXPECTED_SHA, got $ACTUAL_SHA); not installing an unverified binary." >&2
+        else
+            mv -f "$TEMP_SYFT" "$SYFT_DEST"
+            chmod 0755 "$SYFT_DEST"
+            echo "syft installed to $SYFT_DEST (SHA-256 verified)"
+        fi
+    else
+        echo "Warning: syft download failed or produced an empty file; SBOM collection will auto-install a verified syft on first use." >&2
+    fi
+    rm -f "$TEMP_SYFT" "$TEMP_SHA"
+fi
 
 if command -v systemctl >/dev/null 2>&1; then
     SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
