@@ -188,13 +188,15 @@ export function SystemLogsView() {
 
   const [logs, setLogs] = useState<SystemLogEntryDto[]>([])
   const [stats, setStats] = useState<SystemLogStatsDto>(EMPTY_STATS)
-  const [totalAvailable, setTotalAvailable] = useState<number>(0)
+  const [totalAvailable, setTotalAvailable] = useState<number | null>(null)
 
   const logContainerRef = useRef<HTMLDivElement>(null)
   const cursorRef = useRef<{ filterKey: string; lastId: number | null }>({
     filterKey: '',
     lastId: null,
   })
+  const requestSeqRef = useRef(0)
+  const generationRef = useRef(0)
   const appendedCountRef = useRef<number>(0)
 
   // Query parameters calculation
@@ -212,15 +214,27 @@ export function SystemLogsView() {
 
   const { isLoading, isFetching, refetch } = useQuery<SystemLogResponseDto>({
     queryKey: ['system-logs', filterKey],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
+      const reqId = ++requestSeqRef.current
+      const reqGeneration = generationRef.current
       const isSameFilter = cursorRef.current.filterKey === filterKey
       const currentLastId = isSameFilter ? cursorRef.current.lastId : null
       const isIncremental = currentLastId !== null
       const response = await fetchSystemLogs(
         isIncremental
           ? { ...baseParams, sinceId: currentLastId }
-          : baseParams
+          : baseParams,
+        { signal }
       )
+
+      // Drop stale responses from aborted polls, superseded filter changes, or pre-clear requests
+      if (
+        signal?.aborted ||
+        requestSeqRef.current !== reqId ||
+        generationRef.current !== reqGeneration
+      ) {
+        return response
+      }
 
       const incoming = response.logs ?? []
       const nextStats = response.stats ?? EMPTY_STATS
@@ -257,7 +271,7 @@ export function SystemLogsView() {
         nextStats.totalCount === 0 && incoming.length === 0
           ? 0
           : isIncremental
-          ? prev + response.totalAvailable
+          ? (prev ?? 0) + response.totalAvailable
           : response.totalAvailable
       )
       return response
@@ -269,7 +283,13 @@ export function SystemLogsView() {
   // Clear Mutation
   const clearMutation = useMutation({
     mutationFn: clearSystemLogs,
+    onMutate: async () => {
+      await queryClient.cancelQueries({ queryKey: ['system-logs'] })
+      generationRef.current += 1
+      cursorRef.current = { filterKey, lastId: null }
+    },
     onSuccess: () => {
+      generationRef.current += 1
       cursorRef.current = { filterKey, lastId: null }
       appendedCountRef.current = 0
       setLogs([])
@@ -507,7 +527,7 @@ export function SystemLogsView() {
             <span className="text-zinc-300 font-semibold">ControlPlane.Api</span>
             <span className="text-zinc-600">•</span>
             <span className="text-zinc-500">
-              Showing {logs.length} / {totalAvailable || stats.totalCount} lines
+              Showing {logs.length} / {totalAvailable ?? stats.totalCount} lines
             </span>
           </div>
 

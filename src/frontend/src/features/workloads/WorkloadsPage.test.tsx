@@ -59,6 +59,25 @@ vi.mock('./ClusterVitalsView', () => ({
 vi.mock('./ClusterEventsDock', () => ({
   ClusterEventsDock: () => null,
 }))
+vi.mock('./CreateResourceModal', () => ({
+  CreateResourceModal: ({
+    open,
+    onSuccess,
+  }: {
+    open: boolean
+    onSuccess?: (name: string, kind: 'Secret' | 'ConfigMap' | 'Manifest') => void
+  }) =>
+    open ? (
+      <div data-testid="create-resource-modal">
+        <button type="button" onClick={() => onSuccess?.('my-secret', 'Secret')}>
+          Mock Create Secret
+        </button>
+        <button type="button" onClick={() => onSuccess?.('my-cm', 'ConfigMap')}>
+          Mock Create ConfigMap
+        </button>
+      </div>
+    ) : null,
+}))
 
 function createMockAuth(): AuthState {
   return {
@@ -108,5 +127,26 @@ describe('WorkloadsPage lazy sub-tabs', () => {
     // Switch back to Applications -> Helm stays mounted but isActive=false
     fireEvent.click(screen.getByRole('button', { name: /Applications & Workloads/i }))
     expect(screen.getByTestId('helm-tab')).toHaveTextContent('Helm:false')
+  })
+
+  it('mounts and activates Config & Secrets tab when creating a Secret or ConfigMap before visiting it', () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider value={createMockAuth()}>
+          <WorkloadsPage />
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    )
+
+    // Config tab is not mounted yet
+    expect(screen.queryByTestId('config-tab')).not.toBeInTheDocument()
+
+    // Open New Resource modal from Applications tab and simulate creating a Secret
+    fireEvent.click(screen.getByRole('button', { name: /New Resource/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Mock Create Secret/i }))
+
+    // Config tab must be mounted and active (not blank!)
+    expect(screen.getByTestId('config-tab')).toHaveTextContent('Config:true')
   })
 })

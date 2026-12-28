@@ -63,7 +63,10 @@ export interface FetchSystemLogsParams {
   tail?: boolean
 }
 
-export async function fetchSystemLogs(params?: FetchSystemLogsParams): Promise<SystemLogResponseDto> {
+export async function fetchSystemLogs(
+  params?: FetchSystemLogsParams,
+  options?: { signal?: AbortSignal }
+): Promise<SystemLogResponseDto> {
   const searchParams = new URLSearchParams()
   if (params?.level) searchParams.set('level', params.level)
   if (params?.minLevel) searchParams.set('minLevel', params.minLevel)
@@ -75,7 +78,7 @@ export async function fetchSystemLogs(params?: FetchSystemLogsParams): Promise<S
 
   const queryString = searchParams.toString()
   const endpoint = `/api/v1/system/logs${queryString ? `?${queryString}` : ''}`
-  return apiClient<SystemLogResponseDto>(endpoint)
+  return apiClient<SystemLogResponseDto>(endpoint, { signal: options?.signal })
 }
 
 export async function fetchSystemLogStats(): Promise<SystemLogStatsDto> {

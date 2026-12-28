@@ -1498,7 +1498,7 @@ export function WorkloadsPage() {
           availableNamespaces={namespaces}
           onSuccess={(_name, kind) => {
             if (kind === 'Secret' || kind === 'ConfigMap') {
-              setCurrentSubTab('config')
+              handleSelectSubTab('config')
             }
           }}
         />
