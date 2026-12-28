@@ -52,11 +52,22 @@ import {
   type ClusterEvent,
 } from '../../api/workloads'
 
-export function useWorkloads(clusterId?: string, namespaceName?: string, includeAll = false) {
+export interface QueryPollingOptions {
+  enabled?: boolean
+  refetchInterval?: number | false
+}
+
+export function useWorkloads(
+  clusterId?: string,
+  namespaceName?: string,
+  includeAll = false,
+  options?: QueryPollingOptions
+) {
   return useQuery<WorkloadAggregationResult>({
     queryKey: ['workloads', clusterId || 'all', namespaceName || 'all', includeAll ? 'all' : 'main'],
     queryFn: () => getWorkloads(clusterId, namespaceName, includeAll),
-    refetchInterval: 10000,
+    enabled: options?.enabled ?? true,
+    refetchInterval: options?.refetchInterval ?? 10000,
   })
 }
 
@@ -228,12 +239,12 @@ export function useDeleteAppBundle() {
   })
 }
 
-export function useServices(clusterId?: string, namespaceName?: string) {
+export function useServices(clusterId?: string, namespaceName?: string, options?: QueryPollingOptions) {
   return useQuery<ServiceSummary[]>({
     queryKey: ['services', clusterId, namespaceName || 'all'],
     queryFn: () => (clusterId ? getServices(clusterId, namespaceName) : Promise.resolve([])),
-    enabled: Boolean(clusterId),
-    refetchInterval: 15000,
+    enabled: Boolean(clusterId) && (options?.enabled ?? true),
+    refetchInterval: options?.refetchInterval ?? 15000,
   })
 }
 
@@ -276,12 +287,12 @@ export function useUpdateService(clusterId?: string) {
   })
 }
 
-export function useIngresses(clusterId?: string, namespaceName?: string) {
+export function useIngresses(clusterId?: string, namespaceName?: string, options?: QueryPollingOptions) {
   return useQuery<IngressSummary[]>({
     queryKey: ['ingresses', clusterId, namespaceName || 'all'],
     queryFn: () => (clusterId ? getIngresses(clusterId, namespaceName) : Promise.resolve([])),
-    enabled: Boolean(clusterId),
-    refetchInterval: 15000,
+    enabled: Boolean(clusterId) && (options?.enabled ?? true),
+    refetchInterval: options?.refetchInterval ?? 15000,
   })
 }
 
@@ -324,16 +335,16 @@ export function useUpdateIngress(clusterId?: string) {
   })
 }
 
-export function useCertificates(clusterId?: string, namespaceName?: string) {
+export function useCertificates(clusterId?: string, namespaceName?: string, options?: QueryPollingOptions) {
   return useQuery<CertificateSummary[]>({
     queryKey: ['certificates', clusterId, namespaceName || 'all'],
     queryFn: () => (clusterId ? getCertificates(clusterId, namespaceName) : Promise.resolve([])),
-    enabled: Boolean(clusterId),
-    refetchInterval: 20000,
+    enabled: Boolean(clusterId) && (options?.enabled ?? true),
+    refetchInterval: options?.refetchInterval ?? 20000,
   })
 }
 
-export function useStorageOverview(clusterId?: string, namespaceName?: string) {
+export function useStorageOverview(clusterId?: string, namespaceName?: string, options?: QueryPollingOptions) {
   return useQuery<StorageOverview>({
     queryKey: ['storage', clusterId, namespaceName || 'all'],
     queryFn: () => (clusterId ? getStorageOverview(clusterId, namespaceName) : Promise.resolve({
@@ -344,12 +355,12 @@ export function useStorageOverview(clusterId?: string, namespaceName?: string) {
       storageClasses: [],
       longhornDetected: false,
     })),
-    enabled: Boolean(clusterId),
-    refetchInterval: 15000,
+    enabled: Boolean(clusterId) && (options?.enabled ?? true),
+    refetchInterval: options?.refetchInterval ?? 15000,
   })
 }
 
-export function useClusterVitals(clusterId?: string) {
+export function useClusterVitals(clusterId?: string, options?: QueryPollingOptions) {
   return useQuery<ClusterVitals>({
     queryKey: ['vitals', clusterId],
     queryFn: () => (clusterId ? getClusterVitals(clusterId) : Promise.resolve({
@@ -361,8 +372,8 @@ export function useClusterVitals(clusterId?: string) {
       nodes: [],
       topPods: [],
     })),
-    enabled: Boolean(clusterId),
-    refetchInterval: 10000,
+    enabled: Boolean(clusterId) && (options?.enabled ?? true),
+    refetchInterval: options?.refetchInterval ?? 10000,
   })
 }
 
@@ -500,13 +511,14 @@ export function useClusterEvents(
   clusterId?: string,
   namespaceName?: string,
   type?: string,
-  enabled: boolean = true
+  enabled: boolean = true,
+  refetchInterval: number | false = 5000
 ) {
   return useQuery<ClusterEvent[]>({
     queryKey: ['clusterEvents', clusterId || 'all', namespaceName || 'all', type || 'all'],
     queryFn: () => getClusterEvents(clusterId, namespaceName, type),
     enabled,
-    refetchInterval: 5000,
+    refetchInterval,
   })
 }
 

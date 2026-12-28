@@ -8,6 +8,7 @@ namespace ControlPlane.Api.Features.Adapters.Kubernetes.Helm;
 public class RegistryCredentialStore : IRegistryCredentialStore
 {
     private readonly ILogger<RegistryCredentialStore> _logger;
+    private static readonly JsonSerializerOptions IndentedJsonOptions = new() { WriteIndented = true };
     private readonly ConcurrentDictionary<string, (string Username, string Password)> _cache = new(StringComparer.OrdinalIgnoreCase);
 
     public RegistryCredentialStore(ILogger<RegistryCredentialStore> logger)
@@ -141,7 +142,7 @@ public class RegistryCredentialStore : IRegistryCredentialStore
             auths["https://index.docker.io/v1/"] = new { username = cleanUser, password = cleanPass, auth = authString };
         }
 
-        return JsonSerializer.Serialize(new { auths }, new JsonSerializerOptions { WriteIndented = true });
+        return JsonSerializer.Serialize(new { auths }, IndentedJsonOptions);
     }
 
     public static string NormalizeHost(string hostOrUrl)

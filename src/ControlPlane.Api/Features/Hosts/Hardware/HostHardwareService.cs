@@ -7,6 +7,7 @@ using ControlPlane.Api.Features.Agents.Models;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace ControlPlane.Api.Features.Hosts.Hardware;
 
@@ -17,26 +18,41 @@ public class HostHardwareService : IHostHardwareService
     private readonly IIdracClientFactory? _idracFactory;
     private readonly IProxmoxClientFactory? _proxmoxFactory;
     private readonly ILogger<HostHardwareService> _logger;
+    private readonly IMemoryCache? _cache;
+    private readonly TimeProvider _timeProvider;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly TimeSpan ThresholdsCacheDuration = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan UnchangedSnapshotRefreshInterval = TimeSpan.FromMinutes(10);
 
     private const string SettingKeyHardwareThresholds = "hardware_thresholds";
+    private const string CacheKeyHardwareThresholds = "controlplane:hardware_thresholds";
 
     public HostHardwareService(
         ControlPlaneDbContext db,
         AgentConnectionManager connectionManager,
         ILogger<HostHardwareService> logger,
         IIdracClientFactory? idracFactory = null,
-        IProxmoxClientFactory? proxmoxFactory = null)
+        IProxmoxClientFactory? proxmoxFactory = null,
+        IMemoryCache? cache = null,
+        TimeProvider? timeProvider = null)
     {
         _db = db;
         _connectionManager = connectionManager;
         _logger = logger;
         _idracFactory = idracFactory;
         _proxmoxFactory = proxmoxFactory;
+        _cache = cache;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public async Task<HardwareThresholds> GetThresholdsAsync(CancellationToken ct = default)
     {
+        if (_cache != null && _cache.TryGetValue(CacheKeyHardwareThresholds, out HardwareThresholds? cached) && cached != null)
+        {
+            return cached;
+        }
+
+        var result = new HardwareThresholds();
         var setting = await _db.SystemSettings
             .AsNoTracking()
             .FirstOrDefaultAsync(s => s.Key == SettingKeyHardwareThresholds, ct);
@@ -46,7 +62,10 @@ public class HostHardwareService : IHostHardwareService
             try
             {
                 var thresholds = JsonSerializer.Deserialize<HardwareThresholds>(setting.ValueJson, JsonOptions);
-                if (thresholds != null) return thresholds;
+                if (thresholds != null)
+                {
+                    result = thresholds;
+                }
             }
             catch (Exception ex)
             {
@@ -54,7 +73,8 @@ public class HostHardwareService : IHostHardwareService
             }
         }
 
-        return new HardwareThresholds();
+        _cache?.Set(CacheKeyHardwareThresholds, result, ThresholdsCacheDuration);
+        return result;
     }
 
     public async Task UpdateThresholdsAsync(HardwareThresholds thresholds, CancellationToken ct = default)
@@ -80,6 +100,7 @@ public class HostHardwareService : IHostHardwareService
         }
 
         await _db.SaveChangesAsync(ct);
+        _cache?.Remove(CacheKeyHardwareThresholds);
         _logger.LogInformation("Updated hardware degradation thresholds.");
     }
 
@@ -566,12 +587,13 @@ public class HostHardwareService : IHostHardwareService
         var powerSupplies = new List<PowerSupplyDto>();
         var memoryModules = new List<MemoryModuleDto>();
         List<ZfsPoolHealthDto>? zfsPools = null;
+        HostHardwareInventoryDto? prev = null;
 
         if (!string.IsNullOrWhiteSpace(host.HardwareInventoryJson))
         {
             try
             {
-                var prev = JsonSerializer.Deserialize<HostHardwareInventoryDto>(host.HardwareInventoryJson, JsonOptions);
+                prev = JsonSerializer.Deserialize<HostHardwareInventoryDto>(host.HardwareInventoryJson, JsonOptions);
                 if (prev != null)
                 {
                     controllers = prev.Controllers;
@@ -595,10 +617,11 @@ public class HostHardwareService : IHostHardwareService
         }
 
         var health = EvaluateHealth(disks, controllers, powerSupplies, memoryModules, zfsPools, gpus, thresholds, out var alerts);
+        var now = _timeProvider.GetUtcNow();
 
         var inventory = new HostHardwareInventoryDto(
             HostId: hostId,
-            CollectedAt: DateTimeOffset.UtcNow,
+            CollectedAt: now,
             OverallHealth: health,
             HealthAlerts: alerts,
             Disks: disks,
@@ -609,6 +632,17 @@ public class HostHardwareService : IHostHardwareService
             Source: "agent",
             Gpus: gpus.Count > 0 ? gpus : null
         );
+
+        // Skip redundant DB writes when payload fields are unchanged and the persisted snapshot is still fresh
+        if (prev != null && (now - prev.CollectedAt) < UnchangedSnapshotRefreshInterval)
+        {
+            var prevJson = JsonSerializer.Serialize(prev, JsonOptions);
+            var comparableNewJson = JsonSerializer.Serialize(inventory with { CollectedAt = prev.CollectedAt }, JsonOptions);
+            if (string.Equals(prevJson, comparableNewJson, StringComparison.Ordinal))
+            {
+                return;
+            }
+        }
 
         host.HardwareInventoryJson = JsonSerializer.Serialize(inventory, JsonOptions);
         await _db.SaveChangesAsync(ct);

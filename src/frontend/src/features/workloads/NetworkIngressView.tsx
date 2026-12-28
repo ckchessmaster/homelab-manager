@@ -35,6 +35,7 @@ interface NetworkIngressViewProps {
   selectedNamespace?: string
   onNamespaceChange?: (namespace: string) => void
   availableNamespaces?: string[]
+  isActive?: boolean
 }
 
 type NetworkSubView = 'all' | 'services' | 'ingresses' | 'certificates'
@@ -44,6 +45,7 @@ export function NetworkIngressView({
   selectedNamespace,
   onNamespaceChange,
   availableNamespaces = [],
+  isActive = true,
 }: NetworkIngressViewProps) {
   const [searchTerm, setSearchTerm] = useState('')
   const [subView, setSubView] = useState<NetworkSubView>('all')
@@ -69,7 +71,7 @@ export function NetworkIngressView({
     isError: isServicesError,
     refetch: refetchServices,
     isFetching: isServicesFetching,
-  } = useServices(clusterId, effectiveNamespace)
+  } = useServices(clusterId, effectiveNamespace, { enabled: isActive })
 
   const {
     data: ingresses = [],
@@ -77,14 +79,14 @@ export function NetworkIngressView({
     isError: isIngressError,
     refetch: refetchIngresses,
     isFetching: isIngressFetching,
-  } = useIngresses(clusterId, effectiveNamespace)
+  } = useIngresses(clusterId, effectiveNamespace, { enabled: isActive })
 
   const {
     data: certificates = [],
     isLoading: isCertLoading,
     refetch: refetchCerts,
     isFetching: isCertFetching,
-  } = useCertificates(clusterId, effectiveNamespace)
+  } = useCertificates(clusterId, effectiveNamespace, { enabled: isActive })
 
   const safeServices = Array.isArray(services) ? services : []
   const safeIngresses = Array.isArray(ingresses) ? ingresses : []

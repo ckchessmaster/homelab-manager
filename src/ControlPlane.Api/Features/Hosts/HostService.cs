@@ -13,6 +13,8 @@ namespace ControlPlane.Api.Features.Hosts;
 
 public class HostService
 {
+    private static readonly System.Text.Json.JsonSerializerOptions CaseInsensitiveJsonOptions = new() { PropertyNameCaseInsensitive = true };
+
     private readonly ControlPlaneDbContext _db;
     private readonly ILogger<HostService> _logger;
     private readonly AgentConnectionManager? _connectionManager;
@@ -864,7 +866,7 @@ public class HostService
             {
                 windowsLicense = System.Text.Json.JsonSerializer.Deserialize<WindowsLicenseSummaryDto>(
                     host.WindowsLicenseJson,
-                    new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                    CaseInsensitiveJsonOptions);
             }
             catch
             {

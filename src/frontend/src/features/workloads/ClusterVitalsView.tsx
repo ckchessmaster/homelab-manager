@@ -39,6 +39,7 @@ import {
 
 interface ClusterVitalsViewProps {
   clusterId: string
+  isActive?: boolean
 }
 
 function formatBytes(bytes: number): string {
@@ -50,7 +51,7 @@ function formatBytes(bytes: number): string {
   return `${mib.toFixed(0)} MB`
 }
 
-export function ClusterVitalsView({ clusterId }: ClusterVitalsViewProps) {
+export function ClusterVitalsView({ clusterId, isActive = true }: ClusterVitalsViewProps) {
   const [grafanaUrl, setGrafanaUrl] = useState(() => localStorage.getItem('controlplane_grafana_url') || '')
   const [isEditingGrafana, setIsEditingGrafana] = useState(false)
 
@@ -71,7 +72,7 @@ export function ClusterVitalsView({ clusterId }: ClusterVitalsViewProps) {
     isLoading,
     refetch,
     isFetching,
-  } = useClusterVitals(clusterId)
+  } = useClusterVitals(clusterId, { enabled: isActive })
 
   const handleSaveGrafana = () => {
     localStorage.setItem('controlplane_grafana_url', grafanaUrl.trim())

@@ -44,7 +44,8 @@ export function SystemSettingsView({ initialSubTab }: { initialSubTab?: Settings
   const { data: sysInfo } = useQuery<SystemInfoDto>({
     queryKey: ['system-info'],
     queryFn: fetchSystemInfo,
-    refetchInterval: 30000,
+    enabled: activeSubTab === 'storage',
+    refetchInterval: activeSubTab === 'storage' ? 30000 : false,
   })
 
   const formatBytes = (bytes?: number) => {

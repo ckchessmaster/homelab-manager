@@ -1,10 +1,12 @@
-import { useState, useEffect, useRef, useMemo } from 'react'
+import { memo, useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useDebouncedValue } from '../../hooks/useDebouncedValue'
 import {
   fetchSystemLogs,
   clearSystemLogs,
   type SystemLogEntryDto,
   type SystemLogResponseDto,
+  type SystemLogStatsDto,
 } from '../../api/system'
 import { MetricStrip } from '../../components/ui/metric-strip'
 import {
@@ -48,6 +50,127 @@ import {
   Maximize2,
 } from 'lucide-react'
 
+const MAX_VISIBLE_LOGS = 500
+
+const LOG_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  fractionalSecondDigits: 3,
+  hour12: false,
+})
+
+function formatLogTimestamp(ts: string): string {
+  try {
+    return LOG_TIME_FORMATTER.format(new Date(ts))
+  } catch {
+    return ts
+  }
+}
+
+function renderLevelBadge(level: string) {
+  const norm = level.toLowerCase()
+  if (norm === 'error' || norm === 'critical') {
+    return (
+      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-rose-950/70 border border-rose-800/60 text-rose-300">
+        ERR
+      </span>
+    )
+  }
+  if (norm === 'warning') {
+    return (
+      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-950/70 border border-amber-800/60 text-amber-300">
+        WRN
+      </span>
+    )
+  }
+  if (norm === 'information') {
+    return (
+      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-sky-950/70 border border-sky-800/60 text-sky-300">
+        INF
+      </span>
+    )
+  }
+  return (
+    <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-zinc-900 border border-zinc-800 text-zinc-400">
+      DBG
+    </span>
+  )
+}
+
+interface LogRowProps {
+  log: SystemLogEntryDto
+  isCopied: boolean
+  onSelect: (log: SystemLogEntryDto) => void
+  onCopy: (text: string, id: string) => void
+}
+
+const LogRow = memo(function LogRow({ log, isCopied, onSelect, onCopy }: LogRowProps) {
+  const isError = log.logLevel === 'Error' || log.logLevel === 'Critical'
+  const isWarn = log.logLevel === 'Warning'
+
+  return (
+    <div
+      onClick={() => onSelect(log)}
+      className={`group py-1 px-2 rounded-md flex items-start gap-2.5 transition-colors cursor-pointer ${
+        isError
+          ? 'bg-rose-950/20 hover:bg-rose-950/40 text-rose-200'
+          : isWarn
+          ? 'bg-amber-950/20 hover:bg-amber-950/40 text-amber-200'
+          : 'hover:bg-zinc-900/60 text-zinc-300'
+      }`}
+    >
+      <span className="text-zinc-500 shrink-0 select-none text-[10.5px]">
+        {formatLogTimestamp(log.timestamp)}
+      </span>
+
+      <div className="shrink-0">{renderLevelBadge(log.logLevel)}</div>
+
+      <span
+        className="text-zinc-500 shrink-0 max-w-[180px] truncate select-none text-[10.5px]"
+        title={log.category}
+      >
+        {log.category.replace(/^ControlPlane\.Api\./, '').replace(/^Features\./, '')}
+      </span>
+
+      <span className="flex-1 break-all whitespace-pre-wrap">{log.message}</span>
+
+      <div className="shrink-0 flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
+        {log.exception && (
+          <Badge variant="destructive" className="text-[9px] px-1 py-0">
+            Exception
+          </Badge>
+        )}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            onCopy(log.message, `log-${log.id}`)
+          }}
+          className="text-zinc-400 hover:text-zinc-100 p-0.5 rounded cursor-pointer"
+          title="Copy message"
+        >
+          {isCopied ? (
+            <Check className="h-3 w-3 text-emerald-400" />
+          ) : (
+            <Copy className="h-3 w-3" />
+          )}
+        </button>
+        <Maximize2 className="h-3 w-3 text-zinc-500 hover:text-sky-400" />
+      </div>
+    </div>
+  )
+})
+
+const EMPTY_STATS: SystemLogStatsDto = {
+  totalCount: 0,
+  errorCount: 0,
+  warningCount: 0,
+  infoCount: 0,
+  debugCount: 0,
+  capacity: 2500,
+}
+
 export function SystemLogsView() {
   const queryClient = useQueryClient()
 
@@ -55,64 +178,122 @@ export function SystemLogsView() {
   const [searchTerm, setSearchTerm] = useState('')
   const [levelFilter, setLevelFilter] = useState<string>('All')
   const [categoryFilter, setCategoryFilter] = useState('')
+  const debouncedSearch = useDebouncedValue(searchTerm, 250)
+  const debouncedCategory = useDebouncedValue(categoryFilter, 250)
   const [liveTail, setLiveTail] = useState(true)
   const [autoScroll, setAutoScroll] = useState(true)
   const [selectedLog, setSelectedLog] = useState<SystemLogEntryDto | null>(null)
   const [clearDialogOpen, setClearDialogOpen] = useState(false)
   const [copiedId, setCopiedId] = useState<string | null>(null)
 
+  const [logs, setLogs] = useState<SystemLogEntryDto[]>([])
+  const [stats, setStats] = useState<SystemLogStatsDto>(EMPTY_STATS)
+  const [totalAvailable, setTotalAvailable] = useState<number>(0)
+
   const logContainerRef = useRef<HTMLDivElement>(null)
+  const cursorRef = useRef<{ filterKey: string; lastId: number | null }>({
+    filterKey: '',
+    lastId: null,
+  })
+  const appendedCountRef = useRef<number>(0)
 
   // Query parameters calculation
-  const queryParams = useMemo(() => {
+  const baseParams = useMemo(() => {
     return {
       minLevel: levelFilter !== 'All' ? levelFilter : undefined,
-      category: categoryFilter.trim() || undefined,
-      search: searchTerm.trim() || undefined,
+      category: debouncedCategory.trim() || undefined,
+      search: debouncedSearch.trim() || undefined,
       limit: 300,
       tail: true,
     }
-  }, [levelFilter, categoryFilter, searchTerm])
+  }, [levelFilter, debouncedCategory, debouncedSearch])
 
-  const { data, isLoading, isFetching, refetch } = useQuery<SystemLogResponseDto>({
-    queryKey: ['system-logs', queryParams],
-    queryFn: () => fetchSystemLogs(queryParams),
+  const filterKey = `${baseParams.minLevel ?? ''}|${baseParams.category ?? ''}|${baseParams.search ?? ''}`
+
+  const { isLoading, isFetching, refetch } = useQuery<SystemLogResponseDto>({
+    queryKey: ['system-logs', filterKey],
+    queryFn: async () => {
+      const isSameFilter = cursorRef.current.filterKey === filterKey
+      const currentLastId = isSameFilter ? cursorRef.current.lastId : null
+      const isIncremental = currentLastId !== null
+      const response = await fetchSystemLogs(
+        isIncremental
+          ? { ...baseParams, sinceId: currentLastId }
+          : baseParams
+      )
+
+      const incoming = response.logs ?? []
+      const nextStats = response.stats ?? EMPTY_STATS
+      let nextLastId = currentLastId
+      if (!isIncremental) {
+        setLogs(incoming)
+        appendedCountRef.current = incoming.length
+      } else if (nextStats.totalCount === 0 && incoming.length === 0) {
+        // Handle buffer cleared externally (e.g., another client or MCP)
+        setLogs([])
+        nextLastId = 0
+        appendedCountRef.current = 0
+      } else if (incoming.length > 0) {
+        setLogs((prev) => {
+          const merged = prev.concat(incoming)
+          return merged.length > MAX_VISIBLE_LOGS
+            ? merged.slice(merged.length - MAX_VISIBLE_LOGS)
+            : merged
+        })
+        appendedCountRef.current = incoming.length
+      } else {
+        appendedCountRef.current = 0
+      }
+
+      if (incoming.length > 0) {
+        nextLastId = incoming[incoming.length - 1].id
+      } else if (!isIncremental) {
+        nextLastId = 0
+      }
+      cursorRef.current = { filterKey, lastId: nextLastId }
+
+      setStats(nextStats)
+      setTotalAvailable((prev) =>
+        nextStats.totalCount === 0 && incoming.length === 0
+          ? 0
+          : isIncremental
+          ? prev + response.totalAvailable
+          : response.totalAvailable
+      )
+      return response
+    },
     refetchInterval: liveTail ? 2500 : false,
     refetchOnWindowFocus: true,
   })
-
-  const logs = data?.logs ?? []
-  const stats = data?.stats ?? {
-    totalCount: 0,
-    errorCount: 0,
-    warningCount: 0,
-    infoCount: 0,
-    debugCount: 0,
-    capacity: 2500,
-  }
 
   // Clear Mutation
   const clearMutation = useMutation({
     mutationFn: clearSystemLogs,
     onSuccess: () => {
+      cursorRef.current = { filterKey, lastId: null }
+      appendedCountRef.current = 0
+      setLogs([])
+      setStats(EMPTY_STATS)
+      setTotalAvailable(0)
       queryClient.invalidateQueries({ queryKey: ['system-logs'] })
       setClearDialogOpen(false)
       setSelectedLog(null)
     },
   })
 
-  // Auto-scroll to bottom if autoScroll is enabled
+  // Auto-scroll to bottom only when new entries were actually appended
   useEffect(() => {
-    if (autoScroll && logContainerRef.current) {
+    if (autoScroll && appendedCountRef.current > 0 && logContainerRef.current) {
       logContainerRef.current.scrollTop = logContainerRef.current.scrollHeight
+      appendedCountRef.current = 0
     }
   }, [logs, autoScroll])
 
-  const handleCopy = (text: string, id: string) => {
+  const handleCopy = useCallback((text: string, id: string) => {
     navigator.clipboard.writeText(text)
     setCopiedId(id)
     setTimeout(() => setCopiedId(null), 2000)
-  }
+  }, [])
 
   const handleDownload = () => {
     if (!logs.length) return
@@ -134,51 +315,6 @@ export function SystemLogsView() {
     link.click()
     document.body.removeChild(link)
     URL.revokeObjectURL(url)
-  }
-
-  const formatTimestamp = (ts: string) => {
-    try {
-      const d = new Date(ts)
-      return d.toLocaleTimeString([], {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        fractionalSecondDigits: 3,
-        hour12: false,
-      })
-    } catch {
-      return ts
-    }
-  }
-
-  const renderLevelBadge = (level: string) => {
-    const norm = level.toLowerCase()
-    if (norm === 'error' || norm === 'critical') {
-      return (
-        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-rose-950/70 border border-rose-800/60 text-rose-300">
-          ERR
-        </span>
-      )
-    }
-    if (norm === 'warning') {
-      return (
-        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-950/70 border border-amber-800/60 text-amber-300">
-          WRN
-        </span>
-      )
-    }
-    if (norm === 'information') {
-      return (
-        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-sky-950/70 border border-sky-800/60 text-sky-300">
-          INF
-        </span>
-      )
-    }
-    return (
-      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-zinc-900 border border-zinc-800 text-zinc-400">
-        DBG
-      </span>
-    )
   }
 
   return (
@@ -296,10 +432,7 @@ export function SystemLogsView() {
           >
             {liveTail ? (
               <>
-                <span className="relative flex h-2 w-2">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                  <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-                </span>
+                <span className="relative flex h-2 w-2 rounded-full bg-emerald-400" />
                 <span>Live Tail</span>
               </>
             ) : (
@@ -374,7 +507,7 @@ export function SystemLogsView() {
             <span className="text-zinc-300 font-semibold">ControlPlane.Api</span>
             <span className="text-zinc-600">•</span>
             <span className="text-zinc-500">
-              Showing {logs.length} / {data?.totalAvailable ?? stats.totalCount} lines
+              Showing {logs.length} / {totalAvailable || stats.totalCount} lines
             </span>
           </div>
 
@@ -421,68 +554,15 @@ export function SystemLogsView() {
               </Button>
             </div>
           ) : (
-            logs.map((log) => {
-              const isError = log.logLevel === 'Error' || log.logLevel === 'Critical'
-              const isWarn = log.logLevel === 'Warning'
-
-              return (
-                <div
-                  key={log.id}
-                  onClick={() => setSelectedLog(log)}
-                  className={`group py-1 px-2 rounded-md flex items-start gap-2.5 transition-colors cursor-pointer ${
-                    isError
-                      ? 'bg-rose-950/20 hover:bg-rose-950/40 text-rose-200'
-                      : isWarn
-                      ? 'bg-amber-950/20 hover:bg-amber-950/40 text-amber-200'
-                      : 'hover:bg-zinc-900/60 text-zinc-300'
-                  }`}
-                >
-                  {/* Sequence / Timestamp */}
-                  <span className="text-zinc-500 shrink-0 select-none text-[10.5px]">
-                    {formatTimestamp(log.timestamp)}
-                  </span>
-
-                  {/* Level Badge */}
-                  <div className="shrink-0">{renderLevelBadge(log.logLevel)}</div>
-
-                  {/* Category */}
-                  <span
-                    className="text-zinc-500 shrink-0 max-w-[180px] truncate select-none text-[10.5px]"
-                    title={log.category}
-                  >
-                    {log.category.replace(/^ControlPlane\.Api\./, '').replace(/^Features\./, '')}
-                  </span>
-
-                  {/* Log Message */}
-                  <span className="flex-1 break-all whitespace-pre-wrap">{log.message}</span>
-
-                  {/* Action / Exception Indicator */}
-                  <div className="shrink-0 flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                    {log.exception && (
-                      <Badge variant="destructive" className="text-[9px] px-1 py-0">
-                        Exception
-                      </Badge>
-                    )}
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        handleCopy(log.message, `log-${log.id}`)
-                      }}
-                      className="text-zinc-400 hover:text-zinc-100 p-0.5 rounded cursor-pointer"
-                      title="Copy message"
-                    >
-                      {copiedId === `log-${log.id}` ? (
-                        <Check className="h-3 w-3 text-emerald-400" />
-                      ) : (
-                        <Copy className="h-3 w-3" />
-                      )}
-                    </button>
-                    <Maximize2 className="h-3 w-3 text-zinc-500 hover:text-sky-400" />
-                  </div>
-                </div>
-              )
-            })
+            logs.map((log) => (
+              <LogRow
+                key={log.id}
+                log={log}
+                isCopied={copiedId === `log-${log.id}`}
+                onSelect={setSelectedLog}
+                onCopy={handleCopy}
+              />
+            ))
           )}
         </div>
       </div>

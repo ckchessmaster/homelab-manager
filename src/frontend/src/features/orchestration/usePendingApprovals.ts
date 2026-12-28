@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useQueryClient, useMutation } from '@tanstack/react-query'
-import { useJobs } from './useJobs'
+import { useJobs, type UseJobsOptions } from './useJobs'
 import { sendTemporalWorkflowSignal } from '../../api/temporal'
 import { cancelJob, type JobSummary } from '../../api/jobs'
 
@@ -11,9 +11,9 @@ export function isJobAwaitingApproval(job: JobSummary): boolean {
   return step.includes('approval') || step.includes('awaiting operator')
 }
 
-export function usePendingApprovals() {
+export function usePendingApprovals(options?: UseJobsOptions) {
   const queryClient = useQueryClient()
-  const { data: jobs, isLoading } = useJobs()
+  const { data: jobs, isLoading } = useJobs(undefined, options)
   const [actionInProgressId, setActionInProgressId] = useState<string | null>(null)
 
   const pendingApprovals = useMemo(() => {

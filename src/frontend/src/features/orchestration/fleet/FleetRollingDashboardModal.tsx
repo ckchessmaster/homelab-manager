@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react'
+import { lazy, Suspense, useState, useMemo } from 'react'
 import {
   Layers,
   X,
@@ -17,7 +17,9 @@ import {
 import type { Host } from '../../../api/hosts'
 import type { JobSummary } from '../../../api/jobs'
 import { useRollingUpgrade } from './useRollingUpgrade'
-import { WorkflowCanvasModal } from '../canvas/WorkflowCanvasModal'
+const WorkflowCanvasModal = lazy(() =>
+  import('../canvas/WorkflowCanvasModal').then((m) => ({ default: m.WorkflowCanvasModal }))
+)
 import { Button } from '../../../components/ui/button'
 import { ErrorBoundary } from '../../../components/ErrorBoundary'
 
@@ -449,17 +451,19 @@ export function FleetRollingDashboardModal({
 
       {/* Individual Node DAG Drill-down Modal */}
       {selectedNodeJob && selectedNodeHost && (
-        <WorkflowCanvasModal
-          isOpen={isNodeDagOpen}
-          onClose={() => {
-            setIsNodeDagOpen(false)
-            setSelectedNodeJob(null)
-            setSelectedNodeHost(null)
-          }}
-          job={selectedNodeJob}
-          host={selectedNodeHost}
-          onOpenTerminal={onOpenTerminalForJob}
-        />
+        <Suspense fallback={null}>
+          <WorkflowCanvasModal
+            isOpen={isNodeDagOpen}
+            onClose={() => {
+              setIsNodeDagOpen(false)
+              setSelectedNodeJob(null)
+              setSelectedNodeHost(null)
+            }}
+            job={selectedNodeJob}
+            host={selectedNodeHost}
+            onOpenTerminal={onOpenTerminalForJob}
+          />
+        </Suspense>
       )}
     </div>
   )

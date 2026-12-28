@@ -59,6 +59,7 @@ interface ConfigSecretsViewProps {
   onNamespaceChange?: (namespace: string) => void
   availableNamespaces?: string[]
   onOpenCreateResource?: (tab?: 'secret' | 'configmap' | 'yaml') => void
+  isActive?: boolean
 }
 
 export function ConfigSecretsView({
@@ -67,6 +68,7 @@ export function ConfigSecretsView({
   onNamespaceChange,
   availableNamespaces = [],
   onOpenCreateResource,
+  isActive = true,
 }: ConfigSecretsViewProps) {
   const [subType, setSubType] = useState<'secrets' | 'configmaps'>('secrets')
   const [searchTerm, setSearchTerm] = useState('')
@@ -97,14 +99,14 @@ export function ConfigSecretsView({
     isLoading: isLoadingSecrets,
     refetch: refetchSecrets,
     isFetching: isFetchingSecrets,
-  } = useSecrets(clusterId, effectiveNamespace)
+  } = useSecrets(clusterId, effectiveNamespace, isActive)
 
   const {
     data: configMaps = [],
     isLoading: isLoadingConfigMaps,
     refetch: refetchConfigMaps,
     isFetching: isFetchingConfigMaps,
-  } = useConfigMaps(clusterId, effectiveNamespace)
+  } = useConfigMaps(clusterId, effectiveNamespace, isActive)
 
   const deleteSecretMutation = useDeleteSecret(clusterId)
   const deleteConfigMapMutation = useDeleteConfigMap(clusterId)

@@ -11,6 +11,7 @@ namespace ControlPlane.Api.Features.Agents;
 
 public class AgentBinarySyncService : IAgentBinarySyncService
 {
+    private static readonly JsonSerializerOptions IndentedJsonOptions = new() { WriteIndented = true };
     public const string HttpClientName = "AgentBinarySyncClient";
 
     private readonly IHttpClientFactory _httpClientFactory;
@@ -97,7 +98,7 @@ public class AgentBinarySyncService : IAgentBinarySyncService
                 lastDownloadedAtUtc = DateTimeOffset.UtcNow
             };
 
-            var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
+            var json = JsonSerializer.Serialize(payload, IndentedJsonOptions);
             File.WriteAllText(metaFile, json);
         }
         catch (Exception ex)

@@ -53,8 +53,15 @@ public class TemporalTokenRefreshService : BackgroundService
                     var token = await tokenProvider.GetAccessTokenAsync(stoppingToken);
                     if (!string.IsNullOrWhiteSpace(token))
                     {
-                        client.Connection.ApiKey = token;
-                        _logger.LogDebug("Refreshed OAuth2 M2M token on active Temporal connection.");
+                        if (!string.Equals(client.Connection.ApiKey, token, StringComparison.Ordinal))
+                        {
+                            client.Connection.ApiKey = token;
+                            _logger.LogDebug("Rotated OAuth2 M2M token on active Temporal connection.");
+                        }
+                    }
+                    else
+                    {
+                        _logger.LogDebug("No OAuth2 M2M token available during refresh tick (provider may be in failure backoff).");
                     }
                 }
             }
