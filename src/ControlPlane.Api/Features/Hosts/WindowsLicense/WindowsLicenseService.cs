@@ -16,6 +16,9 @@ namespace ControlPlane.Api.Features.Hosts.WindowsLicense;
 
 public class WindowsLicenseService : IWindowsLicenseService
 {
+    private static readonly JsonSerializerOptions CamelCaseJsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+    private static readonly JsonSerializerOptions CaseInsensitiveJsonOptions = new() { PropertyNameCaseInsensitive = true };
+
     private readonly ControlPlaneDbContext _db;
     private readonly AgentConnectionManager _connectionManager;
     private readonly ITemporalClient? _temporalClient;
@@ -70,7 +73,7 @@ public class WindowsLicenseService : IWindowsLicenseService
                     var entry = await _db.Hosts.FirstOrDefaultAsync(h => h.Id == hostId, ct);
                     if (entry != null)
                     {
-                        entry.WindowsLicenseJson = JsonSerializer.Serialize(mock, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+                        entry.WindowsLicenseJson = JsonSerializer.Serialize(mock, CamelCaseJsonOptions);
                         await _db.SaveChangesAsync(ct);
                         return mock;
                     }
@@ -91,7 +94,7 @@ public class WindowsLicenseService : IWindowsLicenseService
         {
             return JsonSerializer.Deserialize<WindowsLicenseSummaryDto>(
                 host.WindowsLicenseJson,
-                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                CaseInsensitiveJsonOptions);
         }
         catch (Exception ex)
         {
@@ -122,7 +125,24 @@ public class WindowsLicenseService : IWindowsLicenseService
             Error: license.Error
         );
 
-        host.WindowsLicenseJson = JsonSerializer.Serialize(dto, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+        // Skip redundant DB writes when license state fields (excluding CollectedAt) are unchanged
+        if (!string.IsNullOrWhiteSpace(host.WindowsLicenseJson))
+        {
+            try
+            {
+                var prev = JsonSerializer.Deserialize<WindowsLicenseSummaryDto>(host.WindowsLicenseJson, CaseInsensitiveJsonOptions);
+                if (prev != null && prev with { CollectedAt = dto.CollectedAt } == dto)
+                {
+                    return;
+                }
+            }
+            catch
+            {
+                // Overwrite corrupted JSON below
+            }
+        }
+
+        host.WindowsLicenseJson = JsonSerializer.Serialize(dto, CamelCaseJsonOptions);
         host.UpdatedAt = DateTimeOffset.UtcNow;
         await _db.SaveChangesAsync(ct);
 
@@ -159,7 +179,7 @@ public class WindowsLicenseService : IWindowsLicenseService
             {
                 var lic = JsonSerializer.Deserialize<WindowsLicenseSummaryDto>(
                     host.WindowsLicenseJson,
-                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                    CaseInsensitiveJsonOptions);
                 if (lic != null && lic.RearmsRemaining <= 0)
                 {
                     return new RearmWindowsLicenseResponse(false, Guid.Empty, null, "Failed",

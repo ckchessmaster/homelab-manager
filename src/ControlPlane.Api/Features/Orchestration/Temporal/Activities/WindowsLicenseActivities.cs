@@ -11,6 +11,9 @@ namespace ControlPlane.Api.Features.Orchestration.Temporal.Activities;
 
 public class WindowsLicenseActivities : IWindowsLicenseActivities
 {
+    private static readonly JsonSerializerOptions CaseInsensitiveJsonOptions = new() { PropertyNameCaseInsensitive = true };
+    private static readonly JsonSerializerOptions CamelCaseJsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+
     private readonly ControlPlaneDbContext _db;
     private readonly AgentConnectionManager _connectionManager;
     private readonly IAgentCommandExecutor _commandExecutor;
@@ -66,7 +69,7 @@ public class WindowsLicenseActivities : IWindowsLicenseActivities
             {
                 var lic = JsonSerializer.Deserialize<WindowsLicenseSummaryDto>(
                     host.WindowsLicenseJson,
-                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                    CaseInsensitiveJsonOptions);
                 if (lic != null)
                 {
                     rearms = lic.RearmsRemaining;
@@ -151,7 +154,7 @@ public class WindowsLicenseActivities : IWindowsLicenseActivities
                 {
                     var lic = JsonSerializer.Deserialize<WindowsLicenseSummaryDto>(
                         host.WindowsLicenseJson,
-                        new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                        CaseInsensitiveJsonOptions);
                     if (lic != null)
                     {
                         oldRearms = lic.RearmsRemaining;
@@ -182,7 +185,7 @@ public class WindowsLicenseActivities : IWindowsLicenseActivities
                 CollectedAt: DateTimeOffset.UtcNow.ToString("o")
             );
 
-            host.WindowsLicenseJson = JsonSerializer.Serialize(updatedLic, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+            host.WindowsLicenseJson = JsonSerializer.Serialize(updatedLic, CamelCaseJsonOptions);
             host.UpdatedAt = DateTimeOffset.UtcNow;
             await _db.SaveChangesAsync();
 

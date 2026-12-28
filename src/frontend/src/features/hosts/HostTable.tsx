@@ -1,4 +1,5 @@
-import { useState, useMemo } from 'react'
+import { lazy, Suspense, useState, useMemo } from 'react'
+import { useDebouncedValue } from '../../hooks/useDebouncedValue'
 import {
   Table,
   TableBody,
@@ -28,7 +29,12 @@ import { HostVitalsBadge } from './HostVitalsBadge'
 import { HostDetailsModal } from './HostDetailsModal'
 import { EditHostModal } from './EditHostModal'
 import { RearmLicenseModal } from './RearmLicenseModal'
-import { HostTerminalDrawer } from './HostTerminalDrawer'
+const HostTerminalDrawer = lazy(() =>
+  import('./HostTerminalDrawer').then((m) => ({ default: m.HostTerminalDrawer }))
+)
+const WorkflowCanvasModal = lazy(() =>
+  import('../orchestration/canvas/WorkflowCanvasModal').then((m) => ({ default: m.WorkflowCanvasModal }))
+)
 import { HostMobileCardList } from './HostMobileCardList'
 import { useIsMobile } from '../../hooks/useMediaQuery'
 import { AdoptNodeModal } from './AdoptNodeModal'
@@ -43,7 +49,6 @@ import { buildSecurityAssetIndex } from '../../api/security'
 import { useAgentVersionInfo } from './useAgentUpdates'
 import { useAuthUser } from '../auth/useAuthUser'
 import { RoleGate } from '../auth/RoleGate'
-import { WorkflowCanvasModal } from '../orchestration/canvas/WorkflowCanvasModal'
 import { useActiveJobsByHost } from '../orchestration/useJobs'
 import { isJobAwaitingApproval } from '../orchestration/usePendingApprovals'
 import type { JobSummary } from '../../api/jobs'
@@ -176,12 +181,18 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
     setTerminalHost(host)
   }
 
-  const filters: HostFilterParams = {
-    search: searchTerm || undefined,
-    osFamily: selectedOs || undefined,
-    pendingReboot: onlyReboot ? true : undefined,
-    hasUpdates: onlyUpdates ? true : undefined,
-  }
+  const debouncedSearchTerm = useDebouncedValue(searchTerm, 250)
+
+  const filters: HostFilterParams | undefined = useMemo(() => {
+    const hasFilter = Boolean(debouncedSearchTerm || selectedOs || onlyReboot || onlyUpdates)
+    if (!hasFilter) return undefined
+    return {
+      search: debouncedSearchTerm || undefined,
+      osFamily: selectedOs || undefined,
+      pendingReboot: onlyReboot ? true : undefined,
+      hasUpdates: onlyUpdates ? true : undefined,
+    }
+  }, [debouncedSearchTerm, selectedOs, onlyReboot, onlyUpdates])
 
   const { data: hosts, isLoading, isError, error, refetch, isFetching } = useHosts(filters)
   const deleteMutation = useDeleteHost()
@@ -774,7 +785,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
                         className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-sky-500/15 text-sky-400 border border-sky-500/30 hover:bg-sky-500/25 transition-colors cursor-pointer"
                         title={`Update in progress: ${activeJob.activeStep || activeJob.status}. Click to view live DAG canvas.`}
                       >
-                        <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-ping" />
+                        <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
                         DAG Active
                       </span>
                     ) : (
@@ -1142,24 +1153,26 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
 
       {/* Visual DAG Canvas Modal for in-progress or selected job */}
       {canvasJob && (
-        <WorkflowCanvasModal
-          isOpen={isCanvasModalOpen}
-          onClose={() => {
-            setIsCanvasModalOpen(false)
-            setCanvasJob(null)
-          }}
-          job={canvasJob}
-          host={hosts?.find((h) => h.id === canvasJob.targetHostId) ?? null}
-          onOpenTerminal={(job) => {
-            setIsCanvasModalOpen(false)
-            setCanvasJob(null)
-            const targetHost = hosts?.find((h) => h.id === job.targetHostId)
-            if (targetHost) {
-              setTerminalHost(targetHost)
-              setTerminalJobId(job.id)
-            }
-          }}
-        />
+        <Suspense fallback={null}>
+          <WorkflowCanvasModal
+            isOpen={isCanvasModalOpen}
+            onClose={() => {
+              setIsCanvasModalOpen(false)
+              setCanvasJob(null)
+            }}
+            job={canvasJob}
+            host={hosts?.find((h) => h.id === canvasJob.targetHostId) ?? null}
+            onOpenTerminal={(job) => {
+              setIsCanvasModalOpen(false)
+              setCanvasJob(null)
+              const targetHost = hosts?.find((h) => h.id === job.targetHostId)
+              if (targetHost) {
+                setTerminalHost(targetHost)
+                setTerminalJobId(job.id)
+              }
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Proxmox Snapshots Management Modal */}
@@ -1174,19 +1187,21 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
 
       {/* Host Terminal Drawer */}
       {terminalHost && (
-        <HostTerminalDrawer
-          key={`${terminalHost.id}-${terminalJobId || 'live'}`}
-          host={terminalHost}
-          isOpen={Boolean(terminalHost)}
-          initialJobId={terminalJobId}
-          autoTriggerDag={autoTriggerUpdate}
-          isWorkflow={Boolean(terminalJobId || autoTriggerUpdate)}
-          onClose={() => {
-            setTerminalHost(null)
-            setTerminalJobId(null)
-            setAutoTriggerUpdate(false)
-          }}
-        />
+        <Suspense fallback={null}>
+          <HostTerminalDrawer
+            key={`${terminalHost.id}-${terminalJobId || 'live'}`}
+            host={terminalHost}
+            isOpen={Boolean(terminalHost)}
+            initialJobId={terminalJobId}
+            autoTriggerDag={autoTriggerUpdate}
+            isWorkflow={Boolean(terminalJobId || autoTriggerUpdate)}
+            onClose={() => {
+              setTerminalHost(null)
+              setTerminalJobId(null)
+              setAutoTriggerUpdate(false)
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Adopt Node Modal */}

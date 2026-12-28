@@ -4,11 +4,44 @@ import { fetchJobs, fetchJob, createJob, type JobSummary } from '../../api/jobs'
 
 export const JOBS_QUERY_KEY = ['jobs']
 
-export function useJobs(hostId?: string) {
+const ACTIVE_JOB_STATUSES = new Set([
+  'running',
+  'pending',
+  'verifying',
+  'awaitingreconnect',
+  'awaitingapproval',
+])
+
+export interface UseJobsOptions {
+  enabled?: boolean
+  refetchInterval?: number | false | ((data: JobSummary[] | undefined) => number | false)
+}
+
+export function hasActiveJob(jobs: JobSummary[] | undefined): boolean {
+  if (!jobs || jobs.length === 0) return false
+  return jobs.some((job) => {
+    if (job.pipelineId === 'adhoc-command' || job.pipelineId === 'command') {
+      return false
+    }
+    const status = job.status?.toLowerCase() ?? ''
+    if (ACTIVE_JOB_STATUSES.has(status)) return true
+    const step = job.activeStep?.toLowerCase() ?? ''
+    return step.includes('approval') || step.includes('awaiting operator')
+  })
+}
+
+export function useJobs(hostId?: string, options?: UseJobsOptions) {
+  const customInterval = options?.refetchInterval
   return useQuery({
     queryKey: [...JOBS_QUERY_KEY, hostId],
     queryFn: () => fetchJobs(hostId),
-    refetchInterval: 3000,
+    enabled: options?.enabled ?? true,
+    refetchInterval:
+      typeof customInterval === 'function'
+        ? (query) => customInterval(query.state.data)
+        : customInterval !== undefined
+        ? customInterval
+        : (query) => (hasActiveJob(query.state.data) ? 3000 : 15000),
   })
 }
 

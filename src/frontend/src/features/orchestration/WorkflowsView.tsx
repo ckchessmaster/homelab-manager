@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react'
+import { lazy, Suspense, useState, useMemo } from 'react'
 import {
   GitFork,
   Play,
@@ -35,8 +35,12 @@ import {
   TableHeader,
   TableRow,
 } from '../../components/ui/table'
-import { HostTerminalDrawer } from '../hosts/HostTerminalDrawer'
-import { WorkflowCanvasModal } from './canvas/WorkflowCanvasModal'
+const HostTerminalDrawer = lazy(() =>
+  import('../hosts/HostTerminalDrawer').then((m) => ({ default: m.HostTerminalDrawer }))
+)
+const WorkflowCanvasModal = lazy(() =>
+  import('./canvas/WorkflowCanvasModal').then((m) => ({ default: m.WorkflowCanvasModal }))
+)
 import { FleetRollingLauncherModal, FleetRollingDashboardModal } from './fleet'
 import { RoleGate } from '../auth/RoleGate'
 import { deleteJob, purgeJobs, type JobSummary } from '../../api/jobs'
@@ -85,7 +89,14 @@ export function WorkflowsView() {
   const { data: rollingBatches, refetch: refetchRollingBatches } = useQuery({
     queryKey: ['rollingBatches'],
     queryFn: listRollingBatches,
-    refetchInterval: 3000,
+    refetchInterval: (query) => {
+      const list = Array.isArray(query.state.data) ? query.state.data : []
+      const hasActive = list.some((b) => {
+        const st = b.status?.toLowerCase()
+        return st === 'running' || st === 'paused'
+      })
+      return hasActive ? 3000 : 15000
+    },
   })
 
   // Ensure rollingBatches is always an array
@@ -566,7 +577,7 @@ export function WorkflowsView() {
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-xs font-bold text-indigo-300 uppercase tracking-wider">Active Fleet Upgrade</span>
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-sky-500/10 text-sky-300 border border-sky-500/20">
-                  <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-ping" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
                   {activeRollingBatch.status}
                 </span>
                 {activeRollingBatch.activeHostname && (
@@ -1026,39 +1037,43 @@ export function WorkflowsView() {
 
       {/* Live Terminal Drawer */}
       {terminalHost && (
-        <HostTerminalDrawer
-          host={terminalHost}
-          isOpen={Boolean(terminalHost)}
-          initialJobId={terminalJobId}
-          autoTriggerDag={autoTriggerDag}
-          isWorkflow={Boolean(
-            (terminalJobId &&
-              jobs?.find((j) => j.id === terminalJobId)?.pipelineId !== 'adhoc-command' &&
-              jobs?.find((j) => j.id === terminalJobId)?.pipelineId !== 'command') ||
-            autoTriggerDag
-          )}
-          onClose={() => {
-            setTerminalHost(null)
-            setTerminalJobId(null)
-            setAutoTriggerDag(false)
-          }}
-        />
+        <Suspense fallback={null}>
+          <HostTerminalDrawer
+            host={terminalHost}
+            isOpen={Boolean(terminalHost)}
+            initialJobId={terminalJobId}
+            autoTriggerDag={autoTriggerDag}
+            isWorkflow={Boolean(
+              (terminalJobId &&
+                jobs?.find((j) => j.id === terminalJobId)?.pipelineId !== 'adhoc-command' &&
+                jobs?.find((j) => j.id === terminalJobId)?.pipelineId !== 'command') ||
+              autoTriggerDag
+            )}
+            onClose={() => {
+              setTerminalHost(null)
+              setTerminalJobId(null)
+              setAutoTriggerDag(false)
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Interactive Visual DAG Canvas Modal */}
       {canvasJob && (
-        <WorkflowCanvasModal
-          isOpen={isCanvasModalOpen}
-          onClose={() => {
-            setIsCanvasModalOpen(false)
-            setCanvasJob(null)
-          }}
-          job={canvasJob}
-          host={hostMap.get(canvasJob.targetHostId) || null}
-          onOpenTerminal={(job) => {
-            handleOpenTerminalForJob(job)
-          }}
-        />
+        <Suspense fallback={null}>
+          <WorkflowCanvasModal
+            isOpen={isCanvasModalOpen}
+            onClose={() => {
+              setIsCanvasModalOpen(false)
+              setCanvasJob(null)
+            }}
+            job={canvasJob}
+            host={hostMap.get(canvasJob.targetHostId) || null}
+            onOpenTerminal={(job) => {
+              handleOpenTerminalForJob(job)
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Fleet Rolling Launcher Modal */}

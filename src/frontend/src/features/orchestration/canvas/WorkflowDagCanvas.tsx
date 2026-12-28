@@ -11,6 +11,7 @@ import {
   ReactFlowProvider,
   type Node,
 } from '@xyflow/react'
+import '@xyflow/react/dist/style.css'
 import { WorkflowActivityNode } from './nodes/WorkflowActivityNode'
 import { ApprovalGateNode } from './nodes/ApprovalGateNode'
 import { AnimatedWorkflowEdge } from './edges/AnimatedWorkflowEdge'

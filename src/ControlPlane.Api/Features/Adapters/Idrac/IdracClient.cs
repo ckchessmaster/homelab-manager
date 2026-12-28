@@ -16,6 +16,7 @@ public class IdracClient : IIdracClient
     private readonly AgentIpmiExecutor? _agentIpmiExecutor;
     private readonly Redfish.IRedfishClient? _redfishClient;
 
+    private static readonly JsonSerializerOptions DefaultNamingJsonOptions = new() { PropertyNamingPolicy = null };
     public const string InsecureHttpClientName = "IdracInsecureClient";
 
     public IdracClient(
@@ -359,7 +360,7 @@ public class IdracClient : IIdracClient
             using var request = CreateRequest(HttpMethod.Post, actionUrl, username, password);
             request.Content = JsonContent.Create(
                 new { ResetType = NormalizeResetType(resetType) },
-                options: new JsonSerializerOptions { PropertyNamingPolicy = null });
+                options: DefaultNamingJsonOptions);
 
             using var response = await client.SendAsync(request, ct);
             if (!response.IsSuccessStatusCode)

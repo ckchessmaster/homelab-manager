@@ -94,6 +94,47 @@ public class SystemLogTests
         Assert.Empty(buffer.Query().Logs);
     }
 
+    [Fact]
+    public void SystemLogBuffer_RingEviction_TracksExactLevelCountersAndTailOrdering()
+    {
+        var buffer = new SystemLogBuffer(capacity: 4);
+
+        buffer.Enqueue(LogLevel.Error, new EventId(1), "Cat", "E1", null);
+        buffer.Enqueue(LogLevel.Warning, new EventId(2), "Cat", "W1", null);
+        buffer.Enqueue(LogLevel.Information, new EventId(3), "Cat", "I1", null);
+        buffer.Enqueue(LogLevel.Debug, new EventId(4), "Cat", "D1", null);
+
+        var stats1 = buffer.GetStats();
+        Assert.Equal(4, stats1.TotalCount);
+        Assert.Equal(1, stats1.ErrorCount);
+        Assert.Equal(1, stats1.WarningCount);
+        Assert.Equal(1, stats1.InfoCount);
+        Assert.Equal(1, stats1.DebugCount);
+
+        // Evict Error (E1) with Critical (counts in ErrorCount) and Warning (W1) with Trace (counts in DebugCount)
+        buffer.Enqueue(LogLevel.Critical, new EventId(5), "Cat", "C1", null);
+        buffer.Enqueue(LogLevel.Trace, new EventId(6), "Cat", "T1", null);
+
+        var stats2 = buffer.GetStats();
+        Assert.Equal(4, stats2.TotalCount);
+        Assert.Equal(1, stats2.ErrorCount);
+        Assert.Equal(0, stats2.WarningCount);
+        Assert.Equal(1, stats2.InfoCount);
+        Assert.Equal(2, stats2.DebugCount);
+
+        var tail = buffer.Query(limit: 2, tail: true);
+        Assert.Equal(4, tail.TotalAvailable);
+        Assert.Equal(["C1", "T1"], tail.Logs.Select(l => l.Message).ToArray());
+
+        var head = buffer.Query(limit: 2, tail: false);
+        Assert.Equal(4, head.TotalAvailable);
+        Assert.Equal(["I1", "D1"], head.Logs.Select(l => l.Message).ToArray());
+
+        // Invalid minLevel matches original behavior (ignored rather than returning empty)
+        var invalidMin = buffer.Query(minLevel: "NotALevel", limit: 10);
+        Assert.Equal(4, invalidMin.Logs.Count);
+    }
+
     private class SystemTestAppFactory : WebApplicationFactory<Program>
     {
         private readonly string _tempDbFile = Path.Combine(Path.GetTempPath(), $"cp-test-syslogs-{Guid.NewGuid():N}.db");

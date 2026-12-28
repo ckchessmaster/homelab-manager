@@ -16,7 +16,7 @@ import {
 
 // --- Secrets Hooks ---
 
-export function useSecrets(clusterId?: string, namespaceName?: string) {
+export function useSecrets(clusterId?: string, namespaceName?: string, enabled: boolean = true) {
   return useQuery({
     queryKey: ['kubernetes', 'secrets', clusterId, namespaceName],
     queryFn: async () => {
@@ -24,7 +24,7 @@ export function useSecrets(clusterId?: string, namespaceName?: string) {
       const res = await listSecrets(clusterId, namespaceName)
       return Array.isArray(res) ? res : []
     },
-    enabled: Boolean(clusterId),
+    enabled: Boolean(clusterId) && enabled,
     staleTime: 10_000,
   })
 }
@@ -98,7 +98,7 @@ export function useDeleteSecret(clusterId?: string) {
 
 // --- ConfigMaps Hooks ---
 
-export function useConfigMaps(clusterId?: string, namespaceName?: string) {
+export function useConfigMaps(clusterId?: string, namespaceName?: string, enabled: boolean = true) {
   return useQuery({
     queryKey: ['kubernetes', 'configmaps', clusterId, namespaceName],
     queryFn: async () => {
@@ -106,7 +106,7 @@ export function useConfigMaps(clusterId?: string, namespaceName?: string) {
       const res = await listConfigMaps(clusterId, namespaceName)
       return Array.isArray(res) ? res : []
     },
-    enabled: Boolean(clusterId),
+    enabled: Boolean(clusterId) && enabled,
     staleTime: 10_000,
   })
 }

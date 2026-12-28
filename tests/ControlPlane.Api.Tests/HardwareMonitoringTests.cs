@@ -532,4 +532,77 @@ public class HardwareMonitoringTests
         Assert.Equal(58.3, mapped[0].TemperatureCelsius);
         Assert.Equal(185.2, mapped[0].PowerDrawWatts);
     }
+
+    private sealed class MutableTimeProvider(DateTimeOffset initial) : TimeProvider
+    {
+        private DateTimeOffset _now = initial;
+        public override DateTimeOffset GetUtcNow() => _now;
+        public void Advance(TimeSpan delta) => _now = _now.Add(delta);
+    }
+
+    [Fact]
+    public async Task ProcessAgentHardwareHeartbeatAsync_SkipsWriteWhenUnchangedAndCachesThresholds()
+    {
+        var (db, conn) = CreateTestDbContext();
+        using (conn)
+        {
+            var hostId = Guid.NewGuid();
+            db.Hosts.Add(new ControlPlane.Api.Storage.Entities.Host
+            {
+                Id = hostId,
+                Hostname = "hw-dedup-host",
+                IpAddress = "10.0.0.99",
+                OsFamily = "linux_ubuntu",
+                TargetType = "baremetal"
+            });
+            await db.SaveChangesAsync();
+
+            var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 28, 1, 0, 0, TimeSpan.Zero));
+            using var memoryCache = new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions());
+            var connMgr = new AgentConnectionManager(NullLogger<AgentConnectionManager>.Instance);
+            var service = new HostHardwareService(db, connMgr, NullLogger<HostHardwareService>.Instance, cache: memoryCache, timeProvider: clock);
+
+            var heartbeat = new AgentHardwareSummary
+            {
+                Disks = new List<AgentPhysicalDisk>
+                {
+                    new()
+                    {
+                        DeviceId = "/dev/nvme0n1",
+                        Name = "/dev/nvme0n1",
+                        Model = "WD Black",
+                        MediaType = "NVMe",
+                        SizeBytes = 1000000000000,
+                        Status = "Ok",
+                        TemperatureCelsius = 40,
+                        SmartHealthStatus = "PASSED"
+                    }
+                }
+            };
+
+            // Initial heartbeat persists snapshot
+            await service.ProcessAgentHardwareHeartbeatAsync(hostId, heartbeat);
+            var firstJson = (await db.Hosts.AsNoTracking().FirstAsync(h => h.Id == hostId)).HardwareInventoryJson;
+            Assert.NotNull(firstJson);
+
+            // Second identical heartbeat 10s later skips write (CollectedAt remains unchanged)
+            clock.Advance(TimeSpan.FromSeconds(10));
+            await service.ProcessAgentHardwareHeartbeatAsync(hostId, heartbeat);
+            var secondJson = (await db.Hosts.AsNoTracking().FirstAsync(h => h.Id == hostId)).HardwareInventoryJson;
+            Assert.Equal(firstJson, secondJson);
+
+            // Changed temperature persists update
+            clock.Advance(TimeSpan.FromSeconds(10));
+            heartbeat.Disks[0].TemperatureCelsius = 46;
+            await service.ProcessAgentHardwareHeartbeatAsync(hostId, heartbeat);
+            var thirdJson = (await db.Hosts.AsNoTracking().FirstAsync(h => h.Id == hostId)).HardwareInventoryJson;
+            Assert.NotEqual(secondJson, thirdJson);
+
+            // Threshold update invalidates cache
+            var updatedThresholds = new HardwareThresholds { MaxDiskTemperatureCelsius = 42 };
+            await service.UpdateThresholdsAsync(updatedThresholds);
+            var fetchedThresholds = await service.GetThresholdsAsync();
+            Assert.Equal(42, fetchedThresholds.MaxDiskTemperatureCelsius);
+        }
+    }
 }

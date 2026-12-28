@@ -259,4 +259,45 @@ public class ApiTokenTests
             try { File.Delete(tempDb); } catch { }
         }
     }
+
+    private sealed class MutableTimeProvider(DateTimeOffset initial) : TimeProvider
+    {
+        private DateTimeOffset _now = initial;
+        public override DateTimeOffset GetUtcNow() => _now;
+        public void Advance(TimeSpan delta) => _now = _now.Add(delta);
+    }
+
+    [Fact]
+    public async Task ValidateTokenAsync_ThrottlesLastUsedAtWritesToOneMinute()
+    {
+        var services = new ServiceCollection();
+        var pgConn = SharedTestPostgres.CreateDatabase().ConnectionString;
+        services.AddDbContext<ControlPlaneDbContext>(opt => opt.UseNpgsql(pgConn).UseSnakeCaseNamingConvention());
+        using var sp = services.BuildServiceProvider();
+        using var scope = sp.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+        await db.Database.EnsureCreatedAsync();
+
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 28, 1, 0, 0, TimeSpan.Zero));
+        var service = new ApiTokenService(db, NullLogger<ApiTokenService>.Instance, clock);
+
+        var created = await service.CreateTokenAsync(new CreateApiTokenRequest("Throttled Token", "Viewer"));
+
+        var first = await service.ValidateTokenAsync(created.Token);
+        Assert.NotNull(first);
+        var firstSeen = first.LastUsedAt;
+        Assert.Equal(clock.GetUtcNow(), firstSeen);
+
+        // 30s later: LastUsedAt should NOT be updated
+        clock.Advance(TimeSpan.FromSeconds(30));
+        var second = await service.ValidateTokenAsync(created.Token);
+        Assert.NotNull(second);
+        Assert.Equal(firstSeen, second.LastUsedAt);
+
+        // 31s later (61s total): LastUsedAt SHOULD be updated
+        clock.Advance(TimeSpan.FromSeconds(31));
+        var third = await service.ValidateTokenAsync(created.Token);
+        Assert.NotNull(third);
+        Assert.Equal(clock.GetUtcNow(), third.LastUsedAt);
+    }
 }

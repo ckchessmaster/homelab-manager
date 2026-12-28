@@ -21,6 +21,7 @@ interface StorageViewProps {
   selectedNamespace?: string
   onNamespaceChange?: (namespace: string) => void
   availableNamespaces?: string[]
+  isActive?: boolean
 }
 
 function formatBytes(bytes: number): string {
@@ -37,6 +38,7 @@ export function StorageView({
   selectedNamespace,
   onNamespaceChange,
   availableNamespaces = [],
+  isActive = true,
 }: StorageViewProps) {
   const [searchTerm, setSearchTerm] = useState('')
   const [localNamespace, setLocalNamespace] = useState(selectedNamespace || '')
@@ -55,7 +57,7 @@ export function StorageView({
     isLoading,
     refetch,
     isFetching,
-  } = useStorageOverview(clusterId, effectiveNamespace)
+  } = useStorageOverview(clusterId, effectiveNamespace, { enabled: isActive })
 
   const pvcs = Array.isArray(storage?.pvcs) ? storage.pvcs : []
   const storageClasses = Array.isArray(storage?.storageClasses) ? storage.storageClasses : []

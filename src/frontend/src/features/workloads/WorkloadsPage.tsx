@@ -129,6 +129,16 @@ type WorkloadSort = 'name' | 'cpu-desc' | 'cpu-asc' | 'memory-desc' | 'memory-as
 
 export function WorkloadsPage() {
   const [currentSubTab, setCurrentSubTab] = useState<SubTab>('applications')
+  const [visitedSubTabs, setVisitedSubTabs] = useState<Set<SubTab>>(() => new Set<SubTab>(['applications']))
+  const handleSelectSubTab = (tab: SubTab) => {
+    setCurrentSubTab(tab)
+    setVisitedSubTabs((prev) => {
+      if (prev.has(tab)) return prev
+      const next = new Set(prev)
+      next.add(tab)
+      return next
+    })
+  }
   const [searchTerm, setSearchTerm] = useState('')
   const [selectedCluster, setSelectedCluster] = useState('')
   const [workloadNamespace, setWorkloadNamespace] = useState('')
@@ -169,7 +179,12 @@ export function WorkloadsPage() {
     error,
     refetch,
     isFetching,
-  } = useWorkloads(selectedCluster || undefined, workloadNamespace || undefined, isIncludeAll)
+  } = useWorkloads(
+    selectedCluster || undefined,
+    workloadNamespace || undefined,
+    isIncludeAll,
+    { refetchInterval: currentSubTab === 'applications' ? 10000 : false }
+  )
 
   const items = useMemo(() => result?.items ?? [], [result?.items])
   const clusters = useMemo(() => result?.clusters ?? [], [result?.clusters])
@@ -371,7 +386,7 @@ export function WorkloadsPage() {
         <div className="flex items-center gap-2 overflow-x-auto">
           <button
             type="button"
-            onClick={() => setCurrentSubTab('vitals')}
+            onClick={() => handleSelectSubTab('vitals')}
             className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
               currentSubTab === 'vitals'
                 ? 'bg-sky-600 text-white shadow-md'
@@ -384,7 +399,7 @@ export function WorkloadsPage() {
 
           <button
             type="button"
-            onClick={() => setCurrentSubTab('applications')}
+            onClick={() => handleSelectSubTab('applications')}
             className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
               currentSubTab === 'applications'
                 ? 'bg-sky-600 text-white shadow-md'
@@ -397,7 +412,7 @@ export function WorkloadsPage() {
 
           <button
             type="button"
-            onClick={() => setCurrentSubTab('helm')}
+            onClick={() => handleSelectSubTab('helm')}
             className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
               currentSubTab === 'helm'
                 ? 'bg-indigo-600 text-white shadow-md'
@@ -410,7 +425,7 @@ export function WorkloadsPage() {
 
           <button
             type="button"
-            onClick={() => setCurrentSubTab('config')}
+            onClick={() => handleSelectSubTab('config')}
             className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
               currentSubTab === 'config'
                 ? 'bg-purple-600 text-white shadow-md'
@@ -423,7 +438,7 @@ export function WorkloadsPage() {
 
           <button
             type="button"
-            onClick={() => setCurrentSubTab('network')}
+            onClick={() => handleSelectSubTab('network')}
             className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
               currentSubTab === 'network'
                 ? 'bg-sky-600 text-white shadow-md'
@@ -436,7 +451,7 @@ export function WorkloadsPage() {
 
           <button
             type="button"
-            onClick={() => setCurrentSubTab('storage')}
+            onClick={() => handleSelectSubTab('storage')}
             className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
               currentSubTab === 'storage'
                 ? 'bg-sky-600 text-white shadow-md'
@@ -449,7 +464,7 @@ export function WorkloadsPage() {
 
           <button
             type="button"
-            onClick={() => setCurrentSubTab('homeassistant')}
+            onClick={() => handleSelectSubTab('homeassistant')}
             className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
               currentSubTab === 'homeassistant'
                 ? 'bg-sky-600 text-white shadow-md'
@@ -499,50 +514,64 @@ export function WorkloadsPage() {
         )}
       </div>
 
-      {/* View Content based on active SubTab - persistent mounting keeps filters and state across tabs */}
-      <div className={currentSubTab === 'helm' ? 'block' : 'hidden'}>
-        <HelmReleasesView
-          activeClusterId={activeClusterId}
-          selectedNamespace={workloadNamespace}
-          onNamespaceChange={setWorkloadNamespace}
-          availableNamespaces={namespaces}
-        />
-      </div>
+      {/* View Content based on active SubTab - lazy-mount on first visit, then keep mounted while pausing polling when hidden */}
+      {visitedSubTabs.has('helm') && (
+        <div className={currentSubTab === 'helm' ? 'block' : 'hidden'}>
+          <HelmReleasesView
+            activeClusterId={activeClusterId}
+            selectedNamespace={workloadNamespace}
+            onNamespaceChange={setWorkloadNamespace}
+            availableNamespaces={namespaces}
+            isActive={currentSubTab === 'helm'}
+          />
+        </div>
+      )}
 
-      <div className={currentSubTab === 'config' ? 'block' : 'hidden'}>
-        <ConfigSecretsView
-          clusterId={activeClusterId}
-          selectedNamespace={workloadNamespace}
-          onNamespaceChange={setWorkloadNamespace}
-          availableNamespaces={namespaces}
-          onOpenCreateResource={(tab) => {
-            setCreateResourceInitialTab(tab || 'secret')
-            setIsCreateResourceOpen(true)
-          }}
-        />
-      </div>
+      {visitedSubTabs.has('config') && (
+        <div className={currentSubTab === 'config' ? 'block' : 'hidden'}>
+          <ConfigSecretsView
+            clusterId={activeClusterId}
+            selectedNamespace={workloadNamespace}
+            onNamespaceChange={setWorkloadNamespace}
+            availableNamespaces={namespaces}
+            isActive={currentSubTab === 'config'}
+            onOpenCreateResource={(tab) => {
+              setCreateResourceInitialTab(tab || 'secret')
+              setIsCreateResourceOpen(true)
+            }}
+          />
+        </div>
+      )}
 
-      <div className={currentSubTab === 'network' ? 'block' : 'hidden'}>
-        <NetworkIngressView
-          clusterId={activeClusterId}
-          selectedNamespace={workloadNamespace}
-          onNamespaceChange={setWorkloadNamespace}
-          availableNamespaces={namespaces}
-        />
-      </div>
+      {visitedSubTabs.has('network') && (
+        <div className={currentSubTab === 'network' ? 'block' : 'hidden'}>
+          <NetworkIngressView
+            clusterId={activeClusterId}
+            selectedNamespace={workloadNamespace}
+            onNamespaceChange={setWorkloadNamespace}
+            availableNamespaces={namespaces}
+            isActive={currentSubTab === 'network'}
+          />
+        </div>
+      )}
 
-      <div className={currentSubTab === 'storage' ? 'block' : 'hidden'}>
-        <StorageView
-          clusterId={activeClusterId}
-          selectedNamespace={workloadNamespace}
-          onNamespaceChange={setWorkloadNamespace}
-          availableNamespaces={namespaces}
-        />
-      </div>
+      {visitedSubTabs.has('storage') && (
+        <div className={currentSubTab === 'storage' ? 'block' : 'hidden'}>
+          <StorageView
+            clusterId={activeClusterId}
+            selectedNamespace={workloadNamespace}
+            onNamespaceChange={setWorkloadNamespace}
+            availableNamespaces={namespaces}
+            isActive={currentSubTab === 'storage'}
+          />
+        </div>
+      )}
 
-      <div className={currentSubTab === 'vitals' ? 'block' : 'hidden'}>
-        <ClusterVitalsView clusterId={activeClusterId} />
-      </div>
+      {visitedSubTabs.has('vitals') && (
+        <div className={currentSubTab === 'vitals' ? 'block' : 'hidden'}>
+          <ClusterVitalsView clusterId={activeClusterId} isActive={currentSubTab === 'vitals'} />
+        </div>
+      )}
 
       {currentSubTab === 'homeassistant' && (
         <div>
@@ -1347,6 +1376,7 @@ export function WorkloadsPage() {
             namespaceName={workloadNamespace || undefined}
             externalWorkloadFilter={eventWorkloadFilter}
             onClearExternalFilter={() => setEventWorkloadFilter(null)}
+            isActive={currentSubTab === 'applications'}
           />
       </div>
 
@@ -1468,7 +1498,7 @@ export function WorkloadsPage() {
           availableNamespaces={namespaces}
           onSuccess={(_name, kind) => {
             if (kind === 'Secret' || kind === 'ConfigMap') {
-              setCurrentSubTab('config')
+              handleSelectSubTab('config')
             }
           }}
         />

@@ -37,6 +37,7 @@ interface HelmReleasesViewProps {
   selectedNamespace?: string
   onNamespaceChange?: (namespace: string) => void
   availableNamespaces?: string[]
+  isActive?: boolean
 }
 
 export function HelmReleasesView({
@@ -44,6 +45,7 @@ export function HelmReleasesView({
   selectedNamespace,
   onNamespaceChange,
   availableNamespaces = [],
+  isActive = true,
 }: HelmReleasesViewProps) {
   const [localNamespace, setLocalNamespace] = useState<string>(selectedNamespace || '')
 
@@ -79,7 +81,7 @@ export function HelmReleasesView({
     isLoading,
     isRefetching,
     refetch,
-  } = useHelmReleases(activeClusterId, localNamespace || undefined)
+  } = useHelmReleases(activeClusterId, localNamespace || undefined, { enabled: isActive })
 
   const { mutate: checkUpdates, isPending: isCheckingUpdates } = useCheckHelmUpdates(activeClusterId)
 

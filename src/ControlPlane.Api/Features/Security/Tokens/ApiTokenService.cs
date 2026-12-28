@@ -8,13 +8,17 @@ namespace ControlPlane.Api.Features.Security.Tokens;
 
 public class ApiTokenService
 {
+    private static readonly TimeSpan LastUsedAtUpdateInterval = TimeSpan.FromMinutes(1);
+
     private readonly ControlPlaneDbContext _db;
     private readonly ILogger<ApiTokenService> _logger;
+    private readonly TimeProvider _timeProvider;
 
-    public ApiTokenService(ControlPlaneDbContext db, ILogger<ApiTokenService> logger)
+    public ApiTokenService(ControlPlaneDbContext db, ILogger<ApiTokenService> logger, TimeProvider? timeProvider = null)
     {
         _db = db;
         _logger = logger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public async Task<ApiTokenCreatedDto> CreateTokenAsync(CreateApiTokenRequest request, CancellationToken ct = default)
@@ -216,21 +220,25 @@ public class ApiTokenService
             return null;
         }
 
-        if (token.ExpiresAt.HasValue && token.ExpiresAt.Value < DateTimeOffset.UtcNow)
+        var now = _timeProvider.GetUtcNow();
+        if (token.ExpiresAt.HasValue && token.ExpiresAt.Value < now)
         {
             _logger.LogWarning("Personal Access Token '{Name}' has expired.", token.Name);
             return null;
         }
 
-        // Update LastUsedAt timestamp
-        token.LastUsedAt = DateTimeOffset.UtcNow;
-        try
+        // Throttle LastUsedAt DB writes to at most once per minute per token
+        if (!token.LastUsedAt.HasValue || (now - token.LastUsedAt.Value) >= LastUsedAtUpdateInterval)
         {
-            await _db.SaveChangesAsync(ct);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to update LastUsedAt for token '{Name}'.", token.Name);
+            token.LastUsedAt = now;
+            try
+            {
+                await _db.SaveChangesAsync(ct);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to update LastUsedAt for token '{Name}'.", token.Name);
+            }
         }
 
         return token;

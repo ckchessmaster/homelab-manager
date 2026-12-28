@@ -1,17 +1,12 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { Layout } from './components/layout/Layout'
 import type { NavTab } from './components/layout/AppSidebar'
 import { HostTable } from './features/hosts/HostTable'
 import { AddHostModal } from './features/hosts/AddHostModal'
-import { DiscoveryView } from './features/discovery/DiscoveryView'
-import { NetworkPage } from './features/network/NetworkPage'
-import { WorkflowsView } from './features/orchestration/WorkflowsView'
-import { WorkloadsPage } from './features/workloads/WorkloadsPage'
 import { useHosts } from './features/hosts/useHosts'
+import { hasActiveJob } from './features/orchestration/useJobs'
 import { usePendingApprovals } from './features/orchestration/usePendingApprovals'
-import { QuickApprovalModal } from './features/orchestration/QuickApprovalModal'
 import { ApprovalToastNotification } from './features/orchestration/ApprovalToastNotification'
-import { WorkflowCanvasModal } from './features/orchestration/canvas/WorkflowCanvasModal'
 import type { JobSummary } from './api/jobs'
 import {
   Server,
@@ -23,10 +18,43 @@ import { MetricStrip } from './components/ui/metric-strip'
 import { CallbackPage } from './features/auth/CallbackPage'
 import { AuthGatePage } from './features/auth/AuthGatePage'
 import { useAuthUser } from './features/auth/useAuthUser'
-import { SystemSettingsView, type SettingsSubTab } from './features/settings/SystemSettingsView'
-import { SecurityAuditView } from './features/security/SecurityAuditView'
+import type { SettingsSubTab } from './features/settings/SystemSettingsView'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { usePwa } from './features/pwa/usePwa'
+
+const WorkloadsPage = lazy(() =>
+  import('./features/workloads/WorkloadsPage').then((m) => ({ default: m.WorkloadsPage }))
+)
+const DiscoveryView = lazy(() =>
+  import('./features/discovery/DiscoveryView').then((m) => ({ default: m.DiscoveryView }))
+)
+const NetworkPage = lazy(() =>
+  import('./features/network/NetworkPage').then((m) => ({ default: m.NetworkPage }))
+)
+const WorkflowsView = lazy(() =>
+  import('./features/orchestration/WorkflowsView').then((m) => ({ default: m.WorkflowsView }))
+)
+const SecurityAuditView = lazy(() =>
+  import('./features/security/SecurityAuditView').then((m) => ({ default: m.SecurityAuditView }))
+)
+const SystemSettingsView = lazy(() =>
+  import('./features/settings/SystemSettingsView').then((m) => ({ default: m.SystemSettingsView }))
+)
+const QuickApprovalModal = lazy(() =>
+  import('./features/orchestration/QuickApprovalModal').then((m) => ({ default: m.QuickApprovalModal }))
+)
+const WorkflowCanvasModal = lazy(() =>
+  import('./features/orchestration/canvas/WorkflowCanvasModal').then((m) => ({ default: m.WorkflowCanvasModal }))
+)
+
+function RouteLoadingFallback() {
+  return (
+    <div className="flex items-center justify-center py-20 text-zinc-400 text-xs gap-2">
+      <div className="h-4 w-4 border-2 border-sky-500 border-t-transparent rounded-full animate-spin" />
+      <span>Loading view...</span>
+    </div>
+  )
+}
 
 const VALID_NAV_TABS: readonly NavTab[] = [
   'hosts',
@@ -127,7 +155,9 @@ function AuthenticatedApp() {
   }, [subscribeNavigate])
 
   const { data: allHosts } = useHosts()
-  const { pendingApprovals, pendingCount } = usePendingApprovals()
+  const { pendingApprovals, pendingCount } = usePendingApprovals({
+    refetchInterval: (jobs) => (activeTab === 'workflows' || hasActiveJob(jobs) ? 3000 : 15000),
+  })
   const totalHosts = allHosts?.length ?? 0
   const rebootPendingCount = allHosts?.filter((h) => h.agent?.pendingReboot).length ?? 0
 
@@ -198,37 +228,49 @@ function AuthenticatedApp() {
 
       {activeTab === 'workloads' && (
         <ErrorBoundary fallbackTitle="Apps & Services Encountered an Error">
-          <WorkloadsPage />
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <WorkloadsPage />
+          </Suspense>
         </ErrorBoundary>
       )}
 
       {activeTab === 'discovery' && (
         <ErrorBoundary fallbackTitle="Service Discovery Encountered an Error">
-          <DiscoveryView onSelectHost={() => setActiveTab('hosts')} />
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <DiscoveryView onSelectHost={() => setActiveTab('hosts')} />
+          </Suspense>
         </ErrorBoundary>
       )}
 
       {activeTab === 'network' && (
         <ErrorBoundary fallbackTitle="Network Encountered an Error">
-          <NetworkPage />
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <NetworkPage />
+          </Suspense>
         </ErrorBoundary>
       )}
 
       {activeTab === 'workflows' && (
         <ErrorBoundary fallbackTitle="Workflows & DAGs Encountered an Error">
-          <WorkflowsView />
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <WorkflowsView />
+          </Suspense>
         </ErrorBoundary>
       )}
 
       {activeTab === 'security' && (
         <ErrorBoundary fallbackTitle="Security Audit Encountered an Error">
-          <SecurityAuditView onNavigateToTab={setActiveTab} />
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <SecurityAuditView onNavigateToTab={setActiveTab} />
+          </Suspense>
         </ErrorBoundary>
       )}
 
       {activeTab === 'settings' && (
         <ErrorBoundary fallbackTitle="System & Settings Encountered an Error">
-          <SystemSettingsView initialSubTab={settingsSubTab} />
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <SystemSettingsView initialSubTab={settingsSubTab} />
+          </Suspense>
         </ErrorBoundary>
       )}
     </Layout>
@@ -239,23 +281,29 @@ function AuthenticatedApp() {
       onOpenApprovals={() => setQuickApprovalOpen(true)}
     />
 
-    {/* Quick Approval Modal (accessible from any view) */}
-    <QuickApprovalModal
-      isOpen={quickApprovalOpen}
-      onClose={() => setQuickApprovalOpen(false)}
-      onOpenCanvas={(job) => {
-        setCanvasJob(job)
-      }}
-    />
+    {/* Quick Approval Modal (lazy-mounted only when open to avoid duplicate approval polling) */}
+    {quickApprovalOpen && (
+      <Suspense fallback={null}>
+        <QuickApprovalModal
+          isOpen={quickApprovalOpen}
+          onClose={() => setQuickApprovalOpen(false)}
+          onOpenCanvas={(job) => {
+            setCanvasJob(job)
+          }}
+        />
+      </Suspense>
+    )}
 
     {/* Visual DAG Canvas Modal (when launched via Quick Approval) */}
     {canvasJob && (
-      <WorkflowCanvasModal
-        isOpen={Boolean(canvasJob)}
-        onClose={() => setCanvasJob(null)}
-        job={canvasJob}
-        host={allHosts?.find((h) => h.id === canvasJob.targetHostId) || null}
-      />
+      <Suspense fallback={null}>
+        <WorkflowCanvasModal
+          isOpen={Boolean(canvasJob)}
+          onClose={() => setCanvasJob(null)}
+          job={canvasJob}
+          host={allHosts?.find((h) => h.id === canvasJob.targetHostId) || null}
+        />
+      </Suspense>
     )}
   </>
   )

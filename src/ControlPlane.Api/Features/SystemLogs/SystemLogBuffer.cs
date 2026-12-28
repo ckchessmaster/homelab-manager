@@ -4,14 +4,23 @@ namespace ControlPlane.Api.Features.SystemLogs;
 
 public class SystemLogBuffer : ISystemLogBuffer
 {
+    private readonly record struct StoredEntry(LogLevel Level, SystemLogEntry Entry);
+
     private readonly int _capacity;
     private readonly object _lock = new();
-    private readonly LinkedList<SystemLogEntry> _entries = new();
-    private long _nextId = 0;
+    private readonly StoredEntry[] _entries;
+    private int _start;
+    private int _count;
+    private int _errorCount;
+    private int _warningCount;
+    private int _infoCount;
+    private int _debugCount;
+    private long _nextId;
 
     public SystemLogBuffer(int capacity = 2500)
     {
         _capacity = capacity > 0 ? capacity : 2500;
+        _entries = new StoredEntry[_capacity];
     }
 
     public void Enqueue(LogLevel logLevel, EventId eventId, string category, string message, Exception? exception)
@@ -28,6 +37,12 @@ public class SystemLogBuffer : ISystemLogBuffer
             _ => "Information"
         };
 
+        var normalizedLevel = logLevel switch
+        {
+            LogLevel.Trace or LogLevel.Debug or LogLevel.Information or LogLevel.Warning or LogLevel.Error or LogLevel.Critical => logLevel,
+            _ => LogLevel.Information
+        };
+
         lock (_lock)
         {
             _nextId++;
@@ -42,12 +57,20 @@ public class SystemLogBuffer : ISystemLogBuffer
                 EventName: !string.IsNullOrEmpty(eventId.Name) ? eventId.Name : null
             );
 
-            if (_entries.Count >= _capacity)
+            if (_count == _capacity)
             {
-                _entries.RemoveFirst();
+                DecrementCounter(_entries[_start].Level);
+                _entries[_start] = new StoredEntry(normalizedLevel, entry);
+                _start = (_start + 1) % _capacity;
+            }
+            else
+            {
+                var insertIdx = (_start + _count) % _capacity;
+                _entries[insertIdx] = new StoredEntry(normalizedLevel, entry);
+                _count++;
             }
 
-            _entries.AddLast(entry);
+            IncrementCounter(normalizedLevel);
         }
     }
 
@@ -60,57 +83,110 @@ public class SystemLogBuffer : ISystemLogBuffer
         int limit = 200,
         bool tail = true)
     {
+        var hasLevel = !string.IsNullOrWhiteSpace(level);
+        LogLevel parsedMinLevel = LogLevel.Trace;
+        var hasMinLevel = !string.IsNullOrWhiteSpace(minLevel) && Enum.TryParse(minLevel, true, out parsedMinLevel);
+        var effectiveMinLevel = hasMinLevel ? parsedMinLevel : LogLevel.Trace;
+        var hasCategory = !string.IsNullOrWhiteSpace(category);
+        var hasSearch = !string.IsNullOrWhiteSpace(search);
+        var effectiveLimit = Math.Clamp(limit, 1, 1000);
+
         lock (_lock)
         {
-            var query = _entries.AsEnumerable();
+            var paged = new List<SystemLogEntry>(Math.Min(effectiveLimit, _count));
+            var totalAvailable = 0;
 
-            if (sinceId.HasValue)
+            if (tail)
             {
-                query = query.Where(e => e.Id > sinceId.Value);
-            }
-
-            if (!string.IsNullOrWhiteSpace(level))
-            {
-                query = query.Where(e => string.Equals(e.LogLevel, level, StringComparison.OrdinalIgnoreCase));
-            }
-
-            if (!string.IsNullOrWhiteSpace(minLevel) && Enum.TryParse<LogLevel>(minLevel, true, out var parsedMinLevel))
-            {
-                query = query.Where(e =>
+                for (var i = _count - 1; i >= 0; i--)
                 {
-                    if (Enum.TryParse<LogLevel>(e.LogLevel, true, out var entryLevel))
+                    var idx = (_start + i) % _capacity;
+                    var stored = _entries[idx];
+                    if (sinceId.HasValue && stored.Entry.Id <= sinceId.Value)
                     {
-                        return entryLevel >= parsedMinLevel;
+                        break; // IDs are strictly monotonic
                     }
-                    return false;
-                });
-            }
 
-            if (!string.IsNullOrWhiteSpace(category))
+                    if (!MatchesFilters(stored, hasLevel, level, hasMinLevel, effectiveMinLevel, hasCategory, category, hasSearch, search))
+                    {
+                        continue;
+                    }
+
+                    totalAvailable++;
+                    if (paged.Count < effectiveLimit)
+                    {
+                        paged.Add(stored.Entry);
+                    }
+                }
+
+                paged.Reverse();
+            }
+            else
             {
-                query = query.Where(e => e.Category.Contains(category, StringComparison.OrdinalIgnoreCase));
+                for (var i = 0; i < _count; i++)
+                {
+                    var idx = (_start + i) % _capacity;
+                    var stored = _entries[idx];
+                    if (sinceId.HasValue && stored.Entry.Id <= sinceId.Value)
+                    {
+                        continue;
+                    }
+
+                    if (!MatchesFilters(stored, hasLevel, level, hasMinLevel, effectiveMinLevel, hasCategory, category, hasSearch, search))
+                    {
+                        continue;
+                    }
+
+                    totalAvailable++;
+                    if (paged.Count < effectiveLimit)
+                    {
+                        paged.Add(stored.Entry);
+                    }
+                }
             }
 
-            if (!string.IsNullOrWhiteSpace(search))
-            {
-                query = query.Where(e =>
-                    e.Message.Contains(search, StringComparison.OrdinalIgnoreCase) ||
-                    (e.Exception != null && e.Exception.Contains(search, StringComparison.OrdinalIgnoreCase)) ||
-                    e.Category.Contains(search, StringComparison.OrdinalIgnoreCase));
-            }
-
-            var filteredList = query.ToList();
-            var totalAvailable = filteredList.Count;
-
-            var effectiveLimit = Math.Clamp(limit, 1, 1000);
-            var paged = tail
-                ? filteredList.TakeLast(effectiveLimit).ToList()
-                : filteredList.Take(effectiveLimit).ToList();
-
-            var stats = GetStatsInternal();
-
-            return new SystemLogResponse(paged, stats, totalAvailable);
+            return new SystemLogResponse(paged, GetStatsInternal(), totalAvailable);
         }
+    }
+
+    private static bool MatchesFilters(
+        StoredEntry stored,
+        bool hasLevel,
+        string? level,
+        bool hasMinLevel,
+        LogLevel minLevel,
+        bool hasCategory,
+        string? category,
+        bool hasSearch,
+        string? search)
+    {
+        if (hasLevel && !string.Equals(stored.Entry.LogLevel, level, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (hasMinLevel && stored.Level < minLevel)
+        {
+            return false;
+        }
+
+        if (hasCategory && !stored.Entry.Category.Contains(category!, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (hasSearch)
+        {
+            var e = stored.Entry;
+            if (!e.Message.Contains(search!, StringComparison.OrdinalIgnoreCase) &&
+                (e.Exception == null || !e.Exception.Contains(search!, StringComparison.OrdinalIgnoreCase)) &&
+                !e.Category.Contains(search!, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public SystemLogStats GetStats()
@@ -121,50 +197,68 @@ public class SystemLogBuffer : ISystemLogBuffer
         }
     }
 
-    private SystemLogStats GetStatsInternal()
+    private SystemLogStats GetStatsInternal() => new(
+        TotalCount: _count,
+        ErrorCount: _errorCount,
+        WarningCount: _warningCount,
+        InfoCount: _infoCount,
+        DebugCount: _debugCount,
+        Capacity: _capacity
+    );
+
+    private void IncrementCounter(LogLevel level)
     {
-        int total = _entries.Count;
-        int error = 0;
-        int warning = 0;
-        int info = 0;
-        int debug = 0;
-
-        foreach (var entry in _entries)
+        switch (level)
         {
-            switch (entry.LogLevel)
-            {
-                case "Critical":
-                case "Error":
-                    error++;
-                    break;
-                case "Warning":
-                    warning++;
-                    break;
-                case "Information":
-                    info++;
-                    break;
-                case "Debug":
-                case "Trace":
-                    debug++;
-                    break;
-            }
+            case LogLevel.Critical:
+            case LogLevel.Error:
+                _errorCount++;
+                break;
+            case LogLevel.Warning:
+                _warningCount++;
+                break;
+            case LogLevel.Information:
+                _infoCount++;
+                break;
+            case LogLevel.Debug:
+            case LogLevel.Trace:
+                _debugCount++;
+                break;
         }
+    }
 
-        return new SystemLogStats(
-            TotalCount: total,
-            ErrorCount: error,
-            WarningCount: warning,
-            InfoCount: info,
-            DebugCount: debug,
-            Capacity: _capacity
-        );
+    private void DecrementCounter(LogLevel level)
+    {
+        switch (level)
+        {
+            case LogLevel.Critical:
+            case LogLevel.Error:
+                _errorCount--;
+                break;
+            case LogLevel.Warning:
+                _warningCount--;
+                break;
+            case LogLevel.Information:
+                _infoCount--;
+                break;
+            case LogLevel.Debug:
+            case LogLevel.Trace:
+                _debugCount--;
+                break;
+        }
     }
 
     public void Clear()
     {
         lock (_lock)
         {
-            _entries.Clear();
+            Array.Clear(_entries, 0, _entries.Length);
+            _start = 0;
+            _count = 0;
+            _errorCount = 0;
+            _warningCount = 0;
+            _infoCount = 0;
+            _debugCount = 0;
         }
     }
 }

@@ -1,3 +1,4 @@
+import { useRef } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   getHelmCatalog,
@@ -30,19 +31,35 @@ export function useHelmCatalog() {
   })
 }
 
-export function useHelmReleases(clusterId: string, namespaceName?: string) {
+const MAX_MISSING_UPDATE_INFO_FAST_POLLS = 5
+
+export function useHelmReleases(
+  clusterId: string,
+  namespaceName?: string,
+  options?: { enabled?: boolean; refetchInterval?: number | false }
+) {
+  const fastPollCountRef = useRef(0)
+  const isEnabled = Boolean(clusterId) && (options?.enabled ?? true)
+
   return useQuery<HelmReleaseSummary[]>({
     queryKey: ['helm-releases', clusterId, namespaceName || 'all'],
     queryFn: async () => {
       const data = await getHelmReleases(clusterId, namespaceName)
       return Array.isArray(data) ? data : []
     },
-    enabled: Boolean(clusterId),
+    enabled: isEnabled,
     refetchInterval: (query) => {
+      if (!isEnabled) return false
+      if (options?.refetchInterval !== undefined) return options.refetchInterval
       const data = query.state.data
       if (Array.isArray(data) && data.some((r) => !r.updateInfo)) {
-        return 3000
+        if (fastPollCountRef.current < MAX_MISSING_UPDATE_INFO_FAST_POLLS) {
+          fastPollCountRef.current += 1
+          return 3000
+        }
+        return 30000
       }
+      fastPollCountRef.current = 0
       return 15000
     },
   })

@@ -10,7 +10,7 @@ interface TableToolbarProps {
 export function TableToolbar({ children, className = '' }: TableToolbarProps) {
   return (
     <div
-      className={`min-h-12 p-2 sm:p-2.5 bg-zinc-900/60 border border-zinc-800/80 rounded-xl backdrop-blur-md flex flex-col md:flex-row items-stretch md:items-center justify-between gap-2.5 shadow-xs ${className}`}
+      className={`min-h-12 p-2 sm:p-2.5 bg-zinc-900/90 border border-zinc-800/80 rounded-xl flex flex-col md:flex-row items-stretch md:items-center justify-between gap-2.5 shadow-xs ${className}`}
     >
       {children}
     </div>

@@ -20,6 +20,7 @@ interface ClusterEventsDockProps {
   namespaceName?: string
   externalWorkloadFilter?: string | null
   onClearExternalFilter?: () => void
+  isActive?: boolean
 }
 
 export function ClusterEventsDock({
@@ -27,6 +28,7 @@ export function ClusterEventsDock({
   namespaceName,
   externalWorkloadFilter,
   onClearExternalFilter,
+  isActive = true,
 }: ClusterEventsDockProps) {
   const [isExpanded, setIsExpanded] = useState(false)
   const [typeFilter, setTypeFilter] = useState<'all' | 'Warning' | 'Normal'>('all')
@@ -44,7 +46,8 @@ export function ClusterEventsDock({
     clusterId,
     namespaceName,
     typeFilter === 'all' ? undefined : typeFilter,
-    true
+    isActive,
+    isActive ? (isExpanded ? 5000 : 30000) : false
   )
 
   const warningCount = useMemo(() => {

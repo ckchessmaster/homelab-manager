@@ -24,7 +24,7 @@ export function MetricStrip({ items, className = '' }: MetricStripProps) {
   return (
     <div className="relative w-full overflow-hidden rounded-xl">
       <div
-        className={`h-11 min-h-[44px] flex items-center bg-zinc-900/60 border border-zinc-800/80 rounded-xl px-2 backdrop-blur-md overflow-x-auto divide-x divide-zinc-800/80 shadow-xs scrollbar-none snap-x snap-mandatory ${className}`}
+        className={`h-11 min-h-[44px] flex items-center bg-zinc-900/90 border border-zinc-800/80 rounded-xl px-2 overflow-x-auto divide-x divide-zinc-800/80 shadow-xs scrollbar-none snap-x snap-mandatory ${className}`}
       >
       {items.map((item) => {
         const Icon = item.icon

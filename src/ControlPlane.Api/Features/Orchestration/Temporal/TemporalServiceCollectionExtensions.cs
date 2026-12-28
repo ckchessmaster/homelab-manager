@@ -31,7 +31,6 @@ public static class TemporalServiceCollectionExtensions
                 ?? configuration["temporal-client-secret"]
                 ?? configuration["TEMPORAL_CLIENT_SECRET"]
                 ?? configuration["TEMPORAL_AUTH_CLIENT_SECRET"]
-                ?? configuration["secret"]
                 ?? string.Empty;
         }
 
