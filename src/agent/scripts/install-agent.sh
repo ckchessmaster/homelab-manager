@@ -197,29 +197,40 @@ echo "Binary installed to $DEST_BIN"
 # 6b. Best-effort syft companion binary (SBOM collection support).
 # Downloaded from the ControlPlane API (which caches and checksum-verifies the
 # pinned anchore/syft release) so this host needs no direct internet egress.
-# Failure here never aborts the agent install: the agent auto-installs syft on
-# its first 'collect_sbom' command if the binary is still missing.
+#
+# FAIL CLOSED: syft is installed only when its SHA-256 matches the digest the
+# API publishes for that exact binary (GET .../tools/syft/{arch}/checksum —
+# plain GETs only; the download endpoint is GET/HEAD and headers are never
+# probed via HEAD). Any failure (missing digest, checksum mismatch, no
+# sha256sum tooling) skips the install: an unverified binary is never placed
+# where the agent would execute it. The agent then auto-installs a
+# SHA-256-verified copy on its first 'collect_sbom' command, so SBOM
+# collection still works.
 SYFT_DEST="${INSTALL_DIR}/syft"
 if [ "$SKIP_SYFT" = true ]; then
     echo "Skipping syft installation (--skip-syft)."
 elif [ "$ARCH" = "linux-armv7" ]; then
     echo "Warning: no syft companion binary is published for linux-armv7; SBOM collection will be unavailable on this host." >&2
+elif ! command -v sha256sum >/dev/null 2>&1; then
+    echo "Warning: 'sha256sum' is not available; not installing an unverified syft binary." >&2
+    echo "The agent will auto-install a SHA-256-verified syft on its first SBOM collection." >&2
 else
     SYFT_URL="${API_BASE}/api/v1/agents/tools/syft/${ARCH}"
+    SYFT_CHECKSUM_URL="${API_BASE}/api/v1/agents/tools/syft/${ARCH}/checksum"
     TEMP_SYFT="/tmp/controlplane-syft-$$.tmp"
-    rm -f "$TEMP_SYFT"
+    TEMP_SHA="/tmp/controlplane-syft-sha-$$.tmp"
+    rm -f "$TEMP_SYFT" "$TEMP_SHA"
 
     echo "Downloading syft companion binary from $SYFT_URL..."
     SYFT_OK=false
     if command -v curl >/dev/null 2>&1; then
-        # Capture the expected SHA-256 from the response headers, then the body.
-        EXPECTED_SHA=$( { curl -fsSIL $CURL_EXTRA "$SYFT_URL" 2>/dev/null | tr -d '\r' | awk 'tolower($1) == "x-syft-sha256:" {print $2}' | head -1; } || true)
-        if curl -fsSL $CURL_EXTRA "$SYFT_URL" -o "$TEMP_SYFT"; then
+        if curl -fsSL $CURL_EXTRA "$SYFT_URL" -o "$TEMP_SYFT" &&
+           curl -fsSL $CURL_EXTRA "$SYFT_CHECKSUM_URL" -o "$TEMP_SHA"; then
             SYFT_OK=true
         fi
     elif command -v wget >/dev/null 2>&1; then
-        EXPECTED_SHA=$( { wget -q $WGET_EXTRA --server-response --spider "$SYFT_URL" 2>&1 | tr -d '\r' | awk 'tolower($1) == "x-syft-sha256:" {print $2}' | head -1; } || true)
-        if wget -q $WGET_EXTRA -O "$TEMP_SYFT" "$SYFT_URL"; then
+        if wget -q $WGET_EXTRA -O "$TEMP_SYFT" "$SYFT_URL" &&
+           wget -q $WGET_EXTRA -O "$TEMP_SHA" "$SYFT_CHECKSUM_URL"; then
             SYFT_OK=true
         fi
     else
@@ -227,27 +238,24 @@ else
     fi
 
     if [ "$SYFT_OK" = true ] && [ -s "$TEMP_SYFT" ]; then
-        if command -v sha256sum >/dev/null 2>&1 && [ -n "${EXPECTED_SHA:-}" ]; then
-            ACTUAL_SHA=$(sha256sum "$TEMP_SYFT" | awk '{print $1}')
-            if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
-                echo "Warning: syft SHA-256 mismatch (expected $EXPECTED_SHA, got $ACTUAL_SHA); not installing. The agent will retry on first SBOM collection." >&2
-                rm -f "$TEMP_SYFT"
-            else
-                mv -f "$TEMP_SYFT" "$SYFT_DEST"
-                chmod 0755 "$SYFT_DEST"
-                echo "syft installed to $SYFT_DEST"
-            fi
+        # Extract the 64-hex-digit digest from the API's checksum JSON (no jq needed).
+        EXPECTED_SHA=$(sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{64\}\)".*/\1/p' "$TEMP_SHA" | head -1)
+        EXPECTED_SHA=$(printf '%s' "$EXPECTED_SHA" | tr 'A-F' 'a-f')
+        ACTUAL_SHA=$(sha256sum "$TEMP_SYFT" | awk '{print $1}')
+        if [ -z "$EXPECTED_SHA" ]; then
+            echo "Warning: the API did not publish a SHA-256 for syft; not installing an unverified binary." >&2
+            echo "The agent will auto-install a SHA-256-verified syft on its first SBOM collection." >&2
+        elif [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+            echo "Warning: syft SHA-256 mismatch (expected $EXPECTED_SHA, got $ACTUAL_SHA); not installing an unverified binary." >&2
         else
-            # No checksum tooling or header available: install anyway (the agent
-            # re-verifies SHA-256 itself whenever it auto-installs syft).
             mv -f "$TEMP_SYFT" "$SYFT_DEST"
             chmod 0755 "$SYFT_DEST"
-            echo "syft installed to $SYFT_DEST (checksum tool unavailable; agent will verify on use)"
+            echo "syft installed to $SYFT_DEST (SHA-256 verified)"
         fi
     else
-        rm -f "$TEMP_SYFT"
-        echo "Warning: syft download failed or produced an empty file; SBOM collection will auto-install syft on first use." >&2
+        echo "Warning: syft download failed or produced an empty file; SBOM collection will auto-install a verified syft on first use." >&2
     fi
+    rm -f "$TEMP_SYFT" "$TEMP_SHA"
 fi
 
 # 7. Configure and start systemd service

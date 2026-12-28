@@ -132,8 +132,13 @@ Move-Item -Path $tempExe -Destination $exePath -Force
 # 5b. Best-effort syft companion binary (SBOM collection support).
 # Downloaded from the ControlPlane API (which caches and checksum-verifies the
 # pinned anchore/syft release) so this host needs no direct internet egress.
-# Failure here never aborts the agent install: the agent auto-installs syft on
-# its first 'collect_sbom' command if the binary is still missing.
+#
+# FAIL CLOSED: syft is installed only when its SHA-256 matches the digest the
+# API returns for that exact download (X-Syft-Sha256 header on the GET
+# response). If the header is missing or the digest mismatches, no unverified
+# binary is placed where the agent would execute it; the agent then
+# auto-installs a SHA-256-verified copy on its first 'collect_sbom' command,
+# so SBOM collection still works.
 $syftPath = Join-Path $InstallDir "syft.exe"
 if ($SkipSyft) {
     Write-Host "Skipping syft installation (-SkipSyft)."
@@ -146,21 +151,20 @@ if ($SkipSyft) {
         # X-Syft-Sha256 is a single value on PowerShell 7+; an array on Windows PowerShell 5.1.
         $expectedSha = @($syftResponse.Headers['X-Syft-Sha256']) | Select-Object -First 1
         if ([string]::IsNullOrWhiteSpace($expectedSha)) {
-            Write-Warning "syft download succeeded but no X-Syft-Sha256 header was returned; installing without local verification (the agent re-verifies on its own auto-install path)."
-            Move-Item -Path $tempSyft -Destination $syftPath -Force
-            Write-Host "syft installed to $syftPath"
+            Write-Warning "syft download succeeded but the API returned no X-Syft-Sha256 header; not installing an unverified binary. The agent will auto-install a SHA-256-verified syft on its first SBOM collection."
+            Remove-Item $tempSyft -Force -ErrorAction SilentlyContinue
         } else {
             $actualSha = (Get-FileHash -Path $tempSyft -Algorithm SHA256).Hash
             if ($actualSha -ne $expectedSha.Trim()) {
-                Write-Warning "syft SHA-256 mismatch (expected $expectedSha, got $actualSha); not installing. The agent will retry on first SBOM collection."
+                Write-Warning "syft SHA-256 mismatch (expected $($expectedSha.Trim()), got $actualSha); not installing an unverified binary."
                 Remove-Item $tempSyft -Force -ErrorAction SilentlyContinue
             } else {
                 Move-Item -Path $tempSyft -Destination $syftPath -Force
-                Write-Host "syft installed to $syftPath"
+                Write-Host "syft installed to $syftPath (SHA-256 verified)"
             }
         }
     } catch {
-        Write-Warning "Failed to download syft from '$syftUrl': $($_.Exception.Message). SBOM collection will auto-install syft on first use."
+        Write-Warning "Failed to download syft from '$syftUrl': $($_.Exception.Message). SBOM collection will auto-install a verified syft on first use."
         Remove-Item $tempSyft -Force -ErrorAction SilentlyContinue
     }
 }
