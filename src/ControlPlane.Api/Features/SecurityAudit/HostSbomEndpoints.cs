@@ -33,6 +33,15 @@ public static class HostSbomEndpoints
 
     private static readonly TimeSpan UploadThrottleWait = TimeSpan.FromSeconds(60);
 
+    /// <summary>
+    /// Diagnostic returned when the uploaded payload lacks gzip framing. The agent
+    /// sends Content-Type: application/gzip with gzip magic bytes (0x1f 0x8b); the
+    /// message must not claim a Content-Encoding check (the endpoint validates magic
+    /// bytes, not headers).
+    /// </summary>
+    internal const string NotGzipMessage =
+        "SBOM payload is not gzip-compressed (expected Content-Type: application/gzip and gzip magic bytes 0x1f 0x8b).";
+
     public static IEndpointRouteBuilder MapHostSbomEndpoints(this IEndpointRouteBuilder app)
     {
         // --- Agent SBOM upload (node-token authenticated, outside the JWT group) ---
@@ -81,7 +90,7 @@ public static class HostSbomEndpoints
 
                 if (gzip.Length < 2 || gzip[0] != 0x1f || gzip[1] != 0x8b)
                 {
-                    return Results.BadRequest(new { message = "SBOM payload is not gzip-compressed (expected Content-Encoding: gzip)." });
+                    return Results.BadRequest(new { message = NotGzipMessage });
                 }
 
                 // Inflate under a hard cap (gzip-bomb guard), then validate as CycloneDX
@@ -125,6 +134,12 @@ public static class HostSbomEndpoints
                 host.Agent.SyftVersion = syftVersion;
                 host.Agent.LastSbomUploadedAt = now;
 
+                // A successful upload resolves any in-flight/failed collection
+                // attempt (the background dispatcher converges to the same state).
+                host.Agent.LastSbomCollectStatus = SbomCollectStatuses.Succeeded;
+                host.Agent.LastSbomCollectError = null;
+                host.Agent.LastSbomCollectAttemptAt ??= now;
+
                 await db.SaveChangesAsync(ct);
 
                 return Results.Ok(new SbomUploadAcceptedResponse(
@@ -155,7 +170,10 @@ public static class HostSbomEndpoints
                     h.Hostname,
                     h.FriendlyName,
                     h.Agent.SbomScanEnabled,
-                    h.Agent.SyftVersion
+                    h.Agent.SyftVersion,
+                    h.Agent.LastSbomCollectAttemptAt,
+                    h.Agent.LastSbomCollectStatus,
+                    h.Agent.LastSbomCollectError
                 })
                 .ToListAsync(ct);
 
@@ -191,7 +209,10 @@ public static class HostSbomEndpoints
                         UncompressedBytes: sbom.UncompressedBytes,
                         UploadedAt: sbom.UploadedAt,
                         LastScannedAt: sbom.LastScannedAt,
-                        Sha256: sbom.Sha256)
+                        Sha256: sbom.Sha256,
+                        LastCollectAttemptAt: h.LastSbomCollectAttemptAt,
+                        LastCollectStatus: h.LastSbomCollectStatus,
+                        LastCollectError: h.LastSbomCollectError)
                     : new HostSbomStatusDto(
                         HostId: h.Id,
                         Hostname: h.Hostname,
@@ -204,7 +225,10 @@ public static class HostSbomEndpoints
                         UncompressedBytes: 0,
                         UploadedAt: null,
                         LastScannedAt: null,
-                        Sha256: null))
+                        Sha256: null,
+                        LastCollectAttemptAt: h.LastSbomCollectAttemptAt,
+                        LastCollectStatus: h.LastSbomCollectStatus,
+                        LastCollectError: h.LastSbomCollectError))
                 .ToList();
 
             return Results.Ok(new HostSbomListDto(dtos));
@@ -218,12 +242,9 @@ public static class HostSbomEndpoints
             Guid hostId,
             ControlPlaneDbContext db,
             AgentConnectionManager connectionManager,
-            IAgentCommandExecutor commandExecutor,
-            ILoggerFactory loggerFactory,
+            ISbomCollectionDispatcher sbomDispatcher,
             CancellationToken ct) =>
         {
-            var logger = loggerFactory.CreateLogger("ControlPlane.SbomCollection");
-
             var host = await db.Hosts.FirstOrDefaultAsync(h => h.Id == hostId, ct);
             if (host is null)
             {
@@ -240,29 +261,18 @@ public static class HostSbomEndpoints
                 return Results.Conflict(new { message = $"SBOM scanning is disabled for '{host.Hostname}'. Re-enable it in Host SBOMs settings first." });
             }
 
-            // Dispatch the agent-side syft collector; the gzipped upload lands on
-            // POST /api/v1/agents/{hostId}/sbom and is scanned centrally on the next
-            // host scan (or immediately via a follow-up 'sbom' scope run).
-            var jobId = Guid.NewGuid();
-            var hostname = host.Hostname;
-            _ = Task.Run(async () =>
+            // Dispatch the agent-side syft collector via the shared dispatcher; it
+            // records the attempt ('Collecting' -> 'Succeeded'/'Failed') so the Host
+            // SBOMs panel surfaces progress and diagnostics instead of a silent
+            // fire-and-forget. The gzipped upload lands on POST /api/v1/agents/{hostId}/sbom
+            // and is scanned centrally on the next host scan (or a follow-up 'sbom' run).
+            var dispatched = sbomDispatcher.TryDispatch(host.Id, host.Hostname, "on_demand");
+            if (!dispatched)
             {
-                try
-                {
-                    using var timeoutCts = new CancellationTokenSource(TimeSpan.FromMinutes(6));
-                    var result = await commandExecutor.ExecuteCommandAsync(hostId, jobId, "collect_sbom", Array.Empty<string>(), timeoutCts.Token);
-                    if (!result.Success)
-                    {
-                        // Typical cause: syft is not installed on the host.
-                        logger.LogInformation("SBOM collection for {Hostname} did not complete: {Error}",
-                            hostname, result.ErrorMessage ?? $"exit code {result.ExitCode}");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    logger.LogWarning(ex, "SBOM collection dispatch failed for {Hostname}.", hostname);
-                }
-            });
+                return Results.Accepted("/api/v1/security/sboms", new CollectSbomResponse(
+                    Dispatched: false,
+                    Message: $"SBOM collection is already in progress for '{host.Hostname}'."));
+            }
 
             return Results.Accepted("/api/v1/security/sboms", new CollectSbomResponse(
                 Dispatched: true,

@@ -19,6 +19,7 @@ public static class SecurityAuditServiceExtensions
 
         services.AddHttpClient(OsvClient.HttpClientName);
         services.AddHttpClient(KubernetesVulnerabilityScanner.ArtifactHubHttpClientName);
+        services.AddHttpClient(SyftBinaryService.HttpClientName);
 
         // Enrichment feed clients (CISA KEV, FIRST EPSS, NVD v2, MSRC CVRF v3).
         // Registered as SINGLETONS on purpose: CisaKevClient._lastGoodCatalog (stale
@@ -42,6 +43,14 @@ public static class SecurityAuditServiceExtensions
         services.AddSingleton<INvdClient, NvdClient>();
         services.AddSingleton<IMsrcCvrfClient, MsrcCvrfClient>();
         services.AddSingleton<IVulnerabilityEnrichmentService, VulnerabilityEnrichmentService>();
+
+        // Managed syft companion-binary cache (singleton: shared per-arch download
+        // coalescing + on-disk cache must live across scopes).
+        services.AddSingleton<ISyftBinaryService, SyftBinaryService>();
+
+        // Shared SBOM collection dispatcher (singleton: in-flight dedup map +
+        // fire-and-forget background tasks; DB writes go through fresh DI scopes).
+        services.AddSingleton<ISbomCollectionDispatcher, SbomCollectionDispatcher>();
 
         services.AddHostedService<SecurityAuditWorker>();
 

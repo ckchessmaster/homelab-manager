@@ -57,4 +57,22 @@ public class AgentState
     /// Timestamp of the most recent SBOM upload received from this host.
     /// </summary>
     public DateTimeOffset? LastSbomUploadedAt { get; set; }
+
+    /// <summary>
+    /// Timestamp of the most recent SBOM collection attempt dispatched to this host
+    /// (null when never attempted).
+    /// </summary>
+    public DateTimeOffset? LastSbomCollectAttemptAt { get; set; }
+
+    /// <summary>
+    /// Lifecycle state of the most recent SBOM collection attempt:
+    /// 'Collecting' | 'Succeeded' | 'Failed' (null when never attempted).
+    /// </summary>
+    public string? LastSbomCollectStatus { get; set; }
+
+    /// <summary>
+    /// Truncated diagnostic for the most recent FAILED SBOM collection attempt
+    /// (null when the last attempt succeeded or was never made).
+    /// </summary>
+    public string? LastSbomCollectError { get; set; }
 }

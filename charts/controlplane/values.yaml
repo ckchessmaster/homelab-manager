@@ -238,6 +238,18 @@ securityAudit:
     # Size limit applied when using an emptyDir volume.
     sizeLimit: 2Gi
     mountPath: /app/trivy-cache
+  # Cache for the pinned anchore/syft companion binaries served to managed
+  # hosts (GET /api/v1/agents/tools/syft/{arch}). Must be a dedicated volume:
+  # 3 platform binaries (~60-90 MB each) do not fit the 256Mi agent-dist
+  # emptyDir. Set existingClaim to share the cache across API replicas.
+  syftCache:
+    enabled: true
+    existingClaim: ""
+    sizeLimit: 512Mi
+    mountPath: /app/syft-cache
+  # Pinned syft release served to agents (supply-chain pin; verified against
+  # the official syft_{version}_checksums.txt before caching).
+  syftVersion: "1.58.0"
   # Scan interval hints are stored in system_settings ('security_audit');
   # this section only covers infrastructure-level tuning.
   maxImagesPerScan: 40

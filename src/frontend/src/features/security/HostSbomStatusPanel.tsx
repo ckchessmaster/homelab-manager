@@ -43,6 +43,60 @@ function formatRelativeTime(iso?: string | null): string {
   }
 }
 
+/**
+ * Collection status badge: surfaces the in-flight 'Collecting' state and
+ * persistent 'Failed' diagnostics (with the truncated API error as tooltip)
+ * instead of the previous binary None/Collected pill.
+ */
+function SbomStatusBadge({ host, mobile = false }: { host: HostSbomStatusDto; mobile?: boolean }) {
+  if (host.lastCollectStatus === 'Collecting') {
+    return (
+      <Badge
+        variant="info"
+        pulse
+        className="text-[10px] px-1.5 py-0 shrink-0"
+        title={`Collection dispatched ${formatRelativeTime(host.lastCollectAttemptAt)}`}
+        data-testid={`sbom-status-collecting-${host.hostId}`}
+      >
+        Collecting…
+      </Badge>
+    )
+  }
+
+  if (host.lastCollectStatus === 'Failed') {
+    return (
+      <Badge
+        variant="destructive"
+        className="text-[10px] px-1.5 py-0 shrink-0"
+        title={host.lastCollectError ?? 'Last SBOM collection attempt failed.'}
+        data-testid={`sbom-status-failed-${host.hostId}`}
+      >
+        Failed
+      </Badge>
+    )
+  }
+
+  if (host.hasSbom) {
+    return (
+      <Badge variant="success" className="text-[10px] px-1.5 py-0 shrink-0">
+        {mobile ? `${host.packageCount} pkgs` : 'Collected'}
+      </Badge>
+    )
+  }
+
+  return (
+    <Badge variant="default" className="text-[10px] px-1.5 py-0 shrink-0">
+      {mobile ? 'No SBOM' : 'None'}
+    </Badge>
+  )
+}
+
+function collectButtonTitle(host: HostSbomStatusDto): string {
+  if (!host.sbomScanEnabled) return 'SBOM scanning disabled for this host'
+  if (host.lastCollectStatus === 'Collecting') return 'SBOM collection already in progress…'
+  return 'Collect SBOM now (auto-installs syft from API if missing)'
+}
+
 function SbomToggle({ host }: { host: HostSbomStatusDto }) {
   const updateMutation = useUpdateHostSbomSettings()
   const [localEnabled, setLocalEnabled] = useState<boolean | null>(null)
@@ -158,13 +212,16 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                 <span className="text-xs font-semibold text-zinc-100 truncate">
                   {host.friendlyName || host.hostname}
                 </span>
-                <Badge
-                  variant={host.hasSbom ? 'success' : 'default'}
-                  className="text-[10px] px-1.5 py-0 shrink-0"
-                >
-                  {host.hasSbom ? `${host.packageCount} pkgs` : 'No SBOM'}
-                </Badge>
+                <SbomStatusBadge host={host} mobile />
               </div>
+              {host.lastCollectStatus === 'Failed' && host.lastCollectError && (
+                <p
+                  className="text-[10px] text-rose-300/90 break-words"
+                  data-testid={`sbom-error-${host.hostId}`}
+                >
+                  {host.lastCollectError}
+                </p>
+              )}
               <div className="grid grid-cols-2 gap-1 text-[10px] text-zinc-500">
                 <span>syft: {host.syftVersion || '—'}</span>
                 <span>uploaded: {formatRelativeTime(host.uploadedAt)}</span>
@@ -180,19 +237,17 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                     variant="outline"
                     size="sm"
                     className="min-h-[44px] gap-1.5"
-                    disabled={!host.sbomScanEnabled || collectMutation.isPending}
-                    onClick={() => handleCollect(host)}
-                    title={
-                      !host.sbomScanEnabled
-                        ? 'SBOM scanning disabled for this host'
-                        : host.syftVersion
-                        ? 'Collect SBOM now'
-                        : 'Collect SBOM (requires syft installed on host)'
+                    disabled={
+                      !host.sbomScanEnabled ||
+                      collectMutation.isPending ||
+                      host.lastCollectStatus === 'Collecting'
                     }
+                    onClick={() => handleCollect(host)}
+                    title={collectButtonTitle(host)}
                     data-testid={`collect-sbom-${host.hostId}`}
                   >
                     <Radar className="h-3 w-3" />
-                    Collect SBOM
+                    {host.lastCollectStatus === 'Collecting' ? 'Collecting…' : 'Collect SBOM'}
                   </Button>
                 </RoleGate>
               </div>
@@ -225,14 +280,23 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                       {host.friendlyName || host.hostname}
                     </div>
                     <div className="text-[10px] text-zinc-500 font-mono truncate max-w-[180px]">{host.hostname}</div>
+                    {host.lastCollectStatus === 'Failed' && host.lastCollectError && (
+                      <div
+                        className="text-[10px] text-rose-300/90 truncate max-w-[180px]"
+                        title={host.lastCollectError}
+                        data-testid={`sbom-error-${host.hostId}`}
+                      >
+                        {host.lastCollectError}
+                      </div>
+                    )}
+                    {host.lastCollectStatus === 'Collecting' && (
+                      <div className="text-[10px] text-sky-300/80">
+                        dispatched {formatRelativeTime(host.lastCollectAttemptAt)}
+                      </div>
+                    )}
                   </TableCell>
                   <TableCell>
-                    <Badge
-                      variant={host.hasSbom ? 'success' : 'default'}
-                      className="text-[10px] px-1.5 py-0"
-                    >
-                      {host.hasSbom ? 'Collected' : 'None'}
-                    </Badge>
+                    <SbomStatusBadge host={host} />
                   </TableCell>
                   <TableCell className="text-xs font-mono text-zinc-300">
                     {host.hasSbom ? host.packageCount : '—'}
@@ -258,19 +322,17 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                         variant="outline"
                         size="sm"
                         className="h-8 gap-1.5"
-                        disabled={!host.sbomScanEnabled || collectMutation.isPending}
-                        onClick={() => handleCollect(host)}
-                        title={
-                          !host.sbomScanEnabled
-                            ? 'SBOM scanning disabled for this host'
-                            : host.syftVersion
-                            ? 'Collect SBOM now'
-                            : 'Collect SBOM (requires syft installed on host)'
+                        disabled={
+                          !host.sbomScanEnabled ||
+                          collectMutation.isPending ||
+                          host.lastCollectStatus === 'Collecting'
                         }
+                        onClick={() => handleCollect(host)}
+                        title={collectButtonTitle(host)}
                         data-testid={`collect-sbom-${host.hostId}`}
                       >
                         <Radar className="h-3 w-3" />
-                        Collect
+                        {host.lastCollectStatus === 'Collecting' ? 'Collecting…' : 'Collect'}
                       </Button>
                     </RoleGate>
                   </TableCell>
@@ -285,7 +347,10 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
         SBOM collection runs the scoped <span className="font-mono">syft</span> collector on each host
         (excludes container storage, caches, and virtual filesystems) and uploads a gzipped CycloneDX
         document; the pinned <span className="font-mono">trivy v0.77.0</span> scanner in the API then
-        evaluates it centrally — hosts never store a vulnerability database.
+        evaluates it centrally — hosts never store a vulnerability database. The pinned{' '}
+        <span className="font-mono">syft</span> binary is provisioned automatically: the agent fetches
+        the SHA-256-verified companion from the ControlPlane API when missing, and the API caches it
+        centrally (no per-host internet egress required).
       </p>
     </div>
   )

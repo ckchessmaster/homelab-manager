@@ -128,6 +128,17 @@ public class HostConfiguration : IEntityTypeConfiguration<HostEntity>
 
             a.Property(x => x.LastSbomUploadedAt)
                 .HasColumnName("agent_sbom_last_uploaded_at");
+
+            a.Property(x => x.LastSbomCollectAttemptAt)
+                .HasColumnName("agent_sbom_last_collect_attempt_at");
+
+            a.Property(x => x.LastSbomCollectStatus)
+                .HasColumnName("agent_sbom_last_collect_status")
+                .HasMaxLength(32);
+
+            a.Property(x => x.LastSbomCollectError)
+                .HasColumnName("agent_sbom_last_collect_error")
+                .HasMaxLength(512);
         });
 
         builder.Property(h => h.HardwareInventoryJson)

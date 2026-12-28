@@ -16,11 +16,14 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -29,6 +32,10 @@ import (
 
 // DefaultTimeout bounds a single syft collection + upload run.
 const DefaultTimeout = 180 * time.Second
+
+// DefaultDownloadTimeout bounds the syft companion binary auto-install download
+// (separate from the scan timeout so a slow download cannot eat into it).
+const DefaultDownloadTimeout = 120 * time.Second
 
 // Collector runs `syft` against scoped filesystem roots and uploads the
 // gzipped CycloneDX SBOM to the ControlPlane API.
@@ -45,11 +52,21 @@ type Collector struct {
 	Insecure bool
 	// Timeout for the whole collection+upload run (default DefaultTimeout).
 	Timeout time.Duration
-	// SyftPath overrides the syft binary location (tests); defaults to
-	// exec.LookPath("syft").
+	// SyftPath overrides the syft binary location (tests); when empty the
+	// collector probes sidecar/PATH/fallback locations and auto-installs from
+	// the ControlPlane API when syft is missing (unless DisableAutoInstall).
 	SyftPath string
-	// HTTPClient overrides the upload client (tests); defaults to a client
-	// honoring Insecure + Timeout.
+	// ExeDir overrides the directory probed for a sidecar syft binary
+	// (defaults to the directory of the running agent executable).
+	ExeDir string
+	// DisableAutoInstall suppresses the on-demand syft download from the
+	// ControlPlane API (set in negative unit tests).
+	DisableAutoInstall bool
+	// DownloadTimeout bounds the syft companion binary download
+	// (default DefaultDownloadTimeout).
+	DownloadTimeout time.Duration
+	// HTTPClient overrides the upload/download client (tests); defaults to a
+	// client honoring Insecure + Timeout.
 	HTTPClient *http.Client
 }
 
@@ -155,17 +172,72 @@ func newDefaultClient(insecure bool, timeout time.Duration) *http.Client {
 	return &http.Client{Transport: transport, Timeout: timeout}
 }
 
-// resolvedSyftPath returns the syft binary path or an error when syft is not
-// installed (callers degrade gracefully with a diagnostic).
-func (c *Collector) resolvedSyftPath() (string, error) {
+// exeDir returns the directory containing the running agent executable (the
+// sidecar syft location used by install-agent.sh / install-agent.ps1), or ""
+// when it cannot be determined.
+func (c *Collector) exeDir() string {
+	if strings.TrimSpace(c.ExeDir) != "" {
+		return c.ExeDir
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return filepath.Dir(exe)
+}
+
+// downloadTimeout returns the effective syft download timeout.
+func (c *Collector) downloadTimeout() time.Duration {
+	if c.DownloadTimeout > 0 {
+		return c.DownloadTimeout
+	}
+	return DefaultDownloadTimeout
+}
+
+// resolvedSyftPath returns the syft binary path. Resolution order:
+//  1. an explicit SyftPath override (tests) — never auto-installs,
+//  2. a sidecar binary next to the agent executable, PATH lookup, or
+//     /usr/local/bin/syft (systemd units often run with a minimal PATH),
+//  3. auto-install: download the pinned, SHA-256-verified companion binary
+//     from the ControlPlane API (outbound HTTPS only; hosts need no internet
+//     egress of their own), unless DisableAutoInstall is set.
+func (c *Collector) resolvedSyftPath(ctx context.Context, onFrame func(streamType, line string)) (string, error) {
 	if c.SyftPath != "" {
 		return c.SyftPath, nil
 	}
-	path, err := exec.LookPath("syft")
-	if err != nil {
+
+	exeDir := c.exeDir()
+	for _, candidate := range CandidatePaths(exeDir, runtime.GOOS) {
+		if isExecutableFile(candidate) {
+			return candidate, nil
+		}
+	}
+
+	if c.DisableAutoInstall {
 		return "", fmt.Errorf("syft is not installed or not on PATH; install syft (https://github.com/anchore/syft) or disable SBOM scanning for this host")
 	}
-	return path, nil
+
+	arch, err := CanonicalArch(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return "", err
+	}
+
+	// A dedicated timeout context keeps a slow download from eating into the
+	// syft scan budget.
+	downloadCtx, cancel := context.WithTimeout(ctx, c.downloadTimeout())
+	defer cancel()
+
+	client := c.HTTPClient
+	if client == nil {
+		client = newDefaultClient(c.Insecure, c.downloadTimeout())
+	}
+
+	targetDir := exeDir
+	if !isWritableDir(targetDir) {
+		targetDir = fallbackInstallDir()
+	}
+
+	return InstallFromAPI(downloadCtx, client, c.APIBaseURL, arch, c.Token, targetDir, onFrame)
 }
 
 // timeout returns the effective run timeout.
@@ -186,11 +258,15 @@ func (c *Collector) httpClient() *http.Client {
 
 // DetectVersion runs `syft version` and returns the parsed version string.
 func (c *Collector) DetectVersion(ctx context.Context) (string, error) {
-	syftPath, err := c.resolvedSyftPath()
+	syftPath, err := c.resolvedSyftPath(ctx, nil)
 	if err != nil {
 		return "", err
 	}
+	return c.detectVersionAtPath(ctx, syftPath)
+}
 
+// detectVersionAtPath runs `syft version` against an already-resolved binary.
+func (c *Collector) detectVersionAtPath(ctx context.Context, syftPath string) (string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
@@ -219,7 +295,7 @@ func (c *Collector) CollectAndUpload(ctx context.Context, onFrame func(streamTyp
 		return nil, fmt.Errorf("no node id configured for SBOM upload")
 	}
 
-	syftPath, err := c.resolvedSyftPath()
+	syftPath, err := c.resolvedSyftPath(ctx, onFrame)
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +303,9 @@ func (c *Collector) CollectAndUpload(ctx context.Context, onFrame func(streamTyp
 	runCtx, cancel := context.WithTimeout(ctx, c.timeout())
 	defer cancel()
 
-	syftVersion, err := c.DetectVersion(runCtx)
+	// Reuse the path resolved above (which may have just auto-installed syft
+	// into a fallback directory that CandidatePaths would not re-probe).
+	syftVersion, err := c.detectVersionAtPath(runCtx, syftPath)
 	if err != nil {
 		return nil, err
 	}
@@ -293,16 +371,34 @@ func (c *Collector) CollectAndUpload(ctx context.Context, onFrame func(streamTyp
 
 	packageCount, uploadErr := c.uploadSBOM(runCtx, pr, syftVersion)
 
-	// Terminate/drain the syft process regardless of the upload outcome.
+	// Drain the syft process regardless of the upload outcome. Both pipe readers
+	// are joined BEFORE cmd.Wait() so Wait's pipe cleanup can never truncate a
+	// concurrent read (deterministic stderr capture for diagnostics).
 	streamErr := <-streamDone
-	_ = cmd.Wait()
 	stderrText := <-stderrDone
+	waitErr := cmd.Wait()
 
 	if uploadErr != nil {
+		// When syft itself failed, the downstream HTTP error (typically a 400
+		// from CycloneDX validation of the truncated payload) would mask the
+		// real cause: surface syft's exit status and stderr alongside it.
+		if waitErr != nil {
+			return nil, fmt.Errorf("SBOM upload failed: %w (syft exit: %v; stderr: %s)",
+				uploadErr, waitErr, truncateForError(stderrText, 512))
+		}
 		return nil, fmt.Errorf("SBOM upload failed: %w", uploadErr)
 	}
 	if streamErr != nil {
 		return nil, streamErr
+	}
+	if waitErr != nil {
+		// syft exited non-zero even though the (partial/empty) payload uploaded:
+		// report the scan failure with its stderr instead of a false success.
+		msg := fmt.Sprintf("syft scan failed: %v", waitErr)
+		if stderrText != "" {
+			msg += ": " + truncateForError(stderrText, 512)
+		}
+		return nil, errors.New(msg)
 	}
 
 	result := &Result{
@@ -316,13 +412,18 @@ func (c *Collector) CollectAndUpload(ctx context.Context, onFrame func(streamTyp
 		result.CompressedBytes, result.UncompressedBytes, result.PackageCount))
 
 	if stderrText != "" {
-		if len(stderrText) > 512 {
-			stderrText = stderrText[:512]
-		}
-		onFrame("stderr", stderrText)
+		onFrame("stderr", truncateForError(stderrText, 512))
 	}
 
 	return result, nil
+}
+
+// truncateForError bounds a diagnostic string for error messages/frames.
+func truncateForError(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max]
 }
 
 func (c *Collector) uploadSBOM(ctx context.Context, body io.Reader, syftVersion string) (int, error) {

@@ -76,6 +76,22 @@ test.describe('Security Audit View (desktop)', () => {
     await expect(page.getByText('k8s-control-01').first()).toBeVisible()
     await expect(page.getByText('1.4.1')).toBeVisible() // syft version
     await expect(page.getByText('640')).toBeVisible() // package count
+
+    // Failed collection surfaces a badge + the API diagnostic (no silent 'None').
+    const failedBadge = page.getByTestId('sbom-status-failed-22222222-2222-2222-2222-222222222222')
+    await expect(failedBadge).toBeVisible()
+    await expect(failedBadge).toHaveText('Failed')
+    await expect(
+      page.getByTestId('sbom-error-22222222-2222-2222-2222-222222222222')
+    ).toContainText('syft is not installed')
+
+    // In-flight collection shows the Collecting badge and disables retry.
+    await expect(
+      page.getByTestId('sbom-status-collecting-33333333-3333-3333-3333-333333333333')
+    ).toBeVisible()
+    await expect(
+      page.getByTestId('collect-sbom-33333333-3333-3333-3333-333333333333')
+    ).toBeDisabled()
   })
 
   test('captures an ignore reason through the inspector', async ({ page }) => {

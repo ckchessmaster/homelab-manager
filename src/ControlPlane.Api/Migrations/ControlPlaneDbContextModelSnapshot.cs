@@ -964,6 +964,20 @@ namespace ControlPlane.Api.Migrations
                                 .HasColumnType("boolean")
                                 .HasColumnName("agent_installed");
 
+                            b1.Property<DateTimeOffset?>("LastSbomCollectAttemptAt")
+                                .HasColumnType("timestamp with time zone")
+                                .HasColumnName("agent_sbom_last_collect_attempt_at");
+
+                            b1.Property<string>("LastSbomCollectError")
+                                .HasMaxLength(512)
+                                .HasColumnType("character varying(512)")
+                                .HasColumnName("agent_sbom_last_collect_error");
+
+                            b1.Property<string>("LastSbomCollectStatus")
+                                .HasMaxLength(32)
+                                .HasColumnType("character varying(32)")
+                                .HasColumnName("agent_sbom_last_collect_status");
+
                             b1.Property<DateTimeOffset?>("LastSbomUploadedAt")
                                 .HasColumnType("timestamp with time zone")
                                 .HasColumnName("agent_sbom_last_uploaded_at");

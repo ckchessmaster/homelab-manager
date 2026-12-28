@@ -19,6 +19,7 @@ BINARY_URL=""
 INSTALL_DIR="/usr/local/bin"
 SERVICE_NAME="controlplane-agent"
 INSECURE=false
+SKIP_SYFT=false
 
 usage() {
     cat <<EOF
@@ -34,6 +35,7 @@ Options:
   --install-dir <dir>   Installation directory (default: /usr/local/bin)
   --service-name <name> Systemd service name (default: controlplane-agent)
   --insecure            Bypass TLS/SSL certificate verification
+  --skip-syft           Skip installing the syft SBOM companion binary
   -h, --help            Show this help message
 EOF
     exit 1
@@ -68,6 +70,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --insecure)
             INSECURE=true
+            shift
+            ;;
+        --skip-syft)
+            SKIP_SYFT=true
             shift
             ;;
         -h|--help)
@@ -122,25 +128,27 @@ case "$UNAME_M" in
 esac
 echo "Detected architecture: $ARCH"
 
-# 3. Derive BinaryUrl if not specified
-if [ -z "$BINARY_URL" ]; then
-    HTTP_BASE="$HUB_URL"
+# 3. Derive the API base URL from the hub URL (ws:// -> http://, wss:// -> https://)
+HTTP_BASE="$HUB_URL"
+SCHEME="http"
+if [[ "$HTTP_BASE" =~ ^wss:// ]]; then
+    SCHEME="https"
+    HOST_PORT="${HTTP_BASE#wss://}"
+elif [[ "$HTTP_BASE" =~ ^ws:// ]]; then
     SCHEME="http"
-    if [[ "$HTTP_BASE" =~ ^wss:// ]]; then
-        SCHEME="https"
-        HOST_PORT="${HTTP_BASE#wss://}"
-    elif [[ "$HTTP_BASE" =~ ^ws:// ]]; then
-        SCHEME="http"
-        HOST_PORT="${HTTP_BASE#ws://}"
-    elif [[ "$HTTP_BASE" =~ ^https:// ]]; then
-        SCHEME="https"
-        HOST_PORT="${HTTP_BASE#https://}"
-    else
-        SCHEME="http"
-        HOST_PORT="${HTTP_BASE#http://}"
-    fi
-    HOST_PORT="${HOST_PORT%%/*}"
-    BINARY_URL="${SCHEME}://${HOST_PORT}/api/v1/agents/binaries/${ARCH}"
+    HOST_PORT="${HTTP_BASE#ws://}"
+elif [[ "$HTTP_BASE" =~ ^https:// ]]; then
+    SCHEME="https"
+    HOST_PORT="${HTTP_BASE#https://}"
+else
+    SCHEME="http"
+    HOST_PORT="${HTTP_BASE#http://}"
+fi
+HOST_PORT="${HOST_PORT%%/*}"
+API_BASE="${SCHEME}://${HOST_PORT}"
+
+if [ -z "$BINARY_URL" ]; then
+    BINARY_URL="${API_BASE}/api/v1/agents/binaries/${ARCH}"
 fi
 
 echo "Agent binary download URL: $BINARY_URL"
@@ -185,6 +193,62 @@ fi
 mv -f "$TEMP_BIN" "$DEST_BIN"
 chmod +x "$DEST_BIN"
 echo "Binary installed to $DEST_BIN"
+
+# 6b. Best-effort syft companion binary (SBOM collection support).
+# Downloaded from the ControlPlane API (which caches and checksum-verifies the
+# pinned anchore/syft release) so this host needs no direct internet egress.
+# Failure here never aborts the agent install: the agent auto-installs syft on
+# its first 'collect_sbom' command if the binary is still missing.
+SYFT_DEST="${INSTALL_DIR}/syft"
+if [ "$SKIP_SYFT" = true ]; then
+    echo "Skipping syft installation (--skip-syft)."
+elif [ "$ARCH" = "linux-armv7" ]; then
+    echo "Warning: no syft companion binary is published for linux-armv7; SBOM collection will be unavailable on this host." >&2
+else
+    SYFT_URL="${API_BASE}/api/v1/agents/tools/syft/${ARCH}"
+    TEMP_SYFT="/tmp/controlplane-syft-$$.tmp"
+    rm -f "$TEMP_SYFT"
+
+    echo "Downloading syft companion binary from $SYFT_URL..."
+    SYFT_OK=false
+    if command -v curl >/dev/null 2>&1; then
+        # Capture the expected SHA-256 from the response headers, then the body.
+        EXPECTED_SHA=$( { curl -fsSIL $CURL_EXTRA "$SYFT_URL" 2>/dev/null | tr -d '\r' | awk 'tolower($1) == "x-syft-sha256:" {print $2}' | head -1; } || true)
+        if curl -fsSL $CURL_EXTRA "$SYFT_URL" -o "$TEMP_SYFT"; then
+            SYFT_OK=true
+        fi
+    elif command -v wget >/dev/null 2>&1; then
+        EXPECTED_SHA=$( { wget -q $WGET_EXTRA --server-response --spider "$SYFT_URL" 2>&1 | tr -d '\r' | awk 'tolower($1) == "x-syft-sha256:" {print $2}' | head -1; } || true)
+        if wget -q $WGET_EXTRA -O "$TEMP_SYFT" "$SYFT_URL"; then
+            SYFT_OK=true
+        fi
+    else
+        echo "Warning: neither 'curl' nor 'wget' found; skipping syft installation." >&2
+    fi
+
+    if [ "$SYFT_OK" = true ] && [ -s "$TEMP_SYFT" ]; then
+        if command -v sha256sum >/dev/null 2>&1 && [ -n "${EXPECTED_SHA:-}" ]; then
+            ACTUAL_SHA=$(sha256sum "$TEMP_SYFT" | awk '{print $1}')
+            if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+                echo "Warning: syft SHA-256 mismatch (expected $EXPECTED_SHA, got $ACTUAL_SHA); not installing. The agent will retry on first SBOM collection." >&2
+                rm -f "$TEMP_SYFT"
+            else
+                mv -f "$TEMP_SYFT" "$SYFT_DEST"
+                chmod 0755 "$SYFT_DEST"
+                echo "syft installed to $SYFT_DEST"
+            fi
+        else
+            # No checksum tooling or header available: install anyway (the agent
+            # re-verifies SHA-256 itself whenever it auto-installs syft).
+            mv -f "$TEMP_SYFT" "$SYFT_DEST"
+            chmod 0755 "$SYFT_DEST"
+            echo "syft installed to $SYFT_DEST (checksum tool unavailable; agent will verify on use)"
+        fi
+    else
+        rm -f "$TEMP_SYFT"
+        echo "Warning: syft download failed or produced an empty file; SBOM collection will auto-install syft on first use." >&2
+    fi
+fi
 
 # 7. Configure and start systemd service
 if command -v systemctl >/dev/null 2>&1; then
