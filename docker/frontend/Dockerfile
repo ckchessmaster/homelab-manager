@@ -17,17 +17,26 @@ RUN npm run build
 # Stage 2: Unprivileged Nginx Runtime
 FROM nginxinc/nginx-unprivileged:alpine AS runtime
 
+# Temporarily elevate to create a dedicated high UID/GID (> 10000) runtime
+# user matching charts/controlplane/values.yaml (KSV-0020 / KSV-0021).
+# /var/log/nginx is chowned non-recursively: access.log and error.log are
+# symlinks to /dev/stdout and /dev/stderr that must stay untouched.
+USER root
+RUN addgroup -g 10002 -S controlplane && \
+    adduser -D -S -u 10002 -G controlplane -h /tmp -s /sbin/nologin controlplane && \
+    chown -R 10002:10002 /etc/nginx /var/cache/nginx && \
+    chown 10002:10002 /var/log/nginx
+
 # Copy custom Nginx configuration with reverse proxy & WebSocket support
-COPY docker/frontend/nginx.conf /etc/nginx/nginx.conf
+COPY --chown=10002:10002 docker/frontend/nginx.conf /etc/nginx/nginx.conf
 COPY docker/frontend/40-configure-csp.sh /docker-entrypoint.d/40-configure-csp.sh
 
 # Copy compiled static distribution into Nginx document root
 COPY --from=build /app/dist /usr/share/nginx/html
 
-# Explicitly declare the non-root runtime user (nginxinc/nginx-unprivileged
-# nginx UID). The numeric UID satisfies image scanners and Kubernetes
-# runAsNonRoot admission checks.
-USER 101
+# Explicitly declare the non-root high UID/GID runtime user (> 10000).
+# Numeric IDs satisfy image scanners and Kubernetes runAsNonRoot checks.
+USER 10002:10002
 
 EXPOSE 8080
 
