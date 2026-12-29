@@ -357,7 +357,16 @@ jobs:
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
           else
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "ControlPlane $TAG" --notes-file release-notes.md
+            # NOTE: intentionally NO --target "$GITHUB_SHA" here. GitHub's
+            # workflow-scope enforcement (https://github.blog/changelog/2023-11-02-github-actions-enforcing-workflow-scope-when-creating-a-release/,
+            # cli/cli#9514) rejects GITHUB_TOKEN with "HTTP 403: Resource not
+            # accessible by integration" when a release targets a bare commit
+            # SHA that is behind the default branch and the intervening diff
+            # touches workflow files. This workflow is always triggered by an
+            # existing tag (or a dispatch that creates the tag from HEAD), so
+            # omitting --target lets GitHub resolve the release against the tag
+            # ref, which is outside that enforcement. Do not re-add --target.
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "ControlPlane $TAG" --notes-file release-notes.md
           fi
           
           # Upload all agent binaries, checksums, and the Helm chart .tgz together
