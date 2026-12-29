@@ -8,6 +8,10 @@ import { RoleGate } from '../auth/RoleGate'
 import { useSecurityAuditSettings, useUpdateSecurityAuditSettings } from './useSecurityAudit'
 import { SECURITY_SEVERITIES, type SecuritySeverity } from '../../api/security'
 
+const SBOM_TIMEOUT_DEFAULT_MINUTES = 15
+const SBOM_TIMEOUT_MIN_MINUTES = 1
+const SBOM_TIMEOUT_MAX_MINUTES = 120
+
 interface ToggleSwitchProps {
   checked: boolean
   onChange: (next: boolean) => void
@@ -61,6 +65,7 @@ export function SecurityAuditSettingsCard() {
 
   const [enabled, setEnabled] = useState(true)
   const [intervalHours, setIntervalHours] = useState('24')
+  const [sbomScanTimeoutMinutes, setSbomScanTimeoutMinutes] = useState(String(SBOM_TIMEOUT_DEFAULT_MINUTES))
   const [notifyCriticalHigh, setNotifyCriticalHigh] = useState(true)
   const [minSeverityToReport, setMinSeverityToReport] = useState<SecuritySeverity>('Low')
   const [enableSbomScanning, setEnableSbomScanning] = useState(true)
@@ -74,6 +79,7 @@ export function SecurityAuditSettingsCard() {
     if (!settings) return
     setEnabled(settings.enabled)
     setIntervalHours(String(settings.intervalHours))
+    setSbomScanTimeoutMinutes(String(settings.sbomScanTimeoutMinutes ?? SBOM_TIMEOUT_DEFAULT_MINUTES))
     setNotifyCriticalHigh(settings.notifyCriticalHigh)
     setMinSeverityToReport(settings.minSeverityToReport)
     setEnableSbomScanning(settings.enableSbomScanning ?? true)
@@ -86,6 +92,13 @@ export function SecurityAuditSettingsCard() {
   const handleSave = async () => {
     setSaveNotice(null)
     const parsedInterval = Number.parseInt(intervalHours, 10)
+    // Clamp the SBOM timeout client-side to the API's [1, 120] range; invalid or
+    // non-positive input falls back to the default (the API clamps again).
+    const parsedSbomTimeout = Number.parseInt(sbomScanTimeoutMinutes, 10)
+    const sbomTimeoutPayload =
+      Number.isFinite(parsedSbomTimeout) && parsedSbomTimeout > 0
+        ? Math.min(SBOM_TIMEOUT_MAX_MINUTES, Math.max(SBOM_TIMEOUT_MIN_MINUTES, parsedSbomTimeout))
+        : SBOM_TIMEOUT_DEFAULT_MINUTES
     try {
       await updateMutation.mutateAsync({
         enabled,
@@ -97,6 +110,7 @@ export function SecurityAuditSettingsCard() {
         enableNvdEnrichment,
         enableMsrcEnrichment,
         autoResurfaceSuppressedOnKev,
+        sbomScanTimeoutMinutes: sbomTimeoutPayload,
       })
       setSaveNotice('Security audit settings saved.')
       setTimeout(() => setSaveNotice(null), 4000)
@@ -129,7 +143,7 @@ export function SecurityAuditSettingsCard() {
         appliance adapters. Findings appear in the Security Audit tab.
       </p>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 pt-1">
         <div className="space-y-1.5">
           <span className="block text-xs font-medium text-zinc-300 tracking-wide">Scan Interval (hours)</span>
           <Input
@@ -138,7 +152,7 @@ export function SecurityAuditSettingsCard() {
             max={720}
             value={intervalHours}
             onChange={(e) => setIntervalHours(e.target.value)}
-            className="bg-zinc-950/80 border-zinc-800 text-xs text-zinc-100"
+            className="bg-zinc-950/80 border-zinc-800 text-xs text-zinc-100 min-h-[44px] sm:min-h-0"
             aria-label="Scan interval in hours"
           />
         </div>
@@ -147,7 +161,7 @@ export function SecurityAuditSettingsCard() {
           <Select
             value={minSeverityToReport}
             onChange={(e) => setMinSeverityToReport(e.target.value as SecuritySeverity)}
-            className="bg-zinc-950/80 text-xs"
+            className="bg-zinc-950/80 text-xs min-h-[44px] sm:min-h-0"
             aria-label="Minimum severity reported"
           >
             {SECURITY_SEVERITIES.map((severity) => (
@@ -157,6 +171,24 @@ export function SecurityAuditSettingsCard() {
             ))}
           </Select>
         </div>
+        <RoleGate requiredRole="Admin" mode="disable">
+          <div className="space-y-1.5">
+            <span className="block text-xs font-medium text-zinc-300 tracking-wide">SBOM Scan Timeout (minutes)</span>
+            <Input
+              type="number"
+              min={SBOM_TIMEOUT_MIN_MINUTES}
+              max={SBOM_TIMEOUT_MAX_MINUTES}
+              value={sbomScanTimeoutMinutes}
+              onChange={(e) => setSbomScanTimeoutMinutes(e.target.value)}
+              className="bg-zinc-950/80 border-zinc-800 text-xs text-zinc-100 min-h-[44px] sm:min-h-0"
+              aria-label="SBOM scan timeout in minutes"
+              data-testid="input-sbom-timeout-minutes"
+            />
+            <span className="block text-[11px] text-zinc-500">
+              Per-host syft scan limit (1–120 min). API adds +4m headroom for download/upload retries.
+            </span>
+          </div>
+        </RoleGate>
       </div>
 
       <div className="flex flex-wrap items-center gap-x-6 gap-y-3 pt-1">

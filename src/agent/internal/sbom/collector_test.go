@@ -83,15 +83,104 @@ func TestSelectExcludesAndSource(t *testing.T) {
 	if len(win) == 0 {
 		t.Fatal("expected windows excludes")
 	}
-	if !strings.Contains(strings.Join(win, ","), "WinSxS") {
-		t.Error("expected windows excludes to contain WinSxS")
+	joinedWin := strings.Join(win, ",")
+	for _, expected := range []string{
+		// OS tree excluded wholesale (Windows Update tracks OS patches natively).
+		"./Windows/**",
+		// System/virtual/reparse-point roots and NTFS junction loops.
+		`./$Recycle.Bin/**`,
+		"./System Volume Information/**",
+		"./Recovery/**",
+		"./Config.Msi/**",
+		"./PerfLogs/**",
+		"./Documents and Settings/**",
+		"./Users/All Users/**",
+		"./Users/Default User/**",
+		"./Program Files/WindowsApps/**",
+		// Heavy per-user caches.
+		"**/AppData/Local/Temp/**",
+		"**/AppData/Local/Microsoft/**",
+		"**/AppData/Local/Packages/**",
+		"**/.cache/**",
+	} {
+		if !strings.Contains(joinedWin, expected) {
+			t.Errorf("expected windows excludes to contain %q", expected)
+		}
 	}
 
+	t.Setenv("SystemDrive", "C:")
 	if SelectSource("linux") != "dir:/" {
 		t.Errorf("expected dir:/ for linux, got %q", SelectSource("linux"))
 	}
 	if SelectSource("windows") == "" {
 		t.Error("expected a windows source")
+	}
+}
+
+// TestSelectSourceWindowsSystemDrive verifies the Windows scan source resolves
+// %SystemDrive% instead of hardcoding C:, so hosts installed on another drive
+// are scanned correctly (fallback C:\ when the variable is unset).
+func TestSelectSourceWindowsSystemDrive(t *testing.T) {
+	t.Setenv("SystemDrive", "D:")
+	if got := SelectSource("windows"); got != `dir:D:\` {
+		t.Errorf("expected dir:D:\\ for SystemDrive=D:, got %q", got)
+	}
+
+	t.Setenv("SystemDrive", "E:")
+	if got := SelectSource("windows"); got != `dir:E:\` {
+		t.Errorf("expected dir:E:\\ for SystemDrive=E:, got %q", got)
+	}
+
+	t.Setenv("SystemDrive", "")
+	if got := SelectSource("windows"); got != `dir:C:\` {
+		t.Errorf("expected dir:C:\\ fallback when SystemDrive is unset, got %q", got)
+	}
+}
+
+// TestParseScanTimeoutArgs covers the dispatcher-provided '--timeout-seconds'
+// arg parsing: both spaced and '=' forms, clamping into [MinScanTimeout,
+// MaxScanTimeout], and fallback to DefaultTimeout on malformed input.
+func TestParseScanTimeoutArgs(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		expected time.Duration
+	}{
+		{"no args falls back to default", nil, DefaultTimeout},
+		{"unrelated args fall back to default", []string{"--foo", "bar"}, DefaultTimeout},
+		{"spaced form", []string{"--timeout-seconds", "1800"}, 30 * time.Minute},
+		{"equals form", []string{"--timeout-seconds=900"}, 15 * time.Minute},
+		{"below min clamps", []string{"--timeout-seconds", "10"}, MinScanTimeout},
+		{"above max clamps", []string{"--timeout-seconds", "99999"}, MaxScanTimeout},
+		{"invalid value falls back to default", []string{"--timeout-seconds", "abc"}, DefaultTimeout},
+		{"missing value falls back to default", []string{"--timeout-seconds"}, DefaultTimeout},
+		{"non-numeric clamped input falls back to default", []string{"--timeout-seconds=12x"}, DefaultTimeout},
+		{"ignores unrelated args around the flag", []string{"--verbose", "--timeout-seconds", "600", "--quiet"}, 10 * time.Minute},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ParseScanTimeoutArgs(tt.args); got != tt.expected {
+				t.Errorf("ParseScanTimeoutArgs(%v) = %s, want %s", tt.args, got, tt.expected)
+			}
+		})
+	}
+}
+
+// TestTailForError verifies short strings pass through unchanged and long
+// strings preserve the END (most recent lines) of the diagnostic.
+func TestTailForError(t *testing.T) {
+	if got := tailForError("short", 512); got != "short" {
+		t.Errorf("expected short string unchanged, got %q", got)
+	}
+
+	long := strings.Repeat("a", 600) + "TAIL"
+	got := tailForError(long, 512)
+	if len(got) != 512 {
+		t.Errorf("expected 512-byte tail, got %d bytes", len(got))
+	}
+	if !strings.HasSuffix(got, "TAIL") {
+		t.Error("expected tail to preserve the end of the string")
 	}
 }
 
@@ -263,6 +352,63 @@ func TestCollectAndUploadStreamsGzipToAPI(t *testing.T) {
 	}
 	if !strings.Contains(joined, "Uploaded") {
 		t.Errorf("expected upload frame, got: %s", joined)
+	}
+}
+
+// TestCollectAndUploadSuppressesSyftUpdateCheck verifies the collector sets
+// SYFT_CHECK_FOR_APP_UPDATE=false on the syft subprocess so syft never makes
+// an outbound "checking if a new version of syft is available" probe (homelab
+// hosts have no internet egress and the check only adds latency).
+func TestCollectAndUploadSuppressesSyftUpdateCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake syft script requires a POSIX shell")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+
+	sbom := `{"bomFormat":"CycloneDX","components":[]}`
+	envFile := filepath.Join(t.TempDir(), "syft-env")
+	t.Setenv("SBOM_TEST_ENV_FILE", envFile)
+
+	// The scan branch records the observed env value to a marker file before
+	// emitting the SBOM, so the test can assert what syft actually saw.
+	script := "#!/bin/sh\n" +
+		"case \"$1\" in\n" +
+		"  version) echo 'syft 9.9.9' ;;\n" +
+		"  scan) printf 'SYFT_CHECK_FOR_APP_UPDATE=%s' \"${SYFT_CHECK_FOR_APP_UPDATE:-unset}\" > \"$SBOM_TEST_ENV_FILE\"; printf '%s' '" + sbom + "' ;;\n" +
+		"  *) echo \"unexpected args: $@\" >&2; exit 2 ;;\n" +
+		"esac\n"
+
+	syftPath := filepath.Join(t.TempDir(), "fake-syft-env")
+	if err := os.WriteFile(syftPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("failed to write fake syft: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"received": true, "packageCount": 0})
+	}))
+	defer server.Close()
+
+	c := &Collector{
+		APIBaseURL: server.URL,
+		NodeID:     "host-guid-env",
+		Token:      "node-token",
+		SyftPath:   syftPath,
+		Timeout:    30 * time.Second,
+	}
+
+	if _, err := c.CollectAndUpload(context.Background(), func(string, string) {}); err != nil {
+		t.Fatalf("CollectAndUpload failed: %v", err)
+	}
+
+	data, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatalf("fake syft did not record its environment: %v", err)
+	}
+	if string(data) != "SYFT_CHECK_FOR_APP_UPDATE=false" {
+		t.Errorf("expected SYFT_CHECK_FOR_APP_UPDATE=false in syft env, got %q", string(data))
 	}
 }
 

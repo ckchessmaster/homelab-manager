@@ -128,6 +128,8 @@ export interface SecurityAuditSettingsDto {
   enableNvdEnrichment?: boolean
   enableMsrcEnrichment?: boolean
   autoResurfaceSuppressedOnKev?: boolean
+  /** Per-host syft SBOM scan limit in minutes (1–120). Optional for backward compatibility with older API responses. */
+  sbomScanTimeoutMinutes?: number
 }
 
 export interface SecurityFindingsQuery {

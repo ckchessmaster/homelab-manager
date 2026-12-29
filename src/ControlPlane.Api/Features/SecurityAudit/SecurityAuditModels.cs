@@ -93,6 +93,17 @@ public class SecurityAuditSettings
     /// findings once their CVE enters the KEV catalog.
     /// </summary>
     public bool AutoResurfaceSuppressedOnKev { get; set; } = true;
+
+    public const int DefaultSbomScanTimeoutMinutes = 15;
+    public const int MinSbomScanTimeoutMinutes = 1;
+    public const int MaxSbomScanTimeoutMinutes = 120;
+
+    /// <summary>
+    /// Maximum minutes the agent-side syft SBOM scan may run per host (1–120).
+    /// The dispatcher adds fixed headroom on top for cold-cache syft download
+    /// and upload retries; takes effect on the next collect_sbom dispatch.
+    /// </summary>
+    public int SbomScanTimeoutMinutes { get; set; } = DefaultSbomScanTimeoutMinutes;
 }
 
 public record SecurityScanRunDto(
@@ -203,7 +214,8 @@ public record SecurityAuditSettingsDto(
     bool EnableK8sMisconfigScanning = true,
     bool EnableNvdEnrichment = true,
     bool EnableMsrcEnrichment = true,
-    bool AutoResurfaceSuppressedOnKev = true
+    bool AutoResurfaceSuppressedOnKev = true,
+    int SbomScanTimeoutMinutes = SecurityAuditSettings.DefaultSbomScanTimeoutMinutes
 );
 
 public record UpdateSecurityAuditSettingsRequest(
@@ -215,7 +227,8 @@ public record UpdateSecurityAuditSettingsRequest(
     bool? EnableK8sMisconfigScanning = null,
     bool? EnableNvdEnrichment = null,
     bool? EnableMsrcEnrichment = null,
-    bool? AutoResurfaceSuppressedOnKev = null
+    bool? AutoResurfaceSuppressedOnKev = null,
+    int? SbomScanTimeoutMinutes = null
 );
 
 // ---------------------------------------------------------------------------

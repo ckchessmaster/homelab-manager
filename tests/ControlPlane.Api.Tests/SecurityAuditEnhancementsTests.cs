@@ -6,8 +6,11 @@ using ControlPlane.Api.Features.SecurityAudit;
 using ControlPlane.Api.Features.SecurityAudit.Enrichment;
 using ControlPlane.Api.Features.Workloads;
 using ControlPlane.Api.Security;
+using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -2123,5 +2126,107 @@ public class SecurityAuditEnhancementsTests
     public void MapDistroUrgency_CoversUbuntuScale(string urgency, string expected)
     {
         Assert.Equal(expected, OsvClient.MapDistroUrgency(urgency));
+    }
+
+    // -----------------------------------------------------------------
+    // SecurityAuditSettings: global SBOM scan timeout (dispatcher budget)
+    // -----------------------------------------------------------------
+
+    /// <summary>
+    /// Minimal SQLite-backed fixture for exercising ISecurityAuditService
+    /// settings persistence without PostgreSQL (dual-topology portable).
+    /// </summary>
+    private sealed class SettingsFixture : IDisposable
+    {
+        public string DbPath { get; }
+        public ServiceProvider Provider { get; }
+
+        public SettingsFixture()
+        {
+            DbPath = Path.Combine(Path.GetTempPath(), $"cp-audit-settings-{Guid.NewGuid():N}.db");
+            var services = new ServiceCollection();
+            services.AddLogging();
+            services.AddDbContext<ControlPlaneDbContext>(opts => opts.UseSqlite($"Data Source={DbPath}"));
+            services.AddScoped<ISecurityAuditService, SecurityAuditService>();
+            Provider = services.BuildServiceProvider();
+
+            using var scope = Provider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            db.Database.EnsureCreated();
+        }
+
+        public void Dispose()
+        {
+            Provider.Dispose();
+            try
+            {
+                if (File.Exists(DbPath)) File.Delete(DbPath);
+            }
+            catch
+            {
+                // Best effort cleanup
+            }
+        }
+    }
+
+    [Fact]
+    public void SecurityAuditSettings_SbomScanTimeoutDefaultsTo15()
+    {
+        var settings = new SecurityAuditSettings();
+        Assert.Equal(SecurityAuditSettings.DefaultSbomScanTimeoutMinutes, settings.SbomScanTimeoutMinutes);
+        Assert.Equal(15, settings.SbomScanTimeoutMinutes);
+
+        // ToDto clamps legacy/hand-edited out-of-range values into [1, 120].
+        Assert.Equal(1, SecurityAuditService.ToDto(new SecurityAuditSettings { SbomScanTimeoutMinutes = 0 }).SbomScanTimeoutMinutes);
+        Assert.Equal(120, SecurityAuditService.ToDto(new SecurityAuditSettings { SbomScanTimeoutMinutes = 999 }).SbomScanTimeoutMinutes);
+        Assert.Equal(30, SecurityAuditService.ToDto(new SecurityAuditSettings { SbomScanTimeoutMinutes = 30 }).SbomScanTimeoutMinutes);
+    }
+
+    [Fact]
+    public async Task UpdateSettings_PersistsAndClampsSbomScanTimeout()
+    {
+        using var fixture = new SettingsFixture();
+        using var scope = fixture.Provider.CreateScope();
+        var service = scope.ServiceProvider.GetRequiredService<ISecurityAuditService>();
+
+        // Valid value persists and survives a refetch.
+        var updated = await service.UpdateSettingsAsync(new UpdateSecurityAuditSettingsRequest(SbomScanTimeoutMinutes: 30));
+        Assert.Equal(30, updated.SbomScanTimeoutMinutes);
+        var persisted = await service.GetSettingsAsync();
+        Assert.Equal(30, persisted.SbomScanTimeoutMinutes);
+
+        // Out-of-range values clamp server-side to [1, 120].
+        updated = await service.UpdateSettingsAsync(new UpdateSecurityAuditSettingsRequest(SbomScanTimeoutMinutes: 0));
+        Assert.Equal(1, updated.SbomScanTimeoutMinutes);
+        updated = await service.UpdateSettingsAsync(new UpdateSecurityAuditSettingsRequest(SbomScanTimeoutMinutes: 999));
+        Assert.Equal(120, updated.SbomScanTimeoutMinutes);
+
+        // Partial updates omitting the field preserve the persisted value.
+        updated = await service.UpdateSettingsAsync(new UpdateSecurityAuditSettingsRequest(IntervalHours: 12));
+        Assert.Equal(120, updated.SbomScanTimeoutMinutes);
+        Assert.Equal(12, updated.IntervalHours);
+    }
+
+    [Fact]
+    public async Task UpdateSettings_LegacyJsonWithoutSbomTimeoutDeserializesToDefault()
+    {
+        using var fixture = new SettingsFixture();
+
+        // Simulate a SystemSettings row persisted before the field existed.
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            db.SystemSettings.Add(new SystemSetting
+            {
+                Key = SecurityAuditSettings.SettingKey,
+                ValueJson = """{"enabled":true,"intervalHours":24,"minSeverityToReport":"Low"}""",
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var readScope = fixture.Provider.CreateScope();
+        var db2 = readScope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+        var settings = await SecurityAuditService.LoadSettingsAsync(db2, CancellationToken.None);
+        Assert.Equal(SecurityAuditSettings.DefaultSbomScanTimeoutMinutes, settings.SbomScanTimeoutMinutes);
     }
 }
