@@ -2,6 +2,14 @@ import { useEffect, useRef, useState } from 'react'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import {
+  Dialog,
+  DialogBody,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '../../components/ui/dialog'
+import {
   Table,
   TableBody,
   TableCell,
@@ -19,8 +27,9 @@ import {
   useHostSboms,
   useUpdateHostSbomSettings,
 } from './useSecurityAudit'
+import { parseExcludeLines, validateExcludePatternsClient } from '../../api/security'
 import type { HostSbomStatusDto } from '../../api/security'
-import { FileArchive, Play, RefreshCw, Radar, Square, XCircle } from 'lucide-react'
+import { FileArchive, ListFilter, Play, RefreshCw, Radar, Square, XCircle } from 'lucide-react'
 
 export interface HostSbomStatusPanelProps {
   /** Called after a successful collect dispatch so the parent can surface a toast. */
@@ -158,6 +167,137 @@ function SbomToggle({ host }: { host: HostSbomStatusDto }) {
   )
 }
 
+/**
+ * Subtle pill badge shown when a host has custom per-host SBOM exclude
+ * patterns configured (desktop rows + mobile cards).
+ */
+function SbomExcludesBadge({ host }: { host: HostSbomStatusDto }) {
+  const count = host.sbomExcludePatterns?.length ?? 0
+  if (count === 0) return null
+
+  return (
+    <Badge
+      variant="default"
+      className="text-[10px] px-1.5 py-0 shrink-0"
+      title="Custom per-host SBOM exclude patterns configured (merged with the built-in and global excludes at collection time)"
+      data-testid={`sbom-excludes-badge-${host.hostId}`}
+    >
+      {count} exclude{count === 1 ? '' : 's'}
+    </Badge>
+  )
+}
+
+/**
+ * Admin-only per-host SBOM exclude editor: one glob per line, validated
+ * client-side (the API re-validates and returns 400 with the offending list).
+ * Saving sends ONLY sbomExcludePatterns, so the scan toggle is never touched.
+ */
+function HostSbomExcludesDialog({
+  host,
+  onClose,
+  onNotice,
+}: {
+  host: HostSbomStatusDto
+  onClose: () => void
+  onNotice: (message: string) => void
+}) {
+  const updateMutation = useUpdateHostSbomSettings()
+  const [text, setText] = useState(() => (host.sbomExcludePatterns ?? []).join('\n'))
+  const [error, setError] = useState<string | null>(null)
+
+  const handleSave = () => {
+    const patterns = parseExcludeLines(text)
+    const invalid = validateExcludePatternsClient(patterns)
+    if (invalid.length > 0) {
+      // Stay open with an inline error: the persisted patterns are untouched.
+      setError(
+        `Invalid exclude pattern(s): ${invalid.join(', ')}. ` +
+          "Patterns must start with './', '*/', or '**/' (forward slashes; no drive letters)."
+      )
+      return
+    }
+
+    setError(null)
+    updateMutation.mutate(
+      { hostId: host.hostId, sbomExcludePatterns: patterns },
+      {
+        onSuccess: () => {
+          onNotice(
+            patterns.length > 0
+              ? `Saved ${patterns.length} custom exclude pattern(s) for ${host.hostname}.`
+              : `Cleared custom SBOM exclude patterns for ${host.hostname}.`
+          )
+          onClose()
+        },
+        onError: (err) => {
+          // API 400s (server-side validation) surface verbatim; dialog stays open.
+          setError(err instanceof Error ? err.message : 'Failed to save SBOM exclude patterns.')
+        },
+      }
+    )
+  }
+
+  return (
+    <Dialog open onClose={onClose} maxWidth="lg">
+      <DialogHeader onClose={onClose}>
+        <div>
+          <DialogTitle>SBOM Exclude Patterns</DialogTitle>
+          <DialogDescription>
+            Custom syft excludes for {host.friendlyName || host.hostname} — one glob per line. They
+            merge with the built-in OS/mount excludes and the global extra excludes from Security
+            Audit settings.
+          </DialogDescription>
+        </div>
+      </DialogHeader>
+      <DialogBody className="space-y-3">
+        {error && (
+          <div
+            className="p-3 bg-rose-950/40 border border-rose-800/60 rounded-lg text-xs text-rose-300"
+            data-testid="host-sbom-excludes-error"
+          >
+            {error}
+          </div>
+        )}
+        <textarea
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          rows={8}
+          spellCheck={false}
+          placeholder={'./data/custom/**\n**/sessions/**'}
+          className="w-full min-h-[160px] rounded-lg bg-zinc-950/80 border border-zinc-800 px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:ring-1 focus:ring-sky-500 resize-y"
+          aria-label={`SBOM exclude patterns for ${host.hostname}`}
+          data-testid="host-sbom-excludes-textarea"
+        />
+        <p className="text-[11px] text-zinc-500">
+          Root-relative syft globs using forward slashes (must start with ./, *&#47;, or
+          **&#47;). Clear all lines and save to remove the custom excludes.
+        </p>
+      </DialogBody>
+      <DialogFooter>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={onClose}
+          className="min-h-[44px] sm:min-h-0"
+          data-testid="cancel-host-sbom-excludes"
+        >
+          Cancel
+        </Button>
+        <Button
+          variant="primary"
+          size="sm"
+          onClick={handleSave}
+          isLoading={updateMutation.isPending}
+          className="min-h-[44px] sm:min-h-0"
+          data-testid="save-host-sbom-excludes"
+        >
+          Save Excludes
+        </Button>
+      </DialogFooter>
+    </Dialog>
+  )
+}
+
 export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanelProps) {
   const sbomsQuery = useHostSboms()
   const collectMutation = useCollectHostSbom()
@@ -167,6 +307,8 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
   const isMobile = useIsMobile()
   const [collectNotice, setCollectNotice] = useState<string | null>(null)
   const noticeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Host whose per-host SBOM exclude editor dialog is open (Admin only).
+  const [excludeDialogHost, setExcludeDialogHost] = useState<HostSbomStatusDto | null>(null)
 
   // Clear any pending auto-dismiss timer on unmount and supersede it when a new
   // notice arrives, so stale timers can't dismiss (or resurrect) a newer notice.
@@ -333,7 +475,10 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                 <span className="text-xs font-semibold text-zinc-100 truncate">
                   {host.friendlyName || host.hostname}
                 </span>
-                <SbomStatusBadge host={host} mobile />
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <SbomExcludesBadge host={host} />
+                  <SbomStatusBadge host={host} mobile />
+                </div>
               </div>
               {host.lastCollectStatus === 'Failed' && host.lastCollectError && (
                 <p
@@ -349,9 +494,22 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                 <span>size: {formatBytes(host.compressedBytes)}</span>
                 <span>scanned: {formatRelativeTime(host.lastScannedAt)}</span>
               </div>
-              <div className="flex items-center justify-between pt-1">
+              <div className="flex items-center justify-between gap-2 pt-1">
                 <RoleGate requiredRole="Admin" mode="hide">
-                  <SbomToggle host={host} />
+                  <div className="flex items-center gap-2">
+                    <SbomToggle host={host} />
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="min-h-[44px] gap-1.5"
+                      onClick={() => setExcludeDialogHost(host)}
+                      title={`Edit custom SBOM exclude patterns for ${host.hostname}`}
+                      data-testid={`edit-sbom-excludes-${host.hostId}`}
+                    >
+                      <ListFilter className="h-3 w-3" />
+                      Excludes
+                    </Button>
+                  </div>
                 </RoleGate>
                 <RoleGate requiredRole="Operator" mode="hide">
                   {host.lastCollectStatus === 'Collecting' ? (
@@ -428,7 +586,10 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                     )}
                   </TableCell>
                   <TableCell>
-                    <SbomStatusBadge host={host} />
+                    <div className="flex flex-col items-start gap-1">
+                      <SbomStatusBadge host={host} />
+                      <SbomExcludesBadge host={host} />
+                    </div>
                   </TableCell>
                   <TableCell className="text-xs font-mono text-zinc-300">
                     {host.hasSbom ? host.packageCount : '—'}
@@ -449,35 +610,50 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                     </RoleGate>
                   </TableCell>
                   <TableCell className="text-right">
-                    <RoleGate requiredRole="Operator" mode="hide">
-                      {host.lastCollectStatus === 'Collecting' ? (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="h-8 gap-1.5 border-rose-800/60 text-rose-300 hover:bg-rose-950/40"
-                          disabled={cancelMutation.isPending}
-                          onClick={() => handleCancel(host)}
-                          title={`Cancel the SBOM collection running on ${host.hostname}`}
-                          data-testid={`cancel-sbom-${host.hostId}`}
-                        >
-                          <Square className="h-3 w-3" />
-                          Cancel
-                        </Button>
-                      ) : (
+                    <div className="flex items-center justify-end gap-2">
+                      <RoleGate requiredRole="Admin" mode="hide">
                         <Button
                           variant="outline"
                           size="sm"
                           className="h-8 gap-1.5"
-                          disabled={!host.sbomScanEnabled || collectMutation.isPending}
-                          onClick={() => handleCollect(host)}
-                          title={collectButtonTitle(host)}
-                          data-testid={`collect-sbom-${host.hostId}`}
+                          onClick={() => setExcludeDialogHost(host)}
+                          title={`Edit custom SBOM exclude patterns for ${host.hostname}`}
+                          data-testid={`edit-sbom-excludes-${host.hostId}`}
                         >
-                          <Radar className="h-3 w-3" />
-                          Collect
+                          <ListFilter className="h-3 w-3" />
+                          Excludes
                         </Button>
-                      )}
-                    </RoleGate>
+                      </RoleGate>
+                      <RoleGate requiredRole="Operator" mode="hide">
+                        {host.lastCollectStatus === 'Collecting' ? (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-8 gap-1.5 border-rose-800/60 text-rose-300 hover:bg-rose-950/40"
+                            disabled={cancelMutation.isPending}
+                            onClick={() => handleCancel(host)}
+                            title={`Cancel the SBOM collection running on ${host.hostname}`}
+                            data-testid={`cancel-sbom-${host.hostId}`}
+                          >
+                            <Square className="h-3 w-3" />
+                            Cancel
+                          </Button>
+                        ) : (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-8 gap-1.5"
+                            disabled={!host.sbomScanEnabled || collectMutation.isPending}
+                            onClick={() => handleCollect(host)}
+                            title={collectButtonTitle(host)}
+                            data-testid={`collect-sbom-${host.hostId}`}
+                          >
+                            <Radar className="h-3 w-3" />
+                            Collect
+                          </Button>
+                        )}
+                      </RoleGate>
+                    </div>
                   </TableCell>
                 </TableRow>
               ))}
@@ -495,6 +671,14 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
         the SHA-256-verified companion from the ControlPlane API when missing, and the API caches it
         centrally (no per-host internet egress required).
       </p>
+
+      {excludeDialogHost && (
+        <HostSbomExcludesDialog
+          host={excludeDialogHost}
+          onClose={() => setExcludeDialogHost(null)}
+          onNotice={(message) => showNotice(message, 6000)}
+        />
+      )}
     </div>
   )
 }

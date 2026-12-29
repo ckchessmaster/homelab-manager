@@ -175,8 +175,17 @@ public static class SecurityAuditEndpoints
             ISecurityAuditService service,
             CancellationToken ct) =>
         {
-            var settings = await service.UpdateSettingsAsync(request, ct);
-            return Results.Ok(settings);
+            try
+            {
+                var settings = await service.UpdateSettingsAsync(request, ct);
+                return Results.Ok(settings);
+            }
+            catch (ArgumentException ex)
+            {
+                // Validation failures (e.g. invalid SBOM exclude patterns) surface
+                // as 400 with the offending patterns instead of a 500.
+                return Results.BadRequest(new { message = ex.Message });
+            }
         }).RequireAuthorization(AuthConstants.RequireAdmin);
 
         return app;

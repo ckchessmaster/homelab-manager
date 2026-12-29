@@ -668,6 +668,15 @@ public class SecurityAuditService : ISecurityAuditService
                 SecurityAuditSettings.MinSbomScanTimeoutMinutes,
                 SecurityAuditSettings.MaxSbomScanTimeoutMinutes);
         }
+        if (request.SbomExtraExcludes is not null)
+        {
+            // Omitting the field leaves the persisted list untouched; an empty
+            // list explicitly clears it. Invalid patterns throw ArgumentException
+            // (the PUT endpoint maps it to HTTP 400 with the offending list).
+            settings.SbomExtraExcludes = SbomExcludePatternValidator
+                .ValidateOrThrow(request.SbomExtraExcludes, "global SBOM extra excludes")
+                .ToList();
+        }
 
         var entity = await db.SystemSettings.FirstOrDefaultAsync(s => s.Key == SecurityAuditSettings.SettingKey, ct);
         if (entity is null)
@@ -680,10 +689,11 @@ public class SecurityAuditService : ISecurityAuditService
         entity.UpdatedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(ct);
 
-        _logger.LogInformation("Security audit settings updated: Enabled={Enabled}, IntervalHours={Interval}, Notify={Notify}, MinSeverity={Min}, Sbom={Sbom}, K8sMisconfig={Misconfig}, Nvd={Nvd}, Msrc={Msrc}, KevResurface={Resurface}, SbomTimeoutMin={SbomTimeoutMin}",
+        _logger.LogInformation("Security audit settings updated: Enabled={Enabled}, IntervalHours={Interval}, Notify={Notify}, MinSeverity={Min}, Sbom={Sbom}, K8sMisconfig={Misconfig}, Nvd={Nvd}, Msrc={Msrc}, KevResurface={Resurface}, SbomTimeoutMin={SbomTimeoutMin}, SbomExcludes={SbomExcludes}",
             settings.Enabled, settings.IntervalHours, settings.NotifyCriticalHigh, settings.MinSeverityToReport,
             settings.EnableSbomScanning, settings.EnableK8sMisconfigScanning, settings.EnableNvdEnrichment,
-            settings.EnableMsrcEnrichment, settings.AutoResurfaceSuppressedOnKev, settings.SbomScanTimeoutMinutes);
+            settings.EnableMsrcEnrichment, settings.AutoResurfaceSuppressedOnKev, settings.SbomScanTimeoutMinutes,
+            settings.SbomExtraExcludes?.Count ?? 0);
 
         return ToDto(settings);
     }
@@ -703,7 +713,9 @@ public class SecurityAuditService : ISecurityAuditService
         SbomScanTimeoutMinutes: Math.Clamp(
             settings.SbomScanTimeoutMinutes,
             SecurityAuditSettings.MinSbomScanTimeoutMinutes,
-            SecurityAuditSettings.MaxSbomScanTimeoutMinutes));
+            SecurityAuditSettings.MaxSbomScanTimeoutMinutes),
+        // Legacy JSON rows predate the field: normalize null to an empty list.
+        SbomExtraExcludes: settings.SbomExtraExcludes ?? new List<string>());
 
     internal static async Task<SecurityAuditSettings> LoadSettingsAsync(ControlPlaneDbContext db, CancellationToken ct)
     {

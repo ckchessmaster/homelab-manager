@@ -161,4 +161,84 @@ test.describe('Security Audit View (desktop)', () => {
     // The PATCH mock returns the finding as Resolved; the sheet stays open with updated state.
     await expect(dialog).toBeVisible()
   })
+
+  test('edits per-host SBOM exclude patterns through the dialog', async ({ page }) => {
+    await page.getByRole('button', { name: /Security Audit/i }).first().click()
+    await page.getByTestId('security-tab-sboms').click()
+    await expect(page.getByTestId('host-sbom-panel')).toBeVisible()
+
+    // The seeded host shows its custom excludes badge.
+    const badge = page.getByTestId('sbom-excludes-badge-11111111-1111-1111-1111-111111111111')
+    await expect(badge).toHaveTextContent('1 exclude')
+
+    await page.getByTestId('edit-sbom-excludes-11111111-1111-1111-1111-111111111111').click()
+    const dialog = page.getByRole('dialog')
+    await expect(dialog).toBeVisible()
+
+    const textarea = dialog.getByTestId('host-sbom-excludes-textarea')
+    await expect(textarea).toHaveValue('./data/custom/**')
+
+    await textarea.fill('./data/custom/**\n./sessions/**')
+    await dialog.getByTestId('save-host-sbom-excludes').click()
+
+    // Dialog closes, notice displays, and the stateful mock badge follows the save.
+    await expect(dialog).toBeHidden()
+    await expect(
+      page.getByText(/Saved 2 custom exclude pattern\(s\) for k8s-control-01/)
+    ).toBeVisible()
+    await expect(page.getByTestId('sbom-excludes-badge-11111111-1111-1111-1111-111111111111')).toHaveTextContent(
+      '2 excludes'
+    )
+  })
+
+  test('rejects invalid per-host SBOM exclude patterns in the dialog', async ({ page }) => {
+    await page.getByRole('button', { name: /Security Audit/i }).first().click()
+    await page.getByTestId('security-tab-sboms').click()
+    await expect(page.getByTestId('host-sbom-panel')).toBeVisible()
+
+    await page.getByTestId('edit-sbom-excludes-11111111-1111-1111-1111-111111111111').click()
+    const dialog = page.getByRole('dialog')
+    await expect(dialog).toBeVisible()
+
+    await dialog.getByTestId('host-sbom-excludes-textarea').fill('/abs/path/**')
+    await dialog.getByTestId('save-host-sbom-excludes').click()
+
+    // Client-side validation blocks the PATCH: dialog stays open with the error.
+    await expect(dialog).toBeVisible()
+    await expect(dialog.getByTestId('host-sbom-excludes-error')).toContainText('/abs/path/**')
+  })
+})
+
+test.describe('Security audit settings (desktop)', () => {
+  test.beforeEach(async ({ page }) => {
+    await setupMockApi(page)
+    await mockSecurityApi(page)
+    await page.goto('/?tab=settings&settingsTab=security')
+  })
+
+  test('saves global extra SBOM exclude patterns', async ({ page }) => {
+    const textarea = page.getByTestId('input-sbom-extra-excludes')
+    await expect(textarea).toBeVisible()
+    // Prefilled from the stateful settings mock.
+    await expect(textarea).toHaveValue('./data/global/**')
+
+    await textarea.fill('./data/global/**\n./data/custom/**')
+    await page.getByRole('button', { name: /Save Settings/i }).click()
+
+    await expect(page.getByTestId('security-settings-notice')).toHaveText(
+      'Security audit settings saved.'
+    )
+  })
+
+  test('blocks invalid global extra SBOM exclude patterns', async ({ page }) => {
+    const textarea = page.getByTestId('input-sbom-extra-excludes')
+    await expect(textarea).toBeVisible()
+
+    await textarea.fill('/abs/path/**')
+    await page.getByRole('button', { name: /Save Settings/i }).click()
+
+    await expect(page.getByTestId('security-settings-notice')).toContainText(
+      'Invalid SBOM exclude pattern(s)'
+    )
+  })
 })

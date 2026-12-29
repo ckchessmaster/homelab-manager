@@ -29,6 +29,7 @@ import {
   type SecuritySummaryDto,
   type CreateSuppressionRuleRequest,
   type UpdateSuppressionRuleRequest,
+  type UpdateHostSbomSettingsPayload,
 } from '../../api/security'
 
 export const SECURITY_QUERY_KEY = ['security']
@@ -258,8 +259,9 @@ export function useCancelAllHostSboms() {
 export function useUpdateHostSbomSettings() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: ({ hostId, sbomScanEnabled }: { hostId: string; sbomScanEnabled: boolean }) =>
-      updateHostSbomSettings(hostId, sbomScanEnabled),
+    // Partial payload: only DEFINED fields are sent, so the scan toggle and
+    // the custom exclude patterns can be updated independently.
+    mutationFn: (payload: UpdateHostSbomSettingsPayload) => updateHostSbomSettings(payload),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: SECURITY_SBOMS_QUERY_KEY })
     },

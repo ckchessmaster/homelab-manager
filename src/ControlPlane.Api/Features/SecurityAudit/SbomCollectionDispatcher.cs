@@ -67,9 +67,10 @@ public interface ISbomCollectionDispatcher
 /// scope's DbContext would be disposed by the time the agent responds) and bounds
 /// each running collection with a timeout derived from the global
 /// <see cref="SecurityAuditSettings.SbomScanTimeoutMinutes"/> setting plus fixed
-/// headroom (cold-cache syft download + upload retries). The configured value is
-/// read AFTER the dispatch gate is acquired, so queued hosts always pick up the
-/// latest timeout tweak.
+/// headroom (cold-cache syft download + upload retries), and forwards the merged
+/// operator-configured excludes (global <see cref="SecurityAuditSettings.SbomExtraExcludes"/>
+/// + per-host patterns) as '--exclude' args. Both settings are read AFTER the
+/// dispatch gate is acquired, so queued hosts always pick up the latest tweaks.
 ///
 /// Concurrency is bounded by a dispatch gate sized to the SBOM upload throttle
 /// (<see cref="HostSbomEndpoints.UploadThrottleConcurrency"/>). The agent's
@@ -98,20 +99,36 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
     /// Computes the effective SBOM collection budget from the configured
     /// <see cref="SecurityAuditSettings.SbomScanTimeoutMinutes"/> value: clamps
     /// to [Min, Max] minutes, derives the dispatcher timeout (scan + headroom),
-    /// and builds the agent-side '--timeout-seconds' args. Older agents ignore
-    /// the args and keep their compiled-in timeout (backward compatible wire).
+    /// and builds the agent-side '--timeout-seconds' args plus repeatable
+    /// '--exclude &lt;pattern&gt;' args for the merged operator-configured
+    /// excludes (global + per-host, already validated/deduplicated by the
+    /// caller). Older agents ignore unknown args and keep their compiled-in
+    /// excludes/timeout (backward compatible wire).
     /// </summary>
-    internal static (TimeSpan ScanTimeout, TimeSpan DispatcherTimeout, string[] Args) BuildCommandBudget(int configuredMinutes)
+    internal static (TimeSpan ScanTimeout, TimeSpan DispatcherTimeout, string[] Args) BuildCommandBudget(
+        int configuredMinutes,
+        IEnumerable<string>? extraExcludes = null)
     {
         var clamped = Math.Clamp(
             configuredMinutes,
             SecurityAuditSettings.MinSbomScanTimeoutMinutes,
             SecurityAuditSettings.MaxSbomScanTimeoutMinutes);
         var scanTimeout = TimeSpan.FromMinutes(clamped);
-        return (
-            scanTimeout,
-            scanTimeout + CollectionHeadroom,
-            ["--timeout-seconds", ((int)scanTimeout.TotalSeconds).ToString(CultureInfo.InvariantCulture)]);
+        var args = new List<string>
+        {
+            "--timeout-seconds",
+            ((int)scanTimeout.TotalSeconds).ToString(CultureInfo.InvariantCulture),
+        };
+        foreach (var pattern in extraExcludes ?? Enumerable.Empty<string>())
+        {
+            if (string.IsNullOrWhiteSpace(pattern))
+            {
+                continue;
+            }
+            args.Add("--exclude");
+            args.Add(pattern);
+        }
+        return (scanTimeout, scanTimeout + CollectionHeadroom, args.ToArray());
     }
 
     /// <summary>
@@ -243,11 +260,12 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
                     return;
                 }
 
-                // Read the timeout setting AFTER acquiring the gate so queued
-                // hosts pick up any tweak made while they were waiting. A transient
-                // DB hiccup must never block dispatch: fall back to the default.
-                var configuredMinutes = await ReadSbomScanTimeoutMinutesAsync();
-                var budget = BuildCommandBudget(configuredMinutes);
+                // Read the timeout + exclude settings AFTER acquiring the gate so
+                // queued hosts pick up any tweak made while they were waiting. A
+                // transient DB hiccup must never block dispatch: fall back to the
+                // defaults (the agent keeps its compiled-in excludes).
+                var (configuredMinutes, extraExcludes) = await ReadCollectionExcludesAsync(hostId);
+                var budget = BuildCommandBudget(configuredMinutes, extraExcludes);
                 dispatcherTimeout = budget.DispatcherTimeout;
 
                 using var timeoutCts = new CancellationTokenSource(budget.DispatcherTimeout);
@@ -520,25 +538,49 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
     }
 
     /// <summary>
-    /// Loads the configured SBOM scan timeout (minutes) from
-    /// <see cref="SecurityAuditSettings"/> in a fresh DI scope. Falls back to
-    /// <see cref="SecurityAuditSettings.DefaultSbomScanTimeoutMinutes"/> on any
-    /// read error so a transient DB hiccup never blocks dispatch.
+    /// Loads the configured SBOM scan timeout (minutes) AND the merged
+    /// operator-configured excludes — global
+    /// <see cref="SecurityAuditSettings.SbomExtraExcludes"/> followed by the
+    /// target host's per-host patterns — in one fresh DI scope. Both lists are
+    /// defensively re-validated (hand-edited DB rows must never produce a
+    /// command syft rejects), deduplicated order-preservingly, and capped at
+    /// <see cref="SbomExcludePatternValidator.MaxMergedPatterns"/>. Falls back
+    /// to the default timeout with NO excludes on any read error so a transient
+    /// DB hiccup never blocks dispatch (the agent keeps its compiled-in
+    /// static + /proc/mounts excludes).
     /// </summary>
-    private async Task<int> ReadSbomScanTimeoutMinutesAsync()
+    private async Task<(int ConfiguredMinutes, IReadOnlyList<string> ExtraExcludes)> ReadCollectionExcludesAsync(Guid hostId)
     {
         try
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
             var settings = await SecurityAuditService.LoadSettingsAsync(db, CancellationToken.None);
-            return settings.SbomScanTimeoutMinutes;
+
+            var hostPatternsJson = await db.Hosts
+                .AsNoTracking()
+                .Where(h => h.Id == hostId)
+                .Select(h => h.Agent.SbomExcludePatternsJson)
+                .FirstOrDefaultAsync();
+
+            var (globalNormalized, _) = SbomExcludePatternValidator.Validate(settings.SbomExtraExcludes);
+            var hostPatterns = SbomExcludePatternValidator.DeserializePatterns(hostPatternsJson);
+            var (hostNormalized, _) = SbomExcludePatternValidator.Validate(hostPatterns);
+
+            var merged = globalNormalized
+                .Concat(hostNormalized)
+                .Distinct(StringComparer.Ordinal)
+                .Take(SbomExcludePatternValidator.MaxMergedPatterns)
+                .ToList();
+
+            return (settings.SbomScanTimeoutMinutes, merged);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Could not load SBOM scan timeout setting; using default of {Default} minutes.",
-                SecurityAuditSettings.DefaultSbomScanTimeoutMinutes);
-            return SecurityAuditSettings.DefaultSbomScanTimeoutMinutes;
+            _logger.LogWarning(ex,
+                "Could not load SBOM timeout/exclude settings for host {HostId}; dispatching with defaults (agent compiled-in excludes only).",
+                hostId);
+            return (SecurityAuditSettings.DefaultSbomScanTimeoutMinutes, Array.Empty<string>());
         }
     }
 

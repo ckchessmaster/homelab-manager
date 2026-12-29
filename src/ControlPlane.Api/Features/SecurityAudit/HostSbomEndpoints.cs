@@ -187,7 +187,8 @@ public static class HostSbomEndpoints
                     h.Agent.SyftVersion,
                     h.Agent.LastSbomCollectAttemptAt,
                     h.Agent.LastSbomCollectStatus,
-                    h.Agent.LastSbomCollectError
+                    h.Agent.LastSbomCollectError,
+                    h.Agent.SbomExcludePatternsJson
                 })
                 .ToListAsync(ct);
 
@@ -226,7 +227,8 @@ public static class HostSbomEndpoints
                         Sha256: sbom.Sha256,
                         LastCollectAttemptAt: h.LastSbomCollectAttemptAt,
                         LastCollectStatus: h.LastSbomCollectStatus,
-                        LastCollectError: h.LastSbomCollectError)
+                        LastCollectError: h.LastSbomCollectError,
+                        SbomExcludePatterns: SbomExcludePatternValidator.DeserializePatterns(h.SbomExcludePatternsJson))
                     : new HostSbomStatusDto(
                         HostId: h.Id,
                         Hostname: h.Hostname,
@@ -242,7 +244,8 @@ public static class HostSbomEndpoints
                         Sha256: null,
                         LastCollectAttemptAt: h.LastSbomCollectAttemptAt,
                         LastCollectStatus: h.LastSbomCollectStatus,
-                        LastCollectError: h.LastSbomCollectError))
+                        LastCollectError: h.LastSbomCollectError,
+                        SbomExcludePatterns: SbomExcludePatternValidator.DeserializePatterns(h.SbomExcludePatternsJson)))
                 .ToList();
 
             return Results.Ok(new HostSbomListDto(dtos));
@@ -377,7 +380,7 @@ public static class HostSbomEndpoints
             return Results.Ok(new CancelSbomAllResponse(cancelled, message));
         });
 
-        // --- Admin: per-host SBOM toggle ---
+        // --- Admin: per-host SBOM settings (scan toggle + custom exclude patterns) ---
         app.MapPatch("/api/v1/hosts/{hostId:guid}/sbom-settings", async (
             Guid hostId,
             UpdateHostSbomSettingsRequest request,
@@ -390,10 +393,44 @@ public static class HostSbomEndpoints
                 return Results.NotFound(new { message = $"Host '{hostId}' not found." });
             }
 
-            host.Agent.SbomScanEnabled = request.SbomScanEnabled;
+            // Partial-update semantics: omitting SbomScanEnabled leaves the toggle
+            // untouched, omitting SbomExcludePatterns leaves the custom excludes
+            // untouched, and an EMPTY exclude list explicitly clears them.
+            if (request.SbomScanEnabled.HasValue)
+            {
+                host.Agent.SbomScanEnabled = request.SbomScanEnabled.Value;
+            }
+
+            if (request.SbomExcludePatterns is not null)
+            {
+                var (normalized, invalid) = SbomExcludePatternValidator.Validate(request.SbomExcludePatterns);
+                if (invalid.Count > 0)
+                {
+                    return Results.BadRequest(new
+                    {
+                        message = $"Invalid SBOM exclude pattern(s) for this host: {string.Join(", ", invalid)}. " +
+                            "Patterns must be scan-root relative globs starting with './', '*/', or '**/' (forward slashes; no drive letters).",
+                        invalidPatterns = invalid,
+                    });
+                }
+                if (normalized.Count > SbomExcludePatternValidator.MaxPatternsPerScope)
+                {
+                    return Results.BadRequest(new
+                    {
+                        message = $"Too many SBOM exclude patterns for this host: {normalized.Count} (max {SbomExcludePatternValidator.MaxPatternsPerScope}).",
+                    });
+                }
+                host.Agent.SbomExcludePatternsJson = SbomExcludePatternValidator.SerializePatterns(normalized);
+            }
+
             await db.SaveChangesAsync(ct);
 
-            return Results.Ok(new { hostId, sbomScanEnabled = host.Agent.SbomScanEnabled });
+            return Results.Ok(new
+            {
+                hostId,
+                sbomScanEnabled = host.Agent.SbomScanEnabled,
+                sbomExcludePatterns = SbomExcludePatternValidator.DeserializePatterns(host.Agent.SbomExcludePatternsJson),
+            });
         }).RequireAuthorization(AuthConstants.RequireAdmin);
 
         return app;

@@ -905,11 +905,190 @@ describe('SecurityAuditView', () => {
     await waitFor(() => expect(securityApi.collectHostSbom).toHaveBeenCalledWith('host-1'))
     expect(await within(sbomPanel).findByText(/SBOM collection dispatched to kube-host-01/)).toBeInTheDocument()
 
-    // Toggle -> PATCH with the flipped value.
+    // Toggle -> PATCH with ONLY the flipped value (custom excludes untouched).
     fireEvent.click(within(sbomPanel).getByTestId('sbom-toggle-host-1'))
     await waitFor(() =>
-      expect(securityApi.updateHostSbomSettings).toHaveBeenCalledWith('host-1', false)
+      expect(securityApi.updateHostSbomSettings).toHaveBeenCalledWith({
+        hostId: 'host-1',
+        sbomScanEnabled: false,
+      })
     )
+  })
+
+  // -----------------------------------------------------------------
+  // Configurable SBOM exclude patterns (per-host dialog + badges)
+  // -----------------------------------------------------------------
+
+  const SBOM_HOST_BASE = {
+    hostId: 'host-1',
+    hostname: 'kube-host-01',
+    friendlyName: 'kube-host-01',
+    sbomScanEnabled: true,
+    syftVersion: '1.58.0',
+    hasSbom: true,
+    packageCount: 10,
+    compressedBytes: 1024,
+    uncompressedBytes: 4096,
+    uploadedAt: new Date().toISOString(),
+    lastScannedAt: new Date().toISOString(),
+    sha256: 'abc',
+    lastCollectStatus: 'Succeeded' as const,
+    lastCollectError: null,
+  }
+
+  async function openSbomsTab() {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('security-tab-sboms'))
+    const panel = await screen.findByTestId('host-sbom-panel')
+    // Wait for the SBOMs query to resolve so the host rows are rendered.
+    await within(panel).findAllByTestId('sbom-host-row')
+    return panel
+  }
+
+  it('renders the excludes badge only when a host has custom patterns', async () => {
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [
+        { ...SBOM_HOST_BASE },
+        { ...SBOM_HOST_BASE, hostId: 'host-2', hostname: 'kube-host-02', sbomExcludePatterns: ['./data/custom/**'] },
+      ],
+    })
+
+    const sbomPanel = await openSbomsTab()
+
+    expect(within(sbomPanel).queryByTestId('sbom-excludes-badge-host-1')).not.toBeInTheDocument()
+    expect(within(sbomPanel).getByTestId('sbom-excludes-badge-host-2')).toHaveTextContent('1 exclude')
+  })
+
+  it('saves edited per-host exclude patterns through the dialog', async () => {
+    // First list fetch: no custom excludes. After the save the invalidated
+    // refetch returns the persisted patterns (badge must appear immediately).
+    vi.mocked(securityApi.fetchHostSboms)
+      .mockResolvedValueOnce({ hosts: [{ ...SBOM_HOST_BASE }] })
+      .mockResolvedValue({
+        hosts: [{ ...SBOM_HOST_BASE, sbomExcludePatterns: ['./data/custom/**', './sessions/**'] }],
+      })
+    vi.mocked(securityApi.updateHostSbomSettings).mockResolvedValue({
+      hostId: 'host-1',
+      sbomScanEnabled: true,
+      sbomExcludePatterns: ['./data/custom/**', './sessions/**'],
+    })
+
+    const sbomPanel = await openSbomsTab()
+    fireEvent.click(within(sbomPanel).getByTestId('edit-sbom-excludes-host-1'))
+
+    const dialog = await screen.findByRole('dialog')
+    const textarea = within(dialog).getByTestId('host-sbom-excludes-textarea')
+    expect(textarea).toHaveValue('')
+
+    fireEvent.change(textarea, { target: { value: './data/custom/**\n./sessions/**\n\n' } })
+    fireEvent.click(within(dialog).getByTestId('save-host-sbom-excludes'))
+
+    await waitFor(() =>
+      expect(securityApi.updateHostSbomSettings).toHaveBeenCalledWith({
+        hostId: 'host-1',
+        sbomExcludePatterns: ['./data/custom/**', './sessions/**'],
+      })
+    )
+    // Dialog closes, notice displays, badge updates from the refetch.
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(await within(sbomPanel).findByTestId('sbom-excludes-badge-host-1')).toHaveTextContent('2 excludes')
+    expect(await within(sbomPanel).findByText(/Saved 2 custom exclude pattern\(s\) for kube-host-01/)).toBeInTheDocument()
+  })
+
+  it('clears per-host exclude patterns with an empty list', async () => {
+    vi.mocked(securityApi.fetchHostSboms)
+      .mockResolvedValueOnce({
+        hosts: [{ ...SBOM_HOST_BASE, sbomExcludePatterns: ['./data/custom/**'] }],
+      })
+      .mockResolvedValue({ hosts: [{ ...SBOM_HOST_BASE }] })
+    vi.mocked(securityApi.updateHostSbomSettings).mockResolvedValue({
+      hostId: 'host-1',
+      sbomScanEnabled: true,
+      sbomExcludePatterns: [],
+    })
+
+    const sbomPanel = await openSbomsTab()
+    expect(within(sbomPanel).getByTestId('sbom-excludes-badge-host-1')).toHaveTextContent('1 exclude')
+
+    fireEvent.click(within(sbomPanel).getByTestId('edit-sbom-excludes-host-1'))
+    const dialog = await screen.findByRole('dialog')
+    const textarea = within(dialog).getByTestId('host-sbom-excludes-textarea')
+    expect(textarea).toHaveValue('./data/custom/**')
+
+    fireEvent.change(textarea, { target: { value: '' } })
+    fireEvent.click(within(dialog).getByTestId('save-host-sbom-excludes'))
+
+    await waitFor(() =>
+      expect(securityApi.updateHostSbomSettings).toHaveBeenCalledWith({
+        hostId: 'host-1',
+        sbomExcludePatterns: [],
+      })
+    )
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    await waitFor(() =>
+      expect(within(sbomPanel).queryByTestId('sbom-excludes-badge-host-1')).not.toBeInTheDocument()
+    )
+  })
+
+  it('rejects invalid per-host exclude patterns inside the dialog', async () => {
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({ hosts: [{ ...SBOM_HOST_BASE }] })
+
+    const sbomPanel = await openSbomsTab()
+    fireEvent.click(within(sbomPanel).getByTestId('edit-sbom-excludes-host-1'))
+
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.change(within(dialog).getByTestId('host-sbom-excludes-textarea'), {
+      target: { value: './ok/**\n/abs/path/**' },
+    })
+    fireEvent.click(within(dialog).getByTestId('save-host-sbom-excludes'))
+
+    // Client-side validation blocks the PATCH and keeps the dialog open.
+    expect(securityApi.updateHostSbomSettings).not.toHaveBeenCalled()
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    const error = within(dialog).getByTestId('host-sbom-excludes-error')
+    expect(error).toHaveTextContent('/abs/path/**')
+  })
+
+  it('cancels the per-host exclude edit without patching', async () => {
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [{ ...SBOM_HOST_BASE, sbomExcludePatterns: ['./seeded/**'] }],
+    })
+
+    const sbomPanel = await openSbomsTab()
+    fireEvent.click(within(sbomPanel).getByTestId('edit-sbom-excludes-host-1'))
+
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.change(within(dialog).getByTestId('host-sbom-excludes-textarea'), {
+      target: { value: './draft/**' },
+    })
+    fireEvent.click(within(dialog).getByTestId('cancel-host-sbom-excludes'))
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(securityApi.updateHostSbomSettings).not.toHaveBeenCalled()
+  })
+
+  it('hides the per-host Excludes editor for non-Admin roles', async () => {
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({ hosts: [{ ...SBOM_HOST_BASE }] })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider value={createMockAuth(['Viewer'])}>
+          <SecurityAuditView />
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    )
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('security-tab-sboms'))
+
+    const sbomPanel = await screen.findByTestId('host-sbom-panel')
+    // RoleGate mode="hide": the Admin-only editor button is absent for Viewers.
+    expect(within(sbomPanel).queryByTestId('edit-sbom-excludes-host-1')).not.toBeInTheDocument()
+    // The Operator collect action is absent too (Viewer), proving gating works.
+    expect(within(sbomPanel).queryByTestId('collect-sbom-host-1')).not.toBeInTheDocument()
   })
 
   it('captures an ignore reason and submits it with the status change', async () => {
@@ -1147,6 +1326,7 @@ describe('SecurityAuditSettingsCard', () => {
         enableMsrcEnrichment: true,
         autoResurfaceSuppressedOnKev: true,
         sbomScanTimeoutMinutes: 15,
+        sbomExtraExcludes: [],
       })
     )
     expect(await screen.findByText('Security audit settings saved.')).toBeInTheDocument()
@@ -1212,6 +1392,66 @@ describe('SecurityAuditSettingsCard', () => {
         expect.objectContaining({ sbomScanTimeoutMinutes: 15 })
       )
     )
+  })
+
+  it('saves edited global extra SBOM exclude patterns', async () => {
+    vi.mocked(securityApi.fetchSecurityAuditSettings).mockResolvedValue({
+      enabled: true,
+      intervalHours: 24,
+      notifyCriticalHigh: true,
+      minSeverityToReport: 'Low',
+      sbomScanTimeoutMinutes: 15,
+      sbomExtraExcludes: ['./seeded/**'],
+    })
+
+    renderWithProviders(<SecurityAuditSettingsCard />)
+
+    const textarea = await screen.findByTestId('input-sbom-extra-excludes')
+    expect(textarea).toHaveValue('./seeded/**')
+
+    // One glob per line; blank lines and surrounding whitespace are dropped.
+    fireEvent.change(textarea, { target: { value: './seeded/**\n./data/custom/**\n\n' } })
+    fireEvent.click(screen.getByRole('button', { name: /Save Settings/i }))
+
+    await waitFor(() =>
+      expect(securityApi.updateSecurityAuditSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sbomExtraExcludes: ['./seeded/**', './data/custom/**'],
+        })
+      )
+    )
+    expect(await screen.findByText('Security audit settings saved.')).toBeInTheDocument()
+  })
+
+  it('blocks saving invalid global extra SBOM exclude patterns', async () => {
+    renderWithProviders(<SecurityAuditSettingsCard />)
+
+    const textarea = await screen.findByTestId('input-sbom-extra-excludes')
+    fireEvent.change(textarea, { target: { value: '/abs/path/**\nC:\\foo\\**' } })
+    fireEvent.click(screen.getByRole('button', { name: /Save Settings/i }))
+
+    // Client-side validation blocks the request entirely (persisted value untouched).
+    expect(securityApi.updateSecurityAuditSettings).not.toHaveBeenCalled()
+    const notice = await screen.findByTestId('security-settings-notice')
+    expect(notice).toHaveTextContent('Invalid SBOM exclude pattern(s)')
+    expect(notice).toHaveTextContent('/abs/path/**')
+    expect(notice).toHaveTextContent('C:/foo/**')
+  })
+
+  it('disables the global excludes textarea for Operator role (requires Admin)', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider value={createMockAuth(['Operator'])}>
+          <SecurityAuditSettingsCard />
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    )
+
+    const textarea = await screen.findByTestId('input-sbom-extra-excludes')
+    expect(textarea.closest('[title*="Requires Admin"]')).toBeInTheDocument()
   })
 })
 describe('VulnerabilityInspectorSheet transient state across refetches', () => {

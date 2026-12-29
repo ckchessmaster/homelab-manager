@@ -73,10 +73,24 @@ func TestSelectExcludesAndSource(t *testing.T) {
 	for _, expected := range []string{
 		"./proc/**", "./sys/**", "./var/lib/docker/**", "**/.cache/**",
 		"./var/lib/lxcfs/**", "./var/lib/vz/**",
+		// Whole kubelet tree (pods + CSI plugin globalmounts) and custom data
+		// roots (kube-host-02 keeps containerd/kubelet/Longhorn under /data).
+		"./var/lib/kubelet/**",
+		"./data/kubelet/**",
+		"./data/containerd/**",
+		"./data/docker/**",
+		"./data/longhorn/**",
+		"./var/lib/longhorn/**",
+		"**/kubelet/pods/**",
+		"**/kubelet/plugins/**",
 	} {
 		if !strings.Contains(joined, expected) {
 			t.Errorf("expected unix excludes to contain %q", expected)
 		}
+	}
+	// The narrower pods-only kubelet pattern was replaced by the whole tree.
+	if strings.Contains(joined, "./var/lib/kubelet/pods/**") {
+		t.Error("expected the kubelet exclude to cover the whole tree, not just pods/")
 	}
 
 	win := SelectExcludes("windows")
@@ -97,6 +111,13 @@ func TestSelectExcludesAndSource(t *testing.T) {
 		"./Users/All Users/**",
 		"./Users/Default User/**",
 		"./Program Files/WindowsApps/**",
+		// AgentMesh workspaces (restricted ACLs + large session clones) and
+		// bulk non-software workstation directories.
+		"./AgentMesh/workspaces/**",
+		"./XboxGames/**",
+		"./SWSetup/**",
+		"./ProgramData/Docker/**",
+		"./ProgramData/containerd/**",
 		// Heavy per-user caches.
 		"**/AppData/Local/Temp/**",
 		"**/AppData/Local/Microsoft/**",
@@ -181,6 +202,276 @@ func TestTailForError(t *testing.T) {
 	}
 	if !strings.HasSuffix(got, "TAIL") {
 		t.Error("expected tail to preserve the end of the string")
+	}
+}
+
+// TestTailForErrorLineAlignment verifies the tail skips a PARTIAL leading line
+// (advancing past the first newline within the tail) so diagnostics never begin
+// with a truncated word — the frozen-tail screenshots showed fragments like
+// "ount/sessions/..." and "emini: Access is denied.".
+func TestTailForErrorLineAlignment(t *testing.T) {
+	// Partial leading line + a complete line after the newline: keep the
+	// complete line only.
+	s := strings.Repeat("y", 200) + "\nTAIL-LINE\n"
+	if got := tailForError(s, 30); got != "TAIL-LINE\n" {
+		t.Errorf("expected line-aligned tail %q, got %q", "TAIL-LINE\n", got)
+	}
+
+	// No newline inside the tail: the raw bounded slice is kept as-is.
+	s2 := strings.Repeat("z", 200) + "END"
+	if got := tailForError(s2, 10); got != "zzzzzzzEND" {
+		t.Errorf("expected raw tail without newline alignment, got %q", got)
+	}
+
+	// Tail already ends on a complete line (trailing newline): unchanged.
+	s3 := strings.Repeat("q", 100) + "LAST\n"
+	if got := tailForError(s3, 10); got != "qqqqqLAST\n" {
+		t.Errorf("expected complete-line tail unchanged, got %q", got)
+	}
+}
+
+// TestTailBuffer verifies the fixed-capacity ring buffer that replaces the old
+// bounded LimitReader stderr drain: Write always consumes everything (the
+// io.Copy pipe-drain contract that prevents the syft stderr deadlock) and the
+// buffer retains the MOST RECENT capacity bytes across wrapping writes.
+func TestTailBuffer(t *testing.T) {
+	const capacity = 4096
+
+	// Single write larger than capacity: retains its final capacity bytes and
+	// reports full consumption.
+	tb := newTailBuffer(capacity)
+	big := make([]byte, capacity*2+7)
+	for i := range big {
+		big[i] = byte('A' + i%26)
+	}
+	n, err := tb.Write(big)
+	if n != len(big) || err != nil {
+		t.Fatalf("Write(big) = (%d, %v), want (%d, nil)", n, err, len(big))
+	}
+	if want := string(big[len(big)-capacity:]); tb.String() != want {
+		t.Error("oversized write did not retain the final capacity bytes")
+	}
+
+	// Continuous small writes past capacity wrap the ring and drop the oldest.
+	tb2 := newTailBuffer(64)
+	payload := []byte("0123456789")
+	var all []byte
+	for i := 0; i < 100; i++ {
+		n, err := tb2.Write(payload)
+		if n != len(payload) || err != nil {
+			t.Fatalf("Write #%d = (%d, %v), want full consumption", i, n, err)
+		}
+		all = append(all, payload...)
+	}
+	if want := string(all[len(all)-64:]); tb2.String() != want {
+		t.Errorf("ring tail mismatch:\ngot:  %q\nwant: %q", tb2.String(), want)
+	}
+
+	// Writes straddling the ring boundary stay in write order.
+	tb3 := newTailBuffer(16)
+	if _, err := tb3.Write([]byte("0123456789abcde")); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	if _, err := tb3.Write([]byte("XYZ")); err != nil {
+		t.Fatalf("wrapping write: %v", err)
+	}
+	if got, want := tb3.String(), "23456789abcdeXYZ"; got != want {
+		t.Errorf("wrapped tail = %q, want %q", got, want)
+	}
+
+	// Empty writes are no-ops.
+	tb4 := newTailBuffer(8)
+	if n, err := tb4.Write(nil); n != 0 || err != nil {
+		t.Errorf("Write(nil) = (%d, %v), want (0, nil)", n, err)
+	}
+	if tb4.String() != "" {
+		t.Errorf("expected empty buffer, got %q", tb4.String())
+	}
+}
+
+// TestParseExcludeArgs covers the dispatcher-provided '--exclude' arg parsing:
+// spaced and '=' forms, repeatable flags interleaved with other args, blank
+// values skipped, and no --exclude args at all (older dispatchers).
+func TestParseExcludeArgs(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		expected []string
+	}{
+		{"no args", nil, nil},
+		{"timeout only", []string{"--timeout-seconds", "900"}, nil},
+		{"spaced form", []string{"--exclude", "./data/custom/**"}, []string{"./data/custom/**"}},
+		{"equals form", []string{"--exclude=./data/custom/**"}, []string{"./data/custom/**"}},
+		{
+			"repeatable mixed with timeout",
+			[]string{"--timeout-seconds", "900", "--exclude", "./a/**", "--exclude=b/**"},
+			[]string{"./a/**", "b/**"},
+		},
+		// The spaced form consumes the next token as its value: a blank value
+		// is skipped (not treated as a pattern), and a LATER valid --exclude
+		// still parses.
+		{"blank value skipped", []string{"--exclude", "./ok/**", "--exclude", "   "}, []string{"./ok/**"}},
+		{"trailing flag without value", []string{"--exclude"}, nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ParseExcludeArgs(tt.args)
+			if len(got) != len(tt.expected) {
+				t.Fatalf("ParseExcludeArgs(%v) = %v, want %v", tt.args, got, tt.expected)
+			}
+			for i := range got {
+				if got[i] != tt.expected[i] {
+					t.Errorf("ParseExcludeArgs(%v)[%d] = %q, want %q", tt.args, i, got[i], tt.expected[i])
+				}
+			}
+		})
+	}
+}
+
+// TestValidateExcludePattern covers normalization (trim + backslash conversion)
+// and the syft resolver rejections (absolute paths, drive letters, control
+// characters, missing './', '*/', '**/' prefix).
+func TestValidateExcludePattern(t *testing.T) {
+	// Normalization: trimmed + backslashes converted to forward slashes.
+	if got, err := ValidateExcludePattern(`  .\data\custom\**  `); err != nil || got != "./data/custom/**" {
+		t.Errorf("ValidateExcludePattern(backslash form) = (%q, %v), want (./data/custom/**, nil)", got, err)
+	}
+
+	// Valid prefixes pass through unchanged.
+	for _, p := range []string{"./a/**", "*/tmp/**", "**/node_modules/**"} {
+		if got, err := ValidateExcludePattern(p); err != nil || got != p {
+			t.Errorf("ValidateExcludePattern(%q) = (%q, %v), want unchanged", p, got, err)
+		}
+	}
+
+	invalid := []string{
+		"",            // empty
+		"   ",         // blank after trim
+		"/proc/**",    // absolute (syft rejects with "invalid exclusion pattern(s)")
+		`C:\foo\**`,   // drive letter -> colon after normalization
+		"./a\x00b/**", // embedded NUL control character
+		"var/lib/**",  // missing required './', '*/', '**/' prefix
+	}
+	for _, p := range invalid {
+		if _, err := ValidateExcludePattern(p); err == nil {
+			t.Errorf("expected %q to be rejected", p)
+		}
+	}
+}
+
+// TestMergedExcludes verifies the merge pipeline: static per-OS excludes first,
+// then validated operator extras, duplicates dropped, and invalid patterns
+// warned via a stderr frame WITHOUT aborting the scan.
+func TestMergedExcludes(t *testing.T) {
+	static := SelectExcludes(runtime.GOOS)
+	dupCandidate := static[0] // already in the static list (same OS in-test)
+
+	c := &Collector{
+		ExtraExcludes: []string{
+			dupCandidate,       // duplicate of a static entry: dropped
+			"./data/custom/**", // new valid pattern: appended once
+			"/absolute/**",     // invalid: warned + skipped
+		},
+	}
+
+	var frames []string
+	merged := c.mergedExcludes(func(streamType, line string) {
+		frames = append(frames, streamType+": "+line)
+	})
+
+	// Static excludes come first, in order.
+	for i, pattern := range static {
+		if i >= len(merged) || merged[i] != pattern {
+			t.Fatalf("merged excludes do not start with the static list at %d: %v", i, merged)
+		}
+	}
+
+	// Duplicates appear exactly once; valid extras are appended after statics.
+	dupCount := 0
+	customCount := 0
+	for _, m := range merged {
+		if m == dupCandidate {
+			dupCount++
+		}
+		if m == "./data/custom/**" {
+			customCount++
+		}
+	}
+	if dupCount != 1 {
+		t.Errorf("expected %q exactly once in merged excludes, got %d occurrences", dupCandidate, dupCount)
+	}
+	if customCount != 1 {
+		t.Errorf("expected valid extra exactly once, got %d occurrences", customCount)
+	}
+
+	// Invalid pattern: warned on stderr, never added.
+	joined := strings.Join(frames, "\n")
+	if !strings.Contains(joined, "stderr:") || !strings.Contains(joined, "/absolute/**") {
+		t.Errorf("expected a stderr warning for the invalid pattern, got frames: %s", joined)
+	}
+	for _, m := range merged {
+		if m == "/absolute/**" {
+			t.Fatal("invalid pattern leaked into the merged exclude list")
+		}
+	}
+}
+
+// fakeSyftChattyMode env var: when set on the (re-executed) test binary, it
+// acts as a chatty fake syft — >250 KiB of WARN lines on stderr before the
+// SBOM on stdout. Using the compiled test binary as the "fake syft" keeps the
+// stderr-drain regression test runnable on EVERY platform (the POSIX-script
+// fakes elsewhere in this package cannot exec on Windows).
+const fakeSyftChattyMode = "SBOM_TEST_FAKE_SYFT_MODE"
+
+// TestMain intercepts the re-executed test binary's chatty fake-syft mode
+// BEFORE the testing framework parses the syft-style CLI args ("scan", ...).
+func TestMain(m *testing.M) {
+	if os.Getenv(fakeSyftChattyMode) == "chatty-stderr" {
+		// os.Args: [testBinary, "scan", <source>, "-o", "cyclonedx-json", ...]
+		for i := 0; i < 3000; i++ {
+			fmt.Fprintf(os.Stderr,
+				"WARN unable to access path=/var/lib/kubelet/pods/%d/volume-subpaths/filler-data-line-padding\n", i)
+		}
+		fmt.Fprint(os.Stderr, "WARN FINAL-STDERR-TAIL-MARKER\n")
+		fmt.Print(`{"bomFormat":"CycloneDX","components":[]}`)
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// TestScanToTempFileDrainsLargeStderr is the regression test for the stderr
+// pipe deadlock that froze SBOM collection on CHLOES-LAPTOP and kube-host-02:
+// a fake syft emitting FAR more than the old 64 KiB LimitReader drain budget
+// must complete (the continuous tailBuffer drain never lets the OS pipe fill),
+// and the retained diagnostic must be the actual FINAL stderr lines, bounded
+// by the tail capacity.
+func TestScanToTempFileDrainsLargeStderr(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("failed to resolve test executable: %v", err)
+	}
+	t.Setenv(fakeSyftChattyMode, "chatty-stderr")
+
+	c := &Collector{Timeout: 30 * time.Second, SyftPath: exe}
+	tmpPath, _, _, stderrText, err := c.scanToTempFile(
+		context.Background(), exe, "dir:/", nil, 1024*1024)
+	if err != nil {
+		t.Fatalf("scanToTempFile deadlocked or failed on chatty stderr: %v", err)
+	}
+	_ = os.Remove(tmpPath)
+
+	// The retained diagnostic is bounded by the tail capacity ...
+	if len(stderrText) > tailBufferSize {
+		t.Errorf("stderr text exceeds tail capacity: %d > %d", len(stderrText), tailBufferSize)
+	}
+	// ... is actually the TAIL (the final marker line survives, not the first
+	// 64 KiB of early WARN lines), and proves the drain continued past capacity.
+	if !strings.Contains(stderrText, "FINAL-STDERR-TAIL-MARKER") {
+		t.Errorf("final stderr line lost (drain regression); tail: %q", tailForError(stderrText, 200))
+	}
+	if len(stderrText) < tailBufferSize-1024 {
+		t.Errorf("expected the tail to retain ~%d bytes of the >250 KiB stderr, got %d", tailBufferSize, len(stderrText))
 	}
 }
 

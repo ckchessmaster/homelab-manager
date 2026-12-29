@@ -49,6 +49,16 @@ public class AgentState
     public bool SbomScanEnabled { get; set; } = true;
 
     /// <summary>
+    /// Operator-configured syft --exclude patterns for THIS host only (JSON array
+    /// string, e.g. '["./data/custom/**"]'; null when unset). The dispatcher
+    /// merges them with the global SecurityAuditSettings.SbomExtraExcludes and
+    /// the agent's static per-OS + /proc/mounts excludes at collect_sbom time.
+    /// Stored as a JSON string column (not a provider-specific array type) so
+    /// Cluster (PostgreSQL) and Standby (SQLite) modes share the schema.
+    /// </summary>
+    public string? SbomExcludePatternsJson { get; set; }
+
+    /// <summary>
     /// syft version reported by the agent's last SBOM upload (null when never collected).
     /// </summary>
     public string? SyftVersion { get; set; }

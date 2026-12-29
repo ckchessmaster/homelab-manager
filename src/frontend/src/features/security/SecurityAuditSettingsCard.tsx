@@ -6,7 +6,12 @@ import { Select } from '../../components/ui/select'
 import { Badge } from '../../components/ui/badge'
 import { RoleGate } from '../auth/RoleGate'
 import { useSecurityAuditSettings, useUpdateSecurityAuditSettings } from './useSecurityAudit'
-import { SECURITY_SEVERITIES, type SecuritySeverity } from '../../api/security'
+import {
+  SECURITY_SEVERITIES,
+  parseExcludeLines,
+  validateExcludePatternsClient,
+  type SecuritySeverity,
+} from '../../api/security'
 
 const SBOM_TIMEOUT_DEFAULT_MINUTES = 15
 const SBOM_TIMEOUT_MIN_MINUTES = 1
@@ -73,6 +78,7 @@ export function SecurityAuditSettingsCard() {
   const [enableNvdEnrichment, setEnableNvdEnrichment] = useState(true)
   const [enableMsrcEnrichment, setEnableMsrcEnrichment] = useState(true)
   const [autoResurfaceSuppressedOnKev, setAutoResurfaceSuppressedOnKev] = useState(true)
+  const [sbomExtraExcludesText, setSbomExtraExcludesText] = useState('')
   const [saveNotice, setSaveNotice] = useState<string | null>(null)
 
   useEffect(() => {
@@ -87,6 +93,7 @@ export function SecurityAuditSettingsCard() {
     setEnableNvdEnrichment(settings.enableNvdEnrichment ?? true)
     setEnableMsrcEnrichment(settings.enableMsrcEnrichment ?? true)
     setAutoResurfaceSuppressedOnKev(settings.autoResurfaceSuppressedOnKev ?? true)
+    setSbomExtraExcludesText((settings.sbomExtraExcludes ?? []).join('\n'))
   }, [settings])
 
   const handleSave = async () => {
@@ -99,6 +106,20 @@ export function SecurityAuditSettingsCard() {
       Number.isFinite(parsedSbomTimeout) && parsedSbomTimeout > 0
         ? Math.min(SBOM_TIMEOUT_MAX_MINUTES, Math.max(SBOM_TIMEOUT_MIN_MINUTES, parsedSbomTimeout))
         : SBOM_TIMEOUT_DEFAULT_MINUTES
+
+    // Validate the extra exclude patterns client-side first (the server remains
+    // authoritative): an invalid list blocks the request entirely so the
+    // persisted value can never be partially clobbered.
+    const extraExcludes = parseExcludeLines(sbomExtraExcludesText)
+    const invalidExcludes = validateExcludePatternsClient(extraExcludes)
+    if (invalidExcludes.length > 0) {
+      setSaveNotice(
+        `Invalid SBOM exclude pattern(s): ${invalidExcludes.join(', ')}. ` +
+          "Patterns must start with './', '*/', or '**/' (forward slashes; no drive letters)."
+      )
+      return
+    }
+
     try {
       await updateMutation.mutateAsync({
         enabled,
@@ -111,10 +132,12 @@ export function SecurityAuditSettingsCard() {
         enableMsrcEnrichment,
         autoResurfaceSuppressedOnKev,
         sbomScanTimeoutMinutes: sbomTimeoutPayload,
+        sbomExtraExcludes: extraExcludes,
       })
       setSaveNotice('Security audit settings saved.')
       setTimeout(() => setSaveNotice(null), 4000)
     } catch (err) {
+      // API 400s (e.g. server-side pattern validation) surface here verbatim.
       setSaveNotice(err instanceof Error ? err.message : 'Failed to save security audit settings.')
     }
   }
@@ -259,6 +282,31 @@ export function SecurityAuditSettingsCard() {
         </div>
       </div>
 
+      <div className="pt-2 border-t border-zinc-800 space-y-3">
+        <RoleGate requiredRole="Admin" mode="disable">
+          <div className="space-y-1.5">
+            <span className="block text-xs font-medium text-zinc-300 tracking-wide">
+              Extra SBOM Exclude Patterns
+            </span>
+            <textarea
+              value={sbomExtraExcludesText}
+              onChange={(e) => setSbomExtraExcludesText(e.target.value)}
+              rows={4}
+              spellCheck={false}
+              placeholder={'./data/custom/**\n**/sessions/**'}
+              className="w-full min-h-[88px] rounded-lg bg-zinc-950/80 border border-zinc-800 px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:ring-1 focus:ring-sky-500 resize-y"
+              aria-label="Extra SBOM exclude patterns, one glob per line"
+              data-testid="input-sbom-extra-excludes"
+            />
+            <span className="block text-[11px] text-zinc-500">
+              Root-relative syft globs using forward slashes (must start with ./, *&#47;, or
+              **&#47;). One pattern per line. Applies to all hosts on the next collection, merged
+              with the built-in OS/mount excludes and each host&apos;s own patterns.
+            </span>
+          </div>
+        </RoleGate>
+      </div>
+
       <div className="flex items-center gap-3 pt-2 border-t border-zinc-800">
         <RoleGate requiredRole="Admin" mode="disable">
           <Button
@@ -272,7 +320,14 @@ export function SecurityAuditSettingsCard() {
             Save Settings
           </Button>
         </RoleGate>
-        {saveNotice && <span className="text-xs text-zinc-400">{saveNotice}</span>}
+        {saveNotice && (
+          <span
+            className={`text-xs ${saveNotice.startsWith('Invalid SBOM') ? 'text-rose-300' : 'text-zinc-400'}`}
+            data-testid="security-settings-notice"
+          >
+            {saveNotice}
+          </span>
+        )}
       </div>
     </div>
   )
