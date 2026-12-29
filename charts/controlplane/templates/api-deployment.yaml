@@ -59,7 +59,11 @@ spec:
             - name: SecurityAudit__SyftVersion
               value: {{ .Values.securityAudit.syftVersion | default "1.58.0" | quote }}
             # Redirect Helm & kubectl caches into the writable /tmp emptyDir
-            # so the read-only root filesystem is never touched.
+            # so the read-only root filesystem is never touched. HOME points
+            # at the same writable dir for any subprocess that falls back to
+            # $HOME (e.g. when running as a UID with no /etc/passwd entry).
+            - name: HOME
+              value: /tmp
             - name: HELM_CACHE_HOME
               value: /tmp/helm/cache
             - name: HELM_CONFIG_HOME

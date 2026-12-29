@@ -50,3 +50,35 @@ misconfigurations:
       finding id: non-secret runtime configuration plus passport-regex false
       positives in charts/controlplane/templates/configmap.yaml. Real secrets
       remain exclusively in templates/secret.yaml / existingSecret references.
+
+  # AVD-KSV-0110 "Workloads in the default namespace" [LOW]
+  # Trivy 0.69.3 has no --helm-namespace flag and defaults kubernetes.namespace
+  # to "default" when rendering Helm templates. Both spellings (AVD-KSV-0110
+  # and KSV-0110) and both path spellings (chart-relative and repo-relative)
+  # are listed to match the KSV-01010 convention above.
+  - id: AVD-KSV-0110
+    paths:
+      - charts/controlplane/templates/api-deployment.yaml
+      - templates/api-deployment.yaml
+      - charts/controlplane/templates/frontend-deployment.yaml
+      - templates/frontend-deployment.yaml
+    statement: >-
+      Reusable Helm chart templates intentionally omit metadata.namespace so
+      operators control the target namespace via `helm upgrade --install
+      --namespace <ns>` (README.md and charts/controlplane/README.md document
+      `--namespace controlplane`). Hardcoding a namespace would break custom
+      namespace installs and mismatch the chart's Services, ConfigMaps,
+      Secrets, Ingress, PDB, and NetworkPolicies. Trivy evaluates Helm charts
+      with .Release.Namespace defaulting to "default" because `trivy config`
+      has no --helm-namespace flag, so this finding fires on static chart scans
+      even if `namespace: {{ .Release.Namespace }}` is added.
+  - id: KSV-0110
+    paths:
+      - charts/controlplane/templates/api-deployment.yaml
+      - templates/api-deployment.yaml
+      - charts/controlplane/templates/frontend-deployment.yaml
+      - templates/frontend-deployment.yaml
+    statement: >-
+      Same exception as the AVD-KSV-0110 entry above, listed under the bare
+      finding id for reusable Helm Deployment templates deployed into a
+      caller-chosen non-default namespace.

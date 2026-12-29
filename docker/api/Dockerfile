@@ -65,19 +65,26 @@ RUN apt-get update && \
 COPY --from=build /app/publish .
 COPY src/agent/scripts/ /app/scripts/
 
-# Create writable agent distribution directory for dynamic binary downloads,
-# the trivy vulnerability database cache (override via TRIVY_CACHE_DIR), and
-# the syft companion-binary cache (override via SYFT_CACHE_DIR). The syft cache
-# lives on its own volume: 3 pinned syft binaries (~60-90 MB each) cannot share
-# the size-limited agent-dist emptyDir.
-RUN mkdir -p /app/agent-dist /app/trivy-cache /app/syft-cache && \
-    chown -R app:app /app/agent-dist /app/trivy-cache /app/syft-cache
+# Create dedicated unprivileged user/group (UID/GID 10001 > 10000) matching
+# charts/controlplane/values.yaml (KSV-0020 / KSV-0021) to avoid collisions
+# with host user tables, then create writable agent distribution directory for
+# dynamic binary downloads, the trivy vulnerability database cache (override
+# via TRIVY_CACHE_DIR), and the syft companion-binary cache (override via
+# SYFT_CACHE_DIR). The syft cache lives on its own volume: 3 pinned syft
+# binaries (~60-90 MB each) cannot share the size-limited agent-dist emptyDir.
+RUN groupadd --gid 10001 controlplane && \
+    useradd --uid 10001 --gid 10001 --create-home --home-dir /home/controlplane \
+        --shell /usr/sbin/nologin controlplane && \
+    mkdir -p /app/agent-dist /app/trivy-cache /app/syft-cache && \
+    chown -R 10001:10001 /app/agent-dist /app/trivy-cache /app/syft-cache
 
 ENV TRIVY_CACHE_DIR=/app/trivy-cache \
     SYFT_CACHE_DIR=/app/syft-cache
 
-# Enforce execution under unprivileged non-root user (app, UID 1654)
-USER app
+# Enforce execution under unprivileged non-root user (controlplane, UID/GID
+# 10001 > 10000). Numeric IDs let image scanners and Kubernetes
+# runAsNonRoot checks verify the identity directly without parsing /etc/passwd.
+USER 10001:10001
 
 EXPOSE 8080
 ENV ASPNETCORE_HTTP_PORTS=8080 \

@@ -25,15 +25,24 @@ api:
       cpu: 100m
       memory: 128Mi
 
+  # Runtime identity: UID/GID 10001 (> 10000) matches the dedicated
+  # `controlplane` user in docker/api/Dockerfile and satisfies the
+  # KSV-0020 / KSV-0021 high-UID/GID checks while avoiding collisions
+  # with host user tables.
   podSecurityContext:
     runAsNonRoot: true
-    fsGroup: 1654
+    fsGroup: 10001
+    # Only re-chown volume roots when ownership actually differs, so large
+    # existingClaim caches (trivy/syft) are not recursively re-chowned on
+    # every pod start.
+    fsGroupChangePolicy: OnRootMismatch
     seccompProfile:
       type: RuntimeDefault
 
   securityContext:
     runAsNonRoot: true
-    runAsUser: 1654
+    runAsUser: 10001
+    runAsGroup: 10001
     allowPrivilegeEscalation: false
     capabilities:
       drop:
@@ -109,15 +118,21 @@ frontend:
       cpu: 50m
       memory: 64Mi
 
+  # Runtime identity: UID/GID 10002 (> 10000) matches the dedicated
+  # `controlplane` user in docker/frontend/Dockerfile. Distinct from the API
+  # (10001) for stronger cross-pod isolation. Satisfies KSV-0020 / KSV-0021.
   podSecurityContext:
     runAsNonRoot: true
-    fsGroup: 101
+    fsGroup: 10002
+    # Only re-chown volume roots when ownership actually differs.
+    fsGroupChangePolicy: OnRootMismatch
     seccompProfile:
       type: RuntimeDefault
 
   securityContext:
     runAsNonRoot: true
-    runAsUser: 101
+    runAsUser: 10002
+    runAsGroup: 10002
     allowPrivilegeEscalation: false
     capabilities:
       drop:
