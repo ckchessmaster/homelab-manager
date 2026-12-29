@@ -26,6 +26,15 @@ public class SecurityAuditOptions
     public int TrivyTimeoutSeconds { get; set; } = 240;
 
     /// <summary>
+    /// Per-host timeout (seconds) for the central `trivy sbom` scan against stored
+    /// SBOM payloads. SBOMs are typically far smaller than container image layers,
+    /// so this defaults well below <see cref="TrivyTimeoutSeconds"/>; a value of 0
+    /// falls back to TrivyTimeoutSeconds. The scan run kills the trivy process tree
+    /// when this bound is exceeded instead of orphaning the child process.
+    /// </summary>
+    public int SbomTrivyTimeoutSeconds { get; set; } = 120;
+
+    /// <summary>
     /// Maximum unique container images scanned per run (bounds resource usage).
     /// </summary>
     public int MaxImagesPerScan { get; set; } = 40;

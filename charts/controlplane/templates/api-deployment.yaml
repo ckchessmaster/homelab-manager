@@ -54,6 +54,10 @@ spec:
               value: {{ .Values.securityAudit.maxImagesPerScan | default 40 | quote }}
             - name: SecurityAudit__TrivyTimeoutSeconds
               value: {{ .Values.securityAudit.trivyTimeoutSeconds | default 240 | quote }}
+            - name: SecurityAudit__SbomTrivyTimeoutSeconds
+              value: {{ .Values.securityAudit.sbomTrivyTimeoutSeconds | default 120 | quote }}
+            - name: SecurityAudit__StaleRunTimeoutMinutes
+              value: {{ .Values.securityAudit.staleRunTimeoutMinutes | default 30 | quote }}
             - name: SecurityAudit__SyftCacheDir
               value: {{ .Values.securityAudit.syftCache.mountPath | default "/app/syft-cache" | quote }}
             - name: SecurityAudit__SyftVersion

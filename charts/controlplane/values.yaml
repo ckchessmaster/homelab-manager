@@ -254,6 +254,16 @@ securityAudit:
   # this section only covers infrastructure-level tuning.
   maxImagesPerScan: 40
   trivyTimeoutSeconds: 240
+  # Per-host timeout (seconds) for the central `trivy sbom` scan against stored
+  # SBOMs (much smaller than container image layers). 0 falls back to
+  # trivyTimeoutSeconds. The trivy process tree is killed when this bound is
+  # exceeded instead of orphaning the child process on the API pod.
+  sbomTrivyTimeoutSeconds: 120
+  # Max minutes a 'Running' security scan may take before it is reaped as
+  # stale/failed. Also bounds the background scan token, so a hung scan is
+  # cancelled (killing any active trivy child process) and marked Failed with
+  # incremental progress instead of waiting for the reaper.
+  staleRunTimeoutMinutes: 30
 
 mcp:
   # Model Context Protocol (MCP) Streamable HTTP Server for AI pair programmers

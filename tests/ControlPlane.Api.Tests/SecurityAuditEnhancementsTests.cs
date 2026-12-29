@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -2228,5 +2229,665 @@ public class SecurityAuditEnhancementsTests
         var db2 = readScope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
         var settings = await SecurityAuditService.LoadSettingsAsync(db2, CancellationToken.None);
         Assert.Equal(SecurityAuditSettings.DefaultSbomScanTimeoutMinutes, settings.SbomScanTimeoutMinutes);
+    }
+
+    // -----------------------------------------------------------------
+    // Central `trivy sbom` scan reliability: process lifecycle, once-per-run
+    // DB refresh, 'sbom' scope isolation, incremental progress, and the
+    // run.Error failure summary. All SQLite-backed / pure (no Docker, no network).
+    // -----------------------------------------------------------------
+
+    private const string SbomTrivyJson = """
+    {
+      "SchemaVersion": 2,
+      "Results": [
+        {
+          "Target": "sbom.cdx.json",
+          "Vulnerabilities": [
+            {
+              "VulnerabilityID": "CVE-2026-0001",
+              "PkgName": "express",
+              "InstalledVersion": "4.17.1",
+              "FixedVersion": "4.17.3",
+              "Severity": "HIGH",
+              "Title": "express prototype pollution"
+            }
+          ]
+        }
+      ]
+    }
+    """;
+
+    private sealed class RecordingOsvClient : IOsvClient
+    {
+        public List<OsvPackageQuery> Queries { get; } = new();
+
+        public Task<List<List<OsvVulnerability>>> QueryBatchAsync(
+            IReadOnlyList<OsvPackageQuery> queries,
+            List<string>? diagnostics = null,
+            CancellationToken cancellationToken = default)
+        {
+            lock (Queries)
+            {
+                Queries.AddRange(queries);
+            }
+
+            return Task.FromResult(queries.Select(_ => new List<OsvVulnerability>()).ToList());
+        }
+    }
+
+    /// <summary>
+    /// Host scanner stub with all trivy seams faked: no real process is ever
+    /// spawned and the once-per-run DB refresh is observable via <see cref="RefreshCalls"/>.
+    /// </summary>
+    private sealed class StubbedHostSbomScanner : HostVulnerabilityScanner
+    {
+        private readonly string? _trivyJson;
+
+        public int RefreshCalls { get; private set; }
+        public string? RefreshDiagnostic { get; set; }
+
+        public StubbedHostSbomScanner(ControlPlaneDbContext db, IOsvClient osvClient, string? trivyJson)
+            : base(db, osvClient, NullLogger<HostVulnerabilityScanner>.Instance)
+        {
+            _trivyJson = trivyJson;
+        }
+
+        internal override bool IsTrivyAvailable(string trivyPath) => true;
+
+        internal override Task<(string? Json, string? Error)> RunTrivySbomAsync(string trivyPath, string sbomFile, CancellationToken ct)
+            => Task.FromResult<(string? Json, string? Error)>((_trivyJson, null));
+
+        internal override Task<string?> TryRefreshTrivyDatabasesAsync(CancellationToken ct)
+        {
+            RefreshCalls++;
+            return Task.FromResult(RefreshDiagnostic);
+        }
+    }
+
+    /// <summary>
+    /// Minimal SQLite-backed fixture with hosts + stored SBOMs for the host
+    /// scanner (dual-topology portable, no Docker required).
+    /// </summary>
+    private sealed class SbomScanFixture : IDisposable
+    {
+        private int _ipOctet;
+
+        public string DbPath { get; }
+        public ServiceProvider Provider { get; }
+
+        public SbomScanFixture()
+        {
+            DbPath = Path.Combine(Path.GetTempPath(), $"cp-audit-sbom-{Guid.NewGuid():N}.db");
+            var services = new ServiceCollection();
+            services.AddLogging();
+            services.AddDbContext<ControlPlaneDbContext>(opts => opts.UseSqlite($"Data Source={DbPath}"));
+            Provider = services.BuildServiceProvider();
+
+            using var scope = Provider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            db.Database.EnsureCreated();
+        }
+
+        public HostEntity AddHost(string hostname, bool withSecurityPackages = false)
+        {
+            using var scope = Provider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+
+            var host = new HostEntity
+            {
+                Hostname = hostname,
+                IpAddress = $"10.0.0.{Interlocked.Increment(ref _ipOctet)}",
+                OsFamily = "linux_debian"
+            };
+            host.Agent.Installed = true;
+            host.Agent.OsDistro = "debian";
+            host.Agent.OsVersion = "13";
+
+            if (withSecurityPackages)
+            {
+                host.Agent.SecurityPackagesJson = JsonSerializer.Serialize(new List<AgentSecurityPackage>
+                {
+                    new() { Name = "sudo", InstalledVersion = "1.9.13", IsSecurity = true, Severity = "High" }
+                });
+            }
+
+            db.Hosts.Add(host);
+            db.SaveChanges();
+            return host;
+        }
+
+        public void AddSbom(Guid hostId)
+        {
+            using var scope = Provider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            const string cycloneDx = """{"bomFormat":"CycloneDX","components":[]}""";
+
+            db.HostSboms.Add(new HostSbom
+            {
+                HostId = hostId,
+                ContentGzip = Gzip(cycloneDx),
+                UncompressedBytes = cycloneDx.Length,
+                PackageCount = 0,
+                Sha256 = "test-sha",
+                UploadedAt = DateTimeOffset.UtcNow
+            });
+            db.SaveChanges();
+        }
+
+        public void Dispose()
+        {
+            Provider.Dispose();
+            try
+            {
+                if (File.Exists(DbPath)) File.Delete(DbPath);
+            }
+            catch
+            {
+                // Best effort cleanup
+            }
+        }
+    }
+
+    [Fact]
+    public async Task HostScanner_SbomScopeSkipsNativeAndOsvPaths()
+    {
+        using var fixture = new SbomScanFixture();
+        var host = fixture.AddHost("deb-01", withSecurityPackages: true);
+        fixture.AddSbom(host.Id);
+
+        using var scope = fixture.Provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+        var osv = new RecordingOsvClient();
+        var scanner = new StubbedHostSbomScanner(db, osv, SbomTrivyJson);
+
+        var run = new SecurityScanRun { Scope = "sbom" };
+        var output = await scanner.ScanAsync(run, new SecurityAuditSettings());
+
+        // Only the central trivy_sbom pass runs: no agent_native findings, no OSV lookups.
+        Assert.All(output.Findings, f => Assert.Equal("trivy_sbom", f.Source));
+        Assert.Contains(output.Findings, f => f.CveId == "CVE-2026-0001");
+        Assert.Empty(osv.Queries);
+
+        // The 'trivy_sbom' source is the only completed detection source for the asset.
+        var completed = Assert.Single(output.CompletedSourcesByAsset!);
+        Assert.Equal(host.Id.ToString(), completed.Key);
+        Assert.Contains("trivy_sbom", completed.Value);
+        Assert.DoesNotContain("agent_native", completed.Value);
+        Assert.DoesNotContain("osv", completed.Value);
+
+        // Incremental progress is reflected on the run entity.
+        Assert.Equal(1, run.HostsScanned);
+    }
+
+    [Fact]
+    public async Task HostScanner_FullScopeStillRunsNativeAndOsvPaths()
+    {
+        using var fixture = new SbomScanFixture();
+        var host = fixture.AddHost("deb-01", withSecurityPackages: true);
+        fixture.AddSbom(host.Id);
+
+        using var scope = fixture.Provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+        var osv = new RecordingOsvClient();
+        var scanner = new StubbedHostSbomScanner(db, osv, SbomTrivyJson);
+
+        var run = new SecurityScanRun { Scope = "all" };
+        var output = await scanner.ScanAsync(run, new SecurityAuditSettings());
+
+        // Control: non-sbom scopes keep the classic native + OSV behavior.
+        Assert.Contains(output.Findings, f => f.Source == "agent_native" && f.PackageName == "sudo");
+        Assert.Contains(output.Findings, f => f.Source == "trivy_sbom" && f.CveId == "CVE-2026-0001");
+        var query = Assert.Single(osv.Queries);
+        Assert.Equal("Debian:13", query.Ecosystem);
+        Assert.Equal(1, run.HostsScanned);
+    }
+
+    [Fact]
+    public async Task HostScanner_RefreshesTrivyDatabasesOncePerRunAndDegradesGracefully()
+    {
+        using var fixture = new SbomScanFixture();
+        var hostA = fixture.AddHost("deb-a");
+        var hostB = fixture.AddHost("deb-b");
+        fixture.AddSbom(hostA.Id);
+        fixture.AddSbom(hostB.Id);
+
+        using var scope = fixture.Provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+        var scanner = new StubbedHostSbomScanner(db, new RecordingOsvClient(), SbomTrivyJson)
+        {
+            // Simulate a failed/timed-out run-level refresh: scans must still proceed.
+            RefreshDiagnostic = "vulnerability DB refresh failed: trivy image refresh timed out after 120s"
+        };
+
+        var run = new SecurityScanRun { Scope = "sbom" };
+        var output = await scanner.ScanAsync(run, new SecurityAuditSettings());
+
+        // At most one refresh attempt per scan run, regardless of host count.
+        Assert.Equal(1, scanner.RefreshCalls);
+
+        // The refresh failure degrades gracefully: diagnostic recorded, scans continue.
+        Assert.Contains(output.Diagnostics, d => d.Contains("vulnerability DB refresh failed", StringComparison.Ordinal));
+        Assert.Contains(output.Findings, f => f.CveId == "CVE-2026-0001");
+        Assert.Equal(2, run.HostsScanned);
+    }
+
+    [Fact]
+    public void BuildSbomScanArgs_SkipsDbUpdatesAfterRunLevelRefresh()
+    {
+        var skipped = HostVulnerabilityScanner.BuildSbomScanArgs("/tmp/sbom.json", skipDbUpdate: true);
+        Assert.Contains("--skip-db-update", skipped);
+        Assert.Contains("--skip-java-db-update", skipped);
+        Assert.DoesNotContain("--skip-db-update=false", skipped);
+        Assert.Equal("sbom", skipped[0]);
+        Assert.Equal("/tmp/sbom.json", skipped[^1]);
+
+        var withCheck = HostVulnerabilityScanner.BuildSbomScanArgs("/tmp/sbom.json", skipDbUpdate: false);
+        Assert.Contains("--skip-db-update=false", withCheck);
+        Assert.DoesNotContain("--skip-java-db-update", withCheck);
+        Assert.Equal("/tmp/sbom.json", withCheck[^1]);
+    }
+
+    [Fact]
+    public void BuildImageScanArgs_SkipsDbUpdatesAfterRunLevelRefresh()
+    {
+        var skipped = KubernetesVulnerabilityScanner.BuildImageScanArgs("nginx:1.27", skipDbUpdate: true);
+        Assert.Contains("--skip-db-update", skipped);
+        Assert.Contains("--skip-java-db-update", skipped);
+        Assert.DoesNotContain("--skip-db-update=false", skipped);
+        Assert.Equal("image", skipped[0]);
+        Assert.Equal("nginx:1.27", skipped[^1]);
+
+        var withCheck = KubernetesVulnerabilityScanner.BuildImageScanArgs("nginx:1.27", skipDbUpdate: false);
+        Assert.Contains("--skip-db-update=false", withCheck);
+        Assert.DoesNotContain("--skip-java-db-update", withCheck);
+    }
+
+    [Fact]
+    public void ResolveSbomTrivyTimeoutSeconds_DefaultsAndFallbacks()
+    {
+        // Default: dedicated SBOM timeout below the image-scan timeout.
+        Assert.Equal(120, HostVulnerabilityScanner.ResolveSbomTrivyTimeoutSeconds(new SecurityAuditOptions()));
+
+        // Zero/unset falls back to TrivyTimeoutSeconds.
+        Assert.Equal(
+            new SecurityAuditOptions().TrivyTimeoutSeconds,
+            HostVulnerabilityScanner.ResolveSbomTrivyTimeoutSeconds(new SecurityAuditOptions { SbomTrivyTimeoutSeconds = 0 }));
+
+        // Hard 30s floor.
+        Assert.Equal(30, HostVulnerabilityScanner.ResolveSbomTrivyTimeoutSeconds(new SecurityAuditOptions { SbomTrivyTimeoutSeconds = 5 }));
+    }
+
+    [Fact]
+    public void TrivyProcessHelper_KillTree_ToleratesNullAndExitedProcesses()
+    {
+        // Null and already-exited processes are no-ops; KillTree never throws.
+        TrivyProcessHelper.KillTree(null);
+
+        if (OperatingSystem.IsWindows()) return;
+
+        using var process = Process.Start(new ProcessStartInfo
+        {
+            FileName = "/bin/true",
+            UseShellExecute = false,
+            CreateNoWindow = true
+        });
+        process!.WaitForExit();
+        TrivyProcessHelper.KillTree(process);
+    }
+
+    [Fact]
+    public async Task TrivyProcessHelper_RunAsync_KillsProcessTreeOnTimeout()
+    {
+        if (OperatingSystem.IsWindows()) return; // POSIX-only: uses /bin/sh + sleep.
+
+        var pidFile = Path.GetTempFileName();
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "/bin/sh",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("-c");
+            psi.ArgumentList.Add($"echo $$ > {pidFile}; exec sleep 30");
+
+            var (stdout, error) = await TrivyProcessHelper.RunAsync(psi, timeoutSeconds: 1, "trivy test scan", CancellationToken.None);
+
+            Assert.Null(stdout);
+            Assert.NotNull(error);
+            Assert.Contains("timed out", error, StringComparison.OrdinalIgnoreCase);
+
+            // The orphaned child must be killed, not left running on the pod.
+            var pid = int.Parse(await File.ReadAllTextAsync(pidFile));
+            await Task.Delay(200);
+            Assert.True(ProcessHasExited(pid));
+        }
+        finally
+        {
+            try { File.Delete(pidFile); } catch { /* best effort */ }
+        }
+    }
+
+    [Fact]
+    public async Task TrivyProcessHelper_RunAsync_KillsProcessTreeOnCallerCancellation()
+    {
+        if (OperatingSystem.IsWindows()) return; // POSIX-only: uses /bin/sh + sleep.
+
+        var pidFile = Path.GetTempFileName();
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "/bin/sh",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("-c");
+            psi.ArgumentList.Add($"echo $$ > {pidFile}; exec sleep 30");
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(250));
+            // WaitForExitAsync surfaces TaskCanceledException (an OperationCanceledException).
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => TrivyProcessHelper.RunAsync(psi, timeoutSeconds: 60, "trivy test scan", cts.Token));
+
+            // Caller cancellation must kill the child and propagate (scan run aborts).
+            var pid = int.Parse(await File.ReadAllTextAsync(pidFile));
+            await Task.Delay(200);
+            Assert.True(ProcessHasExited(pid));
+        }
+        finally
+        {
+            try { File.Delete(pidFile); } catch { /* best effort */ }
+        }
+    }
+
+    private static bool ProcessHasExited(int pid)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return process.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return true; // Already reaped: the process is gone.
+        }
+    }
+
+    [Fact]
+    public async Task TrivyProcessHelper_RefreshDatabases_DegradesGracefullyWhenBinaryMissing()
+    {
+        // A missing/unlaunchable trivy binary yields a diagnostic instead of throwing:
+        // scans proceed with cached DBs (offline/air-gapped graceful degradation).
+        var diagnostic = await TrivyProcessHelper.RefreshDatabasesAsync(
+            "/nonexistent/trivy-binary-for-test", "/tmp", NullLogger.Instance, CancellationToken.None);
+
+        Assert.NotNull(diagnostic);
+        Assert.Contains("refresh failed", diagnostic, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task TrivyRunDbRefresher_AttemptsRefreshAtMostOncePerRun()
+    {
+        var refresher = new TrivyRunDbRefresher(new SecurityAuditOptions(), NullLogger.Instance, isTrivyAvailable: () => true);
+
+        var first = await refresher.EnsureRefreshedAsync("/nonexistent/trivy-binary-for-test", CancellationToken.None);
+        var second = await refresher.EnsureRefreshedAsync("/nonexistent/trivy-binary-for-test", CancellationToken.None);
+
+        Assert.NotNull(first);  // Graceful diagnostic, never throws.
+        Assert.Null(second);    // No re-attempt within the same run.
+        Assert.True(refresher.RefreshAttempted);
+
+        // Unavailable binary: short-circuits without spawning anything.
+        var unavailable = new TrivyRunDbRefresher(new SecurityAuditOptions(), NullLogger.Instance, isTrivyAvailable: () => false);
+        Assert.Null(await unavailable.EnsureRefreshedAsync("trivy", CancellationToken.None));
+        Assert.True(unavailable.RefreshAttempted);
+    }
+
+    [Fact]
+    public void AutoResolve_SbomOnlyRunRestrictsToTrivySbom()
+    {
+        // In an 'sbom'-scoped run the native/OSV/image detectors did not run, so
+        // their findings must NOT auto-resolve even though the asset was scanned.
+        Assert.False(SecurityAuditService.CanAutoResolveFinding(
+            "agent_native", "host-1", assetScanned: true, fingerprintPresent: false,
+            completedSourcesByAsset: null, restrictToSbomSources: true));
+        Assert.False(SecurityAuditService.CanAutoResolveFinding(
+            "osv", "host-1", assetScanned: true, fingerprintPresent: false,
+            completedSourcesByAsset: null, restrictToSbomSources: true));
+        Assert.False(SecurityAuditService.CanAutoResolveFinding(
+            "trivy", "host-1", assetScanned: true, fingerprintPresent: false,
+            completedSourcesByAsset: null, restrictToSbomSources: true));
+
+        // trivy_sbom still resolves when its source completed for the asset...
+        var completed = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+        {
+            ["host-1"] = new HashSet<string>(StringComparer.Ordinal) { "trivy_sbom" }
+        };
+        Assert.True(SecurityAuditService.CanAutoResolveFinding(
+            "trivy_sbom", "host-1", assetScanned: true, fingerprintPresent: false,
+            completedSourcesByAsset: completed, restrictToSbomSources: true));
+
+        // ...and never without a completed source (failed/disabled SBOM pass).
+        Assert.False(SecurityAuditService.CanAutoResolveFinding(
+            "trivy_sbom", "host-2", assetScanned: true, fingerprintPresent: false,
+            completedSourcesByAsset: completed, restrictToSbomSources: true));
+    }
+
+    // -----------------------------------------------------------------
+    // Orchestrator: run.Error failure summary, incremental progress, cancellation
+    // -----------------------------------------------------------------
+
+    private sealed class ConfigurableHostScanner : IHostVulnerabilityScanner
+    {
+        public Func<SecurityScanRun, CancellationToken, Task<ScannerOutput>>? Scan { get; set; }
+
+        public Task<ScannerOutput> ScanAsync(
+            SecurityScanRun run,
+            SecurityAuditSettings settings,
+            CancellationToken cancellationToken = default)
+            => Scan is null
+                ? Task.FromResult(ScannerOutput.Empty)
+                : Scan(run, cancellationToken);
+    }
+
+    private sealed class EmptyK8sScanner : IKubernetesVulnerabilityScanner
+    {
+        public Task<ScannerOutput> ScanAsync(SecurityScanRun run, SecurityAuditSettings settings, CancellationToken cancellationToken = default)
+            => Task.FromResult(ScannerOutput.Empty);
+    }
+
+    private sealed class EmptyOpnScanner : IOpnsenseVulnerabilityScanner
+    {
+        public Task<ScannerOutput> ScanAsync(SecurityScanRun run, SecurityAuditSettings settings, CancellationToken cancellationToken = default)
+            => Task.FromResult(ScannerOutput.Empty);
+    }
+
+    private sealed class OrchestratorFixture : IDisposable
+    {
+        public string DbPath { get; }
+        public ServiceProvider Provider { get; }
+        public ConfigurableHostScanner HostScanner { get; } = new();
+
+        public OrchestratorFixture()
+        {
+            DbPath = Path.Combine(Path.GetTempPath(), $"cp-audit-orch-{Guid.NewGuid():N}.db");
+            var services = new ServiceCollection();
+            services.AddLogging();
+            services.AddDbContext<ControlPlaneDbContext>(opts => opts.UseSqlite($"Data Source={DbPath}"));
+
+            var self = this;
+            services.AddScoped<IHostVulnerabilityScanner>(_ => self.HostScanner);
+            services.AddScoped<IKubernetesVulnerabilityScanner>(_ => new EmptyK8sScanner());
+            services.AddScoped<IOpnsenseVulnerabilityScanner>(_ => new EmptyOpnScanner());
+            services.AddScoped<ISecurityAuditService, SecurityAuditService>();
+
+            Provider = services.BuildServiceProvider();
+
+            using var scope = Provider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            db.Database.EnsureCreated();
+        }
+
+        public async Task<SecurityScanRun> CreateRunAsync(string scanScope)
+        {
+            using var scope = Provider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var run = new SecurityScanRun { Scope = scanScope, TriggeredBy = "Manual" };
+            db.SecurityScanRuns.Add(run);
+            await db.SaveChangesAsync();
+            return run;
+        }
+
+        public async Task RunScanAsync(Guid runId, CancellationToken ct = default)
+        {
+            using var scope = Provider.CreateScope();
+            var service = scope.ServiceProvider.GetRequiredService<ISecurityAuditService>();
+            await ((SecurityAuditService)service).RunScanCoreAsync(runId, ct);
+        }
+
+        public async Task<SecurityScanRun> GetRunAsync(Guid runId)
+        {
+            using var scope = Provider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            return await db.SecurityScanRuns.AsNoTracking().SingleAsync(r => r.Id == runId);
+        }
+
+        public void Dispose()
+        {
+            Provider.Dispose();
+            try
+            {
+                if (File.Exists(DbPath)) File.Delete(DbPath);
+            }
+            catch
+            {
+                // Best effort cleanup
+            }
+        }
+    }
+
+    [Fact]
+    public async Task RunScan_SbomScope_OnlyAutoResolvesTrivySbomFindings()
+    {
+        using var fixture = new OrchestratorFixture();
+        var hostId = Guid.NewGuid().ToString();
+
+        // Run 1 (scope 'all'): an agent_native finding and a trivy_sbom finding coexist.
+        fixture.HostScanner.Scan = (run, ct) => Task.FromResult(new ScannerOutput(
+            Findings:
+            [
+                new(SecurityAssetTypes.Host, hostId, "host-a", "High", null, "CVE-2026-0001", null,
+                    "sudo security update", "sudo", "1.9.13", null, false, "agent_native"),
+                new(SecurityAssetTypes.Host, hostId, "host-a", "High", null, "CVE-2026-0002", null,
+                    "express issue", "express", "4.17.1", "4.17.3", true, "trivy_sbom")
+            ],
+            ScannedAssetIds: new HashSet<string>(StringComparer.Ordinal) { hostId },
+            Diagnostics: [],
+            CompletedSourcesByAsset: new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+            {
+                [hostId] = new HashSet<string>(StringComparer.Ordinal) { "trivy_sbom" }
+            }));
+
+        var run1 = await fixture.CreateRunAsync("all");
+        await fixture.RunScanAsync(run1.Id);
+
+        // Run 2 (scope 'sbom'): trivy no longer reports the SBOM CVE; the native/OSV
+        // passes did NOT run, so only the trivy_sbom finding may auto-resolve.
+        fixture.HostScanner.Scan = (run, ct) => Task.FromResult(new ScannerOutput(
+            Findings: [],
+            ScannedAssetIds: new HashSet<string>(StringComparer.Ordinal) { hostId },
+            Diagnostics: [],
+            CompletedSourcesByAsset: new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+            {
+                [hostId] = new HashSet<string>(StringComparer.Ordinal) { "trivy_sbom" }
+            }));
+
+        var run2 = await fixture.CreateRunAsync("sbom");
+        await fixture.RunScanAsync(run2.Id);
+
+        using var scope = fixture.Provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+        var findings = await db.SecurityFindings.AsNoTracking().ToListAsync();
+
+        var sbomFinding = findings.Single(f => f.Source == "trivy_sbom");
+        var nativeFinding = findings.Single(f => f.Source == "agent_native");
+
+        Assert.Equal("Resolved", sbomFinding.Status); // Re-verified by the completed trivy_sbom pass.
+        Assert.NotNull(sbomFinding.ResolvedAt);
+        Assert.Equal("Open", nativeFinding.Status);   // Native path did not run: must NOT be resolved.
+        Assert.Null(nativeFinding.ResolvedAt);
+    }
+
+    [Fact]
+    public async Task RunScan_WritesHostFailureSummaryToRunError()
+    {
+        using var fixture = new OrchestratorFixture();
+        var hostId = Guid.NewGuid().ToString();
+
+        fixture.HostScanner.Scan = (run, ct) => Task.FromResult(new ScannerOutput(
+            Findings: [],
+            ScannedAssetIds: new HashSet<string>(StringComparer.Ordinal) { hostId },
+            Diagnostics: ["trivy sbom scan failed for 'host-a': trivy sbom timed out after 120s"],
+            FailureSummaries: ["SBOM scan failed for 'host-a': trivy sbom timed out after 120s"]));
+
+        var run = await fixture.CreateRunAsync("sbom");
+        await fixture.RunScanAsync(run.Id);
+
+        var stored = await fixture.GetRunAsync(run.Id);
+        Assert.Equal("Completed", stored.Status);
+        Assert.NotNull(stored.Error);
+        Assert.Contains("host-a", stored.Error, StringComparison.Ordinal);
+        Assert.Contains("timed out", stored.Error, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task RunScan_PersistsIncrementalHostsScannedAndError_WhenScannerFails()
+    {
+        using var fixture = new OrchestratorFixture();
+
+        fixture.HostScanner.Scan = (run, ct) =>
+        {
+            // The real scanner reports incremental progress on the run entity as
+            // hosts complete; a mid-scan failure must persist that progress.
+            run.HostsScanned = 1;
+            throw new InvalidOperationException("trivy cache lock timeout");
+        };
+
+        var run = await fixture.CreateRunAsync("sbom");
+        await fixture.RunScanAsync(run.Id);
+
+        var stored = await fixture.GetRunAsync(run.Id);
+        Assert.Equal("Failed", stored.Status);
+        Assert.Equal(1, stored.HostsScanned); // Incremental progress survives the failure.
+        Assert.Contains("trivy cache lock timeout", stored.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RunScan_Cancellation_MarksRunFailedWithIncrementalProgress()
+    {
+        using var fixture = new OrchestratorFixture();
+        using var cts = new CancellationTokenSource();
+
+        fixture.HostScanner.Scan = (run, ct) =>
+        {
+            run.HostsScanned = 2;
+            cts.Cancel();
+            throw new OperationCanceledException(ct);
+        };
+
+        var run = await fixture.CreateRunAsync("sbom");
+        await fixture.RunScanAsync(run.Id, cts.Token);
+
+        var stored = await fixture.GetRunAsync(run.Id);
+        Assert.Equal("Failed", stored.Status);
+        Assert.Equal("Scan cancelled.", stored.Error);
+        Assert.Equal(2, stored.HostsScanned); // Real progress instead of 0 on cancelled runs.
     }
 }

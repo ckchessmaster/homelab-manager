@@ -764,11 +764,23 @@ public class SecurityAuditService : ISecurityAuditService
 
         // Execute outside the caller's DI scope so request/worker lifetime never cancels the scan.
         var runId = run.Id;
+        var staleTimeout = TimeSpan.FromMinutes(Math.Max(1, _options.StaleRunTimeoutMinutes));
         _ = Task.Run(async () =>
         {
+            // Bound the scan by the stale-run timeout: a hung scan (e.g. a wedged
+            // trivy child process) is cancelled here — killing any active trivy
+            // process tree — and marked Failed with incremental progress, instead
+            // of waiting for a later reaper pass to flag it stale.
+            using var scanCts = new CancellationTokenSource(staleTimeout);
             try
             {
-                await RunScanCoreAsync(runId, CancellationToken.None);
+                await RunScanCoreAsync(runId, scanCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.LogWarning(
+                    "Security scan {RunId} was cancelled after exceeding the stale-run limit of {Minutes} minute(s).",
+                    runId, _options.StaleRunTimeoutMinutes);
             }
             catch (Exception ex)
             {
@@ -906,11 +918,17 @@ public class SecurityAuditService : ISecurityAuditService
         var rawFindings = new List<RawSecurityFinding>();
         var scannedByType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var completedSourcesByAsset = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var failureSummaries = new List<string>();
 
         void Merge(ScannerOutput output, string defaultAssetType, ref int scannedCount)
         {
             rawFindings.AddRange(output.Findings);
             diagnostics.AddRange(output.Diagnostics);
+
+            if (output.FailureSummaries is { Count: > 0 })
+            {
+                failureSummaries.AddRange(output.FailureSummaries);
+            }
 
             // Per-asset detection sources that completed a full scan pass this run;
             // asset-scoped sources (trivy_sbom/trivy_k8s) only auto-resolve their own
@@ -1017,7 +1035,9 @@ public class SecurityAuditService : ISecurityAuditService
             {
                 _logger.LogError(ex, "Security scan {RunId} failed during scanner execution.", runId);
                 run.Status = "Failed";
-                run.Error = Truncate(ex.Message, 2000);
+                // Any per-asset failure summaries collected before the failure are
+                // appended so the run records what broke, not just the first error.
+                run.Error = Truncate(ComposeRunError(ex.Message, failureSummaries), 2000);
                 run.CompletedAt = DateTimeOffset.UtcNow;
                 run.DurationSeconds = (DateTime.UtcNow - started).TotalSeconds;
                 await db.SaveChangesAsync(CancellationToken.None);
@@ -1108,6 +1128,14 @@ public class SecurityAuditService : ISecurityAuditService
             run.FindingsNew = newFindings;
             run.FindingsTotal = upserted;
 
+            // Partial host failures/timeouts: record a concise summary on the run so
+            // operators can see which assets failed without digging through pod logs
+            // (no schema change; run.Error is already surfaced by the scan APIs).
+            if (failureSummaries.Count > 0)
+            {
+                run.Error = Truncate(string.Join(" | ", failureSummaries), 2000);
+            }
+
             await db.SaveChangesAsync(ct);
 
             _logger.LogInformation(
@@ -1116,10 +1144,38 @@ public class SecurityAuditService : ISecurityAuditService
 
             await NotifyNewCriticalFindingsAsync(db, run, settings, ct);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Cancellation during the enrichment/persistence/notify stages (the
+            // scanner stage handles it above): mark the run Failed with whatever
+            // progress was collected instead of leaving it 'Running' for the reaper.
+            _logger.LogWarning("Security scan {RunId} was cancelled during enrichment/persistence.", runId);
+
+            if (run.Status == "Running")
+            {
+                run.Status = "Failed";
+                run.Error = "Scan cancelled.";
+                run.CompletedAt = DateTimeOffset.UtcNow;
+                run.DurationSeconds = (DateTime.UtcNow - started).TotalSeconds;
+            }
+
+            await db.SaveChangesAsync(CancellationToken.None);
+        }
         finally
         {
             await ReleaseScanLeaseAsync(db);
         }
+    }
+
+    /// <summary>
+    /// Composes the run.Error text for a failed scan: the primary exception message
+    /// plus any per-asset failure summaries collected from the scanners that ran
+    /// before the failure.
+    /// </summary>
+    private static string ComposeRunError(string primary, IReadOnlyList<string> failureSummaries)
+    {
+        if (failureSummaries.Count == 0) return primary;
+        return $"{primary} | Failed assets: {string.Join(" | ", failureSummaries)}";
     }
 
     private async Task<(int NewFindings, int Upserted, int AutoResolved)> PersistFindingsAsync(
@@ -1133,6 +1189,12 @@ public class SecurityAuditService : ISecurityAuditService
     {
         var minRank = SeverityRank(settings.MinSeverityToReport);
         var now = DateTimeOffset.UtcNow;
+
+        // An 'sbom'-scoped run only re-verifies the central trivy_sbom pass: restrict
+        // auto-resolve to trivy_sbom findings so agent_native/osv findings from earlier
+        // full scans are never silently resolved by a targeted SBOM-only run (the native
+        // and OSV detectors did not run, so they cannot vouch for those findings).
+        var restrictAutoResolveToSbom = string.Equals(run.Scope, "sbom", StringComparison.OrdinalIgnoreCase);
 
         // Filter by configured minimum severity (Unknown findings pass only at the default 'Low' floor).
         var filtered = rawFindings
@@ -1269,7 +1331,8 @@ public class SecurityAuditService : ISecurityAuditService
                     finding.AssetId,
                     assetScanned,
                     deduped.ContainsKey(finding.Fingerprint),
-                    completedSourcesByAsset))
+                    completedSourcesByAsset,
+                    restrictAutoResolveToSbom))
             {
                 continue;
             }
@@ -1297,16 +1360,21 @@ public class SecurityAuditService : ISecurityAuditService
     /// Pure auto-resolve decision: the asset must have been scanned, the fingerprint
     /// must be absent from this run's deduplicated results, and source-scoped
     /// detections (trivy_sbom/trivy_k8s) additionally require their source to be
-    /// listed as completed for the asset.
+    /// listed as completed for the asset. When <paramref name="restrictToSbomSources"/>
+    /// is set ('sbom'-scoped runs), only trivy_sbom findings may auto-resolve: the
+    /// native/OSV/image detectors did not run, so they cannot vouch for their findings.
     /// </summary>
     internal static bool CanAutoResolveFinding(
         string source,
         string assetId,
         bool assetScanned,
         bool fingerprintPresent,
-        IReadOnlyDictionary<string, HashSet<string>>? completedSourcesByAsset)
+        IReadOnlyDictionary<string, HashSet<string>>? completedSourcesByAsset,
+        bool restrictToSbomSources = false)
     {
         if (!assetScanned || fingerprintPresent) return false;
+
+        if (restrictToSbomSources && source != "trivy_sbom") return false;
 
         if (!SourceScopedDetectionSources.Contains(source)) return true;
 
