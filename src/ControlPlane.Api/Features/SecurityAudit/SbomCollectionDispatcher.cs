@@ -229,6 +229,20 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
                     return;
                 }
 
+                // Same-replica cancel guard: CancelAsync sets this flag SYNCHRONOUSLY
+                // (before its status persist commits), so a cancel that landed after
+                // this host passed its gate wait is observed here even when the
+                // persisted-status guard above raced the write. Converge without
+                // dispatching a command the cancel will immediately kill anyway
+                // (CancelAsync's own persist already records 'Cancelled').
+                if (entry.CancelRequested == 1)
+                {
+                    _logger.LogInformation(
+                        "SBOM collection for {Hostname} ({Trigger}) skipped: cancel requested while acquiring the dispatch gate.",
+                        hostname, trigger);
+                    return;
+                }
+
                 // Read the timeout setting AFTER acquiring the gate so queued
                 // hosts pick up any tweak made while they were waiting. A transient
                 // DB hiccup must never block dispatch: fall back to the default.
@@ -372,6 +386,32 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
         // replica, or a stale 'Collecting' from a crashed pod).
         var hostIds = new HashSet<Guid>(_inFlight.Keys);
 
+        // Snapshot of hosts with a task on THIS instance: the pre-pass below
+        // aborts them, and the count below treats them as canceled regardless of
+        // whether their background task already converged (removed its entry and
+        // persisted 'Cancelled') between this snapshot and the per-host persist.
+        var localHostIds = new HashSet<Guid>(hostIds);
+
+        // Pre-pass: synchronously abort every locally hosted collection BEFORE any
+        // await. CancelAsync persists + routes per host (with awaits in between),
+        // and a cancelled running host releases its gate slot — which can let a
+        // queued host wake and dispatch a NEW agent command mid-cancel. Cancelling
+        // all local CTSs up front guarantees the queued hosts' post-gate
+        // CancelRequested guard observes the cancel before they can dispatch.
+        foreach (var entry in _inFlight.Values)
+        {
+            entry.RequestCancel();
+            try
+            {
+                entry.Cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The background task finished and disposed the CTS between the
+                // snapshot and this cancel: nothing left to abort.
+            }
+        }
+
         using (var scope = _scopeFactory.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
@@ -390,7 +430,13 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
         var cancelled = 0;
         foreach (var hostId in hostIds)
         {
-            if (await CancelAsync(hostId, ct))
+            // CancelAsync returns false when the host's entry vanished and the
+            // persisted status is no longer 'Collecting' — which is exactly what
+            // a pre-pass-cancelled host's own task looks like after it converges.
+            // Hosts snapshotted as locally in flight WERE canceled by this call;
+            // only DB-only ('Collecting' on another replica / stale) hosts rely
+            // on the liveness-based return value.
+            if (await CancelAsync(hostId, ct) || localHostIds.Contains(hostId))
             {
                 cancelled++;
             }
