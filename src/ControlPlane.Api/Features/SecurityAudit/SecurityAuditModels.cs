@@ -104,6 +104,15 @@ public class SecurityAuditSettings
     /// and upload retries; takes effect on the next collect_sbom dispatch.
     /// </summary>
     public int SbomScanTimeoutMinutes { get; set; } = DefaultSbomScanTimeoutMinutes;
+
+    /// <summary>
+    /// Operator-configured syft --exclude patterns applied to EVERY host on the
+    /// next collect_sbom dispatch (merged with the agent's static per-OS
+    /// excludes, Linux /proc/mounts excludes, and the target host's per-host
+    /// patterns). Validated with <see cref="SbomExcludePatternValidator"/>:
+    /// scan-root relative globs starting with './', '*/', or '**/'.
+    /// </summary>
+    public List<string> SbomExtraExcludes { get; set; } = new();
 }
 
 public record SecurityScanRunDto(
@@ -215,7 +224,9 @@ public record SecurityAuditSettingsDto(
     bool EnableNvdEnrichment = true,
     bool EnableMsrcEnrichment = true,
     bool AutoResurfaceSuppressedOnKev = true,
-    int SbomScanTimeoutMinutes = SecurityAuditSettings.DefaultSbomScanTimeoutMinutes
+    int SbomScanTimeoutMinutes = SecurityAuditSettings.DefaultSbomScanTimeoutMinutes,
+    // Trailing optional fields keep existing constructor call sites source-compatible.
+    IReadOnlyList<string>? SbomExtraExcludes = null
 );
 
 public record UpdateSecurityAuditSettingsRequest(
@@ -228,7 +239,10 @@ public record UpdateSecurityAuditSettingsRequest(
     bool? EnableNvdEnrichment = null,
     bool? EnableMsrcEnrichment = null,
     bool? AutoResurfaceSuppressedOnKev = null,
-    int? SbomScanTimeoutMinutes = null
+    int? SbomScanTimeoutMinutes = null,
+    // Omitting SbomExtraExcludes leaves the persisted list untouched; sending
+    // an EMPTY list explicitly clears it. Invalid patterns -> HTTP 400.
+    List<string>? SbomExtraExcludes = null
 );
 
 // ---------------------------------------------------------------------------
@@ -292,12 +306,23 @@ public record HostSbomStatusDto(
     // Trailing optional fields keep existing constructor call sites source-compatible.
     DateTimeOffset? LastCollectAttemptAt = null,
     string? LastCollectStatus = null,
-    string? LastCollectError = null
+    string? LastCollectError = null,
+    // Operator-configured per-host syft --exclude patterns (empty/null when
+    // unset); merged with the global extra excludes at dispatch time.
+    IReadOnlyList<string>? SbomExcludePatterns = null
 );
 
 public record HostSbomListDto(List<HostSbomStatusDto> Hosts);
 
-public record UpdateHostSbomSettingsRequest(bool SbomScanEnabled);
+/// <summary>
+/// Partial per-host SBOM settings update (Admin). Omitting <see cref="SbomScanEnabled"/>
+/// leaves the toggle untouched; omitting <see cref="SbomExcludePatterns"/> leaves the
+/// custom excludes untouched; passing an EMPTY exclude list explicitly clears them.
+/// </summary>
+public record UpdateHostSbomSettingsRequest(
+    bool? SbomScanEnabled = null,
+    List<string>? SbomExcludePatterns = null
+);
 
 public record CollectSbomResponse(bool Dispatched, string Message);
 

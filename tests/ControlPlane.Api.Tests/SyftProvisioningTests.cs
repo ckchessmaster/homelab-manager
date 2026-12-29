@@ -637,6 +637,73 @@ public class SyftProvisioningTests
         Assert.Equal(new[] { "--timeout-seconds", "1800" }, call.Args);
     }
 
+    // ------------------------------------------------------------------
+    // Configurable SBOM exclude patterns (global + per-host --exclude args)
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void BuildCommandBudget_AppendsMergedExcludeArgs()
+    {
+        // No excludes: args unchanged (backward-compatible wire for older agents).
+        var (_, _, baseArgs) = SbomCollectionDispatcher.BuildCommandBudget(15);
+        Assert.Equal(new[] { "--timeout-seconds", "900" }, baseArgs);
+
+        // Excludes append as repeatable '--exclude <pattern>' pairs after the timeout.
+        var (_, _, args) = SbomCollectionDispatcher.BuildCommandBudget(
+            15,
+            new[] { "./data/custom/**", "./var/lib/longhorn/**" });
+        Assert.Equal(
+            new[] { "--timeout-seconds", "900", "--exclude", "./data/custom/**", "--exclude", "./var/lib/longhorn/**" },
+            args);
+
+        // Blank patterns are skipped; valid ones still append.
+        var (_, _, skippedArgs) = SbomCollectionDispatcher.BuildCommandBudget(15, new[] { "  ", "./ok/**" });
+        Assert.Equal(new[] { "--timeout-seconds", "900", "--exclude", "./ok/**" }, skippedArgs);
+    }
+
+    [Fact]
+    public async Task Dispatcher_MergesGlobalAndPerHostExcludePatternsIntoAgentArgs()
+    {
+        using var fixture = new DispatcherFixture();
+
+        // Seed the global settings: non-default timeout + 2 extra excludes.
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            db.SystemSettings.Add(new SystemSetting
+            {
+                Key = SecurityAuditSettings.SettingKey,
+                ValueJson = """{"sbomScanTimeoutMinutes": 20, "sbomExtraExcludes": ["./data/custom/**", "./shared/**"]}""",
+            });
+            await db.SaveChangesAsync();
+        }
+
+        // Seed per-host patterns: one new + one duplicate of the global list.
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var host = await db.Hosts.FirstAsync(h => h.Id == fixture.HostId);
+            host.Agent.SbomExcludePatternsJson = """["./host-only/**", "./data/custom/**"]""";
+            await db.SaveChangesAsync();
+        }
+
+        Assert.True(fixture.Dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
+        var (status, _, _) = await fixture.WaitForTerminalStatusAsync();
+        Assert.Equal(SbomCollectStatuses.Succeeded, status);
+
+        var call = Assert.Single(fixture.FakeExecutor.Calls, c => c.Command == "collect_sbom");
+        // Global excludes first, then host-only; the duplicate is dropped once.
+        Assert.Equal(
+            new[]
+            {
+                "--timeout-seconds", "1200",
+                "--exclude", "./data/custom/**",
+                "--exclude", "./shared/**",
+                "--exclude", "./host-only/**",
+            },
+            call.Args);
+    }
+
     [Fact]
     public async Task Dispatcher_FailurePath_PersistsFailedWithTruncatedError()
     {

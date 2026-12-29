@@ -130,6 +130,14 @@ export interface SecurityAuditSettingsDto {
   autoResurfaceSuppressedOnKev?: boolean
   /** Per-host syft SBOM scan limit in minutes (1–120). Optional for backward compatibility with older API responses. */
   sbomScanTimeoutMinutes?: number
+  /**
+   * Operator-configured syft --exclude patterns applied to EVERY host on the
+   * next SBOM collection (merged with the agent's built-in OS/mount excludes
+   * and each host's own patterns). Scan-root relative globs; each must start
+   * with the './', single-star, or double-star slash prefix (see
+   * validateExcludePatternsClient).
+   */
+  sbomExtraExcludes?: string[]
 }
 
 export interface SecurityFindingsQuery {
@@ -223,6 +231,12 @@ export interface HostSbomStatusDto {
   lastCollectStatus?: 'Collecting' | 'Succeeded' | 'Failed' | 'Cancelled' | string | null
   /** Truncated diagnostic for the most recent failed attempt. */
   lastCollectError?: string | null
+  /**
+   * Operator-configured per-host syft --exclude patterns (empty/undefined when
+   * unset); merged with the global extra excludes and the agent's built-in
+   * OS/mount excludes at collection time.
+   */
+  sbomExcludePatterns?: string[]
 }
 
 export interface HostSbomListResponse {
@@ -410,14 +424,73 @@ export async function cancelAllHostSboms(): Promise<CancelSbomAllResponse> {
   return apiClient<CancelSbomAllResponse>('/api/v1/security/sboms/cancel-all', { method: 'POST' })
 }
 
-export async function updateHostSbomSettings(
-  hostId: string,
+export interface UpdateHostSbomSettingsPayload {
+  hostId: string
+  /** Omitted -> the per-host scan toggle is left untouched server-side. */
+  sbomScanEnabled?: boolean
+  /** Omitted -> custom excludes untouched; an EMPTY array explicitly clears them. */
+  sbomExcludePatterns?: string[]
+}
+
+export interface UpdateHostSbomSettingsResponse {
+  hostId: string
   sbomScanEnabled: boolean
-): Promise<{ hostId: string; sbomScanEnabled: boolean }> {
-  return apiClient<{ hostId: string; sbomScanEnabled: boolean }>(
+  sbomExcludePatterns?: string[]
+}
+
+/**
+ * Partial per-host SBOM settings update (Admin). Only DEFINED fields are sent
+ * in the PATCH body, so toggling scanning never clobbers the custom excludes
+ * and vice versa.
+ */
+export async function updateHostSbomSettings(
+  payload: UpdateHostSbomSettingsPayload
+): Promise<UpdateHostSbomSettingsResponse> {
+  const { hostId, sbomScanEnabled, sbomExcludePatterns } = payload
+  const body: Record<string, unknown> = {}
+  if (sbomScanEnabled !== undefined) body.sbomScanEnabled = sbomScanEnabled
+  if (sbomExcludePatterns !== undefined) body.sbomExcludePatterns = sbomExcludePatterns
+
+  return apiClient<UpdateHostSbomSettingsResponse>(
     `/api/v1/hosts/${encodeURIComponent(hostId)}/sbom-settings`,
-    { method: 'PATCH', body: JSON.stringify({ sbomScanEnabled }) }
+    { method: 'PATCH', body: JSON.stringify(body) }
   )
+}
+
+// ---------------------------------------------------------------------------
+// Exclude pattern helpers (shared by the global + per-host editors)
+// ---------------------------------------------------------------------------
+
+/** Splits a multi-line exclude textarea into trimmed, non-empty patterns. */
+export function parseExcludeLines(text: string): string[] {
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+}
+
+/**
+ * Client-side mirror of the API's SbomExcludePatternValidator for immediate
+ * inline feedback (the server remains authoritative). Returns the NORMALIZED
+ * offending patterns (matching the server's error listing); an empty result
+ * means everything is valid. Blank lines are dropped, never rejected.
+ */
+export function validateExcludePatternsClient(patterns: string[]): string[] {
+  const invalid: string[] = []
+  for (const raw of patterns) {
+    const pattern = raw.trim().replace(/\\/g, '/')
+    if (pattern.length === 0) continue // blank lines are dropped by the parser
+    if (
+      pattern.length > 256 ||
+      pattern.includes(':') || // drive letters are not scan-root relative
+      // eslint-disable-next-line no-control-regex
+      /[\u0000-\u001f\u007f]/.test(pattern) ||
+      !(pattern.startsWith('./') || pattern.startsWith('*/') || pattern.startsWith('**/'))
+    ) {
+      invalid.push(pattern)
+    }
+  }
+  return invalid
 }
 
 /**

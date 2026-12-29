@@ -122,6 +122,9 @@ public class HostConfiguration : IEntityTypeConfiguration<HostEntity>
                 .HasColumnName("agent_sbom_scan_enabled")
                 .HasDefaultValue(true);
 
+            a.Property(x => x.SbomExcludePatternsJson)
+                .HasColumnName("agent_sbom_exclude_patterns_json");
+
             a.Property(x => x.SyftVersion)
                 .HasColumnName("agent_syft_version")
                 .HasMaxLength(64);

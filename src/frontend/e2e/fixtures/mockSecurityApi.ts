@@ -5,6 +5,19 @@ import type {
   SecuritySummaryDto,
 } from '../../src/api/security'
 
+/**
+ * Client-side mirror of the API's exclude pattern prefix rule (used by the
+ * stateful PUT/PATCH mocks to reject invalid patterns with 400). Blank lines
+ * are dropped by the editors before sending, so they never reach validation.
+ */
+function isValidExcludePattern(pattern: string): boolean {
+  const normalized = pattern.trim().replace(/\\/g, '/')
+  if (normalized.length === 0) return true // blanks are dropped, not rejected
+  return (
+    normalized.startsWith('./') || normalized.startsWith('*/') || normalized.startsWith('**/')
+  )
+}
+
 export const MOCK_SECURITY_SUMMARY: SecuritySummaryDto = {
   criticalCount: 1,
   highCount: 2,
@@ -104,6 +117,8 @@ export const MOCK_HOST_SBOM = {
   lastCollectAttemptAt: new Date(Date.now() - 1800_000).toISOString(),
   lastCollectStatus: 'Succeeded',
   lastCollectError: null,
+  // Custom per-host excludes configured by the operator (badge + editor e2e).
+  sbomExcludePatterns: ['./data/custom/**'],
 }
 
 /** Host whose most recent SBOM collection attempt failed (diagnostics visible in UI). */
@@ -220,21 +235,45 @@ export async function mockSecurityApi(page: Page) {
     })
   })
 
+  // Stateful security-audit settings: GET returns the current state; PUT
+  // persists sbomExtraExcludes and rejects invalid patterns with 400 (mirrors
+  // the API's SbomExcludePatternValidator).
+  const securitySettingsState = {
+    enabled: true,
+    intervalHours: 24,
+    notifyCriticalHigh: true,
+    minSeverityToReport: 'Low',
+    enableSbomScanning: true,
+    enableK8sMisconfigScanning: true,
+    enableNvdEnrichment: true,
+    enableMsrcEnrichment: true,
+    autoResurfaceSuppressedOnKev: true,
+    sbomScanTimeoutMinutes: 15,
+    sbomExtraExcludes: ['./data/global/**'] as string[],
+  }
+
   await page.route(/^https?:\/\/[^/]+\/api\/v1\/security\/settings$/, async (route) => {
+    if (route.request().method() === 'PUT') {
+      const body = route.request().postDataJSON() as { sbomExtraExcludes?: string[] } | null
+      if (body?.sbomExtraExcludes !== undefined) {
+        const invalid = body.sbomExtraExcludes.filter((p) => !isValidExcludePattern(p))
+        if (invalid.length > 0) {
+          await route.fulfill({
+            status: 400,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              message: `Invalid SBOM exclude pattern(s) in global SBOM extra excludes: ${invalid.join(', ')}.`,
+            }),
+          })
+          return
+        }
+        securitySettingsState.sbomExtraExcludes = body.sbomExtraExcludes
+      }
+    }
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify({
-        enabled: true,
-        intervalHours: 24,
-        notifyCriticalHigh: true,
-        minSeverityToReport: 'Low',
-        enableSbomScanning: true,
-        enableK8sMisconfigScanning: true,
-        enableNvdEnrichment: true,
-        enableMsrcEnrichment: true,
-        autoResurfaceSuppressedOnKev: true,
-      }),
+      body: JSON.stringify(securitySettingsState),
     })
   })
 
@@ -266,12 +305,42 @@ export async function mockSecurityApi(page: Page) {
   // --- SBOM cancellation routes (stateful: cancelled hosts flip to 'Cancelled'
   // in the subsequent list responses, mirroring the backend convergence). ---
   const cancelledHostIds = new Set<string>()
+
+  // Stateful per-host SBOM settings (scan toggle + custom exclude patterns),
+  // seeded from the fixtures: the PATCH route below mutates it and the list
+  // route projects it, so badge values follow saves within a session.
+  const hostSettings = new Map<
+    string,
+    { sbomScanEnabled: boolean; sbomExcludePatterns: string[] }
+  >()
+  const getHostSettings = (hostId: string) => {
+    let state = hostSettings.get(hostId)
+    if (!state) {
+      const seed = [MOCK_HOST_SBOM, MOCK_HOST_SBOM_FAILED, MOCK_HOST_SBOM_COLLECTING].find(
+        (h) => h.hostId === hostId
+      )
+      state = {
+        sbomScanEnabled: seed?.sbomScanEnabled ?? true,
+        sbomExcludePatterns: [...(seed?.sbomExcludePatterns ?? [])],
+      }
+      hostSettings.set(hostId, state)
+    }
+    return state
+  }
+
   const sbomHosts = () =>
-    [MOCK_HOST_SBOM, MOCK_HOST_SBOM_FAILED, MOCK_HOST_SBOM_COLLECTING].map((h) =>
-      cancelledHostIds.has(h.hostId)
-        ? { ...h, lastCollectStatus: 'Cancelled', lastCollectError: null }
-        : h
-    )
+    [MOCK_HOST_SBOM, MOCK_HOST_SBOM_FAILED, MOCK_HOST_SBOM_COLLECTING].map((h) => {
+      const settings = getHostSettings(h.hostId)
+      const cancelled = cancelledHostIds.has(h.hostId)
+        ? { lastCollectStatus: 'Cancelled', lastCollectError: null }
+        : {}
+      return {
+        ...h,
+        sbomScanEnabled: settings.sbomScanEnabled,
+        sbomExcludePatterns: settings.sbomExcludePatterns,
+        ...cancelled,
+      }
+    })
 
   await page.route(/^https?:\/\/[^/]+\/api\/v1\/security\/sboms\/cancel-all$/, async (route) => {
     let cancelled = 0
@@ -337,13 +406,45 @@ export async function mockSecurityApi(page: Page) {
     })
   })
 
+  // Stateful per-host SBOM settings: partial-update semantics (omitted fields
+  // are preserved; an empty exclude list clears them) and 400 on invalid
+  // patterns, mirroring PATCH /api/v1/hosts/{hostId}/sbom-settings.
   await page.route(/^https?:\/\/[^/]+\/api\/v1\/hosts\/[^/?]+\/sbom-settings$/, async (route) => {
+    const match = route.request().url().match(/\/api\/v1\/hosts\/([^/?]+)\/sbom-settings$/)
+    const hostId = match?.[1] ?? ''
+    const body = route.request().postDataJSON() as
+      | { sbomScanEnabled?: boolean; sbomExcludePatterns?: string[] }
+      | null
+    const state = getHostSettings(hostId)
+
+    if (body?.sbomExcludePatterns !== undefined) {
+      const invalid = body.sbomExcludePatterns.filter((p) => !isValidExcludePattern(p))
+      if (invalid.length > 0) {
+        await route.fulfill({
+          status: 400,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            message: `Invalid SBOM exclude pattern(s) for this host: ${invalid.join(', ')}.`,
+            invalidPatterns: invalid,
+          }),
+        })
+        return
+      }
+      state.sbomExcludePatterns = body.sbomExcludePatterns
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0)
+    }
+    if (body?.sbomScanEnabled !== undefined) {
+      state.sbomScanEnabled = body.sbomScanEnabled
+    }
+
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
-        hostId: MOCK_HOST_SBOM.hostId,
-        sbomScanEnabled: true,
+        hostId,
+        sbomScanEnabled: state.sbomScanEnabled,
+        sbomExcludePatterns: state.sbomExcludePatterns,
       }),
     })
   })

@@ -763,19 +763,26 @@ func runSBOMCollection(
 	}
 
 	// The API dispatcher passes the global SBOM scan timeout as
-	// '--timeout-seconds <N>'; older dispatchers send no args and the collector
-	// keeps its compiled-in DefaultTimeout.
+	// '--timeout-seconds <N>' and operator-configured extra excludes as
+	// repeatable '--exclude <pattern>' args; older dispatchers send neither and
+	// the collector keeps its compiled-in defaults (backward compatible wire).
 	scanTimeout := sbom.ParseScanTimeoutArgs(args)
 	if scanTimeout != sbom.DefaultTimeout {
 		emit("stdout", fmt.Sprintf("[SBOM] Scan timeout: %s", scanTimeout))
 	}
 
+	extraExcludes := sbom.ParseExcludeArgs(args)
+	if len(extraExcludes) > 0 {
+		emit("stdout", fmt.Sprintf("[SBOM] Extra excludes: %d pattern(s)", len(extraExcludes)))
+	}
+
 	collector := &sbom.Collector{
-		APIBaseURL: resolveAPIBaseURL(cfg),
-		NodeID:     cfg.NodeID,
-		Token:      cfg.Token,
-		Insecure:   cfg.Insecure,
-		Timeout:    scanTimeout,
+		APIBaseURL:    resolveAPIBaseURL(cfg),
+		NodeID:        cfg.NodeID,
+		Token:         cfg.Token,
+		Insecure:      cfg.Insecure,
+		Timeout:       scanTimeout,
+		ExtraExcludes: extraExcludes,
 	}
 
 	result, err := collector.CollectAndUpload(ctx, emit)

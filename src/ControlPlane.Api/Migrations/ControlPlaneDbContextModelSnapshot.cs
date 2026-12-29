@@ -1009,6 +1009,10 @@ namespace ControlPlane.Api.Migrations
                                 .HasColumnType("boolean")
                                 .HasColumnName("pending_reboot");
 
+                            b1.Property<string>("SbomExcludePatternsJson")
+                                .HasColumnType("text")
+                                .HasColumnName("agent_sbom_exclude_patterns_json");
+
                             b1.Property<bool>("SbomScanEnabled")
                                 .ValueGeneratedOnAdd()
                                 .HasColumnType("boolean")

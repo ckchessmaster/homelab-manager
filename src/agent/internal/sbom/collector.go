@@ -118,6 +118,14 @@ type Collector struct {
 	// HTTPClient overrides the upload/download client (tests); defaults to a
 	// client honoring Insecure + Timeout.
 	HTTPClient *http.Client
+	// ExtraExcludes are operator-configured syft --exclude patterns supplied by
+	// the API dispatcher via repeatable '--exclude <pattern>' command args
+	// (global SecurityAuditSettings.SbomExtraExcludes + per-host
+	// AgentState.SbomExcludePatternsJson). They are merged (validated, then
+	// deduplicated) with the static per-OS excludes and the Linux dynamic
+	// /proc/mounts excludes; invalid patterns are warned about and skipped
+	// without aborting the scan.
+	ExtraExcludes []string
 }
 
 // Result summarizes one successful collection+upload pass.
@@ -146,8 +154,22 @@ var unixExcludes = []string{
 	"./tmp/**",
 	"./var/lib/containerd/**",
 	"./var/lib/docker/**",
-	"./var/lib/kubelet/pods/**",
+	// Whole kubelet tree: pods, plugins (CSI driver trees with live Longhorn
+	// PVC globalmount data), plugins_registry, and volume-subpaths. The narrower
+	// './var/lib/kubelet/pods/**' missed CSI plugin mounts, so syft crawled
+	// live pod volumes on kube-host-02 until the scan timeout fired.
+	"./var/lib/kubelet/**",
 	"./var/lib/containers/**",
+	// Custom kubelet/containerd/docker/Longhorn data roots (kube-host-02 keeps
+	// its container + Longhorn storage under /data).
+	"./data/kubelet/**",
+	"./data/containerd/**",
+	"./data/docker/**",
+	"./data/longhorn/**",
+	"./var/lib/longhorn/**",
+	// Non-standard kubelet roots: any nested kubelet pods/plugins tree.
+	"**/kubelet/pods/**",
+	"**/kubelet/plugins/**",
 	// Proxmox hypervisors: lxcfs is a FUSE mirror of /proc and /sys that made
 	// syft crawl virtual filesystems deep into the scan (live proxmox stderr
 	// showed [0148] still traversing /var/lib/lxcfs), and var/lib/vz holds VM
@@ -185,6 +207,16 @@ var windowsExcludes = []string{
 	"./Users/All Users/**",
 	"./Users/Default User/**",
 	"./Program Files/WindowsApps/**",
+	// AgentMesh workspaces hold restricted-ACL session state (.state/auth-vault)
+	// plus large repo clones: syft hit "Access is denied" on CHLOES-LAPTOP and
+	// crawled tens of GB of non-software data.
+	"./AgentMesh/workspaces/**",
+	// Bulk non-software workstation directories (game installs, OEM driver
+	// packs, container storage on Windows hosts).
+	"./XboxGames/**",
+	"./SWSetup/**",
+	"./ProgramData/Docker/**",
+	"./ProgramData/containerd/**",
 	// Heavy per-user caches / temp directories (keeps runtimes & apps).
 	"**/AppData/Local/Temp/**",
 	"**/AppData/Local/Microsoft/**",
@@ -260,6 +292,104 @@ func clampScanTimeout(d time.Duration) time.Duration {
 		return MaxScanTimeout
 	}
 	return d
+}
+
+// ParseExcludeArgs extracts the operator-configured syft --exclude patterns
+// from the 'collect_sbom' command args sent by the API dispatcher. Supports
+// the repeatable spaced form ('--exclude', pattern) and the '=' form
+// ('--exclude=pattern'); unrelated args (e.g. '--timeout-seconds') are
+// ignored. Older dispatchers send no --exclude args and the collector keeps
+// its compiled-in excludes (backward compatible wire protocol). Entries are
+// returned as-is; validation happens per-pattern in ValidateExcludePattern
+// (an invalid pattern must warn-and-skip, never abort the whole scan).
+func ParseExcludeArgs(args []string) []string {
+	var excludes []string
+	for i, arg := range args {
+		var value string
+		switch {
+		case arg == "--exclude":
+			if i+1 >= len(args) {
+				continue
+			}
+			value = args[i+1]
+		case strings.HasPrefix(arg, "--exclude="):
+			value = strings.TrimPrefix(arg, "--exclude=")
+		default:
+			continue
+		}
+		if strings.TrimSpace(value) != "" {
+			excludes = append(excludes, value)
+		}
+	}
+	return excludes
+}
+
+// ValidateExcludePattern normalizes and validates ONE operator-supplied syft
+// --exclude pattern. syft resolves --exclude patterns RELATIVE TO THE SCAN
+// ROOT and only accepts patterns starting with './', '*/', or '**/' (see
+// unixExcludes' resolver comment); absolute paths, drive letters, and control
+// characters are rejected by syft with "invalid exclusion pattern(s)" and
+// abort the scan, so they are rejected here instead — the caller warns via a
+// stderr frame and skips the pattern. Backslashes are converted to forward
+// slashes because syft slash-normalizes every indexed path on all platforms.
+func ValidateExcludePattern(pattern string) (string, error) {
+	normalized := strings.TrimSpace(pattern)
+	normalized = strings.ReplaceAll(normalized, `\`, `/`)
+
+	if normalized == "" {
+		return "", errors.New("pattern is empty")
+	}
+	if strings.Contains(normalized, ":") {
+		return "", errors.New("pattern must not contain ':' (drive letters are not allowed; patterns are scan-root relative)")
+	}
+	if strings.ContainsFunc(normalized, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return "", errors.New("pattern contains control characters")
+	}
+	if !strings.HasPrefix(normalized, "./") &&
+		!strings.HasPrefix(normalized, "*/") &&
+		!strings.HasPrefix(normalized, "**/") {
+		return "", errors.New("pattern must start with './', '*/', or '**/' (syft resolver validation)")
+	}
+	return normalized, nil
+}
+
+// mergedExcludes builds the final syft --exclude list for one collection, in
+// precedence order: static per-OS excludes, Linux dynamic mount excludes
+// (/proc/mounts; no-op on other OSes), then the validated operator-configured
+// ExtraExcludes. Invalid extra patterns are reported through onFrame("stderr")
+// and skipped WITHOUT aborting the scan (a bad operator edit must never break
+// SBOM collection); duplicates are removed while preserving first-seen order.
+func (c *Collector) mergedExcludes(onFrame func(streamType, line string)) []string {
+	merged := make([]string, 0, len(SelectExcludes(runtime.GOOS))+len(c.ExtraExcludes)+32)
+	seen := make(map[string]struct{}, len(merged))
+	add := func(pattern string) {
+		if pattern == "" {
+			return
+		}
+		if _, dup := seen[pattern]; dup {
+			return
+		}
+		seen[pattern] = struct{}{}
+		merged = append(merged, pattern)
+	}
+
+	for _, pattern := range SelectExcludes(runtime.GOOS) {
+		add(pattern)
+	}
+	for _, pattern := range DynamicMountExcludes(onFrame) {
+		add(pattern)
+	}
+	for _, raw := range c.ExtraExcludes {
+		pattern, err := ValidateExcludePattern(raw)
+		if err != nil {
+			if onFrame != nil {
+				onFrame("stderr", fmt.Sprintf("[SBOM] Skipping invalid exclude pattern %q: %v", raw, err))
+			}
+			continue
+		}
+		add(pattern)
+	}
+	return merged
 }
 
 var versionPattern = regexp.MustCompile(`\d+\.\d+\.\d+`)
@@ -480,7 +610,7 @@ func (c *Collector) CollectAndUpload(ctx context.Context, onFrame func(streamTyp
 	onFrame("stdout", fmt.Sprintf("[SBOM] Detected syft %s", syftVersion))
 
 	source := SelectSource(runtime.GOOS)
-	excludes := SelectExcludes(runtime.GOOS)
+	excludes := c.mergedExcludes(onFrame)
 
 	onFrame("stdout", fmt.Sprintf("[SBOM] Scanning %s (%d exclude patterns)...", source, len(excludes)))
 
@@ -531,12 +661,95 @@ func truncateForError(s string, max int) string {
 // tailForError returns the END of a diagnostic string (bounded to max bytes),
 // preserving the most recent syft progress/warning lines. On a timeout the
 // first line of a long stderr is typically an early WARN that says nothing
-// about what syft was doing when the deadline hit — the tail does.
+// about what syft was doing when the deadline hit — the tail does. When the
+// slice would start mid-line, it advances past the first newline WITHIN the
+// tail so diagnostics never begin with a truncated word (the frozen-tail
+// screenshots showed fragments like "ount/sessions/..." and
+// "emini: Access is denied.").
 func tailForError(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[len(s)-max:]
+	tail := s[len(s)-max:]
+	// Skip a leading partial line when a complete one follows inside the tail.
+	// (A trailing newline means the last line is complete: keep the full tail.)
+	if idx := strings.IndexByte(tail, '\n'); idx >= 0 && idx+1 < len(tail) {
+		tail = tail[idx+1:]
+	}
+	return tail
+}
+
+// tailBufferSize is the fixed capacity of the stderr tail ring buffer: enough
+// to retain the most recent syft WARN/progress lines for timeout diagnostics
+// without unbounded memory use on chatty scans.
+const tailBufferSize = 64 * 1024
+
+// tailBuffer is a fixed-capacity io.Writer retaining the MOST RECENT capacity
+// bytes written to it. Write always reports len(p) consumed (never a short
+// write or error), so io.Copy drains a process pipe continuously to EOF.
+//
+// This fixes the stderr pipe deadlock that froze SBOM collection on
+// CHLOES-LAPTOP and kube-host-02: the old drain
+// (`io.ReadAll(io.LimitReader(stderr, 64*1024))`) stopped reading once syft
+// emitted 64 KiB of 'WARN unable to access path=...' lines; the goroutine
+// exited, the OS pipe buffer filled, and syft blocked on its stderr write
+// until the scan timeout fired — while the retained "diagnostic tail" froze
+// mid-line at whatever the 64 KiB cut happened to be.
+type tailBuffer struct {
+	buf   []byte // fixed capacity ring
+	start int    // index of the oldest retained byte
+	count int    // bytes currently retained (<= len(buf))
+}
+
+func newTailBuffer(capacity int) *tailBuffer {
+	return &tailBuffer{buf: make([]byte, capacity)}
+}
+
+// Write stores p (or its final capacity bytes) and always consumes all of p.
+func (tb *tailBuffer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	capacity := len(tb.buf)
+	if len(p) >= capacity {
+		// Whole input (or larger): retain only its final capacity bytes.
+		copy(tb.buf, p[len(p)-capacity:])
+		tb.start = 0
+		tb.count = capacity
+		return len(p), nil
+	}
+
+	// Write just past the retained data, wrapping around the ring end.
+	writePos := (tb.start + tb.count) % capacity
+	if space := capacity - writePos; len(p) <= space {
+		copy(tb.buf[writePos:], p)
+	} else {
+		copy(tb.buf[writePos:], p[:space])
+		copy(tb.buf, p[space:])
+	}
+
+	tb.count += len(p)
+	if tb.count > capacity {
+		// Drop the oldest bytes to stay within capacity.
+		drop := tb.count - capacity
+		tb.start = (tb.start + drop) % capacity
+		tb.count = capacity
+	}
+	return len(p), nil
+}
+
+// String returns the retained bytes in write order.
+func (tb *tailBuffer) String() string {
+	if tb.count == 0 {
+		return ""
+	}
+	if tb.start+tb.count <= len(tb.buf) {
+		return string(tb.buf[tb.start : tb.start+tb.count])
+	}
+	out := make([]byte, 0, tb.count)
+	out = append(out, tb.buf[tb.start:]...)
+	out = append(out, tb.buf[:tb.count-(len(tb.buf)-tb.start)]...)
+	return string(out)
 }
 
 // errCompressedSizeLimitExceeded is returned by limitedWriter once the gzipped
@@ -619,11 +832,16 @@ func (c *Collector) scanToTempFile(
 		return "", 0, 0, "", fmt.Errorf("failed to start syft: %w", err)
 	}
 
-	// Drain stderr (bounded) so syft never blocks on a full pipe buffer.
+	// Drain stderr CONTINUOUSLY into a fixed-capacity tail ring buffer so syft
+	// never blocks on a full OS pipe buffer (see tailBuffer's doc comment: the
+	// old bounded LimitReader drain stopped at 64 KiB and deadlocked syft on
+	// chatty WARN output). io.Copy reads to EOF; tailBuffer.Write always
+	// consumes everything, so the pipe can never fill.
 	stderrDone := make(chan string, 1)
 	go func() {
-		data, _ := io.ReadAll(io.LimitReader(stderr, 64*1024))
-		stderrDone <- strings.TrimSpace(string(data))
+		tb := newTailBuffer(tailBufferSize)
+		_, _ = io.Copy(tb, stderr)
+		stderrDone <- strings.TrimSpace(tb.String())
 	}()
 
 	// Pipeline: syft stdout -> raw counter -> gzip -> compressed counter ->
