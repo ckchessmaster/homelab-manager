@@ -80,30 +80,42 @@ type Result struct {
 
 // unixExcludes are glob patterns skipped on Linux/Unix roots. They bound CPU/IO
 // on virtual filesystems, container storage, and package-manager caches.
+//
+// syft resolves --exclude patterns RELATIVE TO THE SCAN ROOT and only accepts
+// patterns starting with './', '*/', or '**/' (see syft's
+// directorysource.GetDirectoryExclusionFunctions: the './' prefix is stripped
+// and the remainder is appended to the slash-normalized, symlink-resolved scan
+// root — for `dir:/` that is '/'). Absolute patterns like '/proc/**' are
+// rejected with "invalid exclusion pattern(s)" and abort the scan, so every
+// entry below stays root-relative.
 var unixExcludes = []string{
-	"/proc/**",
-	"/sys/**",
-	"/dev/**",
-	"/run/**",
-	"/tmp/**",
-	"/var/lib/containerd/**",
-	"/var/lib/docker/**",
-	"/var/lib/kubelet/pods/**",
-	"/var/lib/containers/**",
-	"/mnt/**",
-	"/media/**",
+	"./proc/**",
+	"./sys/**",
+	"./dev/**",
+	"./run/**",
+	"./tmp/**",
+	"./var/lib/containerd/**",
+	"./var/lib/docker/**",
+	"./var/lib/kubelet/pods/**",
+	"./var/lib/containers/**",
+	"./mnt/**",
+	"./media/**",
 	"**/.cache/**",
 	"**/__pycache__/**",
 	"**/node_modules/.cache/**",
 }
 
-// windowsExcludes are glob patterns skipped on Windows roots.
+// windowsExcludes are glob patterns skipped on Windows roots. syft slash-
+// normalizes both the scan root (`dir:C:\` -> `C:/`) and every indexed path,
+// and matches doublestar globs against those normalized paths — so patterns
+// must use forward slashes and stay root-relative (backslash or drive-letter
+// patterns are rejected by the resolver validation above).
 var windowsExcludes = []string{
-	`C:\Windows\WinSxS\**`,
-	`C:\Windows\Temp\**`,
-	`C:\$Recycle.Bin\**`,
-	`**\.cache\**`,
-	`**\__pycache__\**`,
+	"./Windows/WinSxS/**",
+	"./Windows/Temp/**",
+	`./$Recycle.Bin/**`,
+	"**/.cache/**",
+	"**/__pycache__/**",
 }
 
 // SelectExcludes returns the platform-appropriate syft --exclude patterns.

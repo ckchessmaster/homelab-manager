@@ -66,7 +66,7 @@ func TestSelectExcludesAndSource(t *testing.T) {
 		t.Fatal("expected unix excludes")
 	}
 	joined := strings.Join(unix, ",")
-	for _, expected := range []string{"/proc/**", "/sys/**", "/var/lib/docker/**", "**/.cache/**"} {
+	for _, expected := range []string{"./proc/**", "./sys/**", "./var/lib/docker/**", "**/.cache/**"} {
 		if !strings.Contains(joined, expected) {
 			t.Errorf("expected unix excludes to contain %q", expected)
 		}
@@ -85,6 +85,31 @@ func TestSelectExcludesAndSource(t *testing.T) {
 	}
 	if SelectSource("windows") == "" {
 		t.Error("expected a windows source")
+	}
+}
+
+// TestSelectExcludesAreSyftResolverValid guards the fleet-wide regression where
+// absolute ('/proc/**') and Windows-native ('C:\...', '**\...') --exclude
+// patterns were rejected by syft's directory-source resolver validation
+// ("invalid exclusion pattern(s)"), aborting every scan with an empty payload.
+// syft only accepts root-relative patterns prefixed with './', '*/', or '**/'
+// and matches them against slash-normalized paths on every platform.
+func TestSelectExcludesAreSyftResolverValid(t *testing.T) {
+	for _, goos := range []string{"linux", "windows"} {
+		for _, pattern := range SelectExcludes(goos) {
+			validPrefix := strings.HasPrefix(pattern, "./") ||
+				strings.HasPrefix(pattern, "*/") ||
+				strings.HasPrefix(pattern, "**/")
+			if !validPrefix {
+				t.Errorf("%s: exclude pattern %q must start with './', '*/', or '**/' (syft resolver validation)", goos, pattern)
+			}
+			if strings.Contains(pattern, `\`) {
+				t.Errorf("%s: exclude pattern %q must use forward slashes (syft slash-normalizes paths)", goos, pattern)
+			}
+			if strings.Contains(pattern, ":") {
+				t.Errorf("%s: exclude pattern %q must not contain drive letters/colons (patterns are scan-root relative)", goos, pattern)
+			}
+		}
 	}
 }
 
