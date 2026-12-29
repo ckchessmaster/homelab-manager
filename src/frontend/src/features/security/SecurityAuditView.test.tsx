@@ -654,6 +654,49 @@ describe('SecurityAuditView', () => {
     ).toBeInTheDocument()
   })
 
+  it('surfaces per-host skip reasons from fleet-wide SBOM collection', async () => {
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [
+        {
+          hostId: 'host-1',
+          hostname: 'kube-host-01',
+          friendlyName: 'kube-host-01',
+          sbomScanEnabled: true,
+          syftVersion: null,
+          hasSbom: false,
+          packageCount: 0,
+          compressedBytes: 0,
+          uncompressedBytes: 0,
+          uploadedAt: null,
+          lastScannedAt: null,
+          sha256: null,
+        },
+      ],
+    })
+    vi.mocked(securityApi.collectAllHostSboms).mockResolvedValue({
+      dispatched: 1,
+      skipped: 2,
+      skippedHosts: [
+        { hostId: 'host-2', hostname: 'kube-host-02', reason: 'agent offline' },
+        { hostId: 'host-3', hostname: 'kube-host-03', reason: 'collection already in progress' },
+      ],
+      message: 'SBOM collection dispatched to 1 host(s); 2 skipped.',
+    })
+
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('security-tab-sboms'))
+
+    const sbomPanel = await screen.findByTestId('host-sbom-panel')
+    fireEvent.click(within(sbomPanel).getByTestId('collect-all-sbom'))
+
+    expect(
+      await within(sbomPanel).findByText(
+        /Skipped: kube-host-02 \(agent offline\); kube-host-03 \(collection already in progress\)\./
+      )
+    ).toBeInTheDocument()
+  })
+
   it('dispatches SBOM collection and toggles per-host SBOM scanning', async () => {
     vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
       hosts: [

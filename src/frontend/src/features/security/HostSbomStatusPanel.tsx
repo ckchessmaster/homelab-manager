@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import {
@@ -149,6 +149,19 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
   const collectAllMutation = useCollectAllHostSboms()
   const isMobile = useIsMobile()
   const [collectNotice, setCollectNotice] = useState<string | null>(null)
+  const noticeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  // Clear any pending auto-dismiss timer on unmount and supersede it when a new
+  // notice arrives, so stale timers can't dismiss (or resurrect) a newer notice.
+  useEffect(() => () => {
+    if (noticeTimeoutRef.current) clearTimeout(noticeTimeoutRef.current)
+  }, [])
+
+  const showNotice = (message: string, durationMs: number) => {
+    if (noticeTimeoutRef.current) clearTimeout(noticeTimeoutRef.current)
+    setCollectNotice(message)
+    noticeTimeoutRef.current = setTimeout(() => setCollectNotice(null), durationMs)
+  }
 
   const hosts = sbomsQuery.data?.hosts ?? []
 
@@ -156,9 +169,8 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
     setCollectNotice(null)
     collectMutation.mutate(host.hostId, {
       onSuccess: () => {
-        setCollectNotice(`SBOM collection dispatched to ${host.hostname}.`)
+        showNotice(`SBOM collection dispatched to ${host.hostname}.`, 6000)
         onCollectDispatched?.(host.hostname)
-        setTimeout(() => setCollectNotice(null), 6000)
       },
       onError: (err) => {
         setCollectNotice(err instanceof Error ? err.message : 'Failed to dispatch SBOM collection.')
@@ -170,11 +182,21 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
     setCollectNotice(null)
     collectAllMutation.mutate(undefined, {
       onSuccess: (result) => {
-        setCollectNotice(
-          result.message ||
-            `SBOM collection dispatched to ${result.dispatched} host(s); ${result.skipped} skipped.`
+        // Surface the API's per-host skip reasons (offline / scanning disabled /
+        // already in progress) instead of only the aggregate message.
+        const skipped = result.skippedHosts ?? []
+        const skipDetail = skipped.length
+          ? ` Skipped: ${skipped
+              .slice(0, 3)
+              .map((s) => `${s.hostname} (${s.reason})`)
+              .join('; ')}${skipped.length > 3 ? ` +${skipped.length - 3} more` : ''}.`
+          : ''
+        showNotice(
+          (result.message ||
+            `SBOM collection dispatched to ${result.dispatched} host(s); ${result.skipped} skipped.`) +
+            skipDetail,
+          8000
         )
-        setTimeout(() => setCollectNotice(null), 8000)
       },
       onError: (err) => {
         setCollectNotice(err instanceof Error ? err.message : 'Failed to dispatch bulk SBOM collection.')
@@ -192,7 +214,7 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
             (syft → central trivy sbom)
           </span>
         </h3>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           <RoleGate requiredRole="Operator" mode="hide">
             <Button
               variant="outline"
