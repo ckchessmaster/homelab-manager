@@ -1147,19 +1147,26 @@ public class SecurityAuditService : ISecurityAuditService
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             // Cancellation during the enrichment/persistence/notify stages (the
-            // scanner stage handles it above): mark the run Failed with whatever
-            // progress was collected instead of leaving it 'Running' for the reaper.
+            // scanner stage handles it above): mark the run Failed instead of
+            // leaving it 'Running' for the reaper.
             _logger.LogWarning("Security scan {RunId} was cancelled during enrichment/persistence.", runId);
 
-            if (run.Status == "Running")
-            {
-                run.Status = "Failed";
-                run.Error = "Scan cancelled.";
-                run.CompletedAt = DateTimeOffset.UtcNow;
-                run.DurationSeconds = (DateTime.UtcNow - started).TotalSeconds;
-            }
+            // Discard every pending entity mutation FIRST: the persistence stage may
+            // have mutated or added SecurityFinding entities (and stamped hosts) that
+            // were never committed, and flushing them alongside the terminal status
+            // would commit a partial findings state for a cancelled run. Clear the
+            // change tracker, then re-attach only the run row for the terminal write.
+            db.ChangeTracker.Clear();
 
-            await db.SaveChangesAsync(CancellationToken.None);
+            var trackedRun = await db.SecurityScanRuns.FirstOrDefaultAsync(r => r.Id == runId);
+            if (trackedRun is not null && trackedRun.Status == "Running")
+            {
+                trackedRun.Status = "Failed";
+                trackedRun.Error = "Scan cancelled.";
+                trackedRun.CompletedAt = DateTimeOffset.UtcNow;
+                trackedRun.DurationSeconds = (DateTime.UtcNow - started).TotalSeconds;
+                await db.SaveChangesAsync(CancellationToken.None);
+            }
         }
         finally
         {

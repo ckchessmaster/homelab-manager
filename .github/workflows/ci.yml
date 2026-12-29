@@ -221,3 +221,20 @@ jobs:
 
       - name: Validate Template Rendering
         run: helm template test-release charts/controlplane
+
+      - name: Verify Explicit Zero Overrides Render As Zero
+        run: |
+          # Regression guard: Sprig's `default` treats an explicit 0 as unset and
+          # would silently re-render the chart default. sbomTrivyTimeoutSeconds
+          # (documented fallback to trivyTimeoutSeconds) and staleRunTimeoutMinutes
+          # (clamps to the 1-minute minimum in code) must render "0" when set.
+          zeroRendered=$(helm template test-release charts/controlplane \
+            --set securityAudit.sbomTrivyTimeoutSeconds=0 \
+            --set securityAudit.staleRunTimeoutMinutes=0)
+          echo "$zeroRendered" | grep -A1 'name: SecurityAudit__SbomTrivyTimeoutSeconds' | grep -q 'value: "0"'
+          echo "$zeroRendered" | grep -A1 'name: SecurityAudit__StaleRunTimeoutMinutes' | grep -q 'value: "0"'
+
+          # With no overrides the chart defaults must still render.
+          defaultRendered=$(helm template test-release charts/controlplane)
+          echo "$defaultRendered" | grep -A1 'name: SecurityAudit__SbomTrivyTimeoutSeconds' | grep -q 'value: "120"'
+          echo "$defaultRendered" | grep -A1 'name: SecurityAudit__StaleRunTimeoutMinutes' | grep -q 'value: "30"'

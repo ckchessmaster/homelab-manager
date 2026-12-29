@@ -2473,6 +2473,108 @@ public class SecurityAuditEnhancementsTests
     }
 
     [Fact]
+    public async Task HostScanner_SbomScopeSuppressesFindingsAlreadyTrackedAsNativeOrOsv()
+    {
+        using var fixture = new SbomScanFixture();
+        var host = fixture.AddHost("deb-01");
+        fixture.AddSbom(host.Id);
+
+        // Seed the host's already-tracked agent_native/osv findings from an earlier
+        // full scan: Open and Ignored rows are tracked; a Resolved row (patched) is not.
+        using (var seedScope = fixture.Provider.CreateScope())
+        {
+            var db = seedScope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            db.SecurityFindings.AddRange(
+                new SecurityFinding
+                {
+                    AssetType = SecurityAssetTypes.Host,
+                    AssetId = host.Id.ToString(),
+                    AssetName = "deb-01",
+                    Severity = "High",
+                    Title = "sudo security update",
+                    PackageName = "sudo",
+                    InstalledVersion = "1.9.13",
+                    AdvisoryId = "DSA-6727-2", // tracked under an advisory id, no CVE
+                    Fingerprint = "host|native|sudo",
+                    Status = SecurityFindingStatuses.Open,
+                    Source = "agent_native",
+                    FirstDetectedAt = DateTimeOffset.UtcNow,
+                    LastSeenAt = DateTimeOffset.UtcNow
+                },
+                new SecurityFinding
+                {
+                    AssetType = SecurityAssetTypes.Host,
+                    AssetId = host.Id.ToString(),
+                    AssetName = "deb-01",
+                    Severity = "High",
+                    Title = "express issue",
+                    PackageName = "express",
+                    InstalledVersion = "4.17.1",
+                    CveId = "CVE-2026-0001",
+                    Fingerprint = "host|osv|express",
+                    Status = SecurityFindingStatuses.Ignored, // rule-suppressed but still tracked
+                    Source = "osv",
+                    FirstDetectedAt = DateTimeOffset.UtcNow,
+                    LastSeenAt = DateTimeOffset.UtcNow
+                },
+                new SecurityFinding
+                {
+                    AssetType = SecurityAssetTypes.Host,
+                    AssetId = host.Id.ToString(),
+                    AssetName = "deb-01",
+                    Severity = "Low",
+                    Title = "nginx issue (patched)",
+                    PackageName = "nginx",
+                    InstalledVersion = "1.24.0",
+                    CveId = "CVE-2026-0009",
+                    Fingerprint = "host|osv|nginx",
+                    Status = SecurityFindingStatuses.Resolved, // patched: no longer tracked
+                    Source = "osv",
+                    ResolvedAt = DateTimeOffset.UtcNow,
+                    FirstDetectedAt = DateTimeOffset.UtcNow,
+                    LastSeenAt = DateTimeOffset.UtcNow
+                });
+            await db.SaveChangesAsync();
+        }
+
+        // trivy reports: sudo (same package+version as the tracked native row but a
+        // MISMATCHED CVE), express (matches the tracked/ignored osv row), nginx
+        // (tracked but resolved -> must be emitted again), and lodash (untracked).
+        const string trivyJson = """
+        {
+          "SchemaVersion": 2,
+          "Results": [
+            {
+              "Target": "sbom.cdx.json",
+              "Vulnerabilities": [
+                { "VulnerabilityID": "CVE-2026-0002", "PkgName": "sudo", "InstalledVersion": "1.9.13", "Severity": "HIGH" },
+                { "VulnerabilityID": "CVE-2026-0001", "PkgName": "express", "InstalledVersion": "4.17.1", "Severity": "HIGH" },
+                { "VulnerabilityID": "CVE-2026-0009", "PkgName": "nginx", "InstalledVersion": "1.24.0", "Severity": "LOW" },
+                { "VulnerabilityID": "CVE-2026-0003", "PkgName": "lodash", "InstalledVersion": "4.17.20", "Severity": "CRITICAL" }
+              ]
+            }
+          ]
+        }
+        """;
+
+        using var scope = fixture.Provider.CreateScope();
+        var scanDb = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+        var scanner = new StubbedHostSbomScanner(scanDb, new RecordingOsvClient(), trivyJson);
+
+        var output = await scanner.ScanAsync(new SecurityScanRun { Scope = "sbom" }, new SecurityAuditSettings());
+
+        // OS-package vulnerabilities already tracked as agent_native/osv must NOT be
+        // re-emitted as duplicate trivy_sbom findings, even under mismatched CVE ids.
+        Assert.DoesNotContain(output.Findings, f => f.PackageName == "sudo");
+        Assert.DoesNotContain(output.Findings, f => f.PackageName == "express");
+
+        // Untracked (lodash) and previously-resolved (nginx) packages are still emitted.
+        Assert.Contains(output.Findings, f => f.PackageName == "lodash" && f.CveId == "CVE-2026-0003");
+        Assert.Contains(output.Findings, f => f.PackageName == "nginx" && f.CveId == "CVE-2026-0009");
+        Assert.All(output.Findings, f => Assert.Equal("trivy_sbom", f.Source));
+    }
+
+    [Fact]
     public void BuildSbomScanArgs_SkipsDbUpdatesAfterRunLevelRefresh()
     {
         var skipped = HostVulnerabilityScanner.BuildSbomScanArgs("/tmp/sbom.json", skipDbUpdate: true);
@@ -2688,6 +2790,13 @@ public class SecurityAuditEnhancementsTests
     {
         public Func<SecurityScanRun, CancellationToken, Task<ScannerOutput>>? Scan { get; set; }
 
+        /// <summary>
+        /// The scan scope's service provider, wired by <see cref="OrchestratorFixture"/> so
+        /// tests can resolve the SAME scoped ControlPlaneDbContext the orchestrator uses
+        /// (e.g. to stage pending ChangeTracker mutations before a cancellation).
+        /// </summary>
+        public IServiceProvider? ScopeProvider { get; set; }
+
         public Task<ScannerOutput> ScanAsync(
             SecurityScanRun run,
             SecurityAuditSettings settings,
@@ -2723,7 +2832,11 @@ public class SecurityAuditEnhancementsTests
             services.AddDbContext<ControlPlaneDbContext>(opts => opts.UseSqlite($"Data Source={DbPath}"));
 
             var self = this;
-            services.AddScoped<IHostVulnerabilityScanner>(_ => self.HostScanner);
+            services.AddScoped<IHostVulnerabilityScanner>(sp =>
+            {
+                self.HostScanner.ScopeProvider = sp;
+                return self.HostScanner;
+            });
             services.AddScoped<IKubernetesVulnerabilityScanner>(_ => new EmptyK8sScanner());
             services.AddScoped<IOpnsenseVulnerabilityScanner>(_ => new EmptyOpnScanner());
             services.AddScoped<ISecurityAuditService, SecurityAuditService>();
@@ -2889,5 +3002,56 @@ public class SecurityAuditEnhancementsTests
         Assert.Equal("Failed", stored.Status);
         Assert.Equal("Scan cancelled.", stored.Error);
         Assert.Equal(2, stored.HostsScanned); // Real progress instead of 0 on cancelled runs.
+    }
+
+    [Fact]
+    public async Task RunScan_CancellationDuringPersistence_DoesNotFlushPartialFindingsMutations()
+    {
+        using var fixture = new OrchestratorFixture();
+        using var cts = new CancellationTokenSource();
+
+        // Stage a SecurityFinding mutation in the orchestrator's OWN scoped DbContext
+        // (mirroring what PersistFindingsAsync leaves pending in the ChangeTracker),
+        // then fire the stale-run token so the cancellation lands in the persistence
+        // stage: the first ct-aware query there throws before anything is committed.
+        fixture.HostScanner.Scan = (run, ct) =>
+        {
+            var db = fixture.HostScanner.ScopeProvider!.GetRequiredService<ControlPlaneDbContext>();
+            db.SecurityFindings.Add(new SecurityFinding
+            {
+                AssetType = SecurityAssetTypes.Host,
+                AssetId = "ghost-host",
+                AssetName = "ghost",
+                Severity = "High",
+                Title = "partial mutation that must not be committed",
+                PackageName = "pkg",
+                Fingerprint = "ghost|fp",
+                Status = SecurityFindingStatuses.Open,
+                Source = "trivy_sbom",
+                FirstDetectedAt = DateTimeOffset.UtcNow,
+                LastSeenAt = DateTimeOffset.UtcNow
+            });
+            // Intentionally NO SaveChanges: the entity stays pending in the tracker.
+            cts.Cancel();
+
+            return Task.FromResult(new ScannerOutput(
+                [new(SecurityAssetTypes.Host, "ghost-host", "ghost", "High", null, "CVE-2026-0001", null, "t", "pkg", null, null, false, "trivy_sbom")],
+                new HashSet<string>(StringComparer.Ordinal) { "ghost-host" },
+                []));
+        };
+
+        var run = await fixture.CreateRunAsync("sbom");
+        await fixture.RunScanAsync(run.Id, cts.Token);
+
+        // The run terminates as Failed...
+        var stored = await fixture.GetRunAsync(run.Id);
+        Assert.Equal("Failed", stored.Status);
+        Assert.Equal("Scan cancelled.", stored.Error);
+
+        // ...and the pending finding mutation is discarded rather than flushed
+        // alongside the terminal status (no partial findings state for a cancelled run).
+        using var verifyScope = fixture.Provider.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+        Assert.Equal(0, await verifyDb.SecurityFindings.CountAsync());
     }
 }
