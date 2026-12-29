@@ -263,11 +263,69 @@ export async function mockSecurityApi(page: Page) {
     })
   })
 
+  // --- SBOM cancellation routes (stateful: cancelled hosts flip to 'Cancelled'
+  // in the subsequent list responses, mirroring the backend convergence). ---
+  const cancelledHostIds = new Set<string>()
+  const sbomHosts = () =>
+    [MOCK_HOST_SBOM, MOCK_HOST_SBOM_FAILED, MOCK_HOST_SBOM_COLLECTING].map((h) =>
+      cancelledHostIds.has(h.hostId)
+        ? { ...h, lastCollectStatus: 'Cancelled', lastCollectError: null }
+        : h
+    )
+
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/security\/sboms\/cancel-all$/, async (route) => {
+    let cancelled = 0
+    for (const h of [MOCK_HOST_SBOM, MOCK_HOST_SBOM_FAILED, MOCK_HOST_SBOM_COLLECTING]) {
+      if (h.lastCollectStatus === 'Collecting' && !cancelledHostIds.has(h.hostId)) {
+        cancelledHostIds.add(h.hostId)
+        cancelled++
+      }
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        cancelled,
+        message:
+          cancelled > 0
+            ? `Cancelled ${cancelled} in-progress SBOM collection(s).`
+            : 'No SBOM collections are currently in progress.',
+      }),
+    })
+  })
+
+  await page.route(
+    /^https?:\/\/[^/]+\/api\/v1\/security\/sboms\/([^/?]+)\/cancel$/,
+    async (route) => {
+      const match = route.request().url().match(/\/api\/v1\/security\/sboms\/([^/?]+)\/cancel$/)
+      const hostId = match?.[1] ?? ''
+      const known = [MOCK_HOST_SBOM, MOCK_HOST_SBOM_FAILED, MOCK_HOST_SBOM_COLLECTING]
+        .some((h) => h.hostId === hostId)
+      const cancelled = known && !cancelledHostIds.has(hostId)
+      if (cancelled) cancelledHostIds.add(hostId)
+      const hostname = known
+        ? [MOCK_HOST_SBOM, MOCK_HOST_SBOM_FAILED, MOCK_HOST_SBOM_COLLECTING].find(
+            (h) => h.hostId === hostId
+          )?.hostname ?? hostId
+        : hostId
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          cancelled,
+          message: cancelled
+            ? `SBOM collection cancelled for ${hostname}.`
+            : `No SBOM collection is currently in progress for ${hostname}.`,
+        }),
+      })
+    }
+  )
+
   await page.route(/^https?:\/\/[^/]+\/api\/v1\/security\/sboms(\?.*)?$/, async (route) => {
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify({ hosts: [MOCK_HOST_SBOM, MOCK_HOST_SBOM_FAILED, MOCK_HOST_SBOM_COLLECTING] }),
+      body: JSON.stringify({ hosts: sbomHosts() }),
     })
   })
 

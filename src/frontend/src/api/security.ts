@@ -217,8 +217,8 @@ export interface HostSbomStatusDto {
   sha256: string | null
   /** Timestamp of the most recent collection attempt dispatched to this host. */
   lastCollectAttemptAt?: string | null
-  /** Lifecycle state of the most recent attempt: 'Collecting' | 'Succeeded' | 'Failed'. */
-  lastCollectStatus?: 'Collecting' | 'Succeeded' | 'Failed' | string | null
+  /** Lifecycle state of the most recent attempt: 'Collecting' | 'Succeeded' | 'Failed' | 'Cancelled'. */
+  lastCollectStatus?: 'Collecting' | 'Succeeded' | 'Failed' | 'Cancelled' | string | null
   /** Truncated diagnostic for the most recent failed attempt. */
   lastCollectError?: string | null
 }
@@ -242,6 +242,16 @@ export interface CollectSbomAllResponse {
   dispatched: number
   skipped: number
   skippedHosts: CollectSbomSkipDto[]
+  message: string
+}
+
+export interface CancelSbomResponse {
+  cancelled: boolean
+  message: string
+}
+
+export interface CancelSbomAllResponse {
+  cancelled: number
   message: string
 }
 
@@ -383,6 +393,19 @@ export async function collectHostSbom(hostId: string): Promise<CollectSbomRespon
 
 export async function collectAllHostSboms(): Promise<CollectSbomAllResponse> {
   return apiClient<CollectSbomAllResponse>('/api/v1/security/sboms/collect-all', { method: 'POST' })
+}
+
+/** Cancels the in-progress/queued SBOM collection for a single host (Operator). */
+export async function cancelHostSbom(hostId: string): Promise<CancelSbomResponse> {
+  return apiClient<CancelSbomResponse>(
+    `/api/v1/security/sboms/${encodeURIComponent(hostId)}/cancel`,
+    { method: 'POST' }
+  )
+}
+
+/** Cancels every in-progress/queued SBOM collection fleet-wide (Operator). */
+export async function cancelAllHostSboms(): Promise<CancelSbomAllResponse> {
+  return apiClient<CancelSbomAllResponse>('/api/v1/security/sboms/cancel-all', { method: 'POST' })
 }
 
 export async function updateHostSbomSettings(

@@ -15,6 +15,8 @@ import {
   fetchHostSboms,
   collectHostSbom,
   collectAllHostSboms,
+  cancelHostSbom,
+  cancelAllHostSboms,
   updateHostSbomSettings,
   buildSecurityAssetIndex,
   type SecurityAssetType,
@@ -225,6 +227,28 @@ export function useCollectAllHostSboms() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: () => collectAllHostSboms(),
+    onSuccess: () => {
+      invalidateSbomsWithRetry(queryClient)
+    },
+  })
+}
+
+/** Cancels the in-progress/queued SBOM collection for one host (Operator). */
+export function useCancelHostSbom() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (hostId: string) => cancelHostSbom(hostId),
+    onSuccess: () => {
+      invalidateSbomsWithRetry(queryClient)
+    },
+  })
+}
+
+/** Cancels every in-progress/queued SBOM collection fleet-wide (Operator). */
+export function useCancelAllHostSboms() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: () => cancelAllHostSboms(),
     onSuccess: () => {
       invalidateSbomsWithRetry(queryClient)
     },

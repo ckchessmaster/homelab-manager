@@ -503,7 +503,8 @@ public class SyftProvisioningTests
             while (DateTime.UtcNow < deadline)
             {
                 state = await ReadStatusAsync();
-                if (state.Status is SbomCollectStatuses.Succeeded or SbomCollectStatuses.Failed)
+                if (state.Status is SbomCollectStatuses.Succeeded or SbomCollectStatuses.Failed
+                    or SbomCollectStatuses.Cancelled)
                 {
                     return state;
                 }
@@ -512,6 +513,33 @@ public class SyftProvisioningTests
             }
 
             return state;
+        }
+
+        /// <summary>Reads one host's collection status (null when the host does not exist).</summary>
+        public async Task<string?> ReadStatusForAsync(Guid hostId)
+        {
+            using var scope = Provider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            return await db.Hosts.AsNoTracking()
+                .Where(h => h.Id == hostId)
+                .Select(h => h.Agent.LastSbomCollectStatus)
+                .FirstOrDefaultAsync();
+        }
+
+        /// <summary>Polls until every host's status satisfies the predicate (or times out).</summary>
+        public async Task<Dictionary<Guid, string?>> WaitForStatusesAsync(
+            Func<Dictionary<Guid, string?>, bool> predicate,
+            int timeoutMs = 10_000)
+        {
+            var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            var statuses = await ReadAllStatusesAsync();
+            while (DateTime.UtcNow < deadline && !predicate(statuses))
+            {
+                await Task.Delay(50);
+                statuses = await ReadAllStatusesAsync();
+            }
+
+            return statuses;
         }
 
         public void Dispose()
@@ -758,6 +786,256 @@ public class SyftProvisioningTests
         }
 
         Assert.All(fixture.HostIds, id => Assert.Equal(SbomCollectStatuses.Succeeded, statuses[id]));
+    }
+
+    // ------------------------------------------------------------------
+    // Cancellation (single host + fleet-wide, queued + running)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Executor whose 'collect_sbom' commands observe the dispatcher's linked
+    /// cancellation token (like the real agent command transport): cancelling the
+    /// dispatcher entry aborts the running command with OperationCanceledException.
+    /// </summary>
+    private sealed class CancellableCommandExecutor : IAgentCommandExecutor
+    {
+        private readonly TaskCompletionSource<bool> _gate =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private readonly object _lock = new();
+        private readonly List<(Guid HostId, string Command)> _calls = new();
+        private readonly List<Guid> _cancelledHosts = new();
+
+        public IReadOnlyList<(Guid HostId, string Command)> Calls
+        {
+            get { lock (_lock) return _calls.ToArray(); }
+        }
+
+        public IReadOnlyList<Guid> CancelledHosts
+        {
+            get { lock (_lock) return _cancelledHosts.ToArray(); }
+        }
+
+        public Task<AgentCommandResult> ExecuteCommandAsync(
+            Guid hostId, Guid jobId, string command, string[] args, CancellationToken cancellationToken = default)
+        {
+            lock (_lock) { _calls.Add((hostId, command)); }
+
+            var tcs = new TaskCompletionSource<AgentCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Keep the registration alive until the command task completes (the
+            // dispatcher still holds the task long after this method returns).
+            var registration = cancellationToken.Register(() =>
+            {
+                lock (_lock) { _cancelledHosts.Add(hostId); }
+                tcs.TrySetCanceled(cancellationToken);
+            });
+            _ = tcs.Task.ContinueWith(
+                _ => registration.Dispose(),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            _ = _gate.Task.ContinueWith(
+                _ => tcs.TrySetResult(new AgentCommandResult(true, 0, null)),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+            return tcs.Task;
+        }
+
+        /// <summary>Releases every gated command (running and subsequently queued ones).</summary>
+        public void Release() => _gate.TrySetResult(true);
+
+        public void NotifyFrame(Guid hostId, AgentFrameData frame) { }
+    }
+
+    [Fact]
+    public async Task Dispatcher_CancelAsync_CancelsQueuedHostWithoutDispatching()
+    {
+        var executor = new CancellableCommandExecutor();
+        using var fixture = new DispatcherFixture(hostCount: 3, executor: executor);
+
+        // Three hosts dispatch against the 2-slot gate: two run, one queues.
+        // Task.Run scheduling order is not deterministic, so identify the queued
+        // host empirically (the one the executor never started).
+        foreach (var hostId in fixture.HostIds)
+        {
+            Assert.True(fixture.Dispatcher.TryDispatch(hostId, $"sbom-host-{hostId:N}", "bulk_collect"));
+        }
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline && executor.Calls.Count < SbomCollectionDispatcher.MaxConcurrentCollections)
+        {
+            await Task.Delay(25);
+        }
+
+        Assert.Equal(SbomCollectionDispatcher.MaxConcurrentCollections, executor.Calls.Count);
+        var dispatchedIds = executor.Calls.Select(c => c.HostId).ToHashSet();
+        var queued = fixture.HostIds.First(id => !dispatchedIds.Contains(id));
+
+        // All three are visible as 'Collecting' (queued hosts included).
+        var statuses = await fixture.WaitForStatusesAsync(
+            s => s.Values.Count(v => v == SbomCollectStatuses.Collecting) == fixture.HostIds.Count);
+        Assert.Equal(SbomCollectStatuses.Collecting, statuses[queued]);
+
+        // Canceling the QUEUED host unblocks its gate wait immediately and must
+        // never dispatch collect_sbom for it.
+        Assert.True(await fixture.Dispatcher.CancelAsync(queued));
+
+        statuses = await fixture.WaitForStatusesAsync(s => s[queued] == SbomCollectStatuses.Cancelled);
+        Assert.Equal(SbomCollectStatuses.Cancelled, statuses[queued]);
+
+        // Release the running wave and confirm the canceled host was never dispatched.
+        executor.Release();
+        await Task.Delay(500);
+        Assert.DoesNotContain(executor.Calls, c => c.HostId == queued);
+        Assert.Equal(SbomCollectionDispatcher.MaxConcurrentCollections, executor.Calls.Count);
+    }
+
+    [Fact]
+    public async Task Dispatcher_CancelAsync_CancelsRunningHostAndPersistsCancelled()
+    {
+        var executor = new CancellableCommandExecutor();
+        using var fixture = new DispatcherFixture(hostCount: 1, executor: executor);
+
+        Assert.True(fixture.Dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline && executor.Calls.Count < 1)
+        {
+            await Task.Delay(25);
+        }
+
+        Assert.Single(executor.Calls);
+        Assert.Equal(SbomCollectStatuses.Collecting, await fixture.ReadStatusForAsync(fixture.HostId));
+
+        Assert.True(await fixture.Dispatcher.CancelAsync(fixture.HostId));
+
+        // The running command aborts and the host converges to 'Cancelled' with no error text.
+        var (status, error, _) = await fixture.WaitForTerminalStatusAsync();
+        Assert.Equal(SbomCollectStatuses.Cancelled, status);
+        Assert.Null(error);
+        Assert.Contains(fixture.HostId, executor.CancelledHosts);
+    }
+
+    [Fact]
+    public async Task Dispatcher_CancelErrorFromAgent_ConvergesToCancelledNotFailed()
+    {
+        // The agent emits "Process error: SBOM collection cancelled by operator"
+        // when it honors a CANCEL_COMMAND; the dispatcher must converge to
+        // 'Cancelled' instead of persisting the sentinel as a failure.
+        using var fixture = new DispatcherFixture();
+        fixture.FakeExecutor.Result = new AgentCommandResult(
+            false, 1, "Process error: SBOM collection cancelled by operator");
+
+        Assert.True(fixture.Dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
+
+        var (status, error, _) = await fixture.WaitForTerminalStatusAsync();
+        Assert.Equal(SbomCollectStatuses.Cancelled, status);
+        Assert.Null(error);
+        Assert.True(SbomCollectionDispatcher.IsCancelError("Process error: SBOM collection cancelled by operator"));
+        Assert.False(SbomCollectionDispatcher.IsCancelError("syft scan failed: exit status 1"));
+        Assert.False(SbomCollectionDispatcher.IsCancelError(null));
+    }
+
+    [Fact]
+    public async Task Dispatcher_QueuedHost_SkipsDispatchWhenDbStatusAlreadyCancelled()
+    {
+        // Cross-replica cancel: a peer pod flips the queued host to 'Cancelled'
+        // while it waits on THIS pod's dispatch gate. When the gate opens, the
+        // queued task must re-check the persisted status and skip dispatching.
+        var executor = new CancellableCommandExecutor();
+        using var fixture = new DispatcherFixture(hostCount: 3, executor: executor);
+
+        foreach (var hostId in fixture.HostIds)
+        {
+            Assert.True(fixture.Dispatcher.TryDispatch(hostId, $"sbom-host-{hostId:N}", "bulk_collect"));
+        }
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline && executor.Calls.Count < SbomCollectionDispatcher.MaxConcurrentCollections)
+        {
+            await Task.Delay(25);
+        }
+
+        // Identify the queued host empirically (Task.Run scheduling order is not
+        // deterministic — the third dispatch may not be the one that queues).
+        var dispatchedIds = executor.Calls.Select(c => c.HostId).ToHashSet();
+        var queued = fixture.HostIds.First(id => !dispatchedIds.Contains(id));
+        var collecting = await fixture.WaitForStatusesAsync(
+            s => s[queued] == SbomCollectStatuses.Collecting);
+        Assert.Equal(SbomCollectStatuses.Collecting, collecting[queued]);
+
+        // Simulate the peer pod's cancel: persist 'Cancelled' for the QUEUED host
+        // without touching this pod's in-flight entry (no local CTS cancel).
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var host = await db.Hosts.FirstAsync(h => h.Id == queued);
+            host.Agent.LastSbomCollectStatus = SbomCollectStatuses.Cancelled;
+            host.Agent.LastSbomCollectError = null;
+            await db.SaveChangesAsync();
+        }
+
+        // Free the gate: hosts 1-2 run to completion, the queued host acquires the
+        // gate and must skip dispatch because its status is no longer 'Collecting'.
+        executor.Release();
+
+        await fixture.WaitForStatusesAsync(
+            s => s[fixture.HostIds[0]] == SbomCollectStatuses.Succeeded
+                && s[fixture.HostIds[1]] == SbomCollectStatuses.Succeeded,
+            timeoutMs: 15_000);
+        await Task.Delay(500);
+
+        Assert.DoesNotContain(executor.Calls, c => c.HostId == queued);
+        Assert.Equal(SbomCollectionDispatcher.MaxConcurrentCollections, executor.Calls.Count);
+        Assert.Equal(SbomCollectStatuses.Cancelled, await fixture.ReadStatusForAsync(queued));
+    }
+
+    [Fact]
+    public async Task Dispatcher_CancelAllAsync_CancelsRunningAndQueuedHosts()
+    {
+        var executor = new CancellableCommandExecutor();
+        using var fixture = new DispatcherFixture(hostCount: 4, executor: executor);
+
+        foreach (var hostId in fixture.HostIds)
+        {
+            Assert.True(fixture.Dispatcher.TryDispatch(hostId, $"sbom-host-{hostId:N}", "bulk_collect"));
+        }
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline && executor.Calls.Count < SbomCollectionDispatcher.MaxConcurrentCollections)
+        {
+            await Task.Delay(25);
+        }
+
+        // Fleet-wide cancel: running AND queued hosts all converge to 'Cancelled'.
+        var cancelled = await fixture.Dispatcher.CancelAllAsync();
+        Assert.Equal(fixture.HostIds.Count, cancelled);
+
+        var statuses = await fixture.WaitForStatusesAsync(
+            s => s.Values.All(v => v == SbomCollectStatuses.Cancelled), timeoutMs: 15_000);
+        Assert.All(fixture.HostIds, id => Assert.Equal(SbomCollectStatuses.Cancelled, statuses[id]));
+
+        // Only the two gate-holders were ever dispatched; queued hosts never started.
+        Assert.Equal(SbomCollectionDispatcher.MaxConcurrentCollections, executor.Calls.Count);
+
+        executor.Release();
+        await Task.Delay(250);
+        Assert.Equal(SbomCollectionDispatcher.MaxConcurrentCollections, executor.Calls.Count);
+    }
+
+    [Fact]
+    public async Task Dispatcher_CancelAsync_NothingInProgress_ReturnsFalse()
+    {
+        using var fixture = new DispatcherFixture();
+
+        // Idle host (no dispatch, status 'None'): cancel is a no-op, not a
+        // fabricated cancellation.
+        Assert.False(await fixture.Dispatcher.CancelAsync(fixture.HostId));
+
+        // Unknown host: also false (endpoint maps this to "nothing to cancel").
+        Assert.False(await fixture.Dispatcher.CancelAsync(Guid.NewGuid()));
     }
 
     // ------------------------------------------------------------------

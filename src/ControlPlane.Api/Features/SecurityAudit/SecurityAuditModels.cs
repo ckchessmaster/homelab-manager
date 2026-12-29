@@ -308,3 +308,13 @@ public record SbomUploadAcceptedResponse(
     long CompressedBytes,
     string Sha256
 );
+
+/// <summary>
+/// Result of canceling the in-progress/queued SBOM collection for one host.
+/// </summary>
+public record CancelSbomResponse(bool Cancelled, string Message);
+
+/// <summary>
+/// Result of canceling every in-progress/queued SBOM collection fleet-wide.
+/// </summary>
+public record CancelSbomAllResponse(int Cancelled, string Message);

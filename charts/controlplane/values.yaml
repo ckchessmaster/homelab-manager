@@ -282,6 +282,10 @@ ingress:
     traefik.ingress.kubernetes.io/router.entrypoints: "websecure"
     nginx.ingress.kubernetes.io/proxy-read-timeout: "86400"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "86400"
+    # Allow gzipped SBOM uploads up to 32 MiB (headroom above
+    # SecurityAuditOptions.MaxSbomUploadBytes = 25 MiB). Without this, ingress-nginx
+    # applies its 1m default and rejects larger SBOM uploads with HTTP 413.
+    nginx.ingress.kubernetes.io/proxy-body-size: "32m"
   hosts:
     - host: controlplane.homelab.local
       paths:

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -338,8 +339,10 @@ func TestCollectAndUploadSurfacesSyftStderrOnNonZeroExit(t *testing.T) {
 		"  scan) echo 'scan failed: unable to access package database' >&2; exit 3 ;;\n" +
 		"esac\n")
 
+	var uploadPosts int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/sbom") {
+			atomic.AddInt32(&uploadPosts, 1)
 			_, _ = io.ReadAll(r.Body)
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"message":"SBOM payload is not a valid CycloneDX document."}`))
@@ -367,8 +370,14 @@ func TestCollectAndUploadSurfacesSyftStderrOnNonZeroExit(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error when syft exits non-zero")
 	}
-	if !strings.Contains(err.Error(), "400") {
-		t.Errorf("expected the upstream 400 in error, got: %v", err)
+	// Two-phase collector: a failed scan never opens an upload request, so the
+	// error surfaces the REAL scan outcome (exit status + stderr) instead of a
+	// downstream HTTP status from a truncated payload.
+	if got := atomic.LoadInt32(&uploadPosts); got != 0 {
+		t.Errorf("expected 0 upload POSTs when the scan fails, got %d", got)
+	}
+	if strings.Contains(err.Error(), "400") {
+		t.Errorf("did not expect an upstream HTTP status in error (scan failed before upload), got: %v", err)
 	}
 	if !strings.Contains(err.Error(), "exit status 3") {
 		t.Errorf("expected syft exit status in error (no masking), got: %v", err)
