@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import {
@@ -11,9 +11,14 @@ import {
 } from '../../components/ui/table'
 import { RoleGate } from '../auth/RoleGate'
 import { useIsMobile } from '../../hooks/useMediaQuery'
-import { useCollectHostSbom, useHostSboms, useUpdateHostSbomSettings } from './useSecurityAudit'
+import {
+  useCollectAllHostSboms,
+  useCollectHostSbom,
+  useHostSboms,
+  useUpdateHostSbomSettings,
+} from './useSecurityAudit'
 import type { HostSbomStatusDto } from '../../api/security'
-import { FileArchive, RefreshCw, Radar } from 'lucide-react'
+import { FileArchive, Play, RefreshCw, Radar } from 'lucide-react'
 
 export interface HostSbomStatusPanelProps {
   /** Called after a successful collect dispatch so the parent can surface a toast. */
@@ -141,8 +146,22 @@ function SbomToggle({ host }: { host: HostSbomStatusDto }) {
 export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanelProps) {
   const sbomsQuery = useHostSboms()
   const collectMutation = useCollectHostSbom()
+  const collectAllMutation = useCollectAllHostSboms()
   const isMobile = useIsMobile()
   const [collectNotice, setCollectNotice] = useState<string | null>(null)
+  const noticeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  // Clear any pending auto-dismiss timer on unmount and supersede it when a new
+  // notice arrives, so stale timers can't dismiss (or resurrect) a newer notice.
+  useEffect(() => () => {
+    if (noticeTimeoutRef.current) clearTimeout(noticeTimeoutRef.current)
+  }, [])
+
+  const showNotice = (message: string, durationMs: number) => {
+    if (noticeTimeoutRef.current) clearTimeout(noticeTimeoutRef.current)
+    setCollectNotice(message)
+    noticeTimeoutRef.current = setTimeout(() => setCollectNotice(null), durationMs)
+  }
 
   const hosts = sbomsQuery.data?.hosts ?? []
 
@@ -150,12 +169,37 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
     setCollectNotice(null)
     collectMutation.mutate(host.hostId, {
       onSuccess: () => {
-        setCollectNotice(`SBOM collection dispatched to ${host.hostname}.`)
+        showNotice(`SBOM collection dispatched to ${host.hostname}.`, 6000)
         onCollectDispatched?.(host.hostname)
-        setTimeout(() => setCollectNotice(null), 6000)
       },
       onError: (err) => {
         setCollectNotice(err instanceof Error ? err.message : 'Failed to dispatch SBOM collection.')
+      },
+    })
+  }
+
+  const handleCollectAll = () => {
+    setCollectNotice(null)
+    collectAllMutation.mutate(undefined, {
+      onSuccess: (result) => {
+        // Surface the API's per-host skip reasons (offline / scanning disabled /
+        // already in progress) instead of only the aggregate message.
+        const skipped = result.skippedHosts ?? []
+        const skipDetail = skipped.length
+          ? ` Skipped: ${skipped
+              .slice(0, 3)
+              .map((s) => `${s.hostname} (${s.reason})`)
+              .join('; ')}${skipped.length > 3 ? ` +${skipped.length - 3} more` : ''}.`
+          : ''
+        showNotice(
+          (result.message ||
+            `SBOM collection dispatched to ${result.dispatched} host(s); ${result.skipped} skipped.`) +
+            skipDetail,
+          8000
+        )
+      },
+      onError: (err) => {
+        setCollectNotice(err instanceof Error ? err.message : 'Failed to dispatch bulk SBOM collection.')
       },
     })
   }
@@ -170,15 +214,31 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
             (syft → central trivy sbom)
           </span>
         </h3>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => void sbomsQuery.refetch()}
-          className="h-8"
-          title="Refresh SBOM status"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${sbomsQuery.isFetching ? 'animate-spin' : ''}`} />
-        </Button>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <RoleGate requiredRole="Operator" mode="hide">
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 min-h-[44px] md:min-h-0"
+              disabled={collectAllMutation.isPending}
+              onClick={handleCollectAll}
+              title="Collect SBOM on all online hosts with scanning enabled (auto-installs syft from API if missing)"
+              data-testid="collect-all-sbom"
+            >
+              <Play className="h-3.5 w-3.5" />
+              {collectAllMutation.isPending ? 'Dispatching…' : 'Collect all'}
+            </Button>
+          </RoleGate>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void sbomsQuery.refetch()}
+            className="h-8"
+            title="Refresh SBOM status"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${sbomsQuery.isFetching ? 'animate-spin' : ''}`} />
+          </Button>
+        </div>
       </div>
 
       {collectNotice && (

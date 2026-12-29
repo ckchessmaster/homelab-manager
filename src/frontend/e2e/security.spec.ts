@@ -94,6 +94,16 @@ test.describe('Security Audit View (desktop)', () => {
     ).toBeDisabled()
   })
 
+  test('dispatches fleet-wide SBOM collection from the Host SBOMs toolbar', async ({ page }) => {
+    await page.getByRole('button', { name: /Security Audit/i }).first().click()
+
+    await page.getByTestId('security-tab-sboms').click()
+    await expect(page.getByTestId('host-sbom-panel')).toBeVisible()
+
+    await page.getByTestId('collect-all-sbom').click()
+    await expect(page.getByText(/dispatched to 3 host\(s\); 0 skipped/)).toBeVisible()
+  })
+
   test('captures an ignore reason through the inspector', async ({ page }) => {
     await page.getByRole('button', { name: /Security Audit/i }).first().click()
 

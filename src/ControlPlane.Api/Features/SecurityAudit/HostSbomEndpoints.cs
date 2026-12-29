@@ -20,16 +20,27 @@ namespace ControlPlane.Api.Features.SecurityAudit;
 ///    CycloneDX SBOM produced by the agent's scoped syft collector.
 ///  - GET  /api/v1/security/sboms                (Viewer) per-host SBOM status.
 ///  - POST /api/v1/security/sboms/{hostId}/collect (Operator) triggers on-demand collection.
+///  - POST /api/v1/security/sboms/collect-all    (Operator) fleet-wide on-demand collection.
 ///  - PATCH /api/v1/hosts/{hostId}/sbom-settings (Admin) toggles per-host SBOM scanning.
 /// </summary>
 public static class HostSbomEndpoints
 {
     /// <summary>
+    /// Maximum number of SBOM upload streams processed concurrently. Each upload
+    /// request is held open for the agent's ENTIRE syft scan (the agent streams
+    /// syft stdout through an io.Pipe into the request body), so this capacity also
+    /// bounds how many collections <see cref="SbomCollectionDispatcher"/> may run
+    /// simultaneously — unbounded fleet-wide dispatch would otherwise leave queued
+    /// uploads waiting past <see cref="UploadThrottleWait"/> and failing with HTTP 503.
+    /// </summary>
+    internal const int UploadThrottleConcurrency = 2;
+
+    /// <summary>
     /// Bounds concurrent upload processing (each can hold up to MaxSbomUploadBytes
     /// compressed + MaxSbomUncompressedBytes inflated transiently) so a burst of
     /// agent uploads cannot exhaust pod memory.
     /// </summary>
-    private static readonly SemaphoreSlim UploadThrottle = new(2, 2);
+    private static readonly SemaphoreSlim UploadThrottle = new(UploadThrottleConcurrency, UploadThrottleConcurrency);
 
     private static readonly TimeSpan UploadThrottleWait = TimeSpan.FromSeconds(60);
 
@@ -279,6 +290,52 @@ public static class HostSbomEndpoints
                 Message: $"SBOM collection dispatched to '{host.Hostname}'; status refreshes when the agent uploads."));
         });
 
+        // --- Operator: fleet-wide on-demand collection ---
+        operatorGroup.MapPost("/sboms/collect-all", async (
+            ControlPlaneDbContext db,
+            AgentConnectionManager connectionManager,
+            ISbomCollectionDispatcher sbomDispatcher,
+            CancellationToken ct) =>
+        {
+            var hosts = await db.Hosts
+                .AsNoTracking()
+                .Where(h => h.Agent.Installed)
+                .OrderBy(h => h.Hostname)
+                .ToListAsync(ct);
+
+            var (candidates, skipped) = PlanBulkCollect(hosts, connectionManager.IsOnline);
+            var skipList = skipped.ToList();
+
+            var dispatched = 0;
+            foreach (var host in candidates)
+            {
+                // TryDispatch never rejects for concurrency reasons: collections
+                // beyond the dispatch gate's capacity are QUEUED inside the
+                // dispatcher (so at most UploadThrottleConcurrency syft scans
+                // stream uploads concurrently and none can 503 on the throttle).
+                // A false return means only per-host deduplication.
+                if (sbomDispatcher.TryDispatch(host.Id, host.Hostname, "bulk_collect"))
+                {
+                    dispatched++;
+                }
+                else
+                {
+                    // The shared dispatcher deduplicates per host: a collection for
+                    // this host is already in flight or queued (e.g. scheduled scan
+                    // or a concurrent bulk request).
+                    skipList.Add(new CollectSbomSkipDto(host.Id, host.Hostname, "collection already in progress"));
+                }
+            }
+
+            var message = BuildCollectAllMessage(dispatched, skipList);
+
+            return Results.Accepted("/api/v1/security/sboms", new CollectSbomAllResponse(
+                Dispatched: dispatched,
+                Skipped: skipList.Count,
+                SkippedHosts: skipList,
+                Message: message));
+        });
+
         // --- Admin: per-host SBOM toggle ---
         app.MapPatch("/api/v1/hosts/{hostId:guid}/sbom-settings", async (
             Guid hostId,
@@ -299,6 +356,71 @@ public static class HostSbomEndpoints
         }).RequireAuthorization(AuthConstants.RequireAdmin);
 
         return app;
+    }
+
+    /// <summary>
+    /// Builds the collect-all summary message. When nothing was dispatched the
+    /// message reports the ACTUAL per-reason skip counts (offline, scanning
+    /// disabled, already in progress) instead of a hardcoded guess, and when more
+    /// hosts were dispatched than the dispatch gate can run concurrently it notes
+    /// that the remainder are queued rather than racing the upload throttle.
+    /// Pure function exposed for unit tests.
+    /// </summary>
+    internal static string BuildCollectAllMessage(int dispatched, IReadOnlyList<CollectSbomSkipDto> skipped)
+    {
+        if (dispatched > 0)
+        {
+            var queuedNote = dispatched > UploadThrottleConcurrency
+                ? $" Collections run {UploadThrottleConcurrency} at a time to respect the upload throttle; the remainder are queued."
+                : string.Empty;
+            return $"SBOM collection dispatched to {dispatched} host(s); {skipped.Count} skipped.{queuedNote}";
+        }
+
+        if (skipped.Count == 0)
+        {
+            return "No agent-managed hosts found for SBOM collection.";
+        }
+
+        var summary = string.Join(", ", skipped
+            .GroupBy(s => s.Reason, StringComparer.Ordinal)
+            .OrderByDescending(g => g.Count())
+            .ThenBy(g => g.Key, StringComparer.Ordinal)
+            .Select(g => $"{g.Count()} {g.Key}"));
+
+        return $"No hosts were dispatched ({skipped.Count} skipped: {summary}).";
+    }
+
+    /// <summary>
+    /// Classifies agent-managed hosts for a bulk SBOM collection: online hosts with
+    /// per-host scanning enabled become candidates; the rest are skipped with a
+    /// reason for the UI summary. Pure function (no DB/DI) so the eligibility rules
+    /// are unit-testable. In-flight deduplication happens later via
+    /// <see cref="ISbomCollectionDispatcher.TryDispatch"/>.
+    /// </summary>
+    internal static (IReadOnlyList<HostEntity> Candidates, List<CollectSbomSkipDto> Skipped) PlanBulkCollect(
+        IReadOnlyList<HostEntity> hosts,
+        Func<Guid, bool> isOnline)
+    {
+        var candidates = new List<HostEntity>();
+        var skipped = new List<CollectSbomSkipDto>();
+
+        foreach (var host in hosts)
+        {
+            if (!isOnline(host.Id))
+            {
+                skipped.Add(new CollectSbomSkipDto(host.Id, host.Hostname, "agent offline"));
+            }
+            else if (!host.Agent.SbomScanEnabled)
+            {
+                skipped.Add(new CollectSbomSkipDto(host.Id, host.Hostname, "SBOM scanning disabled for this host"));
+            }
+            else
+            {
+                candidates.Add(host);
+            }
+        }
+
+        return (candidates, skipped);
     }
 
     /// <summary>

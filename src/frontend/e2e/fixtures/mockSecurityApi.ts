@@ -240,6 +240,20 @@ export async function mockSecurityApi(page: Page) {
 
   // --- Trivy Security Scanning Enhancements routes ---
 
+  // Fleet-wide on-demand SBOM collection.
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/security\/sboms\/collect-all$/, async (route) => {
+    await route.fulfill({
+      status: 202,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        dispatched: 3,
+        skipped: 0,
+        skippedHosts: [],
+        message: 'SBOM collection dispatched to 3 host(s); 0 skipped.',
+      }),
+    })
+  })
+
   // On-demand SBOM collection (registered before the generic /sboms list route).
   await page.route(/^https?:\/\/[^/]+\/api\/v1\/security\/sboms\/[^/?]+\/collect$/, async (route) => {
     await route.fulfill({

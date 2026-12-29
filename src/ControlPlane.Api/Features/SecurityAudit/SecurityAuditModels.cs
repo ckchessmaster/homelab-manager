@@ -288,6 +288,20 @@ public record UpdateHostSbomSettingsRequest(bool SbomScanEnabled);
 
 public record CollectSbomResponse(bool Dispatched, string Message);
 
+/// <summary>
+/// One host excluded from a bulk SBOM collection, with the reason.
+/// </summary>
+public record CollectSbomSkipDto(Guid HostId, string Hostname, string Reason);
+
+/// <summary>
+/// Summary of a bulk (fleet-wide) SBOM collection dispatch.
+/// </summary>
+public record CollectSbomAllResponse(
+    int Dispatched,
+    int Skipped,
+    IReadOnlyList<CollectSbomSkipDto> SkippedHosts,
+    string Message);
+
 public record SbomUploadAcceptedResponse(
     bool Received,
     int PackageCount,

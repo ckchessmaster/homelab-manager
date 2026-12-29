@@ -433,13 +433,18 @@ public class SyftProvisioningTests
     {
         public string DbPath { get; }
         public ServiceProvider Provider { get; }
-        public FakeCommandExecutor Executor { get; } = new();
+        public IAgentCommandExecutor Executor { get; }
         public ISbomCollectionDispatcher Dispatcher { get; }
-        public Guid HostId { get; }
+        public List<Guid> HostIds { get; } = new();
+        public Guid HostId => HostIds[0];
 
-        public DispatcherFixture()
+        /// <summary>Typed view of the default executor (throws if a custom one was injected).</summary>
+        public FakeCommandExecutor FakeExecutor => (FakeCommandExecutor)Executor;
+
+        public DispatcherFixture(int hostCount = 1, IAgentCommandExecutor? executor = null)
         {
             DbPath = Path.Combine(Path.GetTempPath(), $"cp-sbom-dispatch-{Guid.NewGuid():N}.db");
+            Executor = executor ?? new FakeCommandExecutor();
 
             var services = new ServiceCollection();
             services.AddLogging();
@@ -455,11 +460,20 @@ public class SyftProvisioningTests
                 var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
                 db.Database.EnsureCreated();
 
-                var host = new HostEntity { Hostname = "sbom-host-01", IpAddress = "10.9.9.9", OsFamily = "linux_ubuntu" };
-                host.Agent.Installed = true;
-                db.Hosts.Add(host);
+                for (var i = 0; i < hostCount; i++)
+                {
+                    var host = new HostEntity
+                    {
+                        Hostname = $"sbom-host-{i + 1:00}",
+                        IpAddress = $"10.9.9.{i + 1}",
+                        OsFamily = "linux_ubuntu"
+                    };
+                    host.Agent.Installed = true;
+                    db.Hosts.Add(host);
+                    HostIds.Add(host.Id);
+                }
+
                 db.SaveChanges();
-                HostId = host.Id;
             }
         }
 
@@ -469,6 +483,16 @@ public class SyftProvisioningTests
             var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
             var host = await db.Hosts.AsNoTracking().FirstAsync(h => h.Id == HostId);
             return (host.Agent.LastSbomCollectStatus, host.Agent.LastSbomCollectError, host.Agent.LastSbomCollectAttemptAt);
+        }
+
+        /// <summary>Reads every seeded host's collection status (host id → status).</summary>
+        public async Task<Dictionary<Guid, string?>> ReadAllStatusesAsync()
+        {
+            using var scope = Provider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            return await db.Hosts.AsNoTracking()
+                .Select(h => new { h.Id, h.Agent.LastSbomCollectStatus })
+                .ToDictionaryAsync(x => x.Id, x => x.LastSbomCollectStatus);
         }
 
         /// <summary>Polls until the collection status reaches a terminal state (or times out).</summary>
@@ -513,14 +537,14 @@ public class SyftProvisioningTests
         Assert.Null(error);
         Assert.NotNull(attemptAt);
 
-        Assert.Contains(fixture.Executor.Calls, c => c.Command == "collect_sbom" && c.HostId == fixture.HostId);
+        Assert.Contains(fixture.FakeExecutor.Calls, c => c.Command == "collect_sbom" && c.HostId == fixture.HostId);
     }
 
     [Fact]
     public async Task Dispatcher_FailurePath_PersistsFailedWithTruncatedError()
     {
         using var fixture = new DispatcherFixture();
-        fixture.Executor.Result = new AgentCommandResult(false, 1, "syft is not installed or not on PATH");
+        fixture.FakeExecutor.Result = new AgentCommandResult(false, 1, "syft is not installed or not on PATH");
 
         Assert.True(fixture.Dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "scheduled_scan"));
 
@@ -538,7 +562,7 @@ public class SyftProvisioningTests
         Assert.Equal("short", SbomCollectionDispatcher.Truncate("short"));
 
         using var fixture = new DispatcherFixture();
-        fixture.Executor.Result = new AgentCommandResult(false, 1, longError);
+        fixture.FakeExecutor.Result = new AgentCommandResult(false, 1, longError);
 
         Assert.True(fixture.Dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
         var (status, error, _) = await fixture.WaitForTerminalStatusAsync();
@@ -551,7 +575,7 @@ public class SyftProvisioningTests
     {
         using var fixture = new DispatcherFixture();
         var gate = new TaskCompletionSource<AgentCommandResult>();
-        fixture.Executor.Gate = gate;
+        fixture.FakeExecutor.Gate = gate;
 
         Assert.True(fixture.Dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
 
@@ -578,12 +602,12 @@ public class SyftProvisioningTests
         // After completion a new dispatch is allowed again. Gate the second run so
         // the assertion on the call count cannot race the background task.
         var gate2 = new TaskCompletionSource<AgentCommandResult>();
-        fixture.Executor.Gate = gate2;
+        fixture.FakeExecutor.Gate = gate2;
         Assert.True(fixture.Dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
 
         var recordDeadline = DateTime.UtcNow.AddSeconds(5);
         while (DateTime.UtcNow < recordDeadline &&
-               fixture.Executor.Calls.Count(c => c.Command == "collect_sbom") < 2)
+               fixture.FakeExecutor.Calls.Count(c => c.Command == "collect_sbom") < 2)
         {
             await Task.Delay(25);
         }
@@ -591,7 +615,226 @@ public class SyftProvisioningTests
         gate2.SetResult(new AgentCommandResult(true, 0, null));
         var (finalStatus2, _, _) = await fixture.WaitForTerminalStatusAsync();
         Assert.Equal(SbomCollectStatuses.Succeeded, finalStatus2);
-        Assert.Equal(2, fixture.Executor.Calls.Count(c => c.Command == "collect_sbom"));
+        Assert.Equal(2, fixture.FakeExecutor.Calls.Count(c => c.Command == "collect_sbom"));
+    }
+
+    // ------------------------------------------------------------------
+    // Dispatch concurrency gate (upload-throttle collision guard)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Executor that tracks how many 'collect_sbom' commands run SIMULTANEOUSLY
+    /// and holds every call on a releasable gate, so the dispatcher's concurrency
+    /// bound can be asserted deterministically (the real agent streams its syft
+    /// upload for the entire scan duration).
+    /// </summary>
+    private sealed class ConcurrencyTrackingCommandExecutor : IAgentCommandExecutor
+    {
+        private readonly TaskCompletionSource<AgentCommandResult> _gate =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private readonly object _lock = new();
+        private readonly List<Guid> _startedHosts = new();
+        private int _active;
+        private int _peak;
+        private int _completed;
+
+        public int Active => Volatile.Read(ref _active);
+        public int Peak => Volatile.Read(ref _peak);
+        public int Completed => Volatile.Read(ref _completed);
+
+        public IReadOnlyList<Guid> StartedHosts
+        {
+            get { lock (_lock) return _startedHosts.ToArray(); }
+        }
+
+        public Task<AgentCommandResult> ExecuteCommandAsync(
+            Guid hostId, Guid jobId, string command, string[] args, CancellationToken cancellationToken = default)
+        {
+            lock (_lock) { _startedHosts.Add(hostId); }
+
+            var current = Interlocked.Increment(ref _active);
+            if (current > Volatile.Read(ref _peak))
+            {
+                Interlocked.Exchange(ref _peak, current);
+            }
+
+            return RunGatedAsync();
+        }
+
+        private async Task<AgentCommandResult> RunGatedAsync()
+        {
+            try
+            {
+                await _gate.Task;
+                Interlocked.Increment(ref _completed);
+                return new AgentCommandResult(true, 0, null);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _active);
+            }
+        }
+
+        /// <summary>Releases every gated command (running and subsequently queued ones).</summary>
+        public void Release() => _gate.TrySetResult(new AgentCommandResult(true, 0, null));
+
+        public void NotifyFrame(Guid hostId, AgentFrameData frame) { }
+    }
+
+    [Fact]
+    public async Task Dispatcher_QueuesBeyondCapacity_NeverExceedsUploadThrottleConcurrency()
+    {
+        // The dispatcher cap must track the upload endpoint's throttle capacity:
+        // each streaming syft scan holds one upload slot for its ENTIRE duration,
+        // so more concurrent collections than slots would push queued uploads past
+        // the 60s slot wait and fail them with HTTP 503.
+        Assert.Equal(
+            HostSbomEndpoints.UploadThrottleConcurrency,
+            SbomCollectionDispatcher.MaxConcurrentCollections);
+
+        var executor = new ConcurrencyTrackingCommandExecutor();
+        using var fixture = new DispatcherFixture(hostCount: 5, executor: executor);
+
+        foreach (var hostId in fixture.HostIds)
+        {
+            Assert.True(fixture.Dispatcher.TryDispatch(hostId, $"sbom-host-{hostId:N}", "bulk_collect"));
+        }
+
+        // Per-host deduplication still applies to hosts that are queued (not yet
+        // running) — a second dispatch for them must be rejected, not double-queued.
+        Assert.False(fixture.Dispatcher.TryDispatch(fixture.HostIds[0], "sbom-host-01", "bulk_collect"));
+
+        // Wait for the gate to saturate at capacity, then give any (incorrectly)
+        // unbounded dispatches time to sneak extra concurrent calls in.
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline &&
+               executor.Active < SbomCollectionDispatcher.MaxConcurrentCollections)
+        {
+            await Task.Delay(25);
+        }
+
+        Assert.Equal(SbomCollectionDispatcher.MaxConcurrentCollections, executor.Peak);
+        await Task.Delay(250);
+        Assert.True(executor.Peak <= SbomCollectionDispatcher.MaxConcurrentCollections);
+        Assert.Equal(SbomCollectionDispatcher.MaxConcurrentCollections, executor.StartedHosts.Count);
+        Assert.Equal(0, executor.Completed);
+
+        // Every dispatched host — running or queued — is visible to the UI as
+        // 'Collecting' immediately (queued hosts included).
+        var collectingDeadline = DateTime.UtcNow.AddSeconds(5);
+        Dictionary<Guid, string?> statuses = new();
+        while (DateTime.UtcNow < collectingDeadline &&
+               statuses.Values.Count(s => s == SbomCollectStatuses.Collecting) < fixture.HostIds.Count)
+        {
+            statuses = await fixture.ReadAllStatusesAsync();
+            await Task.Delay(25);
+        }
+
+        Assert.Equal(fixture.HostIds.Count, statuses.Values.Count(s => s == SbomCollectStatuses.Collecting));
+
+        // Release the wave: the queued remainder must run and the fleet converge
+        // to 'Succeeded' — never exceeding the concurrency cap at any point.
+        executor.Release();
+
+        deadline = DateTime.UtcNow.AddSeconds(15);
+        while (DateTime.UtcNow < deadline && executor.Completed < fixture.HostIds.Count)
+        {
+            await Task.Delay(25);
+        }
+
+        Assert.Equal(fixture.HostIds.Count, executor.Completed);
+        Assert.Equal(fixture.HostIds.Count, executor.StartedHosts.Distinct().Count());
+        Assert.True(executor.Peak <= SbomCollectionDispatcher.MaxConcurrentCollections);
+
+        // Poll until the fleet converges: the terminal status write happens after
+        // the executor call returns, so a single read can race the last update.
+        deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline &&
+               statuses.Values.Count(s => s == SbomCollectStatuses.Succeeded) < fixture.HostIds.Count)
+        {
+            statuses = await fixture.ReadAllStatusesAsync();
+            await Task.Delay(25);
+        }
+
+        Assert.All(fixture.HostIds, id => Assert.Equal(SbomCollectStatuses.Succeeded, statuses[id]));
+    }
+
+    // ------------------------------------------------------------------
+    // Bulk (fleet-wide) collection eligibility planning
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void PlanBulkCollect_ClassifiesOnlineEnabledHostsAndSkipsTheRest()
+    {
+        var online = Guid.NewGuid();
+        var offline = Guid.NewGuid();
+        var disabled = Guid.NewGuid();
+
+        var hostOnline = new HostEntity { Hostname = "online-host", IpAddress = "10.1.0.1", OsFamily = "linux_ubuntu" };
+        hostOnline.Id = online;
+        hostOnline.Agent.Installed = true;
+        hostOnline.Agent.SbomScanEnabled = true;
+
+        var hostOffline = new HostEntity { Hostname = "offline-host", IpAddress = "10.1.0.2", OsFamily = "linux_ubuntu" };
+        hostOffline.Id = offline;
+        hostOffline.Agent.Installed = true;
+        hostOffline.Agent.SbomScanEnabled = true;
+
+        var hostDisabled = new HostEntity { Hostname = "disabled-host", IpAddress = "10.1.0.3", OsFamily = "linux_ubuntu" };
+        hostDisabled.Id = disabled;
+        hostDisabled.Agent.Installed = true;
+        hostDisabled.Agent.SbomScanEnabled = false;
+
+        var (candidates, skipped) = HostSbomEndpoints.PlanBulkCollect(
+            new[] { hostOnline, hostOffline, hostDisabled },
+            id => id == online || id == disabled);
+
+        Assert.Single(candidates);
+        Assert.Equal(online, candidates[0].Id);
+
+        Assert.Equal(2, skipped.Count);
+        Assert.Contains(skipped, s => s.HostId == offline && s.Reason == "agent offline");
+        Assert.Contains(skipped, s => s.HostId == disabled && s.Reason.Contains("disabled", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void BuildCollectAllMessage_ReportsActualSkipReasonsAndQueuing()
+    {
+        // Within dispatch capacity: plain summary, no queuing note.
+        var message = HostSbomEndpoints.BuildCollectAllMessage(
+            2, new List<CollectSbomSkipDto> { new(Guid.NewGuid(), "h3", "agent offline") });
+        Assert.Contains("dispatched to 2 host(s)", message);
+        Assert.Contains("1 skipped", message);
+        Assert.DoesNotContain("queued", message, StringComparison.Ordinal);
+
+        // Beyond dispatch capacity: the message must tell the operator the
+        // remainder are queued (rather than racing the upload throttle).
+        message = HostSbomEndpoints.BuildCollectAllMessage(
+            5, new List<CollectSbomSkipDto>());
+        Assert.Contains("dispatched to 5 host(s)", message);
+        Assert.Contains("queued", message, StringComparison.Ordinal);
+
+        // Nothing dispatched with MIXED skip reasons: report the actual per-reason
+        // counts instead of the old hardcoded 'offline or scanning disabled'.
+        var skipped = new List<CollectSbomSkipDto>
+        {
+            new(Guid.NewGuid(), "a", "agent offline"),
+            new(Guid.NewGuid(), "b", "agent offline"),
+            new(Guid.NewGuid(), "c", "SBOM scanning disabled for this host"),
+            new(Guid.NewGuid(), "d", "collection already in progress"),
+        };
+        message = HostSbomEndpoints.BuildCollectAllMessage(0, skipped);
+        Assert.DoesNotContain("offline or scanning disabled", message, StringComparison.Ordinal);
+        Assert.Contains("4 skipped", message);
+        Assert.Contains("2 agent offline", message);
+        Assert.Contains("1 SBOM scanning disabled for this host", message);
+        Assert.Contains("1 collection already in progress", message);
+
+        // Nothing dispatched, nothing skipped.
+        Assert.Equal(
+            "No agent-managed hosts found for SBOM collection.",
+            HostSbomEndpoints.BuildCollectAllMessage(0, new List<CollectSbomSkipDto>()));
     }
 
     // ------------------------------------------------------------------

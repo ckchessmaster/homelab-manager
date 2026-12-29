@@ -14,6 +14,7 @@ import {
   deleteSuppressionRule,
   fetchHostSboms,
   collectHostSbom,
+  collectAllHostSboms,
   updateHostSbomSettings,
   buildSecurityAssetIndex,
   type SecurityAssetType,
@@ -195,12 +196,37 @@ export function useHostSboms() {
   })
 }
 
+/**
+ * Invalidates the SBOM status query twice: immediately, and once more after a
+ * short delay. The server records the 'Collecting' status asynchronously (the
+ * dispatcher writes it from a background task, and bulk dispatches beyond the
+ * concurrency gate queue first), so an instant refetch can race the write and
+ * miss the Collecting state — which would keep the 5s polling interval off.
+ */
+function invalidateSbomsWithRetry(queryClient: ReturnType<typeof useQueryClient>) {
+  queryClient.invalidateQueries({ queryKey: SECURITY_SBOMS_QUERY_KEY })
+  setTimeout(() => {
+    queryClient.invalidateQueries({ queryKey: SECURITY_SBOMS_QUERY_KEY })
+  }, 1200)
+}
+
 export function useCollectHostSbom() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: (hostId: string) => collectHostSbom(hostId),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: SECURITY_SBOMS_QUERY_KEY })
+      invalidateSbomsWithRetry(queryClient)
+    },
+  })
+}
+
+/** Fleet-wide on-demand SBOM collection (server decides per-host eligibility). */
+export function useCollectAllHostSboms() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: () => collectAllHostSboms(),
+    onSuccess: () => {
+      invalidateSbomsWithRetry(queryClient)
     },
   })
 }
