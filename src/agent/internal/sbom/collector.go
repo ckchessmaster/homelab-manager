@@ -3,10 +3,18 @@
 // Design constraints (see AGENTS.md + Trivy Security Scanning Enhancements plan):
 //   - The daemon itself stays tiny: syft is an EXTERNAL binary invoked as a
 //     short-lived subprocess (never linked in, never inside the heartbeat loop).
-//   - The gzipped CycloneDX SBOM is streamed through gzip.NewWriter directly into
-//     the outbound HTTPS upload; the full uncompressed SBOM is never buffered in RAM.
+//   - TWO-PHASE collection: phase 1 streams syft's uncompressed output through
+//     gzip.NewWriter directly into a bounded temporary file (the full
+//     uncompressed SBOM is never buffered in RAM, and NO HTTP request is open
+//     while syft scans); phase 2 uploads the completed temp file with a known
+//     Content-Length and req.GetBody so transient HTTP/2 stream resets can be
+//     retried. Streaming the upload DURING the scan held an idle HTTP/2 POST
+//     open across ingress-nginx for the entire scan; any peer reset/GOAWAY/
+//     PROTOCOL_ERROR was unretriable (no GetBody) and masked the real scan
+//     outcome behind the transport error.
 //   - Transient overhead only: the process exits after each collection and all
-//     memory is freed immediately.
+//     memory is freed immediately; the temp file is removed after upload (or on
+//     any failure/cancellation path).
 //   - Hosts never need a vulnerability database; the ControlPlane API runs the
 //     pinned `trivy sbom` scanner centrally against the uploaded payload.
 package sbom
@@ -30,12 +38,33 @@ import (
 	"time"
 )
 
-// DefaultTimeout bounds a single syft collection + upload run.
-const DefaultTimeout = 180 * time.Second
+// DefaultTimeout bounds the phase-1 syft SCAN (the field keeps its historical
+// name for backward compatibility). 420s (7 minutes) covers cold-cache scans of
+// large filesystems; the fleet-wide 180s wall killed syft mid-scan on hosts
+// like proxmox/media-host long before the API dispatcher's own budget elapsed.
+const DefaultTimeout = 420 * time.Second
+
+// DefaultUploadTimeout bounds a SINGLE upload attempt (phase 2). Each attempt is
+// individually bounded so a stalled connection cannot consume the whole budget;
+// transient failures are retried up to DefaultMaxUploadAttempts times.
+const DefaultUploadTimeout = 60 * time.Second
 
 // DefaultDownloadTimeout bounds the syft companion binary auto-install download
 // (separate from the scan timeout so a slow download cannot eat into it).
 const DefaultDownloadTimeout = 120 * time.Second
+
+// DefaultMaxCompressedBytes caps the phase-1 gzipped output. Mirrors the API's
+// SecurityAuditOptions.MaxSbomUploadBytes so an oversized payload is rejected
+// locally (before any upload) instead of bouncing off the server's 413.
+const DefaultMaxCompressedBytes int64 = 25 * 1024 * 1024
+
+// DefaultMaxUploadAttempts is the total number of upload attempts (initial +
+// retries) on transient transport errors and retryable HTTP statuses.
+const DefaultMaxUploadAttempts = 3
+
+// retryBackoffs are the inter-attempt upload delays (indexed by attempt-1,
+// clamped to the last entry). Package-level so unit tests can shrink them.
+var retryBackoffs = []time.Duration{1 * time.Second, 3 * time.Second}
 
 // Collector runs `syft` against scoped filesystem roots and uploads the
 // gzipped CycloneDX SBOM to the ControlPlane API.
@@ -50,8 +79,17 @@ type Collector struct {
 	Token string
 	// Insecure allows self-signed TLS certificates (homelab default).
 	Insecure bool
-	// Timeout for the whole collection+upload run (default DefaultTimeout).
+	// Timeout for the phase-1 syft scan (default DefaultTimeout).
 	Timeout time.Duration
+	// UploadTimeout bounds a single phase-2 upload attempt (default
+	// DefaultUploadTimeout).
+	UploadTimeout time.Duration
+	// MaxCompressedBytes caps the phase-1 gzipped payload (default
+	// DefaultMaxCompressedBytes, matching the API upload cap).
+	MaxCompressedBytes int64
+	// MaxUploadAttempts bounds total phase-2 upload attempts, including the
+	// initial one (default DefaultMaxUploadAttempts).
+	MaxUploadAttempts int
 	// SyftPath overrides the syft binary location (tests); when empty the
 	// collector probes sidecar/PATH/fallback locations and auto-installs from
 	// the ControlPlane API when syft is missing (unless DisableAutoInstall).
@@ -98,6 +136,12 @@ var unixExcludes = []string{
 	"./var/lib/docker/**",
 	"./var/lib/kubelet/pods/**",
 	"./var/lib/containers/**",
+	// Proxmox hypervisors: lxcfs is a FUSE mirror of /proc and /sys that made
+	// syft crawl virtual filesystems deep into the scan (live proxmox stderr
+	// showed [0148] still traversing /var/lib/lxcfs), and var/lib/vz holds VM
+	// disk images, templates, ISOs and vzdump backups (multi-GB binaries).
+	"./var/lib/lxcfs/**",
+	"./var/lib/vz/**",
 	"./mnt/**",
 	"./media/**",
 	"**/.cache/**",
@@ -252,7 +296,7 @@ func (c *Collector) resolvedSyftPath(ctx context.Context, onFrame func(streamTyp
 	return InstallFromAPI(downloadCtx, client, c.APIBaseURL, arch, c.Token, targetDir, onFrame)
 }
 
-// timeout returns the effective run timeout.
+// timeout returns the effective phase-1 scan timeout.
 func (c *Collector) timeout() time.Duration {
 	if c.Timeout > 0 {
 		return c.Timeout
@@ -260,12 +304,37 @@ func (c *Collector) timeout() time.Duration {
 	return DefaultTimeout
 }
 
-// httpClient returns the upload client.
+// uploadTimeout returns the effective per-attempt upload timeout.
+func (c *Collector) uploadTimeout() time.Duration {
+	if c.UploadTimeout > 0 {
+		return c.UploadTimeout
+	}
+	return DefaultUploadTimeout
+}
+
+// maxCompressedBytes returns the effective phase-1 compressed output cap.
+func (c *Collector) maxCompressedBytes() int64 {
+	if c.MaxCompressedBytes > 0 {
+		return c.MaxCompressedBytes
+	}
+	return DefaultMaxCompressedBytes
+}
+
+// maxUploadAttempts returns the effective total upload attempt budget.
+func (c *Collector) maxUploadAttempts() int {
+	if c.MaxUploadAttempts > 0 {
+		return c.MaxUploadAttempts
+	}
+	return DefaultMaxUploadAttempts
+}
+
+// httpClient returns the upload client. Its overall timeout bounds a SINGLE
+// attempt only; retry pacing is handled per attempt via request contexts.
 func (c *Collector) httpClient() *http.Client {
 	if c.HTTPClient != nil {
 		return c.HTTPClient
 	}
-	return newDefaultClient(c.Insecure, c.timeout())
+	return newDefaultClient(c.Insecure, c.uploadTimeout())
 }
 
 // DetectVersion runs `syft version` and returns the parsed version string.
@@ -295,10 +364,12 @@ func (c *Collector) detectVersionAtPath(ctx context.Context, syftPath string) (s
 	return version, nil
 }
 
-// CollectAndUpload runs the scoped syft scan, streams the gzipped CycloneDX
-// SBOM to POST {APIBaseURL}/api/v1/agents/{NodeID}/sbom, and reports progress
+// CollectAndUpload runs the scoped syft scan into a gzipped temp file (phase 1,
+// no HTTP request open during the scan), then uploads the completed file to
+// POST {APIBaseURL}/api/v1/agents/{NodeID}/sbom with a known Content-Length and
+// req.GetBody (phase 2, bounded retries on transient errors), reporting progress
 // lines through onFrame (stdout/stderr). The uncompressed SBOM is streamed
-// through gzip.NewWriter and never buffered in RAM.
+// through gzip.NewWriter into the temp file and never buffered in RAM.
 func (c *Collector) CollectAndUpload(ctx context.Context, onFrame func(streamType, line string)) (*Result, error) {
 	if c.APIBaseURL == "" {
 		return nil, fmt.Errorf("no API base URL configured for SBOM upload")
@@ -312,12 +383,9 @@ func (c *Collector) CollectAndUpload(ctx context.Context, onFrame func(streamTyp
 		return nil, err
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, c.timeout())
-	defer cancel()
-
 	// Reuse the path resolved above (which may have just auto-installed syft
 	// into a fallback directory that CandidatePaths would not re-probe).
-	syftVersion, err := c.detectVersionAtPath(runCtx, syftPath)
+	syftVersion, err := c.detectVersionAtPath(ctx, syftPath)
 	if err != nil {
 		return nil, err
 	}
@@ -326,97 +394,31 @@ func (c *Collector) CollectAndUpload(ctx context.Context, onFrame func(streamTyp
 	source := SelectSource(runtime.GOOS)
 	excludes := SelectExcludes(runtime.GOOS)
 
-	args := []string{"scan", source, "-o", "cyclonedx-json"}
-	for _, exclude := range excludes {
-		args = append(args, "--exclude", exclude)
-	}
 	onFrame("stdout", fmt.Sprintf("[SBOM] Scanning %s (%d exclude patterns)...", source, len(excludes)))
 
-	cmd := exec.CommandContext(runCtx, syftPath, args...)
-	// Force-kill the process if it ignores context cancellation.
-	cmd.WaitDelay = 10 * time.Second
-
-	stdout, err := cmd.StdoutPipe()
+	tmpPath, rawBytes, compressedBytes, stderrText, err := c.scanToTempFile(
+		ctx, syftPath, source, excludes, c.maxCompressedBytes())
 	if err != nil {
-		return nil, fmt.Errorf("failed to acquire syft stdout pipe: %w", err)
+		// Scan failed, timed out, exceeded the compressed cap, or was cancelled:
+		// report the REAL scan outcome and open no HTTP request at all.
+		return nil, err
 	}
+	// The temp file must survive every upload attempt/retry (req.GetBody rewinds
+	// it), so removal happens only after uploadSBOMFile returns.
+	defer func() { _ = os.Remove(tmpPath) }()
 
-	stderr, err := cmd.StderrPipe()
+	onFrame("stdout", fmt.Sprintf("[SBOM] Scan complete (%d compressed bytes, %d uncompressed); uploading...",
+		compressedBytes, rawBytes))
+
+	packageCount, err := c.uploadSBOMFile(ctx, tmpPath, compressedBytes, syftVersion, onFrame)
 	if err != nil {
-		return nil, fmt.Errorf("failed to acquire syft stderr pipe: %w", err)
-	}
-
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("failed to start syft: %w", err)
-	}
-
-	// Drain stderr (bounded) so syft never blocks on a full pipe buffer.
-	stderrDone := make(chan string, 1)
-	go func() {
-		data, _ := io.ReadAll(io.LimitReader(stderr, 64*1024))
-		stderrDone <- strings.TrimSpace(string(data))
-	}()
-
-	// Pipeline: syft stdout -> raw counter -> gzip -> compressed counter -> HTTP body.
-	pr, pw := io.Pipe()
-
-	rawCounter := &byteCounter{}
-	compressedCounter := &byteCounter{}
-	gz := gzip.NewWriter(io.MultiWriter(pw, compressedCounter))
-
-	streamDone := make(chan error, 1)
-	go func() {
-		_, copyErr := io.Copy(gz, io.TeeReader(stdout, rawCounter))
-		if copyErr != nil {
-			_ = pw.CloseWithError(copyErr)
-			streamDone <- fmt.Errorf("syft output stream failed: %w", copyErr)
-			return
-		}
-		if closeErr := gz.Close(); closeErr != nil {
-			_ = pw.CloseWithError(closeErr)
-			streamDone <- fmt.Errorf("gzip compression failed: %w", closeErr)
-			return
-		}
-		_ = pw.Close()
-		streamDone <- nil
-	}()
-
-	packageCount, uploadErr := c.uploadSBOM(runCtx, pr, syftVersion)
-
-	// Drain the syft process regardless of the upload outcome. Both pipe readers
-	// are joined BEFORE cmd.Wait() so Wait's pipe cleanup can never truncate a
-	// concurrent read (deterministic stderr capture for diagnostics).
-	streamErr := <-streamDone
-	stderrText := <-stderrDone
-	waitErr := cmd.Wait()
-
-	if uploadErr != nil {
-		// When syft itself failed, the downstream HTTP error (typically a 400
-		// from CycloneDX validation of the truncated payload) would mask the
-		// real cause: surface syft's exit status and stderr alongside it.
-		if waitErr != nil {
-			return nil, fmt.Errorf("SBOM upload failed: %w (syft exit: %v; stderr: %s)",
-				uploadErr, waitErr, truncateForError(stderrText, 512))
-		}
-		return nil, fmt.Errorf("SBOM upload failed: %w", uploadErr)
-	}
-	if streamErr != nil {
-		return nil, streamErr
-	}
-	if waitErr != nil {
-		// syft exited non-zero even though the (partial/empty) payload uploaded:
-		// report the scan failure with its stderr instead of a false success.
-		msg := fmt.Sprintf("syft scan failed: %v", waitErr)
-		if stderrText != "" {
-			msg += ": " + truncateForError(stderrText, 512)
-		}
-		return nil, errors.New(msg)
+		return nil, err
 	}
 
 	result := &Result{
 		SyftVersion:       syftVersion,
-		CompressedBytes:   compressedCounter.count,
-		UncompressedBytes: rawCounter.count,
+		CompressedBytes:   compressedBytes,
+		UncompressedBytes: rawBytes,
 		PackageCount:      packageCount,
 	}
 
@@ -438,38 +440,285 @@ func truncateForError(s string, max int) string {
 	return s[:max]
 }
 
-func (c *Collector) uploadSBOM(ctx context.Context, body io.Reader, syftVersion string) (int, error) {
+// errCompressedSizeLimitExceeded is returned by limitedWriter once the gzipped
+// SBOM output passes the phase-1 cap.
+var errCompressedSizeLimitExceeded = errors.New("compressed SBOM payload exceeds size cap")
+
+// limitedWriter fails writes that would push the total past limit bytes.
+type limitedWriter struct {
+	w     io.Writer
+	left  int64
+	err   error
+}
+
+func (lw *limitedWriter) Write(p []byte) (int, error) {
+	if lw.err != nil {
+		return 0, lw.err
+	}
+	if int64(len(p)) > lw.left {
+		lw.err = errCompressedSizeLimitExceeded
+		return 0, lw.err
+	}
+	n, err := lw.w.Write(p)
+	lw.left -= int64(n)
+	return n, err
+}
+
+// scanToTempFile runs the scoped syft scan and streams its gzipped CycloneDX
+// output into a bounded temporary file. NO HTTP request is opened while syft
+// scans. Returns the temp file path (caller removes it on success), byte counts
+// (raw/compressed), bounded stderr text, and an error whose precedence is:
+// operator cancellation > compressed cap > scan timeout > stream failure >
+// non-zero exit > close failure.
+func (c *Collector) scanToTempFile(
+	ctx context.Context,
+	syftPath, source string,
+	excludes []string,
+	maxCompressed int64,
+) (tmpPath string, rawBytes, compressedBytes int64, stderrText string, err error) {
+	scanCtx, cancel := context.WithTimeout(ctx, c.timeout())
+	defer cancel()
+
+	tmpFile, err := os.CreateTemp("", "controlplane-sbom-*.cdx.json.gz")
+	if err != nil {
+		return "", 0, 0, "", fmt.Errorf("failed to create SBOM temp file: %w", err)
+	}
+	tmpPath = tmpFile.Name()
+	// Capture the path in a local: the named return value tmpPath is overwritten
+	// by every `return ""` on the error paths, which would defeat this cleanup.
+	tempFilePath := tmpFile.Name()
+	removeTmp := true
+	defer func() {
+		if removeTmp {
+			_ = os.Remove(tempFilePath)
+		}
+	}()
+
+	args := []string{"scan", source, "-o", "cyclonedx-json"}
+	for _, exclude := range excludes {
+		args = append(args, "--exclude", exclude)
+	}
+
+	cmd := exec.CommandContext(scanCtx, syftPath, args...)
+	// Force-kill the process if it ignores context cancellation.
+	cmd.WaitDelay = 10 * time.Second
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", 0, 0, "", fmt.Errorf("failed to acquire syft stdout pipe: %w", err)
+	}
+
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return "", 0, 0, "", fmt.Errorf("failed to acquire syft stderr pipe: %w", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		return "", 0, 0, "", fmt.Errorf("failed to start syft: %w", err)
+	}
+
+	// Drain stderr (bounded) so syft never blocks on a full pipe buffer.
+	stderrDone := make(chan string, 1)
+	go func() {
+		data, _ := io.ReadAll(io.LimitReader(stderr, 64*1024))
+		stderrDone <- strings.TrimSpace(string(data))
+	}()
+
+	// Pipeline: syft stdout -> raw counter -> gzip -> compressed counter ->
+	// capped temp file. The uncompressed SBOM never accumulates in RAM.
+	rawCounter := &byteCounter{}
+	compressedCounter := &byteCounter{}
+	limited := &limitedWriter{w: io.MultiWriter(tmpFile, compressedCounter), left: maxCompressed}
+	gz := gzip.NewWriter(limited)
+
+	streamDone := make(chan error, 1)
+	go func() {
+		_, copyErr := io.Copy(gz, io.TeeReader(stdout, rawCounter))
+		if copyErr != nil {
+			// Kill syft immediately when the cap tripped (or on a broken stream)
+			// instead of letting it scan to completion into a failed writer.
+			cancel()
+			streamDone <- copyErr
+			return
+		}
+		if closeErr := gz.Close(); closeErr != nil {
+			streamDone <- fmt.Errorf("gzip compression failed: %w", closeErr)
+			return
+		}
+		streamDone <- nil
+	}()
+
+	// Join both pipe readers BEFORE cmd.Wait() so Wait's pipe cleanup can never
+	// truncate a concurrent read (deterministic stderr capture for diagnostics).
+	streamErr := <-streamDone
+	stderrText = <-stderrDone
+	waitErr := cmd.Wait()
+	closeErr := tmpFile.Close()
+
+	rawBytes = rawCounter.count
+	compressedBytes = compressedCounter.count
+
+	// Error precedence — the real scan outcome must never be masked.
+	if ctx.Err() != nil {
+		// Operator cancellation (or agent shutdown): propagate the sentinel so
+		// the caller emits the cancel frame cleanly. No upload is attempted.
+		return "", 0, 0, stderrText, context.Canceled
+	}
+	if errors.Is(streamErr, errCompressedSizeLimitExceeded) {
+		return "", 0, 0, stderrText, fmt.Errorf("SBOM compressed payload exceeds %d byte cap", maxCompressed)
+	}
+	if errors.Is(scanCtx.Err(), context.DeadlineExceeded) {
+		msg := fmt.Sprintf("syft scan timed out after %s", c.timeout())
+		if stderrText != "" {
+			msg += ": " + truncateForError(stderrText, 512)
+		}
+		return "", 0, 0, stderrText, errors.New(msg)
+	}
+	if streamErr != nil {
+		return "", 0, 0, stderrText, fmt.Errorf("syft output stream failed: %w", streamErr)
+	}
+	if waitErr != nil {
+		// syft exited non-zero (or was killed): report the scan failure with its
+		// exit status and stderr instead of a false success or a partial upload.
+		msg := fmt.Sprintf("syft scan failed: %v", waitErr)
+		if stderrText != "" {
+			msg += ": " + truncateForError(stderrText, 512)
+		}
+		return "", 0, 0, stderrText, errors.New(msg)
+	}
+	if closeErr != nil {
+		return "", 0, 0, stderrText, fmt.Errorf("failed to finalize SBOM temp file: %w", closeErr)
+	}
+
+	// Success: hand the temp file to the caller (which owns its removal).
+	removeTmp = false
+	return tmpPath, rawBytes, compressedBytes, stderrText, nil
+}
+
+// uploadSBOMFile POSTs the completed gzipped SBOM temp file with a known
+// Content-Length and req.GetBody, retrying transient transport errors and
+// retryable HTTP statuses (408/429/502/503/504) up to the attempt budget.
+// Non-retryable client errors (400/401/403/404/413, ...) return immediately.
+func (c *Collector) uploadSBOMFile(
+	ctx context.Context,
+	tmpPath string,
+	compressedBytes int64,
+	syftVersion string,
+	onFrame func(streamType, line string),
+) (int, error) {
 	endpoint := fmt.Sprintf("%s/api/v1/agents/%s/sbom",
 		strings.TrimRight(c.APIBaseURL, "/"),
 		url.PathEscape(c.NodeID))
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
-	if err != nil {
-		return 0, err
-	}
-
-	req.Header.Set("Authorization", "Bearer "+c.Token)
-	req.Header.Set("Content-Type", "application/gzip")
-	req.Header.Set("X-Syft-Version", syftVersion)
-
 	client := c.httpClient()
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
+	maxAttempts := c.maxUploadAttempts()
 
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 
-	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("API returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, c.uploadTimeout())
+
+		f, err := os.Open(tmpPath)
+		if err != nil {
+			cancelAttempt()
+			return 0, fmt.Errorf("failed to open SBOM temp file: %w", err)
+		}
+
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, endpoint, f)
+		if err != nil {
+			_ = f.Close()
+			cancelAttempt()
+			return 0, err
+		}
+		req.ContentLength = compressedBytes
+		// GetBody lets the HTTP transport rewind the payload on a retried stream
+		// (the http2.Transport PROTOCOL_ERROR case that killed the old streaming
+		// collector) even when this attempt's body reader is already consumed.
+		req.GetBody = func() (io.ReadCloser, error) { return os.Open(tmpPath) }
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+		req.Header.Set("Content-Type", "application/gzip")
+		req.Header.Set("X-Syft-Version", syftVersion)
+
+		resp, err := client.Do(req)
+		if err != nil {
+			_ = f.Close()
+			cancelAttempt()
+			if ctx.Err() != nil {
+				// Outer cancellation (operator cancel / shutdown): propagate the
+				// sentinel instead of burning retries.
+				return 0, ctx.Err()
+			}
+			if attempt < maxAttempts {
+				c.waitBeforeRetry(ctx, attempt, maxAttempts, err.Error(), onFrame)
+				continue
+			}
+			return 0, fmt.Errorf("SBOM upload failed after %d attempts: %w", maxAttempts, err)
+		}
+
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		status := resp.StatusCode
+		_ = resp.Body.Close()
+		_ = f.Close()
+		cancelAttempt()
+
+		if status == http.StatusOK {
+			var receipt struct {
+				PackageCount int `json:"packageCount"`
+			}
+			_ = json.Unmarshal(respBody, &receipt)
+			return receipt.PackageCount, nil
+		}
+
+		lastErr := fmt.Errorf("API returned HTTP %d: %s", status, strings.TrimSpace(string(respBody)))
+		if !isRetryableStatus(status) {
+			return 0, lastErr
+		}
+		if attempt < maxAttempts {
+			c.waitBeforeRetry(ctx, attempt, maxAttempts, lastErr.Error(), onFrame)
+			continue
+		}
+		return 0, fmt.Errorf("SBOM upload failed after %d attempts: %w", maxAttempts, lastErr)
 	}
 
-	var receipt struct {
-		PackageCount int `json:"packageCount"`
+	return 0, fmt.Errorf("SBOM upload failed after %d attempts", maxAttempts)
+}
+
+// isRetryableStatus reports whether an upload HTTP status is a transient
+// failure worth retrying (gateway/timeout/rate-limit). Client errors such as
+// 400/401/403/404/413 are deterministic and never retried.
+func isRetryableStatus(status int) bool {
+	switch status {
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
 	}
-	_ = json.Unmarshal(respBody, &receipt)
-	return receipt.PackageCount, nil
+}
+
+// waitBeforeRetry emits a progress frame and sleeps for the attempt's backoff,
+// aborting early on outer cancellation.
+func (c *Collector) waitBeforeRetry(
+	ctx context.Context,
+	attempt, maxAttempts int,
+	reason string,
+	onFrame func(streamType, line string),
+) {
+	backoff := retryBackoffs[min(attempt-1, len(retryBackoffs)-1)]
+	onFrame("stdout", fmt.Sprintf("[SBOM] Upload attempt %d/%d failed (%s); retrying in %s...",
+		attempt, maxAttempts, reason, backoff))
+
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 }
 
 // byteCounter counts bytes flowing through one stage of the streaming pipeline.

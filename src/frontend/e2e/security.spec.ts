@@ -85,13 +85,54 @@ test.describe('Security Audit View (desktop)', () => {
       page.getByTestId('sbom-error-22222222-2222-2222-2222-222222222222')
     ).toContainText('syft is not installed')
 
-    // In-flight collection shows the Collecting badge and disables retry.
+    // In-flight collection shows the Collecting badge and swaps the action to Cancel.
     await expect(
       page.getByTestId('sbom-status-collecting-33333333-3333-3333-3333-333333333333')
     ).toBeVisible()
     await expect(
+      page.getByTestId('cancel-sbom-33333333-3333-3333-3333-333333333333')
+    ).toBeVisible()
+    await expect(
       page.getByTestId('collect-sbom-33333333-3333-3333-3333-333333333333')
-    ).toBeDisabled()
+    ).toHaveCount(0)
+  })
+
+  test('cancels an in-progress SBOM collection and flips the host to Cancelled', async ({ page }) => {
+    await page.getByRole('button', { name: /Security Audit/i }).first().click()
+
+    await page.getByTestId('security-tab-sboms').click()
+    await expect(page.getByTestId('host-sbom-panel')).toBeVisible()
+
+    // The collecting host shows a Cancel action (not a disabled Collect button).
+    const cancelButton = page.getByTestId('cancel-sbom-33333333-3333-3333-3333-333333333333')
+    await expect(cancelButton).toBeVisible()
+    await cancelButton.click()
+
+    // Notice banner reflects the API message; the row converges to 'Cancelled'.
+    await expect(page.getByText('SBOM collection cancelled for kube-host-07.')).toBeVisible()
+    await expect(
+      page.getByTestId('sbom-status-cancelled-33333333-3333-3333-3333-333333333333')
+    ).toBeVisible()
+    // Cancel all disappears once no host is Collecting.
+    await expect(page.getByTestId('cancel-all-sbom')).toHaveCount(0)
+  })
+
+  test('cancels all in-progress SBOM collections from the toolbar', async ({ page }) => {
+    await page.getByRole('button', { name: /Security Audit/i }).first().click()
+
+    await page.getByTestId('security-tab-sboms').click()
+    await expect(page.getByTestId('host-sbom-panel')).toBeVisible()
+
+    // Cancel all only shows while at least one host is Collecting.
+    const cancelAll = page.getByTestId('cancel-all-sbom')
+    await expect(cancelAll).toBeVisible()
+    await cancelAll.click()
+
+    await expect(page.getByText('Cancelled 1 in-progress SBOM collection(s).')).toBeVisible()
+    await expect(
+      page.getByTestId('sbom-status-cancelled-33333333-3333-3333-3333-333333333333')
+    ).toBeVisible()
+    await expect(cancelAll).toHaveCount(0)
   })
 
   test('dispatches fleet-wide SBOM collection from the Host SBOMs toolbar', async ({ page }) => {

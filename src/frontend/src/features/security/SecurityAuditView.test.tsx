@@ -33,6 +33,8 @@ vi.mock('../../api/security', async () => {
     fetchHostSboms: vi.fn(),
     collectHostSbom: vi.fn(),
     collectAllHostSboms: vi.fn(),
+    cancelHostSbom: vi.fn(),
+    cancelAllHostSboms: vi.fn(),
     updateHostSbomSettings: vi.fn(),
   }
 })
@@ -198,6 +200,14 @@ describe('SecurityAuditView', () => {
       skipped: 0,
       skippedHosts: [],
       message: 'No agent-managed hosts found for SBOM collection.',
+    })
+    vi.mocked(securityApi.cancelHostSbom).mockResolvedValue({
+      cancelled: true,
+      message: 'SBOM collection cancelled for kube-host-01.',
+    })
+    vi.mocked(securityApi.cancelAllHostSboms).mockResolvedValue({
+      cancelled: 0,
+      message: 'No SBOM collections are currently in progress.',
     })
     vi.mocked(securityApi.updateHostSbomSettings).mockResolvedValue({
       hostId: 'host-1',
@@ -523,7 +533,7 @@ describe('SecurityAuditView', () => {
     expect(within(sbomPanel).getByText('812')).toBeInTheDocument()
   })
 
-  it('renders the Collecting badge and disables Collect while an SBOM collection is in flight', async () => {
+  it('renders the Collecting badge and a Cancel action while an SBOM collection is in flight', async () => {
     vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
       hosts: [
         {
@@ -554,9 +564,173 @@ describe('SecurityAuditView', () => {
     expect(await within(sbomPanel).findByTestId('sbom-status-collecting-host-1')).toBeInTheDocument()
     expect(within(sbomPanel).getAllByText('Collecting…').length).toBeGreaterThan(0)
 
-    const collectButton = within(sbomPanel).getByTestId('collect-sbom-host-1')
-    expect(collectButton).toBeDisabled()
-    expect(collectButton).toHaveAttribute('title', 'SBOM collection already in progress…')
+    // While collecting, the action swaps from Collect to Cancel (re-runnable).
+    expect(within(sbomPanel).queryByTestId('collect-sbom-host-1')).not.toBeInTheDocument()
+    const cancelButton = within(sbomPanel).getByTestId('cancel-sbom-host-1')
+    expect(cancelButton).not.toBeDisabled()
+    expect(cancelButton).toHaveTextContent('Cancel')
+  })
+
+  it('cancels a single in-progress SBOM collection from the row action', async () => {
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [
+        {
+          hostId: 'host-1',
+          hostname: 'kube-host-01',
+          friendlyName: 'kube-host-01',
+          sbomScanEnabled: true,
+          syftVersion: null,
+          hasSbom: false,
+          packageCount: 0,
+          compressedBytes: 0,
+          uncompressedBytes: 0,
+          uploadedAt: null,
+          lastScannedAt: null,
+          sha256: null,
+          lastCollectAttemptAt: new Date().toISOString(),
+          lastCollectStatus: 'Collecting',
+          lastCollectError: null,
+        },
+      ],
+    })
+    vi.mocked(securityApi.cancelHostSbom).mockResolvedValue({
+      cancelled: true,
+      message: 'SBOM collection cancelled for kube-host-01.',
+    })
+
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('security-tab-sboms'))
+
+    const sbomPanel = await screen.findByTestId('host-sbom-panel')
+    fireEvent.click(await within(sbomPanel).findByTestId('cancel-sbom-host-1'))
+
+    await waitFor(() => expect(securityApi.cancelHostSbom).toHaveBeenCalledWith('host-1'))
+    expect(
+      await within(sbomPanel).findByText('SBOM collection cancelled for kube-host-01.')
+    ).toBeInTheDocument()
+  })
+
+  it('shows and hides the Cancel all toolbar action based on collecting hosts', async () => {
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [
+        {
+          hostId: 'host-1',
+          hostname: 'kube-host-01',
+          friendlyName: 'kube-host-01',
+          sbomScanEnabled: true,
+          syftVersion: '1.58.0',
+          hasSbom: true,
+          packageCount: 10,
+          compressedBytes: 1024,
+          uncompressedBytes: 4096,
+          uploadedAt: new Date().toISOString(),
+          lastScannedAt: new Date().toISOString(),
+          sha256: 'abc',
+        },
+      ],
+    })
+
+    const { unmount } = renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('security-tab-sboms'))
+
+    const sbomPanel = await screen.findByTestId('host-sbom-panel')
+    expect(await within(sbomPanel).findByTestId('collect-all-sbom')).toBeInTheDocument()
+    expect(within(sbomPanel).queryByTestId('cancel-all-sbom')).not.toBeInTheDocument()
+    unmount()
+
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [
+        {
+          hostId: 'host-1',
+          hostname: 'kube-host-01',
+          friendlyName: 'kube-host-01',
+          sbomScanEnabled: true,
+          syftVersion: null,
+          hasSbom: false,
+          packageCount: 0,
+          compressedBytes: 0,
+          uncompressedBytes: 0,
+          uploadedAt: null,
+          lastScannedAt: null,
+          sha256: null,
+          lastCollectAttemptAt: new Date().toISOString(),
+          lastCollectStatus: 'Collecting',
+          lastCollectError: null,
+        },
+        {
+          hostId: 'host-2',
+          hostname: 'kube-host-02',
+          friendlyName: 'kube-host-02',
+          sbomScanEnabled: true,
+          syftVersion: null,
+          hasSbom: false,
+          packageCount: 0,
+          compressedBytes: 0,
+          uncompressedBytes: 0,
+          uploadedAt: null,
+          lastScannedAt: null,
+          sha256: null,
+          lastCollectAttemptAt: new Date().toISOString(),
+          lastCollectStatus: 'Collecting',
+          lastCollectError: null,
+        },
+      ],
+    })
+    vi.mocked(securityApi.cancelAllHostSboms).mockResolvedValue({
+      cancelled: 2,
+      message: 'Cancelled 2 in-progress SBOM collection(s).',
+    })
+
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('security-tab-sboms'))
+
+    const collectingPanel = await screen.findByTestId('host-sbom-panel')
+    const cancelAllButton = await within(collectingPanel).findByTestId('cancel-all-sbom')
+    fireEvent.click(cancelAllButton)
+
+    await waitFor(() => expect(securityApi.cancelAllHostSboms).toHaveBeenCalled())
+    expect(
+      await within(collectingPanel).findByText('Cancelled 2 in-progress SBOM collection(s).')
+    ).toBeInTheDocument()
+  })
+
+  it('renders the Cancelled badge cleanly without an error line', async () => {
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [
+        {
+          hostId: 'host-1',
+          hostname: 'kube-host-01',
+          friendlyName: 'kube-host-01',
+          sbomScanEnabled: true,
+          syftVersion: null,
+          hasSbom: false,
+          packageCount: 0,
+          compressedBytes: 0,
+          uncompressedBytes: 0,
+          uploadedAt: null,
+          lastScannedAt: null,
+          sha256: null,
+          lastCollectAttemptAt: new Date().toISOString(),
+          lastCollectStatus: 'Cancelled',
+          lastCollectError: null,
+        },
+      ],
+    })
+
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('security-tab-sboms'))
+
+    const sbomPanel = await screen.findByTestId('host-sbom-panel')
+    const cancelledBadge = await within(sbomPanel).findByTestId('sbom-status-cancelled-host-1')
+    expect(cancelledBadge).toHaveTextContent('Cancelled')
+    expect(cancelledBadge).toHaveAttribute('title', 'Last SBOM collection was cancelled.')
+    expect(within(sbomPanel).queryByTestId('sbom-error-host-1')).not.toBeInTheDocument()
+    // Cancelled does not lock the button: a re-run is allowed.
+    expect(within(sbomPanel).getByTestId('collect-sbom-host-1')).not.toBeDisabled()
   })
 
   it('renders the Failed badge with the collection error diagnostic', async () => {

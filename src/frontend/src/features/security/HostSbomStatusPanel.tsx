@@ -12,13 +12,15 @@ import {
 import { RoleGate } from '../auth/RoleGate'
 import { useIsMobile } from '../../hooks/useMediaQuery'
 import {
+  useCancelAllHostSboms,
+  useCancelHostSbom,
   useCollectAllHostSboms,
   useCollectHostSbom,
   useHostSboms,
   useUpdateHostSbomSettings,
 } from './useSecurityAudit'
 import type { HostSbomStatusDto } from '../../api/security'
-import { FileArchive, Play, RefreshCw, Radar } from 'lucide-react'
+import { FileArchive, Play, RefreshCw, Radar, Square, XCircle } from 'lucide-react'
 
 export interface HostSbomStatusPanelProps {
   /** Called after a successful collect dispatch so the parent can surface a toast. */
@@ -77,6 +79,19 @@ function SbomStatusBadge({ host, mobile = false }: { host: HostSbomStatusDto; mo
         data-testid={`sbom-status-failed-${host.hostId}`}
       >
         Failed
+      </Badge>
+    )
+  }
+
+  if (host.lastCollectStatus === 'Cancelled') {
+    return (
+      <Badge
+        variant="warning"
+        className="text-[10px] px-1.5 py-0 shrink-0"
+        title="Last SBOM collection was cancelled."
+        data-testid={`sbom-status-cancelled-${host.hostId}`}
+      >
+        Cancelled
       </Badge>
     )
   }
@@ -147,6 +162,8 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
   const sbomsQuery = useHostSboms()
   const collectMutation = useCollectHostSbom()
   const collectAllMutation = useCollectAllHostSboms()
+  const cancelMutation = useCancelHostSbom()
+  const cancelAllMutation = useCancelAllHostSboms()
   const isMobile = useIsMobile()
   const [collectNotice, setCollectNotice] = useState<string | null>(null)
   const noticeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -164,6 +181,34 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
   }
 
   const hosts = sbomsQuery.data?.hosts ?? []
+  const anyCollecting = hosts.some((h) => h.lastCollectStatus === 'Collecting')
+
+  const handleCancel = (host: HostSbomStatusDto) => {
+    setCollectNotice(null)
+    cancelMutation.mutate(host.hostId, {
+      onSuccess: (result) => {
+        showNotice(result.message || `SBOM collection cancelled for ${host.hostname}.`, 6000)
+      },
+      onError: (err) => {
+        setCollectNotice(err instanceof Error ? err.message : 'Failed to cancel SBOM collection.')
+      },
+    })
+  }
+
+  const handleCancelAll = () => {
+    setCollectNotice(null)
+    cancelAllMutation.mutate(undefined, {
+      onSuccess: (result) => {
+        showNotice(
+          result.message || `Cancelled ${result.cancelled} in-progress SBOM collection(s).`,
+          6000
+        )
+      },
+      onError: (err) => {
+        setCollectNotice(err instanceof Error ? err.message : 'Failed to cancel SBOM collections.')
+      },
+    })
+  }
 
   const handleCollect = (host: HostSbomStatusDto) => {
     setCollectNotice(null)
@@ -229,6 +274,22 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
               {collectAllMutation.isPending ? 'Dispatching…' : 'Collect all'}
             </Button>
           </RoleGate>
+          {anyCollecting && (
+            <RoleGate requiredRole="Operator" mode="hide">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5 min-h-[44px] md:min-h-0 border-rose-800/60 text-rose-300 hover:bg-rose-950/40"
+                disabled={cancelAllMutation.isPending}
+                onClick={handleCancelAll}
+                title="Cancel every in-progress/queued SBOM collection"
+                data-testid="cancel-all-sbom"
+              >
+                <XCircle className="h-3.5 w-3.5" />
+                {cancelAllMutation.isPending ? 'Cancelling…' : 'Cancel all'}
+              </Button>
+            </RoleGate>
+          )}
           <Button
             variant="outline"
             size="sm"
@@ -293,22 +354,33 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                   <SbomToggle host={host} />
                 </RoleGate>
                 <RoleGate requiredRole="Operator" mode="hide">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="min-h-[44px] gap-1.5"
-                    disabled={
-                      !host.sbomScanEnabled ||
-                      collectMutation.isPending ||
-                      host.lastCollectStatus === 'Collecting'
-                    }
-                    onClick={() => handleCollect(host)}
-                    title={collectButtonTitle(host)}
-                    data-testid={`collect-sbom-${host.hostId}`}
-                  >
-                    <Radar className="h-3 w-3" />
-                    {host.lastCollectStatus === 'Collecting' ? 'Collecting…' : 'Collect SBOM'}
-                  </Button>
+                  {host.lastCollectStatus === 'Collecting' ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="min-h-[44px] gap-1.5 border-rose-800/60 text-rose-300 hover:bg-rose-950/40"
+                      disabled={cancelMutation.isPending}
+                      onClick={() => handleCancel(host)}
+                      title={`Cancel the SBOM collection running on ${host.hostname}`}
+                      data-testid={`cancel-sbom-${host.hostId}`}
+                    >
+                      <Square className="h-3 w-3" />
+                      Cancel
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="min-h-[44px] gap-1.5"
+                      disabled={!host.sbomScanEnabled || collectMutation.isPending}
+                      onClick={() => handleCollect(host)}
+                      title={collectButtonTitle(host)}
+                      data-testid={`collect-sbom-${host.hostId}`}
+                    >
+                      <Radar className="h-3 w-3" />
+                      Collect SBOM
+                    </Button>
+                  )}
                 </RoleGate>
               </div>
             </div>
@@ -378,22 +450,33 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                   </TableCell>
                   <TableCell className="text-right">
                     <RoleGate requiredRole="Operator" mode="hide">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-8 gap-1.5"
-                        disabled={
-                          !host.sbomScanEnabled ||
-                          collectMutation.isPending ||
-                          host.lastCollectStatus === 'Collecting'
-                        }
-                        onClick={() => handleCollect(host)}
-                        title={collectButtonTitle(host)}
-                        data-testid={`collect-sbom-${host.hostId}`}
-                      >
-                        <Radar className="h-3 w-3" />
-                        {host.lastCollectStatus === 'Collecting' ? 'Collecting…' : 'Collect'}
-                      </Button>
+                      {host.lastCollectStatus === 'Collecting' ? (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-8 gap-1.5 border-rose-800/60 text-rose-300 hover:bg-rose-950/40"
+                          disabled={cancelMutation.isPending}
+                          onClick={() => handleCancel(host)}
+                          title={`Cancel the SBOM collection running on ${host.hostname}`}
+                          data-testid={`cancel-sbom-${host.hostId}`}
+                        >
+                          <Square className="h-3 w-3" />
+                          Cancel
+                        </Button>
+                      ) : (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-8 gap-1.5"
+                          disabled={!host.sbomScanEnabled || collectMutation.isPending}
+                          onClick={() => handleCollect(host)}
+                          title={collectButtonTitle(host)}
+                          data-testid={`collect-sbom-${host.hostId}`}
+                        >
+                          <Radar className="h-3 w-3" />
+                          Collect
+                        </Button>
+                      )}
                     </RoleGate>
                   </TableCell>
                 </TableRow>

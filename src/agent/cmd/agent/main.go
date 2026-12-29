@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -105,6 +107,61 @@ func (pc *PackageCache) Set(s *packages.PackageSummary) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	pc.summary = s
+}
+
+// sbomCancelRegistry tracks in-flight collect_sbom runs so the backend can
+// cancel them (CANCEL_COMMAND). Cancellation kills the syft subprocess (via the
+// linked context), deletes the phase-1 temp file, and aborts upload retries.
+type sbomCancelRegistry struct {
+	mu   sync.Mutex
+	jobs map[string]context.CancelFunc
+}
+
+func newSBOMCancelRegistry() *sbomCancelRegistry {
+	return &sbomCancelRegistry{jobs: map[string]context.CancelFunc{}}
+}
+
+func (r *sbomCancelRegistry) register(jobID string, cancel context.CancelFunc) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.jobs[jobID] = cancel
+}
+
+func (r *sbomCancelRegistry) unregister(jobID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.jobs, jobID)
+}
+
+// cancel cancels SBOM collections and returns how many were canceled.
+//   - A concrete non-empty, non-zero-GUID jobID cancels exactly that run.
+//   - An empty or zero-GUID jobID with command "collect_sbom" cancels ALL active
+//     SBOM runs: the receiving API pod may not know the originating pod's random
+//     jobId (cross-replica cancel via the message bus), so Guid.Empty is the
+//     fleet-wide wildcard. Any other command with a wildcard jobID is ignored.
+func (r *sbomCancelRegistry) cancel(jobID, command string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	normalized := strings.ToLower(strings.TrimSpace(jobID))
+	if normalized != "" && normalized != "00000000-0000-0000-0000-000000000000" {
+		if cancel, ok := r.jobs[jobID]; ok {
+			cancel()
+			return 1
+		}
+		return 0
+	}
+
+	if command != "collect_sbom" {
+		return 0
+	}
+
+	canceled := 0
+	for _, cancel := range r.jobs {
+		cancel()
+		canceled++
+	}
+	return canceled
 }
 
 type HardwareCache struct {
@@ -219,6 +276,7 @@ func runAgentLoop(
 	pkgCache := &PackageCache{}
 	hwCache := &HardwareCache{}
 	licenseCache := &LicenseCache{}
+	sbomCancels := newSBOMCancelRegistry()
 
 	// Initial package inspection in background immediately
 	go func() {
@@ -338,7 +396,7 @@ func runAgentLoop(
 		}
 
 		sessionStart := time.Now()
-		err := runAgentSession(ctx, targetHubURL, cfg, hostname, collector, pkgCache, hwCache, licenseCache, hwInspector, licenseInspector, procRunner, detachedRunner, func() {
+		err := runAgentSession(ctx, targetHubURL, cfg, hostname, collector, pkgCache, hwCache, licenseCache, hwInspector, licenseInspector, procRunner, detachedRunner, sbomCancels, func() {
 			// Successfully connected & registered
 			backoff = 1 * time.Second
 			consecutiveFailures = 0
@@ -395,6 +453,7 @@ func runAgentSession(
 	licenseInspector licensing.Inspector,
 	procRunner *runner.ProcessRunner,
 	detachedRunner *runner.DetachedRunner,
+	sbomCancels *sbomCancelRegistry,
 	onConnected func(),
 ) error {
 	sessionID := generateSessionID()
@@ -570,10 +629,17 @@ func runAgentSession(
 				var cmd CommandEnvelope
 				if err := json.Unmarshal(message, &cmd); err == nil {
 					if cmd.Command == "collect_sbom" {
-						go func(envelope CommandEnvelope) {
+						// Register the cancel function BEFORE spawning so a
+						// CANCEL_COMMAND arriving immediately after dispatch still
+						// finds this run.
+						sbomCtx, sbomCancel := context.WithCancel(ctx)
+						sbomCancels.register(cmd.JobID, sbomCancel)
+						go func(envelope CommandEnvelope, runCtx context.Context, cancel context.CancelFunc) {
+							defer cancel()
+							defer sbomCancels.unregister(envelope.JobID)
 							log.Printf("[Agent] Handling collect_sbom for Job %s", envelope.JobID)
-							runSBOMCollection(ctx, cfg, envelope.JobID, writeJSON)
-						}(cmd)
+							runSBOMCollection(runCtx, cfg, envelope.JobID, writeJSON)
+						}(cmd, sbomCtx, sbomCancel)
 					} else {
 						go func(envelope CommandEnvelope) {
 							log.Printf("[Agent] Executing command for Job %s: %s %v", envelope.JobID, envelope.Command, envelope.Args)
@@ -586,6 +652,13 @@ func runAgentSession(
 							})
 						}(cmd)
 					}
+				}
+			} else if base.Type == "CANCEL_COMMAND" {
+				var cmd CommandEnvelope
+				if err := json.Unmarshal(message, &cmd); err == nil {
+					canceled := sbomCancels.cancel(cmd.JobID, cmd.Command)
+					log.Printf("[Agent] Handling CANCEL_COMMAND (job=%s command=%s): canceled %d active SBOM collection(s)",
+						cmd.JobID, cmd.Command, canceled)
 				}
 			} else if base.Type == "START_DETACHED_COMMAND" {
 				var cmd CommandEnvelope
@@ -697,6 +770,13 @@ func runSBOMCollection(
 
 	result, err := collector.CollectAndUpload(ctx, emit)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			// Operator cancellation: the backend converges the host to 'Cancelled'.
+			// Emit the matching sentinel (contains "cancelled by operator") instead
+			// of a generic failure so the status never flips to 'Failed'.
+			emit("system", "Process error: SBOM collection cancelled by operator")
+			return
+		}
 		emit("system", fmt.Sprintf("Process error: SBOM collection failed: %v", err))
 		return
 	}

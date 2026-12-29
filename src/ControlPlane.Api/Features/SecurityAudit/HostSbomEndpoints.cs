@@ -21,17 +21,20 @@ namespace ControlPlane.Api.Features.SecurityAudit;
 ///  - GET  /api/v1/security/sboms                (Viewer) per-host SBOM status.
 ///  - POST /api/v1/security/sboms/{hostId}/collect (Operator) triggers on-demand collection.
 ///  - POST /api/v1/security/sboms/collect-all    (Operator) fleet-wide on-demand collection.
+///  - POST /api/v1/security/sboms/{hostId}/cancel   (Operator) cancels one in-progress/queued collection.
+///  - POST /api/v1/security/sboms/cancel-all       (Operator) cancels every in-progress/queued collection.
 ///  - PATCH /api/v1/hosts/{hostId}/sbom-settings (Admin) toggles per-host SBOM scanning.
 /// </summary>
 public static class HostSbomEndpoints
 {
     /// <summary>
-    /// Maximum number of SBOM upload streams processed concurrently. Each upload
-    /// request is held open for the agent's ENTIRE syft scan (the agent streams
-    /// syft stdout through an io.Pipe into the request body), so this capacity also
-    /// bounds how many collections <see cref="SbomCollectionDispatcher"/> may run
-    /// simultaneously — unbounded fleet-wide dispatch would otherwise leave queued
-    /// uploads waiting past <see cref="UploadThrottleWait"/> and failing with HTTP 503.
+    /// Maximum number of SBOM upload streams processed concurrently. Uploads now
+    /// happen AFTER the agent's syft scan completes (the two-phase collector
+    /// buffers to a temp file first), so this throttle guards concurrent
+    /// decompression/validation memory rather than held-open scan streams. The
+    /// capacity still bounds how many collections <see cref="SbomCollectionDispatcher"/>
+    /// may run simultaneously, keeping concurrent scans gentle on shared
+    /// hypervisors and upload bursts within pod memory.
     /// </summary>
     internal const int UploadThrottleConcurrency = 2;
 
@@ -334,6 +337,44 @@ public static class HostSbomEndpoints
                 Skipped: skipList.Count,
                 SkippedHosts: skipList,
                 Message: message));
+        });
+
+        // --- Operator: cancel one in-progress/queued collection ---
+        operatorGroup.MapPost("/sboms/{hostId:guid}/cancel", async (
+            Guid hostId,
+            ControlPlaneDbContext db,
+            ISbomCollectionDispatcher sbomDispatcher,
+            CancellationToken ct) =>
+        {
+            var host = await db.Hosts.FirstOrDefaultAsync(h => h.Id == hostId, ct);
+            if (host is null)
+            {
+                return Results.NotFound(new { message = $"Host '{hostId}' not found." });
+            }
+
+            // The dispatcher aborts the local task (if hosted here), persists
+            // 'Cancelled', and best-effort routes CANCEL_COMMAND to the agent
+            // (cross-replica safe via the agent message bus). Canceling is
+            // non-destructive and immediately re-runnable.
+            var cancelled = await sbomDispatcher.CancelAsync(hostId, ct);
+            var message = cancelled
+                ? $"SBOM collection cancelled for '{host.Hostname}'."
+                : $"No SBOM collection is currently in progress for '{host.Hostname}'.";
+
+            return Results.Ok(new CancelSbomResponse(cancelled, message));
+        });
+
+        // --- Operator: cancel every in-progress/queued collection ---
+        operatorGroup.MapPost("/sboms/cancel-all", async (
+            ISbomCollectionDispatcher sbomDispatcher,
+            CancellationToken ct) =>
+        {
+            var cancelled = await sbomDispatcher.CancelAllAsync(ct);
+            var message = cancelled > 0
+                ? $"Cancelled {cancelled} in-progress SBOM collection(s)."
+                : "No SBOM collections are currently in progress.";
+
+            return Results.Ok(new CancelSbomAllResponse(cancelled, message));
         });
 
         // --- Admin: per-host SBOM toggle ---

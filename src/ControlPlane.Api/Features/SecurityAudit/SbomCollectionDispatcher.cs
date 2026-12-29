@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using ControlPlane.Api.Features.Agents;
+using ControlPlane.Api.Features.Agents.Models;
 using ControlPlane.Api.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -16,84 +17,149 @@ public static class SbomCollectStatuses
     public const string Collecting = "Collecting";
     public const string Succeeded = "Succeeded";
     public const string Failed = "Failed";
+
+    /// <summary>
+    /// Operator-initiated cancellation (single host or fleet-wide). The column is
+    /// already HasMaxLength(32), so this state requires no database migration.
+    /// </summary>
+    public const string Cancelled = "Cancelled";
 }
 
 public interface ISbomCollectionDispatcher
 {
     /// <summary>
     /// Dispatches the agent-side 'collect_sbom' command for a host, recording the
-    /// attempt as 'Collecting' and later resolving it to 'Succeeded'/'Failed' with a
-    /// truncated error message. Concurrent dispatches for the same host are
+    /// attempt as 'Collecting' and later resolving it to 'Succeeded'/'Failed'/'Cancelled'
+    /// with a truncated error message. Concurrent dispatches for the same host are
     /// deduplicated; returns false when one is already in flight or queued.
     /// Dispatches beyond <see cref="SbomCollectionDispatcher.MaxConcurrentCollections"/>
-    /// are QUEUED behind the dispatch gate (never rejected for concurrency reasons),
-    /// because each streaming syft scan holds one SBOM upload-throttle slot for its
-    /// entire duration.
+    /// are QUEUED behind the dispatch gate (never rejected for concurrency reasons).
     /// </summary>
     bool TryDispatch(Guid hostId, string hostname, string trigger);
+
+    /// <summary>
+    /// Cancels the in-progress or queued SBOM collection for one host: aborts the
+    /// local task (if hosted by this instance), persists 'Cancelled', and best-effort
+    /// routes a CANCEL_COMMAND to the agent (cross-replica safe via the agent message
+    /// bus). Returns false when no collection is in progress/queued for the host.
+    /// </summary>
+    Task<bool> CancelAsync(Guid hostId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Cancels every in-progress/queued SBOM collection (union of locally in-flight
+    /// hosts and hosts whose persisted status is 'Collecting'); returns the number
+    /// of hosts canceled.
+    /// </summary>
+    Task<int> CancelAllAsync(CancellationToken ct = default);
 }
 
 /// <summary>
-/// Shared fire-and-forget SBOM collection dispatcher used by both the on-demand
+/// Shared fire-and-forget SBOM collection dispatcher used by the on-demand
 /// endpoint (POST /api/v1/security/sboms/{hostId}/collect), the fleet-wide
-/// collect-all endpoint, and the scheduled HostVulnerabilityScanner refresh path.
+/// collect-all endpoint, the scheduled HostVulnerabilityScanner refresh path,
+/// and the cancel endpoints (POST /api/v1/security/sboms/{hostId}/cancel,
+/// POST /api/v1/security/sboms/cancel-all).
 /// Replaces the previous duplicated Task.Run blocks that only logged at
 /// Information level and left no trace of failed attempts for the UI.
 ///
 /// The background task creates a FRESH DI scope per database write (the request
 /// scope's DbContext would be disposed by the time the agent responds) and bounds
-/// each running collection with an 8-minute timeout (headroom for a cold-cache
-/// syft download + syft scan + gzipped upload).
+/// each running collection with a 10-minute timeout (headroom for a cold-cache
+/// syft download + 7-minute syft scan + upload retries).
 ///
-/// Concurrency is bounded by a dispatch gate sized to the SBOM upload throttle:
-/// the agent streams syft stdout through an io.Pipe into the upload request, so
-/// each running collection holds one UploadThrottle slot (capacity
-/// <see cref="HostSbomEndpoints.UploadThrottleConcurrency"/>) for its ENTIRE scan.
-/// Unbounded fleet-wide dispatch would let the third+ queued upload exhaust the
-/// 60-second slot wait and fail with HTTP 503; instead, collections beyond the
-/// gate capacity are queued here (per-host deduplication still applies) and run
-/// in waves as slots free up.
+/// Concurrency is bounded by a dispatch gate sized to the SBOM upload throttle
+/// (<see cref="HostSbomEndpoints.UploadThrottleConcurrency"/>). The agent's
+/// two-phase collector no longer holds an HTTP connection during the syft scan
+/// (it buffers to a temp file, then uploads), so the gate exists to keep at most
+/// N concurrent syft scans hammering the shared hypervisors' CPU/IO — not to
+/// reserve upload slots. Collections beyond the gate capacity are queued here
+/// (per-host deduplication still applies) and run in waves as slots free up.
+///
+/// Cancellation is multi-replica safe: a cancel landing on a pod that does not
+/// host the task still flips the persisted status to 'Cancelled' and routes a
+/// CANCEL_COMMAND to the agent via AgentConnectionManager (which forwards across
+/// pods through the agent message bus); queued hosts re-check their persisted
+/// status after acquiring the dispatch gate and skip starting if a peer already
+/// canceled them.
 /// </summary>
 public class SbomCollectionDispatcher : ISbomCollectionDispatcher
 {
-    /// <summary>Headroom for cold-cache syft download + scan + upload.</summary>
-    internal static readonly TimeSpan CollectionTimeout = TimeSpan.FromMinutes(8);
+    /// <summary>
+    /// Headroom for cold-cache syft download (2m) + scan (7m) + upload retries (1m+).
+    /// </summary>
+    internal static readonly TimeSpan CollectionTimeout = TimeSpan.FromMinutes(10);
 
     /// <summary>
     /// Maximum number of collections running simultaneously. Mirrors the SBOM
-    /// upload throttle capacity so concurrent streaming scans can never queue
-    /// behind each other on the upload endpoint.
+    /// upload throttle capacity so concurrent scans/uploads never queue behind
+    /// each other on the upload endpoint.
     /// </summary>
     internal const int MaxConcurrentCollections = HostSbomEndpoints.UploadThrottleConcurrency;
+
+    /// <summary>
+    /// Sentinel in the agent's completion error that marks an operator-initiated
+    /// cancellation (the agent emits "Process error: SBOM collection cancelled by
+    /// operator"). Used to converge late agent frames to 'Cancelled' instead of
+    /// overwriting an operator cancel with 'Failed'.
+    /// </summary>
+    internal const string CancelErrorMarker = "cancelled by operator";
 
     private const int MaxErrorLength = 512;
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IAgentCommandExecutor _commandExecutor;
     private readonly ILogger<SbomCollectionDispatcher> _logger;
+    private readonly AgentConnectionManager? _connectionManager;
 
-    private readonly ConcurrentDictionary<Guid, byte> _inFlight = new();
+    private readonly ConcurrentDictionary<Guid, ActiveCollection> _inFlight = new();
 
     /// <summary>
     /// Bounds concurrent running collections to <see cref="MaxConcurrentCollections"/>;
     /// excess dispatches wait here (bounded per-run by <see cref="CollectionTimeout"/>
-    /// once they start, so the queue always drains deterministically).
+    /// once they start, so the queue always drains deterministically). Queued waits
+    /// are cancelable: canceling a queued host unblocks its gate wait immediately.
     /// </summary>
     private readonly SemaphoreSlim _dispatchGate = new(MaxConcurrentCollections, MaxConcurrentCollections);
 
     public SbomCollectionDispatcher(
         IServiceScopeFactory scopeFactory,
         IAgentCommandExecutor commandExecutor,
-        ILogger<SbomCollectionDispatcher> logger)
+        ILogger<SbomCollectionDispatcher> logger,
+        AgentConnectionManager? connectionManager = null)
     {
         _scopeFactory = scopeFactory;
         _commandExecutor = commandExecutor;
         _logger = logger;
+        _connectionManager = connectionManager;
     }
+
+    /// <summary>
+    /// One in-flight (running or queued) collection for a host, with its own
+    /// cancellation source so <see cref="CancelAsync"/> can abort queued gate waits
+    /// and running agent commands without touching other hosts.
+    /// </summary>
+    private sealed class ActiveCollection
+    {
+        public Guid JobId { get; } = Guid.NewGuid();
+        public CancellationTokenSource Cts { get; } = new();
+
+        private int _cancelRequested;
+
+        public int CancelRequested => Volatile.Read(ref _cancelRequested);
+
+        public void RequestCancel() => Interlocked.Exchange(ref _cancelRequested, 1);
+    }
+
+    /// <summary>
+    /// True when an agent completion error carries the operator-cancel sentinel —
+    /// the collection was canceled, not failed.
+    /// </summary>
+    internal static bool IsCancelError(string? error) =>
+        error?.Contains(CancelErrorMarker, StringComparison.OrdinalIgnoreCase) == true;
 
     public bool TryDispatch(Guid hostId, string hostname, string trigger)
     {
-        if (!_inFlight.TryAdd(hostId, 0))
+        if (!_inFlight.TryAdd(hostId, new ActiveCollection()))
         {
             _logger.LogDebug("SBOM collection for {Hostname} ({Trigger}) already in flight; skipping duplicate dispatch.", hostname, trigger);
             return false;
@@ -105,6 +171,7 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
 
     private async Task RunAsync(Guid hostId, string hostname, string trigger)
     {
+        var entry = _inFlight.TryGetValue(hostId, out var existing) ? existing : new ActiveCollection();
         try
         {
             // Record 'Collecting' BEFORE queueing on the dispatch gate so the UI
@@ -112,15 +179,38 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
             // even while it waits for a concurrency slot.
             await UpdateStatusAsync(hostId, SbomCollectStatuses.Collecting, error: null);
 
-            await _dispatchGate.WaitAsync();
+            // Queued hosts unblock immediately when canceled (the gate wait is
+            // bound to this collection's cancellation token).
+            await _dispatchGate.WaitAsync(entry.Cts.Token);
             try
             {
-                using var timeoutCts = new CancellationTokenSource(CollectionTimeout);
-                var jobId = Guid.NewGuid();
-                var result = await _commandExecutor.ExecuteCommandAsync(
-                    hostId, jobId, "collect_sbom", Array.Empty<string>(), timeoutCts.Token);
+                // Cross-replica queued-cancel guard: a peer replica may have
+                // flipped this host to 'Cancelled' (or resolved it another way)
+                // while it sat in the queue. Re-check the persisted status and
+                // skip dispatching collect_sbom when it is no longer 'Collecting'.
+                var current = await ReadStatusAsync(hostId);
+                if (current != null && current != SbomCollectStatuses.Collecting)
+                {
+                    _logger.LogInformation(
+                        "SBOM collection for {Hostname} ({Trigger}) skipped: status changed to {Status} while queued (cross-replica cancel?).",
+                        hostname, trigger, current);
+                    return;
+                }
 
-                if (result.Success)
+                using var timeoutCts = new CancellationTokenSource(CollectionTimeout);
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, entry.Cts.Token);
+                var result = await _commandExecutor.ExecuteCommandAsync(
+                    hostId, entry.JobId, "collect_sbom", Array.Empty<string>(), linkedCts.Token);
+
+                var error = result.Success ? null : result.ErrorMessage ?? $"exit code {result.ExitCode}";
+                if (entry.CancelRequested == 1 || IsCancelError(error))
+                {
+                    // Operator cancel wins over the agent's late frame (which may
+                    // report success after the cancel, or the cancel sentinel).
+                    await UpdateStatusAsync(hostId, SbomCollectStatuses.Cancelled, error: null);
+                    _logger.LogInformation("SBOM collection for {Hostname} ({Trigger}) canceled by operator.", hostname, trigger);
+                }
+                else if (result.Success)
                 {
                     // The agent's gzipped upload may land just before or just after the
                     // completion frame; the upload endpoint also marks success, so this
@@ -132,10 +222,9 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
                 {
                     // Typical causes: syft not installed AND auto-install failed (no
                     // egress to the API), scan timeout, or upload rejected.
-                    var error = result.ErrorMessage ?? $"exit code {result.ExitCode}";
                     _logger.LogWarning("SBOM collection for {Hostname} ({Trigger}) did not complete: {Error}",
                         hostname, trigger, error);
-                    await UpdateStatusAsync(hostId, SbomCollectStatuses.Failed, error);
+                    await UpdateStatusAsync(hostId, SbomCollectStatuses.Failed, error, skipIfCancelled: true);
                 }
             }
             finally
@@ -145,27 +234,140 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
         }
         catch (OperationCanceledException)
         {
-            _logger.LogWarning("SBOM collection for {Hostname} ({Trigger}) timed out after {Timeout}.",
-                hostname, trigger, CollectionTimeout);
-            await UpdateStatusAsync(hostId, SbomCollectStatuses.Failed,
-                $"SBOM collection timed out after {CollectionTimeout.TotalMinutes:0} minutes.");
+            if (entry.CancelRequested == 1)
+            {
+                // CancelAsync aborted the gate wait or the running command; the
+                // cancel endpoint (possibly another replica) already persisted
+                // 'Cancelled' — converge idempotently and never write 'Failed'.
+                _logger.LogInformation("SBOM collection for {Hostname} ({Trigger}) canceled by operator.", hostname, trigger);
+                await UpdateStatusAsync(hostId, SbomCollectStatuses.Cancelled, error: null);
+            }
+            else
+            {
+                _logger.LogWarning("SBOM collection for {Hostname} ({Trigger}) timed out after {Timeout}.",
+                    hostname, trigger, CollectionTimeout);
+                await UpdateStatusAsync(hostId, SbomCollectStatuses.Failed,
+                    $"SBOM collection timed out after {CollectionTimeout.TotalMinutes:0} minutes.", skipIfCancelled: true);
+            }
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "SBOM collection dispatch failed for {Hostname} ({Trigger}).", hostname, trigger);
-            await UpdateStatusAsync(hostId, SbomCollectStatuses.Failed, ex.Message);
+            await UpdateStatusAsync(hostId, SbomCollectStatuses.Failed, ex.Message, skipIfCancelled: true);
         }
         finally
         {
             _inFlight.TryRemove(hostId, out _);
+            entry.Cts.Dispose();
         }
+    }
+
+    public async Task<bool> CancelAsync(Guid hostId, CancellationToken ct = default)
+    {
+        // 1) Abort the local task (if this instance hosts it): marks the cancel
+        //    intent first (so the background task converges to 'Cancelled'), then
+        //    cancels the gate wait / agent command.
+        var jobId = Guid.Empty;
+        var hadLocalEntry = false;
+        if (_inFlight.TryGetValue(hostId, out var entry))
+        {
+            hadLocalEntry = true;
+            jobId = entry.JobId;
+            entry.RequestCancel();
+            try
+            {
+                entry.Cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The background task finished and disposed the CTS between lookup
+                // and cancel: nothing left to abort locally.
+            }
+        }
+
+        // 2) Persist 'Cancelled' — but only when something was actually in progress
+        //    or queued for this host (locally, or on any replica per the DB status).
+        var status = await UpdateCancelledAsync(hostId, hadLocalEntry, ct);
+        if (!status)
+        {
+            return false;
+        }
+
+        // 3) Best-effort agent-side cancellation: kills the running syft process
+        //    and temp file on the host and aborts upload retries. Routed through
+        //    AgentConnectionManager, which forwards to the pod holding the
+        //    WebSocket via the agent message bus (multi-replica safe). A zero GUID
+        //    jobId means "no local entry" — agents treat it as the collect_sbom
+        //    wildcard. Send failures are logged but never fail the request: the
+        //    persisted 'Cancelled' state already unblocks the UI.
+        if (_connectionManager is not null)
+        {
+            try
+            {
+                var sent = await _connectionManager.SendCommandAsync(hostId, new AgentCommandEnvelope
+                {
+                    Type = "CANCEL_COMMAND",
+                    JobId = jobId,
+                    Command = "collect_sbom",
+                }, ct);
+                if (!sent)
+                {
+                    _logger.LogWarning(
+                        "CANCEL_COMMAND for SBOM collection of host {HostId} was not delivered (agent offline on all pods); status still converged to Cancelled.",
+                        hostId);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to route CANCEL_COMMAND for host {HostId}; status still converged to Cancelled.", hostId);
+            }
+        }
+
+        return true;
+    }
+
+    public async Task<int> CancelAllAsync(CancellationToken ct = default)
+    {
+        // Union of locally in-flight hosts (running or queued on THIS instance) and
+        // every host whose persisted status is 'Collecting' (running/queued on any
+        // replica, or a stale 'Collecting' from a crashed pod).
+        var hostIds = new HashSet<Guid>(_inFlight.Keys);
+
+        using (var scope = _scopeFactory.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var collecting = await db.Hosts
+                .AsNoTracking()
+                .Where(h => h.Agent.LastSbomCollectStatus == SbomCollectStatuses.Collecting)
+                .Select(h => h.Id)
+                .ToListAsync(ct);
+
+            foreach (var id in collecting)
+            {
+                hostIds.Add(id);
+            }
+        }
+
+        var cancelled = 0;
+        foreach (var hostId in hostIds)
+        {
+            if (await CancelAsync(hostId, ct))
+            {
+                cancelled++;
+            }
+        }
+
+        return cancelled;
     }
 
     /// <summary>
     /// Persists a collection status transition in a fresh DI scope (safe to call
     /// from the background task long after the originating request scope ended).
+    /// When <paramref name="skipIfCancelled"/> is set, the write is skipped if the
+    /// persisted status is already 'Cancelled' — a late 'Failed'/'Succeeded' frame
+    /// from one replica must never overwrite an operator cancel recorded by another.
     /// </summary>
-    private async Task UpdateStatusAsync(Guid hostId, string status, string? error)
+    private async Task UpdateStatusAsync(Guid hostId, string status, string? error, bool skipIfCancelled = false)
     {
         try
         {
@@ -174,6 +376,11 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
 
             var host = await db.Hosts.FirstOrDefaultAsync(h => h.Id == hostId);
             if (host is null) return;
+
+            if (skipIfCancelled && host.Agent.LastSbomCollectStatus == SbomCollectStatuses.Cancelled)
+            {
+                return;
+            }
 
             host.Agent.LastSbomCollectAttemptAt = DateTimeOffset.UtcNow;
             host.Agent.LastSbomCollectStatus = status;
@@ -188,6 +395,65 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
             // Diagnostics-only path: never let a status-write failure mask the
             // underlying collection outcome.
             _logger.LogWarning(ex, "Could not persist SBOM collection status '{Status}' for host {HostId}.", status, hostId);
+        }
+    }
+
+    /// <summary>
+    /// Persists 'Cancelled' for one host. Returns false when the host does not
+    /// exist or nothing is in progress (no local entry AND persisted status not
+    /// 'Collecting'), so the endpoint can report "nothing to cancel" instead of
+    /// fabricating a cancel.
+    /// </summary>
+    private async Task<bool> UpdateCancelledAsync(Guid hostId, bool hadLocalEntry, CancellationToken ct)
+    {
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+
+            var host = await db.Hosts.FirstOrDefaultAsync(h => h.Id == hostId, ct);
+            if (host is null) return false;
+            if (!hadLocalEntry && host.Agent.LastSbomCollectStatus != SbomCollectStatuses.Collecting)
+            {
+                return false;
+            }
+
+            host.Agent.LastSbomCollectAttemptAt = DateTimeOffset.UtcNow;
+            host.Agent.LastSbomCollectStatus = SbomCollectStatuses.Cancelled;
+            host.Agent.LastSbomCollectError = null;
+
+            await db.SaveChangesAsync(ct);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not persist 'Cancelled' SBOM status for host {HostId}.", hostId);
+            // Still report the cancel as attempted: the local entry (if any) was
+            // already aborted, and the UI must not stay stuck on 'Collecting…'.
+            return hadLocalEntry;
+        }
+    }
+
+    /// <summary>
+    /// Reads the persisted collection status for one host (null when the host does
+    /// not exist). Fresh DI scope; used by the queued-cancel cross-replica guard.
+    /// </summary>
+    private async Task<string?> ReadStatusAsync(Guid hostId)
+    {
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            return await db.Hosts
+                .AsNoTracking()
+                .Where(h => h.Id == hostId)
+                .Select(h => h.Agent.LastSbomCollectStatus)
+                .FirstOrDefaultAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not read SBOM collection status for host {HostId}.", hostId);
+            return null;
         }
     }
 
