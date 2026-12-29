@@ -14,6 +14,7 @@ import {
   deleteSuppressionRule,
   fetchHostSboms,
   collectHostSbom,
+  collectAllHostSboms,
   updateHostSbomSettings,
   buildSecurityAssetIndex,
   type SecurityAssetType,
@@ -199,6 +200,17 @@ export function useCollectHostSbom() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: (hostId: string) => collectHostSbom(hostId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: SECURITY_SBOMS_QUERY_KEY })
+    },
+  })
+}
+
+/** Fleet-wide on-demand SBOM collection (server decides per-host eligibility). */
+export function useCollectAllHostSboms() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: () => collectAllHostSboms(),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: SECURITY_SBOMS_QUERY_KEY })
     },

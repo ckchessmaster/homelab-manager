@@ -32,6 +32,7 @@ vi.mock('../../api/security', async () => {
     deleteSuppressionRule: vi.fn(),
     fetchHostSboms: vi.fn(),
     collectHostSbom: vi.fn(),
+    collectAllHostSboms: vi.fn(),
     updateHostSbomSettings: vi.fn(),
   }
 })
@@ -191,6 +192,12 @@ describe('SecurityAuditView', () => {
     vi.mocked(securityApi.collectHostSbom).mockResolvedValue({
       dispatched: true,
       message: 'dispatched',
+    })
+    vi.mocked(securityApi.collectAllHostSboms).mockResolvedValue({
+      dispatched: 0,
+      skipped: 0,
+      skippedHosts: [],
+      message: 'No agent-managed hosts found for SBOM collection.',
     })
     vi.mocked(securityApi.updateHostSbomSettings).mockResolvedValue({
       hostId: 'host-1',
@@ -590,6 +597,61 @@ describe('SecurityAuditView', () => {
 
     // Failed does not lock the button: a retry is allowed.
     expect(within(sbomPanel).getByTestId('collect-sbom-host-1')).not.toBeDisabled()
+  })
+
+  it('dispatches fleet-wide SBOM collection from the panel toolbar', async () => {
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [
+        {
+          hostId: 'host-1',
+          hostname: 'kube-host-01',
+          friendlyName: 'kube-host-01',
+          sbomScanEnabled: true,
+          syftVersion: '1.58.0',
+          hasSbom: false,
+          packageCount: 0,
+          compressedBytes: 0,
+          uncompressedBytes: 0,
+          uploadedAt: null,
+          lastScannedAt: null,
+          sha256: null,
+          lastCollectStatus: 'Failed',
+          lastCollectError: 'syft is not installed or not on PATH',
+        },
+        {
+          hostId: 'host-2',
+          hostname: 'kube-host-02',
+          friendlyName: 'kube-host-02',
+          sbomScanEnabled: true,
+          syftVersion: null,
+          hasSbom: false,
+          packageCount: 0,
+          compressedBytes: 0,
+          uncompressedBytes: 0,
+          uploadedAt: null,
+          lastScannedAt: null,
+          sha256: null,
+        },
+      ],
+    })
+    vi.mocked(securityApi.collectAllHostSboms).mockResolvedValue({
+      dispatched: 2,
+      skipped: 0,
+      skippedHosts: [],
+      message: 'SBOM collection dispatched to 2 host(s); 0 skipped.',
+    })
+
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('security-tab-sboms'))
+
+    const sbomPanel = await screen.findByTestId('host-sbom-panel')
+    fireEvent.click(within(sbomPanel).getByTestId('collect-all-sbom'))
+
+    await waitFor(() => expect(securityApi.collectAllHostSboms).toHaveBeenCalled())
+    expect(
+      await within(sbomPanel).findByText(/dispatched to 2 host\(s\); 0 skipped/)
+    ).toBeInTheDocument()
   })
 
   it('dispatches SBOM collection and toggles per-host SBOM scanning', async () => {

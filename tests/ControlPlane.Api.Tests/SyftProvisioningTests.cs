@@ -595,6 +595,44 @@ public class SyftProvisioningTests
     }
 
     // ------------------------------------------------------------------
+    // Bulk (fleet-wide) collection eligibility planning
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void PlanBulkCollect_ClassifiesOnlineEnabledHostsAndSkipsTheRest()
+    {
+        var online = Guid.NewGuid();
+        var offline = Guid.NewGuid();
+        var disabled = Guid.NewGuid();
+
+        var hostOnline = new HostEntity { Hostname = "online-host", IpAddress = "10.1.0.1", OsFamily = "linux_ubuntu" };
+        hostOnline.Id = online;
+        hostOnline.Agent.Installed = true;
+        hostOnline.Agent.SbomScanEnabled = true;
+
+        var hostOffline = new HostEntity { Hostname = "offline-host", IpAddress = "10.1.0.2", OsFamily = "linux_ubuntu" };
+        hostOffline.Id = offline;
+        hostOffline.Agent.Installed = true;
+        hostOffline.Agent.SbomScanEnabled = true;
+
+        var hostDisabled = new HostEntity { Hostname = "disabled-host", IpAddress = "10.1.0.3", OsFamily = "linux_ubuntu" };
+        hostDisabled.Id = disabled;
+        hostDisabled.Agent.Installed = true;
+        hostDisabled.Agent.SbomScanEnabled = false;
+
+        var (candidates, skipped) = HostSbomEndpoints.PlanBulkCollect(
+            new[] { hostOnline, hostOffline, hostDisabled },
+            id => id == online || id == disabled);
+
+        Assert.Single(candidates);
+        Assert.Equal(online, candidates[0].Id);
+
+        Assert.Equal(2, skipped.Count);
+        Assert.Contains(skipped, s => s.HostId == offline && s.Reason == "agent offline");
+        Assert.Contains(skipped, s => s.HostId == disabled && s.Reason.Contains("disabled", StringComparison.Ordinal));
+    }
+
+    // ------------------------------------------------------------------
     // Dual-topology schema portability (SQLite model check)
     // ------------------------------------------------------------------
 

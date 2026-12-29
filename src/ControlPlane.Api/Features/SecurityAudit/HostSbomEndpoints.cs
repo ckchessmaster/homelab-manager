@@ -279,6 +279,51 @@ public static class HostSbomEndpoints
                 Message: $"SBOM collection dispatched to '{host.Hostname}'; status refreshes when the agent uploads."));
         });
 
+        // --- Operator: fleet-wide on-demand collection ---
+        operatorGroup.MapPost("/sboms/collect-all", async (
+            ControlPlaneDbContext db,
+            AgentConnectionManager connectionManager,
+            ISbomCollectionDispatcher sbomDispatcher,
+            CancellationToken ct) =>
+        {
+            var hosts = await db.Hosts
+                .AsNoTracking()
+                .Where(h => h.Agent.Installed)
+                .OrderBy(h => h.Hostname)
+                .ToListAsync(ct);
+
+            var (candidates, skipped) = PlanBulkCollect(hosts, connectionManager.IsOnline);
+            var skipList = skipped.ToList();
+
+            var dispatched = 0;
+            foreach (var host in candidates)
+            {
+                if (sbomDispatcher.TryDispatch(host.Id, host.Hostname, "bulk_collect"))
+                {
+                    dispatched++;
+                }
+                else
+                {
+                    // The shared dispatcher deduplicates per host: a collection for
+                    // this host is already in flight (e.g. scheduled scan or a
+                    // concurrent bulk request).
+                    skipList.Add(new CollectSbomSkipDto(host.Id, host.Hostname, "collection already in progress"));
+                }
+            }
+
+            var message = dispatched > 0
+                ? $"SBOM collection dispatched to {dispatched} host(s); {skipList.Count} skipped."
+                : skipList.Count > 0
+                    ? $"No eligible hosts for SBOM collection ({skipList.Count} skipped: offline or scanning disabled)."
+                    : "No agent-managed hosts found for SBOM collection.";
+
+            return Results.Accepted("/api/v1/security/sboms", new CollectSbomAllResponse(
+                Dispatched: dispatched,
+                Skipped: skipList.Count,
+                SkippedHosts: skipList,
+                Message: message));
+        });
+
         // --- Admin: per-host SBOM toggle ---
         app.MapPatch("/api/v1/hosts/{hostId:guid}/sbom-settings", async (
             Guid hostId,
@@ -299,6 +344,39 @@ public static class HostSbomEndpoints
         }).RequireAuthorization(AuthConstants.RequireAdmin);
 
         return app;
+    }
+
+    /// <summary>
+    /// Classifies agent-managed hosts for a bulk SBOM collection: online hosts with
+    /// per-host scanning enabled become candidates; the rest are skipped with a
+    /// reason for the UI summary. Pure function (no DB/DI) so the eligibility rules
+    /// are unit-testable. In-flight deduplication happens later via
+    /// <see cref="ISbomCollectionDispatcher.TryDispatch"/>.
+    /// </summary>
+    internal static (IReadOnlyList<HostEntity> Candidates, List<CollectSbomSkipDto> Skipped) PlanBulkCollect(
+        IReadOnlyList<HostEntity> hosts,
+        Func<Guid, bool> isOnline)
+    {
+        var candidates = new List<HostEntity>();
+        var skipped = new List<CollectSbomSkipDto>();
+
+        foreach (var host in hosts)
+        {
+            if (!isOnline(host.Id))
+            {
+                skipped.Add(new CollectSbomSkipDto(host.Id, host.Hostname, "agent offline"));
+            }
+            else if (!host.Agent.SbomScanEnabled)
+            {
+                skipped.Add(new CollectSbomSkipDto(host.Id, host.Hostname, "SBOM scanning disabled for this host"));
+            }
+            else
+            {
+                candidates.Add(host);
+            }
+        }
+
+        return (candidates, skipped);
     }
 
     /// <summary>

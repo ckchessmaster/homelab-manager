@@ -232,6 +232,19 @@ export interface CollectSbomResponse {
   message: string
 }
 
+export interface CollectSbomSkipDto {
+  hostId: string
+  hostname: string
+  reason: string
+}
+
+export interface CollectSbomAllResponse {
+  dispatched: number
+  skipped: number
+  skippedHosts: CollectSbomSkipDto[]
+  message: string
+}
+
 function buildFindingsQuery(params?: SecurityFindingsQuery): string {
   const query = new URLSearchParams()
   if (params?.assetType) query.set('assetType', params.assetType)
@@ -366,6 +379,10 @@ export async function collectHostSbom(hostId: string): Promise<CollectSbomRespon
     `/api/v1/security/sboms/${encodeURIComponent(hostId)}/collect`,
     { method: 'POST' }
   )
+}
+
+export async function collectAllHostSboms(): Promise<CollectSbomAllResponse> {
+  return apiClient<CollectSbomAllResponse>('/api/v1/security/sboms/collect-all', { method: 'POST' })
 }
 
 export async function updateHostSbomSettings(

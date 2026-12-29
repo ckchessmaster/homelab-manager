@@ -11,9 +11,14 @@ import {
 } from '../../components/ui/table'
 import { RoleGate } from '../auth/RoleGate'
 import { useIsMobile } from '../../hooks/useMediaQuery'
-import { useCollectHostSbom, useHostSboms, useUpdateHostSbomSettings } from './useSecurityAudit'
+import {
+  useCollectAllHostSboms,
+  useCollectHostSbom,
+  useHostSboms,
+  useUpdateHostSbomSettings,
+} from './useSecurityAudit'
 import type { HostSbomStatusDto } from '../../api/security'
-import { FileArchive, RefreshCw, Radar } from 'lucide-react'
+import { FileArchive, Play, RefreshCw, Radar } from 'lucide-react'
 
 export interface HostSbomStatusPanelProps {
   /** Called after a successful collect dispatch so the parent can surface a toast. */
@@ -141,6 +146,7 @@ function SbomToggle({ host }: { host: HostSbomStatusDto }) {
 export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanelProps) {
   const sbomsQuery = useHostSboms()
   const collectMutation = useCollectHostSbom()
+  const collectAllMutation = useCollectAllHostSboms()
   const isMobile = useIsMobile()
   const [collectNotice, setCollectNotice] = useState<string | null>(null)
 
@@ -160,6 +166,22 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
     })
   }
 
+  const handleCollectAll = () => {
+    setCollectNotice(null)
+    collectAllMutation.mutate(undefined, {
+      onSuccess: (result) => {
+        setCollectNotice(
+          result.message ||
+            `SBOM collection dispatched to ${result.dispatched} host(s); ${result.skipped} skipped.`
+        )
+        setTimeout(() => setCollectNotice(null), 8000)
+      },
+      onError: (err) => {
+        setCollectNotice(err instanceof Error ? err.message : 'Failed to dispatch bulk SBOM collection.')
+      },
+    })
+  }
+
   return (
     <div className="space-y-3" data-testid="host-sbom-panel">
       <div className="flex items-center justify-between gap-2">
@@ -170,15 +192,31 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
             (syft → central trivy sbom)
           </span>
         </h3>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => void sbomsQuery.refetch()}
-          className="h-8"
-          title="Refresh SBOM status"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${sbomsQuery.isFetching ? 'animate-spin' : ''}`} />
-        </Button>
+        <div className="flex items-center gap-2">
+          <RoleGate requiredRole="Operator" mode="hide">
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 min-h-[44px] md:min-h-0"
+              disabled={collectAllMutation.isPending}
+              onClick={handleCollectAll}
+              title="Collect SBOM on all online hosts with scanning enabled (auto-installs syft from API if missing)"
+              data-testid="collect-all-sbom"
+            >
+              <Play className="h-3.5 w-3.5" />
+              {collectAllMutation.isPending ? 'Dispatching…' : 'Collect all'}
+            </Button>
+          </RoleGate>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void sbomsQuery.refetch()}
+            className="h-8"
+            title="Refresh SBOM status"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${sbomsQuery.isFetching ? 'animate-spin' : ''}`} />
+          </Button>
+        </div>
       </div>
 
       {collectNotice && (
