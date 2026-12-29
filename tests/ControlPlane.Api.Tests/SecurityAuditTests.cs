@@ -1340,6 +1340,9 @@ public class SecurityAuditTests
     {
         internal override bool IsTrivyAvailable(string trivyPath) => true;
 
+        // Keep the test hermetic: never attempt the real once-per-run DB download.
+        internal override Task<string?> TryRefreshTrivyDatabasesAsync(CancellationToken ct) => Task.FromResult<string?>(null);
+
         internal override Task<(string? Json, string? Error)> RunTrivyImageAsync(string trivyPath, string image, CancellationToken ct)
             => Task.FromResult<(string? Json, string? Error)>((trivyJson, null));
     }

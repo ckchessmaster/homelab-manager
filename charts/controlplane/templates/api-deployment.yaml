@@ -54,6 +54,15 @@ spec:
               value: {{ .Values.securityAudit.maxImagesPerScan | default 40 | quote }}
             - name: SecurityAudit__TrivyTimeoutSeconds
               value: {{ .Values.securityAudit.trivyTimeoutSeconds | default 240 | quote }}
+            # NOTE: `default N` in Sprig treats an explicit 0 as unset and would
+            # silently re-render the chart default, so these two keys (where 0 is
+            # a meaningful override) use a hasKey + nil check instead:
+            #   - sbomTrivyTimeoutSeconds: 0 documented-fallbacks to trivyTimeoutSeconds
+            #   - staleRunTimeoutMinutes: 0 clamps to the 1-minute minimum in code
+            - name: SecurityAudit__SbomTrivyTimeoutSeconds
+              value: {{ if and (hasKey .Values.securityAudit "sbomTrivyTimeoutSeconds") (ne .Values.securityAudit.sbomTrivyTimeoutSeconds nil) }}{{ .Values.securityAudit.sbomTrivyTimeoutSeconds | quote }}{{ else }}"120"{{ end }}
+            - name: SecurityAudit__StaleRunTimeoutMinutes
+              value: {{ if and (hasKey .Values.securityAudit "staleRunTimeoutMinutes") (ne .Values.securityAudit.staleRunTimeoutMinutes nil) }}{{ .Values.securityAudit.staleRunTimeoutMinutes | quote }}{{ else }}"30"{{ end }}
             - name: SecurityAudit__SyftCacheDir
               value: {{ .Values.securityAudit.syftCache.mountPath | default "/app/syft-cache" | quote }}
             - name: SecurityAudit__SyftVersion
