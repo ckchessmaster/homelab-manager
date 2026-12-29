@@ -638,7 +638,7 @@ func runAgentSession(
 							defer cancel()
 							defer sbomCancels.unregister(envelope.JobID)
 							log.Printf("[Agent] Handling collect_sbom for Job %s", envelope.JobID)
-							runSBOMCollection(runCtx, cfg, envelope.JobID, writeJSON)
+							runSBOMCollection(runCtx, cfg, envelope.JobID, envelope.Args, writeJSON)
 						}(cmd, sbomCtx, sbomCancel)
 					} else {
 						go func(envelope CommandEnvelope) {
@@ -743,6 +743,7 @@ func runSBOMCollection(
 	ctx context.Context,
 	cfg *config.Config,
 	jobID string,
+	args []string,
 	writeJSON func(interface{}) error,
 ) {
 	var seq int64
@@ -761,11 +762,20 @@ func runSBOMCollection(
 		})
 	}
 
+	// The API dispatcher passes the global SBOM scan timeout as
+	// '--timeout-seconds <N>'; older dispatchers send no args and the collector
+	// keeps its compiled-in DefaultTimeout.
+	scanTimeout := sbom.ParseScanTimeoutArgs(args)
+	if scanTimeout != sbom.DefaultTimeout {
+		emit("stdout", fmt.Sprintf("[SBOM] Scan timeout: %s", scanTimeout))
+	}
+
 	collector := &sbom.Collector{
 		APIBaseURL: resolveAPIBaseURL(cfg),
 		NodeID:     cfg.NodeID,
 		Token:      cfg.Token,
 		Insecure:   cfg.Insecure,
+		Timeout:    scanTimeout,
 	}
 
 	result, err := collector.CollectAndUpload(ctx, emit)

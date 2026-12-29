@@ -661,6 +661,13 @@ public class SecurityAuditService : ISecurityAuditService
         if (request.EnableNvdEnrichment.HasValue) settings.EnableNvdEnrichment = request.EnableNvdEnrichment.Value;
         if (request.EnableMsrcEnrichment.HasValue) settings.EnableMsrcEnrichment = request.EnableMsrcEnrichment.Value;
         if (request.AutoResurfaceSuppressedOnKev.HasValue) settings.AutoResurfaceSuppressedOnKev = request.AutoResurfaceSuppressedOnKev.Value;
+        if (request.SbomScanTimeoutMinutes.HasValue)
+        {
+            settings.SbomScanTimeoutMinutes = Math.Clamp(
+                request.SbomScanTimeoutMinutes.Value,
+                SecurityAuditSettings.MinSbomScanTimeoutMinutes,
+                SecurityAuditSettings.MaxSbomScanTimeoutMinutes);
+        }
 
         var entity = await db.SystemSettings.FirstOrDefaultAsync(s => s.Key == SecurityAuditSettings.SettingKey, ct);
         if (entity is null)
@@ -673,10 +680,10 @@ public class SecurityAuditService : ISecurityAuditService
         entity.UpdatedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(ct);
 
-        _logger.LogInformation("Security audit settings updated: Enabled={Enabled}, IntervalHours={Interval}, Notify={Notify}, MinSeverity={Min}, Sbom={Sbom}, K8sMisconfig={Misconfig}, Nvd={Nvd}, Msrc={Msrc}, KevResurface={Resurface}",
+        _logger.LogInformation("Security audit settings updated: Enabled={Enabled}, IntervalHours={Interval}, Notify={Notify}, MinSeverity={Min}, Sbom={Sbom}, K8sMisconfig={Misconfig}, Nvd={Nvd}, Msrc={Msrc}, KevResurface={Resurface}, SbomTimeoutMin={SbomTimeoutMin}",
             settings.Enabled, settings.IntervalHours, settings.NotifyCriticalHigh, settings.MinSeverityToReport,
             settings.EnableSbomScanning, settings.EnableK8sMisconfigScanning, settings.EnableNvdEnrichment,
-            settings.EnableMsrcEnrichment, settings.AutoResurfaceSuppressedOnKev);
+            settings.EnableMsrcEnrichment, settings.AutoResurfaceSuppressedOnKev, settings.SbomScanTimeoutMinutes);
 
         return ToDto(settings);
     }
@@ -690,7 +697,13 @@ public class SecurityAuditService : ISecurityAuditService
         EnableK8sMisconfigScanning: settings.EnableK8sMisconfigScanning,
         EnableNvdEnrichment: settings.EnableNvdEnrichment,
         EnableMsrcEnrichment: settings.EnableMsrcEnrichment,
-        AutoResurfaceSuppressedOnKev: settings.AutoResurfaceSuppressedOnKev);
+        AutoResurfaceSuppressedOnKev: settings.AutoResurfaceSuppressedOnKev,
+        // Clamp so legacy/hand-edited JSON with 0 or out-of-range values always
+        // normalizes cleanly in the UI and dispatcher.
+        SbomScanTimeoutMinutes: Math.Clamp(
+            settings.SbomScanTimeoutMinutes,
+            SecurityAuditSettings.MinSbomScanTimeoutMinutes,
+            SecurityAuditSettings.MaxSbomScanTimeoutMinutes));
 
     internal static async Task<SecurityAuditSettings> LoadSettingsAsync(ControlPlaneDbContext db, CancellationToken ct)
     {

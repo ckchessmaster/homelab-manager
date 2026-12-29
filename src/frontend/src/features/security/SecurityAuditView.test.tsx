@@ -1086,12 +1086,14 @@ describe('SecurityAuditSettingsCard', () => {
       intervalHours: 24,
       notifyCriticalHigh: true,
       minSeverityToReport: 'Low',
+      sbomScanTimeoutMinutes: 15,
     })
     vi.mocked(securityApi.updateSecurityAuditSettings).mockResolvedValue({
       enabled: false,
       intervalHours: 24,
       notifyCriticalHigh: true,
       minSeverityToReport: 'Low',
+      sbomScanTimeoutMinutes: 15,
     })
   })
 
@@ -1114,10 +1116,12 @@ describe('SecurityAuditSettingsCard', () => {
       name: /Push notify on critical and high findings/i,
     })
     const saveButton = screen.getByRole('button', { name: /Save Settings/i })
+    const sbomTimeoutInput = screen.getByTestId('input-sbom-timeout-minutes')
 
     expect(enabledSwitch.closest('[title*="Requires Admin"]')).toBeInTheDocument()
     expect(pushSwitch.closest('[title*="Requires Admin"]')).toBeInTheDocument()
     expect(saveButton.closest('[title*="Requires Admin"]')).toBeInTheDocument()
+    expect(sbomTimeoutInput.closest('[title*="Requires Admin"]')).toBeInTheDocument()
   })
 
   it('allows Admin role to toggle and save security audit settings', async () => {
@@ -1142,6 +1146,7 @@ describe('SecurityAuditSettingsCard', () => {
         enableNvdEnrichment: true,
         enableMsrcEnrichment: true,
         autoResurfaceSuppressedOnKev: true,
+        sbomScanTimeoutMinutes: 15,
       })
     )
     expect(await screen.findByText('Security audit settings saved.')).toBeInTheDocument()
@@ -1159,6 +1164,52 @@ describe('SecurityAuditSettingsCard', () => {
     await waitFor(() =>
       expect(securityApi.updateSecurityAuditSettings).toHaveBeenCalledWith(
         expect.objectContaining({ enableSbomScanning: false })
+      )
+    )
+  })
+
+  it('allows an Admin to update the SBOM scan timeout', async () => {
+    renderWithProviders(<SecurityAuditSettingsCard />)
+
+    const input = await screen.findByTestId('input-sbom-timeout-minutes')
+    expect(input.closest('[title*="Requires Admin"]')).toBeNull()
+    expect(input).toHaveValue(15)
+
+    fireEvent.change(input, { target: { value: '30' } })
+    fireEvent.click(screen.getByRole('button', { name: /Save Settings/i }))
+
+    await waitFor(() =>
+      expect(securityApi.updateSecurityAuditSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ sbomScanTimeoutMinutes: 30 })
+      )
+    )
+    expect(await screen.findByText('Security audit settings saved.')).toBeInTheDocument()
+  })
+
+  it('clamps out-of-range SBOM scan timeout input on submit', async () => {
+    renderWithProviders(<SecurityAuditSettingsCard />)
+
+    const input = await screen.findByTestId('input-sbom-timeout-minutes')
+    fireEvent.change(input, { target: { value: '200' } })
+    fireEvent.click(screen.getByRole('button', { name: /Save Settings/i }))
+
+    await waitFor(() =>
+      expect(securityApi.updateSecurityAuditSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ sbomScanTimeoutMinutes: 120 })
+      )
+    )
+  })
+
+  it('falls back to the default SBOM scan timeout for invalid input', async () => {
+    renderWithProviders(<SecurityAuditSettingsCard />)
+
+    const input = await screen.findByTestId('input-sbom-timeout-minutes')
+    fireEvent.change(input, { target: { value: 'abc' } })
+    fireEvent.click(screen.getByRole('button', { name: /Save Settings/i }))
+
+    await waitFor(() =>
+      expect(securityApi.updateSecurityAuditSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ sbomScanTimeoutMinutes: 15 })
       )
     )
   })

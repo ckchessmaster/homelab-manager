@@ -34,15 +34,27 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // DefaultTimeout bounds the phase-1 syft SCAN (the field keeps its historical
-// name for backward compatibility). 420s (7 minutes) covers cold-cache scans of
-// large filesystems; the fleet-wide 180s wall killed syft mid-scan on hosts
-// like proxmox/media-host long before the API dispatcher's own budget elapsed.
-const DefaultTimeout = 420 * time.Second
+// name for backward compatibility). 15 minutes aligns with the API's default
+// SecurityAuditSettings.SbomScanTimeoutMinutes; the earlier 420s (7 minute)
+// wall killed syft mid-scan on hosts like WIN-TITA-SERVER long before the API
+// dispatcher's own budget elapsed. The API dispatcher overrides this per
+// collection via the '--timeout-seconds' command arg (see ParseScanTimeoutArgs);
+// older dispatchers keep this compiled-in default.
+const DefaultTimeout = 15 * time.Minute
+
+// MinScanTimeout and MaxScanTimeout clamp the dispatcher-provided
+// '--timeout-seconds' value so a malformed setting can never yield a
+// near-zero (or unbounded) scan budget.
+const (
+	MinScanTimeout = 60 * time.Second
+	MaxScanTimeout = 120 * time.Minute
+)
 
 // DefaultUploadTimeout bounds a SINGLE upload attempt (phase 2). Each attempt is
 // individually bounded so a stalled connection cannot consume the whole budget;
@@ -154,10 +166,29 @@ var unixExcludes = []string{
 // and matches doublestar globs against those normalized paths — so patterns
 // must use forward slashes and stay root-relative (backslash or drive-letter
 // patterns are rejected by the resolver validation above).
+//
+// The OS tree is excluded wholesale: Windows OS vulnerabilities are reported
+// natively via Windows Update (MsrcSeverity / CveIDs), and WinSxS/System32/
+// SysWOW64 alone hold tens of thousands of binaries — live diagnostics on
+// WIN-TITA-SERVER showed a full `dir:C:\` scan stalling syft's filetree
+// indexing far past any sane budget.
 var windowsExcludes = []string{
-	"./Windows/WinSxS/**",
-	"./Windows/Temp/**",
+	"./Windows/**",
+	// System/virtual/reparse-point roots and NTFS junction loops.
 	`./$Recycle.Bin/**`,
+	"./$WinREAgent/**",
+	"./System Volume Information/**",
+	"./Recovery/**",
+	"./Config.Msi/**",
+	"./PerfLogs/**",
+	"./Documents and Settings/**",
+	"./Users/All Users/**",
+	"./Users/Default User/**",
+	"./Program Files/WindowsApps/**",
+	// Heavy per-user caches / temp directories (keeps runtimes & apps).
+	"**/AppData/Local/Temp/**",
+	"**/AppData/Local/Microsoft/**",
+	"**/AppData/Local/Packages/**",
 	"**/.cache/**",
 	"**/__pycache__/**",
 }
@@ -170,12 +201,65 @@ func SelectExcludes(goos string) []string {
 	return unixExcludes
 }
 
-// SelectSource returns the syft scan source for the platform.
+// SelectSource returns the syft scan source for the platform. On Windows it
+// resolves %SystemDrive% so hosts installed on a drive other than C: are
+// scanned correctly (falling back to C:\ when the variable is unset).
 func SelectSource(goos string) string {
 	if goos == "windows" {
-		return `dir:C:\`
+		return windowsScanSource()
 	}
 	return "dir:/"
+}
+
+// windowsScanSource resolves the system drive for the Windows scan source
+// (e.g. SystemDrive='D:' -> `dir:D:\`), falling back to `dir:C:\`.
+func windowsScanSource() string {
+	drive := strings.TrimRight(strings.TrimSpace(os.Getenv("SystemDrive")), `\/`)
+	if drive == "" {
+		return `dir:C:\`
+	}
+	return fmt.Sprintf("dir:%s\\", drive)
+}
+
+// ParseScanTimeoutArgs extracts the phase-1 scan timeout from the
+// 'collect_sbom' command args sent by the API dispatcher (either
+// ["--timeout-seconds", "900"] or ["--timeout-seconds=900"]). Unknown or
+// malformed args fall back to DefaultTimeout; parsed values are clamped into
+// [MinScanTimeout, MaxScanTimeout].
+func ParseScanTimeoutArgs(args []string) time.Duration {
+	for i, arg := range args {
+		var value string
+		switch {
+		case arg == "--timeout-seconds":
+			if i+1 >= len(args) {
+				return DefaultTimeout
+			}
+			value = args[i+1]
+		case strings.HasPrefix(arg, "--timeout-seconds="):
+			value = strings.TrimPrefix(arg, "--timeout-seconds=")
+		default:
+			continue
+		}
+
+		seconds, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil {
+			return DefaultTimeout
+		}
+		return clampScanTimeout(time.Duration(seconds) * time.Second)
+	}
+	return DefaultTimeout
+}
+
+// clampScanTimeout bounds a parsed scan timeout into
+// [MinScanTimeout, MaxScanTimeout].
+func clampScanTimeout(d time.Duration) time.Duration {
+	if d < MinScanTimeout {
+		return MinScanTimeout
+	}
+	if d > MaxScanTimeout {
+		return MaxScanTimeout
+	}
+	return d
 }
 
 var versionPattern = regexp.MustCompile(`\d+\.\d+\.\d+`)
@@ -352,6 +436,10 @@ func (c *Collector) detectVersionAtPath(ctx context.Context, syftPath string) (s
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, syftPath, "version")
+	// Suppress syft's outbound "checking if a new version of syft is available"
+	// probe: homelab hosts have no internet egress, and the check only adds
+	// latency to every invocation.
+	cmd.Env = append(os.Environ(), "SYFT_CHECK_FOR_APP_UPDATE=false")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("failed to run 'syft version': %w", err)
@@ -440,6 +528,17 @@ func truncateForError(s string, max int) string {
 	return s[:max]
 }
 
+// tailForError returns the END of a diagnostic string (bounded to max bytes),
+// preserving the most recent syft progress/warning lines. On a timeout the
+// first line of a long stderr is typically an early WARN that says nothing
+// about what syft was doing when the deadline hit — the tail does.
+func tailForError(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[len(s)-max:]
+}
+
 // errCompressedSizeLimitExceeded is returned by limitedWriter once the gzipped
 // SBOM output passes the phase-1 cap.
 var errCompressedSizeLimitExceeded = errors.New("compressed SBOM payload exceeds size cap")
@@ -502,6 +601,8 @@ func (c *Collector) scanToTempFile(
 	cmd := exec.CommandContext(scanCtx, syftPath, args...)
 	// Force-kill the process if it ignores context cancellation.
 	cmd.WaitDelay = 10 * time.Second
+	// Suppress syft's outbound update check (see detectVersionAtPath).
+	cmd.Env = append(os.Environ(), "SYFT_CHECK_FOR_APP_UPDATE=false")
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -513,6 +614,7 @@ func (c *Collector) scanToTempFile(
 		return "", 0, 0, "", fmt.Errorf("failed to acquire syft stderr pipe: %w", err)
 	}
 
+	scanStarted := time.Now()
 	if err := cmd.Start(); err != nil {
 		return "", 0, 0, "", fmt.Errorf("failed to start syft: %w", err)
 	}
@@ -568,9 +670,13 @@ func (c *Collector) scanToTempFile(
 		return "", 0, 0, stderrText, fmt.Errorf("SBOM compressed payload exceeds %d byte cap", maxCompressed)
 	}
 	if errors.Is(scanCtx.Err(), context.DeadlineExceeded) {
-		msg := fmt.Sprintf("syft scan timed out after %s", c.timeout())
+		// Report the configured budget, the elapsed wall time, and the TAIL of
+		// stderr (the last lines syft emitted before the deadline — far more
+		// diagnostic than the leading WARN line).
+		elapsed := time.Since(scanStarted).Round(time.Second)
+		msg := fmt.Sprintf("syft scan timed out after %s (elapsed %s)", c.timeout(), elapsed)
 		if stderrText != "" {
-			msg += ": " + truncateForError(stderrText, 512)
+			msg += ": " + tailForError(stderrText, 512)
 		}
 		return "", 0, 0, stderrText, errors.New(msg)
 	}

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using ControlPlane.Api.Features.Agents;
 using ControlPlane.Api.Features.Agents.Models;
 using ControlPlane.Api.Storage;
@@ -64,8 +65,11 @@ public interface ISbomCollectionDispatcher
 ///
 /// The background task creates a FRESH DI scope per database write (the request
 /// scope's DbContext would be disposed by the time the agent responds) and bounds
-/// each running collection with a 10-minute timeout (headroom for a cold-cache
-/// syft download + 7-minute syft scan + upload retries).
+/// each running collection with a timeout derived from the global
+/// <see cref="SecurityAuditSettings.SbomScanTimeoutMinutes"/> setting plus fixed
+/// headroom (cold-cache syft download + upload retries). The configured value is
+/// read AFTER the dispatch gate is acquired, so queued hosts always pick up the
+/// latest timeout tweak.
 ///
 /// Concurrency is bounded by a dispatch gate sized to the SBOM upload throttle
 /// (<see cref="HostSbomEndpoints.UploadThrottleConcurrency"/>). The agent's
@@ -85,9 +89,30 @@ public interface ISbomCollectionDispatcher
 public class SbomCollectionDispatcher : ISbomCollectionDispatcher
 {
     /// <summary>
-    /// Headroom for cold-cache syft download (2m) + scan (7m) + upload retries (1m+).
+    /// Headroom added on top of the configured scan timeout for cold-cache syft
+    /// download (2m) + upload retries (1m+ with backoff).
     /// </summary>
-    internal static readonly TimeSpan CollectionTimeout = TimeSpan.FromMinutes(10);
+    internal static readonly TimeSpan CollectionHeadroom = TimeSpan.FromMinutes(4);
+
+    /// <summary>
+    /// Computes the effective SBOM collection budget from the configured
+    /// <see cref="SecurityAuditSettings.SbomScanTimeoutMinutes"/> value: clamps
+    /// to [Min, Max] minutes, derives the dispatcher timeout (scan + headroom),
+    /// and builds the agent-side '--timeout-seconds' args. Older agents ignore
+    /// the args and keep their compiled-in timeout (backward compatible wire).
+    /// </summary>
+    internal static (TimeSpan ScanTimeout, TimeSpan DispatcherTimeout, string[] Args) BuildCommandBudget(int configuredMinutes)
+    {
+        var clamped = Math.Clamp(
+            configuredMinutes,
+            SecurityAuditSettings.MinSbomScanTimeoutMinutes,
+            SecurityAuditSettings.MaxSbomScanTimeoutMinutes);
+        var scanTimeout = TimeSpan.FromMinutes(clamped);
+        return (
+            scanTimeout,
+            scanTimeout + CollectionHeadroom,
+            ["--timeout-seconds", ((int)scanTimeout.TotalSeconds).ToString(CultureInfo.InvariantCulture)]);
+    }
 
     /// <summary>
     /// Maximum number of collections running simultaneously. Mirrors the SBOM
@@ -115,9 +140,10 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
 
     /// <summary>
     /// Bounds concurrent running collections to <see cref="MaxConcurrentCollections"/>;
-    /// excess dispatches wait here (bounded per-run by <see cref="CollectionTimeout"/>
-    /// once they start, so the queue always drains deterministically). Queued waits
-    /// are cancelable: canceling a queued host unblocks its gate wait immediately.
+    /// excess dispatches wait here (bounded per-run by the configured scan timeout +
+    /// <see cref="CollectionHeadroom"/> once they start, so the queue always drains
+    /// deterministically). Queued waits are cancelable: canceling a queued host
+    /// unblocks its gate wait immediately.
     /// </summary>
     private readonly SemaphoreSlim _dispatchGate = new(MaxConcurrentCollections, MaxConcurrentCollections);
 
@@ -172,6 +198,12 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
     private async Task RunAsync(Guid hostId, string hostname, string trigger)
     {
         var entry = _inFlight.TryGetValue(hostId, out var existing) ? existing : new ActiveCollection();
+        // Default budget until the configured timeout is loaded after gate
+        // acquisition; only the timeout-catch path can observe this fallback
+        // (the timeout CTS is created after the gate, so a cancel landing during
+        // the gate wait always carries CancelRequested=1 and takes the other
+        // branch).
+        var dispatcherTimeout = BuildCommandBudget(SecurityAuditSettings.DefaultSbomScanTimeoutMinutes).DispatcherTimeout;
         try
         {
             // Record 'Collecting' BEFORE queueing on the dispatch gate so the UI
@@ -197,10 +229,31 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
                     return;
                 }
 
-                using var timeoutCts = new CancellationTokenSource(CollectionTimeout);
+                // Same-replica cancel guard: CancelAsync sets this flag SYNCHRONOUSLY
+                // (before its status persist commits), so a cancel that landed after
+                // this host passed its gate wait is observed here even when the
+                // persisted-status guard above raced the write. Converge without
+                // dispatching a command the cancel will immediately kill anyway
+                // (CancelAsync's own persist already records 'Cancelled').
+                if (entry.CancelRequested == 1)
+                {
+                    _logger.LogInformation(
+                        "SBOM collection for {Hostname} ({Trigger}) skipped: cancel requested while acquiring the dispatch gate.",
+                        hostname, trigger);
+                    return;
+                }
+
+                // Read the timeout setting AFTER acquiring the gate so queued
+                // hosts pick up any tweak made while they were waiting. A transient
+                // DB hiccup must never block dispatch: fall back to the default.
+                var configuredMinutes = await ReadSbomScanTimeoutMinutesAsync();
+                var budget = BuildCommandBudget(configuredMinutes);
+                dispatcherTimeout = budget.DispatcherTimeout;
+
+                using var timeoutCts = new CancellationTokenSource(budget.DispatcherTimeout);
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, entry.Cts.Token);
                 var result = await _commandExecutor.ExecuteCommandAsync(
-                    hostId, entry.JobId, "collect_sbom", Array.Empty<string>(), linkedCts.Token);
+                    hostId, entry.JobId, "collect_sbom", budget.Args, linkedCts.Token);
 
                 var error = result.Success ? null : result.ErrorMessage ?? $"exit code {result.ExitCode}";
                 if (entry.CancelRequested == 1 || IsCancelError(error))
@@ -245,9 +298,9 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
             else
             {
                 _logger.LogWarning("SBOM collection for {Hostname} ({Trigger}) timed out after {Timeout}.",
-                    hostname, trigger, CollectionTimeout);
+                    hostname, trigger, dispatcherTimeout);
                 await UpdateStatusAsync(hostId, SbomCollectStatuses.Failed,
-                    $"SBOM collection timed out after {CollectionTimeout.TotalMinutes:0} minutes.", skipIfCancelled: true);
+                    $"SBOM collection timed out after {dispatcherTimeout.TotalMinutes:0} minutes.", skipIfCancelled: true);
             }
         }
         catch (Exception ex)
@@ -333,6 +386,32 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
         // replica, or a stale 'Collecting' from a crashed pod).
         var hostIds = new HashSet<Guid>(_inFlight.Keys);
 
+        // Snapshot of hosts with a task on THIS instance: the pre-pass below
+        // aborts them, and the count below treats them as canceled regardless of
+        // whether their background task already converged (removed its entry and
+        // persisted 'Cancelled') between this snapshot and the per-host persist.
+        var localHostIds = new HashSet<Guid>(hostIds);
+
+        // Pre-pass: synchronously abort every locally hosted collection BEFORE any
+        // await. CancelAsync persists + routes per host (with awaits in between),
+        // and a cancelled running host releases its gate slot — which can let a
+        // queued host wake and dispatch a NEW agent command mid-cancel. Cancelling
+        // all local CTSs up front guarantees the queued hosts' post-gate
+        // CancelRequested guard observes the cancel before they can dispatch.
+        foreach (var entry in _inFlight.Values)
+        {
+            entry.RequestCancel();
+            try
+            {
+                entry.Cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The background task finished and disposed the CTS between the
+                // snapshot and this cancel: nothing left to abort.
+            }
+        }
+
         using (var scope = _scopeFactory.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
@@ -351,7 +430,13 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
         var cancelled = 0;
         foreach (var hostId in hostIds)
         {
-            if (await CancelAsync(hostId, ct))
+            // CancelAsync returns false when the host's entry vanished and the
+            // persisted status is no longer 'Collecting' — which is exactly what
+            // a pre-pass-cancelled host's own task looks like after it converges.
+            // Hosts snapshotted as locally in flight WERE canceled by this call;
+            // only DB-only ('Collecting' on another replica / stale) hosts rely
+            // on the liveness-based return value.
+            if (await CancelAsync(hostId, ct) || localHostIds.Contains(hostId))
             {
                 cancelled++;
             }
@@ -431,6 +516,29 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
             // Still report the cancel as attempted: the local entry (if any) was
             // already aborted, and the UI must not stay stuck on 'Collecting…'.
             return hadLocalEntry;
+        }
+    }
+
+    /// <summary>
+    /// Loads the configured SBOM scan timeout (minutes) from
+    /// <see cref="SecurityAuditSettings"/> in a fresh DI scope. Falls back to
+    /// <see cref="SecurityAuditSettings.DefaultSbomScanTimeoutMinutes"/> on any
+    /// read error so a transient DB hiccup never blocks dispatch.
+    /// </summary>
+    private async Task<int> ReadSbomScanTimeoutMinutesAsync()
+    {
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var settings = await SecurityAuditService.LoadSettingsAsync(db, CancellationToken.None);
+            return settings.SbomScanTimeoutMinutes;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not load SBOM scan timeout setting; using default of {Default} minutes.",
+                SecurityAuditSettings.DefaultSbomScanTimeoutMinutes);
+            return SecurityAuditSettings.DefaultSbomScanTimeoutMinutes;
         }
     }
 

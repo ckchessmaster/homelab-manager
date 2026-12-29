@@ -415,14 +415,14 @@ public class SyftProvisioningTests
 
     private sealed class FakeCommandExecutor : IAgentCommandExecutor
     {
-        public List<(Guid HostId, string Command)> Calls { get; } = new();
+        public List<(Guid HostId, string Command, string[] Args)> Calls { get; } = new();
         public TaskCompletionSource<AgentCommandResult>? Gate;
         public AgentCommandResult Result { get; set; } = new(true, 0, null);
 
         public Task<AgentCommandResult> ExecuteCommandAsync(
             Guid hostId, Guid jobId, string command, string[] args, CancellationToken cancellationToken = default)
         {
-            lock (Calls) { Calls.Add((hostId, command)); }
+            lock (Calls) { Calls.Add((hostId, command, args)); }
             return Gate is null ? Task.FromResult(Result) : Gate.Task;
         }
 
@@ -566,6 +566,75 @@ public class SyftProvisioningTests
         Assert.NotNull(attemptAt);
 
         Assert.Contains(fixture.FakeExecutor.Calls, c => c.Command == "collect_sbom" && c.HostId == fixture.HostId);
+    }
+
+    // ------------------------------------------------------------------
+    // Dynamic scan-timeout budget (global SecurityAuditSettings value)
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void BuildCommandBudget_ClampsConfiguredMinutesAndDerivesAgentArgs()
+    {
+        var (scan, dispatcher, args) = SbomCollectionDispatcher.BuildCommandBudget(
+            SecurityAuditSettings.DefaultSbomScanTimeoutMinutes);
+        Assert.Equal(TimeSpan.FromMinutes(15), scan);
+        Assert.Equal(TimeSpan.FromMinutes(19), dispatcher); // +4m download/upload headroom
+        Assert.Equal(new[] { "--timeout-seconds", "900" }, args);
+
+        // Out-of-range values clamp to [1, 120] minutes.
+        var (minScan, minDispatcher, minArgs) = SbomCollectionDispatcher.BuildCommandBudget(0);
+        Assert.Equal(TimeSpan.FromMinutes(1), minScan);
+        Assert.Equal(TimeSpan.FromMinutes(5), minDispatcher);
+        Assert.Equal(new[] { "--timeout-seconds", "60" }, minArgs);
+
+        var (maxScan, maxDispatcher, maxArgs) = SbomCollectionDispatcher.BuildCommandBudget(500);
+        Assert.Equal(TimeSpan.FromMinutes(120), maxScan);
+        Assert.Equal(TimeSpan.FromMinutes(124), maxDispatcher);
+        Assert.Equal(new[] { "--timeout-seconds", "7200" }, maxArgs);
+
+        var (negScan, _, negArgs) = SbomCollectionDispatcher.BuildCommandBudget(-5);
+        Assert.Equal(TimeSpan.FromMinutes(1), negScan);
+        Assert.Equal(new[] { "--timeout-seconds", "60" }, negArgs);
+    }
+
+    [Fact]
+    public async Task Dispatcher_NoSettingsRow_PassesDefaultTimeoutArgs()
+    {
+        // With no persisted 'security_audit' row the dispatcher must fall back
+        // to the default 15-minute budget and forward it to the agent.
+        using var fixture = new DispatcherFixture();
+
+        Assert.True(fixture.Dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
+        var (status, _, _) = await fixture.WaitForTerminalStatusAsync();
+        Assert.Equal(SbomCollectStatuses.Succeeded, status);
+
+        var call = Assert.Single(fixture.FakeExecutor.Calls, c => c.Command == "collect_sbom");
+        Assert.Equal(new[] { "--timeout-seconds", "900" }, call.Args);
+    }
+
+    [Fact]
+    public async Task Dispatcher_PassesConfiguredSbomTimeoutAsAgentArgs()
+    {
+        using var fixture = new DispatcherFixture();
+
+        // Seed a non-default global timeout under the 'security_audit' key.
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            db.SystemSettings.Add(new SystemSetting
+            {
+                Key = SecurityAuditSettings.SettingKey,
+                ValueJson = """{"sbomScanTimeoutMinutes": 30}""",
+            });
+            await db.SaveChangesAsync();
+        }
+
+        Assert.True(fixture.Dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
+        var (status, _, _) = await fixture.WaitForTerminalStatusAsync();
+        Assert.Equal(SbomCollectStatuses.Succeeded, status);
+
+        var call = Assert.Single(fixture.FakeExecutor.Calls, c => c.Command == "collect_sbom");
+        Assert.Equal(new[] { "--timeout-seconds", "1800" }, call.Args);
     }
 
     [Fact]
