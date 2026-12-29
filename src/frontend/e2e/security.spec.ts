@@ -169,7 +169,7 @@ test.describe('Security Audit View (desktop)', () => {
 
     // The seeded host shows its custom excludes badge.
     const badge = page.getByTestId('sbom-excludes-badge-11111111-1111-1111-1111-111111111111')
-    await expect(badge).toHaveTextContent('1 exclude')
+    await expect(badge).toContainText('1 exclude')
 
     await page.getByTestId('edit-sbom-excludes-11111111-1111-1111-1111-111111111111').click()
     const dialog = page.getByRole('dialog')
@@ -186,7 +186,7 @@ test.describe('Security Audit View (desktop)', () => {
     await expect(
       page.getByText(/Saved 2 custom exclude pattern\(s\) for k8s-control-01/)
     ).toBeVisible()
-    await expect(page.getByTestId('sbom-excludes-badge-11111111-1111-1111-1111-111111111111')).toHaveTextContent(
+    await expect(page.getByTestId('sbom-excludes-badge-11111111-1111-1111-1111-111111111111')).toContainText(
       '2 excludes'
     )
   })

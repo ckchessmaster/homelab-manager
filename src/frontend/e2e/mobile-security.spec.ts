@@ -45,7 +45,7 @@ test.describe('Security Audit View (mobile)', () => {
     // The seeded host card shows its custom excludes badge.
     const badge = page.getByTestId('sbom-excludes-badge-11111111-1111-1111-1111-111111111111')
     await expect(badge).toBeVisible()
-    await expect(badge).toHaveTextContent('1 exclude')
+    await expect(badge).toContainText('1 exclude')
 
     // Admin-gated Excludes button meets the 44px touch-target rule on mobile.
     const excludesButton = page.getByTestId(
@@ -68,7 +68,7 @@ test.describe('Security Audit View (mobile)', () => {
     await expect(
       page.getByText(/Saved 2 custom exclude pattern\(s\) for k8s-control-01/)
     ).toBeVisible()
-    await expect(page.getByTestId('sbom-excludes-badge-11111111-1111-1111-1111-111111111111')).toHaveTextContent(
+    await expect(page.getByTestId('sbom-excludes-badge-11111111-1111-1111-1111-111111111111')).toContainText(
       '2 excludes'
     )
   })
