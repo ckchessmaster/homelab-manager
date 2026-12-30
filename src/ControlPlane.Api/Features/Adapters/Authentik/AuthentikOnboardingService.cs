@@ -321,6 +321,20 @@ public class AuthentikOnboardingService : IAuthentikOnboardingService
                 []);
         }
 
+        // Redirect-URI editing is only supported for OAuth2/OIDC providers: the write
+        // client targets /api/v3/providers/oauth2/{pk}/, so proxy or other provider
+        // types would 404 (or worse, target the wrong Authentik API surface).
+        if (cachedApp != null && !string.Equals(cachedApp.ProviderType, "oauth2", StringComparison.OrdinalIgnoreCase))
+        {
+            return new UpdateRedirectUrisResult(
+                false,
+                false,
+                cachedApp.AppSlug,
+                null,
+                [$"Provider {providerPk} is a '{cachedApp.ProviderType}' provider; redirect URIs can only be edited on OAuth2/OIDC providers."],
+                []);
+        }
+
         var validation = AuthentikRedirectUriValidator.Validate(request.RedirectUris, config.AllowWildcardRedirectUris);
         if (!validation.Valid)
         {
@@ -335,6 +349,29 @@ public class AuthentikOnboardingService : IAuthentikOnboardingService
             providerPk,
             validation.Normalized,
             ct);
+
+        // Update the local cache immediately so the UI and MCP read tools (which refetch
+        // right after this mutation) never serve stale redirect URIs, then reconcile
+        // everything else (drift findings, health, newly discovered providers) with a
+        // best-effort full sync — the same pattern as the post-create refresh.
+        if (cachedApp != null)
+        {
+            var tracked = await _db.AuthentikAppsCache.FirstOrDefaultAsync(a => a.AppSlug == cachedApp.AppSlug, ct);
+            if (tracked != null)
+            {
+                tracked.RedirectUrisJson = JsonSerializer.Serialize(validation.Normalized);
+                await _db.SaveChangesAsync(ct);
+            }
+        }
+
+        try
+        {
+            await _syncService.SyncNowAsync(trigger: "manual", initiatedBy: initiatedBy, ct: ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Authentik cache refresh failed after redirect URI update for provider {Pk}.", providerPk);
+        }
 
         _logger.LogInformation("Updated redirect URIs for Authentik provider {Pk} (slug={Slug}, InitiatedBy={Actor}).",
             providerPk, cachedApp?.AppSlug ?? "unknown", initiatedBy);

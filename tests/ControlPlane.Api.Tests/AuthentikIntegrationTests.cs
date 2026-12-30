@@ -837,7 +837,7 @@ public class AuthentikIntegrationTests
         var (db, path) = CreateSqliteDb(d =>
         {
             d.AuthentikConfigs.Add(SeedConfig());
-            d.AuthentikAppsCache.Add(new AuthentikAppCache { AppSlug = "grafana", AppPk = "5", Name = "Grafana", ProviderPk = "42", IsProtected = false });
+            d.AuthentikAppsCache.Add(new AuthentikAppCache { AppSlug = "grafana", AppPk = "5", Name = "Grafana", ProviderPk = "42", ProviderType = "oauth2", IsProtected = false });
             // Mixed-case rule pattern vs lowercase slug.
             d.AuthentikDriftRules.Add(new AuthentikDriftRule { RuleType = "protected_app", MatchPattern = "Grafana" });
             d.SaveChanges();
@@ -899,7 +899,7 @@ public class AuthentikIntegrationTests
         var (db, path) = CreateSqliteDb(d =>
         {
             d.AuthentikConfigs.Add(SeedConfig());
-            d.AuthentikAppsCache.Add(new AuthentikAppCache { AppSlug = "wiki", AppPk = "6", Name = "Wiki", ProviderPk = "43", IsProtected = false });
+            d.AuthentikAppsCache.Add(new AuthentikAppCache { AppSlug = "wiki", AppPk = "6", Name = "Wiki", ProviderPk = "43", ProviderType = "oauth2", IsProtected = false });
             d.SaveChanges();
         });
 
@@ -912,6 +912,150 @@ public class AuthentikIntegrationTests
             Assert.True(result.Success);
             Assert.False(result.RequiresProtectedConfirmation);
             Assert.Contains(43, writeClient.PatchedRedirectUriProviders);
+        }
+        finally
+        {
+            await db.DisposeAsync();
+            if (File.Exists(path)) { try { File.Delete(path); } catch { } }
+        }
+    }
+
+    [Fact]
+    public async Task UpdateRedirectUris_NonOauth2Provider_RejectedWithoutPatch()
+    {
+        // Regression: the write client targets /api/v3/providers/oauth2/{pk}/, so proxy
+        // or other provider types must never be offered/allowed for redirect-URI edits.
+        var (db, path) = CreateSqliteDb(d =>
+        {
+            d.AuthentikConfigs.Add(SeedConfig());
+            d.AuthentikAppsCache.Add(new AuthentikAppCache
+            {
+                AppSlug = "argo",
+                AppPk = "7",
+                Name = "Argo CD",
+                ProviderPk = "44",
+                ProviderType = "proxy",
+                IsProtected = false
+            });
+            d.SaveChanges();
+        });
+
+        try
+        {
+            var writeClient = new StubWriteClient();
+            var service = BuildOnboarding(db, writeClient);
+
+            var result = await service.UpdateRedirectUrisAsync(44, new UpdateRedirectUrisRequest(["https://argo.example.com/cb"], false), "tester");
+
+            Assert.False(result.Success);
+            Assert.False(result.RequiresProtectedConfirmation);
+            Assert.Contains(result.Errors, e => e.Contains("OAuth2", StringComparison.Ordinal));
+            Assert.Empty(writeClient.PatchedRedirectUriProviders);
+        }
+        finally
+        {
+            await db.DisposeAsync();
+            if (File.Exists(path)) { try { File.Delete(path); } catch { } }
+        }
+    }
+
+    [Fact]
+    public async Task UpdateRedirectUris_Success_RefreshesCacheAndTriggersSync()
+    {
+        // Regression: after patching redirect URIs in Authentik the local cache and the
+        // drift/health projections went stale until the next scheduled sync, while the UI
+        // and MCP read tools refetch immediately.
+        var (db, path) = CreateSqliteDb(d =>
+        {
+            d.AuthentikConfigs.Add(SeedConfig());
+            d.AuthentikAppsCache.Add(new AuthentikAppCache
+            {
+                AppSlug = "grafana",
+                AppPk = "5",
+                Name = "Grafana",
+                ProviderPk = "42",
+                ProviderType = "oauth2",
+                RedirectUrisJson = """[{"url":"https://old.example.com/cb","matching_mode":"strict","redirect_uri_type":"authorization"}]"""
+            });
+            d.SaveChanges();
+        });
+
+        try
+        {
+            var writeClient = new StubWriteClient();
+            var syncStub = new StubSyncService();
+            var service = BuildOnboarding(db, writeClient, syncStub);
+
+            var result = await service.UpdateRedirectUrisAsync(42, new UpdateRedirectUrisRequest(["https://grafana.example.com/new/cb"], false), "tester");
+
+            Assert.True(result.Success);
+            Assert.Contains(42, writeClient.PatchedRedirectUriProviders);
+
+            // Cache row updated in place so immediate refetches see the new URIs.
+            var cached = await db.AuthentikAppsCache.AsNoTracking().SingleAsync();
+            Assert.Contains("https://grafana.example.com/new/cb", cached.RedirectUrisJson);
+            Assert.DoesNotContain("https://old.example.com/cb", cached.RedirectUrisJson);
+
+            // Best-effort full sync triggered to reconcile drift findings & health.
+            var call = Assert.Single(syncStub.Calls);
+            Assert.Equal("manual", call.Trigger);
+            Assert.Equal("tester", call.InitiatedBy);
+        }
+        finally
+        {
+            await db.DisposeAsync();
+            if (File.Exists(path)) { try { File.Delete(path); } catch { } }
+        }
+    }
+
+    [Fact]
+    public async Task SyncNow_CacheRefreshFailure_RollsBackToPreviousCacheGeneration()
+    {
+        // Regression: the delete→re-add cache refresh was committed without a wrapping
+        // transaction, so a failure between the two SaveChanges left authentik_apps_cache
+        // completely empty until the next successful sync. The refreshed rows here carry
+        // a duplicate AppSlug, which throws inside the foreach (between the saves); the
+        // transaction must roll the deletion back so the previous generation survives.
+        var (db, path) = CreateSqliteDb(d =>
+        {
+            d.AuthentikConfigs.Add(SeedConfig());
+            d.AuthentikAppsCache.Add(new AuthentikAppCache
+            {
+                AppSlug = "old-app",
+                AppPk = "1",
+                Name = "Old App",
+                ProviderType = "oauth2"
+            });
+            d.SaveChanges();
+        });
+
+        try
+        {
+            var readClient = new StubReadClient
+            {
+                // Two applications sharing one slug -> duplicate tracked-key throw while
+                // adding refreshed rows, i.e. after the stale-row deletion was staged.
+                Applications =
+                [
+                    new AuthentikApplicationRaw("8", "Dup A", "dup-app", null, null, null, null),
+                    new AuthentikApplicationRaw("9", "Dup B", "dup-app", null, null, null, null)
+                ]
+            };
+            var service = new AuthentikSyncService(
+                db,
+                readClient,
+                new StubEncryption(),
+                new StubDriftCorrelation(),
+                ConfigWith(),
+                NullLogger<AuthentikSyncService>.Instance);
+
+            var snapshot = await service.SyncNowAsync();
+            Assert.Equal("error", snapshot.Status);
+
+            // The rollback restored the previous cache generation.
+            var cached = await db.AuthentikAppsCache.AsNoTracking().ToListAsync();
+            var row = Assert.Single(cached);
+            Assert.Equal("old-app", row.AppSlug);
         }
         finally
         {
