@@ -188,6 +188,9 @@ temporal:
     # Provide clientSecret directly (stored in chart-managed Secret):
     clientSecret: ""
     # Or reference an existing Kubernetes Secret containing the client secret:
+    # Note: envFrom secrets must use canonical Temporal__Auth__* keys (or TEMPORAL_* / temporal-* prefixed aliases).
+    # Unprefixed keys (clientSecret, client-secret, client_secret, clientId, client-id, tokenUrl, token-url) are ignored.
+    # Prefer temporal.auth.secretRef below for explicit key mapping.
     existingSecret: ""
     secretRef:
       name: ""

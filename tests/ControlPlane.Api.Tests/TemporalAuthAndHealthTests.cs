@@ -80,6 +80,11 @@ public class TemporalAuthAndHealthTests
         }
     }
 
+    private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+    }
+
     [Fact]
     public async Task TemporalOAuth2TokenProvider_WhenAuthDisabled_ReturnsNull()
     {
@@ -89,7 +94,7 @@ public class TemporalAuthAndHealthTests
         });
 
         var provider = new TemporalOAuth2TokenProvider(
-            new HttpClient(),
+            new StubHttpClientFactory(new MockHttpMessageHandler(new HttpResponseMessage(HttpStatusCode.OK))),
             options,
             NullLogger<TemporalOAuth2TokenProvider>.Instance);
 
@@ -112,7 +117,7 @@ public class TemporalAuthAndHealthTests
             Content = new StringContent(jsonPayload, Encoding.UTF8, "application/json")
         });
 
-        var httpClient = new HttpClient(mockHandler);
+        var httpClientFactory = new StubHttpClientFactory(mockHandler);
         var options = Options.Create(new TemporalOptions
         {
             Auth = new TemporalAuthOptions
@@ -126,7 +131,7 @@ public class TemporalAuthAndHealthTests
         });
 
         var provider = new TemporalOAuth2TokenProvider(
-            httpClient,
+            httpClientFactory,
             options,
             NullLogger<TemporalOAuth2TokenProvider>.Instance);
 
@@ -205,7 +210,7 @@ public class TemporalAuthAndHealthTests
         });
 
         var provider = new TemporalOAuth2TokenProvider(
-            new HttpClient(mockHandler),
+            new StubHttpClientFactory(mockHandler),
             options,
             NullLogger<TemporalOAuth2TokenProvider>.Instance);
 
@@ -241,7 +246,7 @@ public class TemporalAuthAndHealthTests
         });
 
         var provider = new TemporalOAuth2TokenProvider(
-            new HttpClient(mockHandler),
+            new StubHttpClientFactory(mockHandler),
             options,
             logger);
 
@@ -305,7 +310,7 @@ public class TemporalAuthAndHealthTests
         });
 
         var provider = new TemporalOAuth2TokenProvider(
-            new HttpClient(mockHandler),
+            new StubHttpClientFactory(mockHandler),
             options,
             NullLogger<TemporalOAuth2TokenProvider>.Instance);
 
@@ -481,7 +486,7 @@ public class TemporalAuthAndHealthTests
             }
         });
 
-        var provider = new TemporalOAuth2TokenProvider(new HttpClient(mockHandler), options, logger, clock);
+        var provider = new TemporalOAuth2TokenProvider(new StubHttpClientFactory(mockHandler), options, logger, clock);
 
         // Failure 1 -> triggers post + basic (2 calls), sets 2m backoff
         Assert.Null(await provider.GetAccessTokenAsync());
@@ -551,7 +556,7 @@ public class TemporalAuthAndHealthTests
         });
 
         var provider = new TemporalOAuth2TokenProvider(
-            new HttpClient(mockHandler),
+            new StubHttpClientFactory(mockHandler),
             options,
             NullLogger<TemporalOAuth2TokenProvider>.Instance);
 
@@ -586,5 +591,488 @@ public class TemporalAuthAndHealthTests
         using var sp = services.BuildServiceProvider();
         var temporalOptions = sp.GetRequiredService<IOptions<TemporalOptions>>().Value;
         Assert.Equal(string.Empty, temporalOptions.Auth.ClientSecret);
+    }
+
+    [Fact]
+    public async Task AddTemporalOrchestration_TokenProviderIsSingleton_EscalatesFullBackoffScheduleAcrossScopes()
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 30, 5, 0, 0, TimeSpan.Zero));
+        var shouldSucceed = false;
+
+        var mockHandler = new MockHttpMessageHandler((_, _) =>
+        {
+            if (shouldSucceed)
+            {
+                var payload = JsonSerializer.Serialize(new
+                {
+                    access_token = "recovered-cross-scope-token",
+                    token_type = "Bearer",
+                    expires_in = 3600
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent("{\"error\":\"invalid_client\"}", Encoding.UTF8, "application/json")
+            };
+        });
+
+        var logger = new CapturingLogger<TemporalOAuth2TokenProvider>();
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Temporal:Enabled"] = "true",
+                ["Temporal:Address"] = "localhost:7233",
+                ["Temporal:Auth:Enabled"] = "true",
+                ["Temporal:Auth:TokenUrl"] = "https://auth.homelab.local/oauth/v2/token",
+                ["Temporal:Auth:ClientId"] = "svc-client",
+                ["Temporal:Auth:ClientSecret"] = "svc-secret",
+                ["Temporal:Auth:Scopes"] = "openid"
+            })
+            .Build();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddTemporalOrchestration(config);
+        services.AddSingleton<IHttpClientFactory>(new StubHttpClientFactory(mockHandler));
+        services.AddSingleton<TimeProvider>(clock);
+        services.AddSingleton<ILogger<TemporalOAuth2TokenProvider>>(logger);
+
+        using var sp = services.BuildServiceProvider();
+
+        ITemporalTokenProvider? firstInstance = null;
+        var expectedBackoffs = new[]
+        {
+            TimeSpan.FromMinutes(2),
+            TimeSpan.FromMinutes(5),
+            TimeSpan.FromMinutes(15),
+            TimeSpan.FromMinutes(30),
+            TimeSpan.FromMinutes(60),
+            TimeSpan.FromMinutes(60)
+        };
+
+        var expectedCalls = 0;
+        for (var i = 0; i < expectedBackoffs.Length; i++)
+        {
+            using (var scope = sp.CreateScope())
+            {
+                var provider = scope.ServiceProvider.GetRequiredService<ITemporalTokenProvider>();
+                if (firstInstance == null)
+                {
+                    firstInstance = provider;
+                }
+                else
+                {
+                    Assert.Same(firstInstance, provider);
+                }
+
+                Assert.Null(await provider.GetAccessTokenAsync());
+            }
+
+            expectedCalls += 2; // client_secret_post + client_secret_basic
+            Assert.Equal(expectedCalls, mockHandler.CallCount);
+            Assert.Contains(
+                logger.Entries,
+                e => e.Level == LogLevel.Error && e.Message.Contains($"(consecutive failures: {i + 1})"));
+
+            var backoff = expectedBackoffs[i];
+            clock.Advance(backoff - TimeSpan.FromMinutes(1));
+
+            using (var skippedScope = sp.CreateScope())
+            {
+                var skippedProvider = skippedScope.ServiceProvider.GetRequiredService<ITemporalTokenProvider>();
+                Assert.Same(firstInstance, skippedProvider);
+                Assert.Null(await skippedProvider.GetAccessTokenAsync());
+            }
+
+            Assert.Equal(expectedCalls, mockHandler.CallCount);
+            clock.Advance(TimeSpan.FromMinutes(1));
+        }
+
+        // Subsequent success resets failure count and backoff
+        shouldSucceed = true;
+        using (var recoveryScope = sp.CreateScope())
+        {
+            var provider = recoveryScope.ServiceProvider.GetRequiredService<ITemporalTokenProvider>();
+            Assert.Equal("recovered-cross-scope-token", await provider.GetAccessTokenAsync());
+        }
+
+        Assert.Equal(expectedCalls + 1, mockHandler.CallCount);
+    }
+
+    [Fact]
+    public async Task AddTemporalOrchestration_CachesValidTokenAcrossScopes_AndPersistsBasicAuthStickiness()
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 30, 5, 0, 0, TimeSpan.Zero));
+        var mockHandler = new MockHttpMessageHandler((_, call) =>
+        {
+            if (call == 1)
+            {
+                return new HttpResponseMessage(HttpStatusCode.BadRequest)
+                {
+                    Content = new StringContent("{\"error\":\"invalid_client\"}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            var payload = JsonSerializer.Serialize(new
+            {
+                access_token = $"basic-token-{call}",
+                token_type = "Bearer",
+                expires_in = 3600
+            });
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            };
+        });
+
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Temporal:Enabled"] = "true",
+                ["Temporal:Address"] = "localhost:7233",
+                ["Temporal:Auth:Enabled"] = "true",
+                ["Temporal:Auth:TokenUrl"] = "https://auth.homelab.local/oauth/v2/token",
+                ["Temporal:Auth:ClientId"] = "svc-client",
+                ["Temporal:Auth:ClientSecret"] = "svc-secret",
+                ["Temporal:Auth:Scopes"] = "openid"
+            })
+            .Build();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddTemporalOrchestration(config);
+        services.AddSingleton<IHttpClientFactory>(new StubHttpClientFactory(mockHandler));
+        services.AddSingleton<TimeProvider>(clock);
+
+        using var sp = services.BuildServiceProvider();
+
+        // Scope 1: post fails with invalid_client, basic succeeds
+        using (var scope1 = sp.CreateScope())
+        {
+            var provider = scope1.ServiceProvider.GetRequiredService<ITemporalTokenProvider>();
+            Assert.Equal("basic-token-2", await provider.GetAccessTokenAsync());
+        }
+        Assert.Equal(2, mockHandler.CallCount);
+        Assert.Equal("Basic", mockHandler.CapturedRequests[1].AuthorizationScheme);
+
+        // Scope 2: returns cached token with 0 extra HTTP calls
+        using (var scope2 = sp.CreateScope())
+        {
+            var provider = scope2.ServiceProvider.GetRequiredService<ITemporalTokenProvider>();
+            Assert.Equal("basic-token-2", await provider.GetAccessTokenAsync());
+        }
+        Assert.Equal(2, mockHandler.CallCount);
+
+        // Advance past 60s refresh buffer: Scope 3 goes straight to Basic auth (1 request)
+        clock.Advance(TimeSpan.FromSeconds(3550));
+        using (var scope3 = sp.CreateScope())
+        {
+            var provider = scope3.ServiceProvider.GetRequiredService<ITemporalTokenProvider>();
+            Assert.Equal("basic-token-3", await provider.GetAccessTokenAsync());
+        }
+        Assert.Equal(3, mockHandler.CallCount);
+        Assert.Equal("Basic", mockHandler.CapturedRequests[2].AuthorizationScheme);
+    }
+
+    [Fact]
+    public async Task TemporalTokenRefreshService_RefreshOnceAsync_RespectsBackoffAndReusesCachedTokenAcrossTicks()
+    {
+        var clock = new MutableTimeProvider(new DateTimeOffset(2026, 12, 30, 5, 0, 0, TimeSpan.Zero));
+        var shouldSucceed = false;
+
+        var mockHandler = new MockHttpMessageHandler((_, _) =>
+        {
+            if (shouldSucceed)
+            {
+                var payload = JsonSerializer.Serialize(new
+                {
+                    access_token = "refreshed-token",
+                    token_type = "Bearer",
+                    expires_in = 3600
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent("{\"error\":\"invalid_client\"}", Encoding.UTF8, "application/json")
+            };
+        });
+
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Temporal:Enabled"] = "true",
+                ["Temporal:Address"] = "localhost:7233",
+                ["Temporal:Auth:Enabled"] = "true",
+                ["Temporal:Auth:TokenUrl"] = "https://auth.homelab.local/oauth/v2/token",
+                ["Temporal:Auth:ClientId"] = "svc-client",
+                ["Temporal:Auth:ClientSecret"] = "svc-secret",
+                ["Temporal:Auth:Scopes"] = "openid"
+            })
+            .Build();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddTemporalOrchestration(config);
+        services.AddSingleton<IHttpClientFactory>(new StubHttpClientFactory(mockHandler));
+        services.AddSingleton<TimeProvider>(clock);
+
+        var (fakeClient, getCapturedApiKey) = CreateFakeTemporalClient();
+        services.AddSingleton<Temporalio.Client.ITemporalClient>(fakeClient);
+
+        using var sp = services.BuildServiceProvider();
+        var options = sp.GetRequiredService<IOptions<TemporalOptions>>();
+        var refreshService = new TemporalTokenRefreshService(
+            sp,
+            options,
+            NullLogger<TemporalTokenRefreshService>.Instance);
+
+        // Tick 1: failure 1 (post + basic = 2 calls), 2m backoff
+        await refreshService.RefreshOnceAsync(CancellationToken.None);
+        Assert.Equal(2, mockHandler.CallCount);
+        Assert.Null(getCapturedApiKey());
+
+        // Tick 2 at +1m: inside 2m backoff -> 0 extra calls
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await refreshService.RefreshOnceAsync(CancellationToken.None);
+        Assert.Equal(2, mockHandler.CallCount);
+
+        // Tick 3 at +2m total: retries -> failure 2 (4 calls total), 5m backoff
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await refreshService.RefreshOnceAsync(CancellationToken.None);
+        Assert.Equal(4, mockHandler.CallCount);
+
+        // Recover after 5m: sets ApiKey on connection, next tick reuses cached token with 0 extra calls
+        shouldSucceed = true;
+        clock.Advance(TimeSpan.FromMinutes(5));
+        await refreshService.RefreshOnceAsync(CancellationToken.None);
+        Assert.Equal(5, mockHandler.CallCount);
+        Assert.Equal("refreshed-token", getCapturedApiKey());
+
+        await refreshService.RefreshOnceAsync(CancellationToken.None);
+        Assert.Equal(5, mockHandler.CallCount);
+        Assert.Equal("refreshed-token", getCapturedApiKey());
+    }
+
+    private static (Temporalio.Client.ITemporalClient Client, Func<string?> GetApiKey) CreateFakeTemporalClient()
+    {
+        var connection = System.Reflection.DispatchProxy.Create<Temporalio.Client.ITemporalConnection, FakeTemporalConnectionProxy>();
+        var connectionProxy = (FakeTemporalConnectionProxy)(object)connection;
+
+        var client = System.Reflection.DispatchProxy.Create<Temporalio.Client.ITemporalClient, FakeTemporalClientProxy>();
+        var clientProxy = (FakeTemporalClientProxy)(object)client;
+        clientProxy.Connection = connection;
+
+        return (client, () => connectionProxy.ApiKey);
+    }
+
+    public class FakeTemporalClientProxy : System.Reflection.DispatchProxy
+    {
+        public Temporalio.Client.ITemporalConnection Connection { get; set; } = null!;
+
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name == "get_Connection")
+            {
+                return Connection;
+            }
+            throw new NotSupportedException($"Unexpected call to {targetMethod?.Name}");
+        }
+    }
+
+    public class FakeTemporalConnectionProxy : System.Reflection.DispatchProxy
+    {
+        public string? ApiKey { get; set; }
+
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name == "get_ApiKey")
+            {
+                return ApiKey;
+            }
+            if (targetMethod?.Name == "set_ApiKey")
+            {
+                ApiKey = (string?)args?[0];
+                return null;
+            }
+            throw new NotSupportedException($"Unexpected call to {targetMethod?.Name}");
+        }
+    }
+
+    [Fact]
+    public void AddTemporalOrchestration_IgnoresUnprefixedGenericFallbackKeys()
+    {
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Temporal:Enabled"] = "true",
+                ["Temporal:Address"] = "localhost:7233",
+                ["Temporal:Auth:Enabled"] = "true",
+                ["client-id"] = "wrong-client-id",
+                ["clientId"] = "wrong-client-id-2",
+                ["client-secret"] = "wrong-secret",
+                ["clientSecret"] = "wrong-secret-2",
+                ["client_secret"] = "wrong-secret-3",
+                ["token-url"] = "https://wrong.example.com/token",
+                ["tokenUrl"] = "https://wrong2.example.com/token"
+            })
+            .Build();
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddTemporalOrchestration(config);
+
+        using var sp = services.BuildServiceProvider();
+        var temporalOptions = sp.GetRequiredService<IOptions<TemporalOptions>>().Value;
+        Assert.Equal(string.Empty, temporalOptions.Auth.ClientId);
+        Assert.Equal(string.Empty, temporalOptions.Auth.ClientSecret);
+        Assert.Equal(string.Empty, temporalOptions.Auth.TokenUrl);
+
+        var diagnostics = sp.GetRequiredService<TemporalAuthConfigDiagnostics>();
+        Assert.Null(diagnostics.TokenUrlSourceKey);
+        Assert.Null(diagnostics.ClientIdSourceKey);
+        Assert.Null(diagnostics.ClientSecretSourceKey);
+        Assert.False(diagnostics.ClientSecretPresent);
+    }
+
+    [Fact]
+    public void AddTemporalOrchestration_RecordsCanonicalAndTemporalPrefixedSourceKeys()
+    {
+        // Case 1: canonical Temporal:Auth:* keys
+        var canonicalConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Temporal:Enabled"] = "true",
+                ["Temporal:Address"] = "localhost:7233",
+                ["Temporal:Auth:Enabled"] = "true",
+                ["Temporal:Auth:TokenUrl"] = "https://auth.homelab.local/token",
+                ["Temporal:Auth:ClientId"] = "svc-client",
+                ["Temporal:Auth:ClientSecret"] = "svc-secret"
+            })
+            .Build();
+
+        var canonicalServices = new ServiceCollection();
+        canonicalServices.AddLogging();
+        canonicalServices.AddTemporalOrchestration(canonicalConfig);
+
+        using (var sp = canonicalServices.BuildServiceProvider())
+        {
+            var diagnostics = sp.GetRequiredService<TemporalAuthConfigDiagnostics>();
+            Assert.Equal("Temporal:Auth:TokenUrl", diagnostics.TokenUrlSourceKey);
+            Assert.False(diagnostics.TokenUrlUsedFallback);
+            Assert.Equal("Temporal:Auth:ClientId", diagnostics.ClientIdSourceKey);
+            Assert.False(diagnostics.ClientIdUsedFallback);
+            Assert.Equal("Temporal:Auth:ClientSecret", diagnostics.ClientSecretSourceKey);
+            Assert.False(diagnostics.ClientSecretUsedFallback);
+            Assert.True(diagnostics.ClientSecretPresent);
+        }
+
+        // Case 2: Temporal-prefixed fallback aliases
+        var fallbackConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Temporal:Enabled"] = "true",
+                ["Temporal:Address"] = "localhost:7233",
+                ["Temporal:Auth:Enabled"] = "true",
+                ["TEMPORAL_TOKEN_URL"] = "https://auth.homelab.local/token",
+                ["TEMPORAL_CLIENT_ID"] = "svc-client",
+                ["TEMPORAL_AUTH_CLIENT_SECRET"] = "svc-secret"
+            })
+            .Build();
+
+        var fallbackServices = new ServiceCollection();
+        fallbackServices.AddLogging();
+        fallbackServices.AddTemporalOrchestration(fallbackConfig);
+
+        using (var sp = fallbackServices.BuildServiceProvider())
+        {
+            var diagnostics = sp.GetRequiredService<TemporalAuthConfigDiagnostics>();
+            Assert.Equal("TEMPORAL_TOKEN_URL", diagnostics.TokenUrlSourceKey);
+            Assert.True(diagnostics.TokenUrlUsedFallback);
+            Assert.Equal("TEMPORAL_CLIENT_ID", diagnostics.ClientIdSourceKey);
+            Assert.True(diagnostics.ClientIdUsedFallback);
+            Assert.Equal("TEMPORAL_AUTH_CLIENT_SECRET", diagnostics.ClientSecretSourceKey);
+            Assert.True(diagnostics.ClientSecretUsedFallback);
+            Assert.True(diagnostics.ClientSecretPresent);
+        }
+    }
+
+    [Fact]
+    public async Task TemporalStartupDiagnosticsService_LogsSourceKeysAndPresenceWithoutLeakingSecret_AndWarnsOnFallback()
+    {
+        const string sentinelSecret = "super-secret-do-not-log-99999";
+        var logger = new CapturingLogger<TemporalStartupDiagnosticsService>();
+
+        var options = Options.Create(new TemporalOptions
+        {
+            Enabled = true,
+            Address = "localhost:7233",
+            Namespace = "homelab-manager",
+            TaskQueue = "homelab-manager-tasks",
+            Auth = new TemporalAuthOptions
+            {
+                Enabled = true,
+                TokenUrl = "https://auth.homelab.local/token",
+                ClientId = "svc-client",
+                ClientSecret = sentinelSecret
+            }
+        });
+
+        var fallbackDiagnostics = new TemporalAuthConfigDiagnostics(
+            TokenUrlSourceKey: "Temporal:Auth:TokenUrl",
+            TokenUrlUsedFallback: false,
+            ClientIdSourceKey: "Temporal:Auth:ClientId",
+            ClientIdUsedFallback: false,
+            ClientSecretSourceKey: "TEMPORAL_AUTH_CLIENT_SECRET",
+            ClientSecretUsedFallback: true,
+            ClientSecretPresent: true);
+
+        var service = new TemporalStartupDiagnosticsService(
+            options,
+            logger,
+            tokenProvider: null,
+            client: null,
+            authDiagnostics: fallbackDiagnostics);
+
+        await service.StartAsync(CancellationToken.None);
+
+        Assert.DoesNotContain(logger.Entries, e => e.Message.Contains(sentinelSecret, StringComparison.Ordinal));
+        Assert.DoesNotContain(logger.Entries, e => e.Message.Contains(sentinelSecret.Length.ToString(), StringComparison.Ordinal));
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Information && e.Message.Contains("TokenUrl Source") && e.Message.Contains("Temporal:Auth:TokenUrl"));
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Information && e.Message.Contains("ClientId Source") && e.Message.Contains("Temporal:Auth:ClientId"));
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Information && e.Message.Contains("present (non-empty)") && e.Message.Contains("TEMPORAL_AUTH_CLIENT_SECRET"));
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains("TEMPORAL_AUTH_CLIENT_SECRET"));
+
+        // Missing secret case emits warning and reports missing/empty
+        var missingLogger = new CapturingLogger<TemporalStartupDiagnosticsService>();
+        var missingDiagnostics = new TemporalAuthConfigDiagnostics(
+            TokenUrlSourceKey: "Temporal:Auth:TokenUrl",
+            TokenUrlUsedFallback: false,
+            ClientIdSourceKey: "Temporal:Auth:ClientId",
+            ClientIdUsedFallback: false,
+            ClientSecretSourceKey: null,
+            ClientSecretUsedFallback: false,
+            ClientSecretPresent: false);
+
+        var missingService = new TemporalStartupDiagnosticsService(
+            options,
+            missingLogger,
+            tokenProvider: null,
+            client: null,
+            authDiagnostics: missingDiagnostics);
+
+        await missingService.StartAsync(CancellationToken.None);
+
+        Assert.Contains(missingLogger.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains("Temporal:Auth:ClientSecret"));
+        Assert.Contains(missingLogger.Entries, e => e.Level == LogLevel.Information && e.Message.Contains("missing/empty"));
     }
 }

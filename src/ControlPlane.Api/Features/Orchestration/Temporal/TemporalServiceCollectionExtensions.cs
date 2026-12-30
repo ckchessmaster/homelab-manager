@@ -4,6 +4,7 @@ using Temporalio.Client;
 using Temporalio.Extensions.Hosting;
 using Temporalio.Workflows;
 using ControlPlane.Api.Features.Orchestration.Temporal.Activities;
+using ControlPlane.Api.Features.Orchestration.Temporal.Auth;
 using ControlPlane.Api.Features.Orchestration.Temporal.Scheduling;
 using ControlPlane.Api.Features.Orchestration.Temporal.Workflows;
 
@@ -30,42 +31,43 @@ public static class TemporalServiceCollectionExtensions
             return services;
         }
 
-        // Fall back to common environment variables if not bound via section
-        if (string.IsNullOrWhiteSpace(options.Auth.ClientSecret))
-        {
-            options.Auth.ClientSecret = configuration["Temporal__Auth__ClientSecret"]
-                ?? configuration["client-secret"]
-                ?? configuration["clientSecret"]
-                ?? configuration["client_secret"]
-                ?? configuration["temporal-client-secret"]
-                ?? configuration["TEMPORAL_CLIENT_SECRET"]
-                ?? configuration["TEMPORAL_AUTH_CLIENT_SECRET"]
-                ?? string.Empty;
-        }
+        var clientSecretResult = ResolveAuthSetting(
+            configuration,
+            "Temporal:Auth:ClientSecret",
+            options.Auth.ClientSecret,
+            "Temporal__Auth__ClientSecret",
+            "temporal-client-secret",
+            "TEMPORAL_CLIENT_SECRET",
+            "TEMPORAL_AUTH_CLIENT_SECRET");
 
-        if (string.IsNullOrWhiteSpace(options.Auth.ClientId))
-        {
-            options.Auth.ClientId = configuration["Temporal__Auth__ClientId"]
-                ?? configuration["client-id"]
-                ?? configuration["clientId"]
-                ?? configuration["temporal-client-id"]
-                ?? configuration["TEMPORAL_CLIENT_ID"]
-                ?? string.Empty;
-        }
+        var clientIdResult = ResolveAuthSetting(
+            configuration,
+            "Temporal:Auth:ClientId",
+            options.Auth.ClientId,
+            "Temporal__Auth__ClientId",
+            "temporal-client-id",
+            "TEMPORAL_CLIENT_ID");
 
-        if (string.IsNullOrWhiteSpace(options.Auth.TokenUrl))
-        {
-            options.Auth.TokenUrl = configuration["Temporal__Auth__TokenUrl"]
-                ?? configuration["token-url"]
-                ?? configuration["tokenUrl"]
-                ?? configuration["temporal-token-url"]
-                ?? configuration["TEMPORAL_TOKEN_URL"]
-                ?? string.Empty;
-        }
+        var tokenUrlResult = ResolveAuthSetting(
+            configuration,
+            "Temporal:Auth:TokenUrl",
+            options.Auth.TokenUrl,
+            "Temporal__Auth__TokenUrl",
+            "temporal-token-url",
+            "TEMPORAL_TOKEN_URL");
 
-        options.Auth.ClientId = (options.Auth.ClientId ?? string.Empty).Trim();
-        options.Auth.ClientSecret = (options.Auth.ClientSecret ?? string.Empty).Trim();
-        options.Auth.TokenUrl = (options.Auth.TokenUrl ?? string.Empty).Trim();
+        options.Auth.ClientSecret = clientSecretResult.Value;
+        options.Auth.ClientId = clientIdResult.Value;
+        options.Auth.TokenUrl = tokenUrlResult.Value;
+
+        var authDiagnostics = new TemporalAuthConfigDiagnostics(
+            TokenUrlSourceKey: tokenUrlResult.SourceKey,
+            TokenUrlUsedFallback: tokenUrlResult.UsedFallback,
+            ClientIdSourceKey: clientIdResult.SourceKey,
+            ClientIdUsedFallback: clientIdResult.UsedFallback,
+            ClientSecretSourceKey: clientSecretResult.SourceKey,
+            ClientSecretUsedFallback: clientSecretResult.UsedFallback,
+            ClientSecretPresent: !string.IsNullOrWhiteSpace(clientSecretResult.Value));
 
         services.Configure<TemporalOptions>(opts =>
         {
@@ -120,8 +122,10 @@ public static class TemporalServiceCollectionExtensions
         // Register OAuth2 M2M Auth services if enabled
         if (options.Auth.Enabled)
         {
-            services.AddHttpClient<ControlPlane.Api.Features.Orchestration.Temporal.Auth.ITemporalTokenProvider, ControlPlane.Api.Features.Orchestration.Temporal.Auth.TemporalOAuth2TokenProvider>();
-            services.AddHostedService<ControlPlane.Api.Features.Orchestration.Temporal.Auth.TemporalTokenRefreshService>();
+            services.AddHttpClient(TemporalOAuth2TokenProvider.HttpClientName);
+            services.AddSingleton<ITemporalTokenProvider, TemporalOAuth2TokenProvider>();
+            services.AddSingleton(authDiagnostics);
+            services.AddHostedService<TemporalTokenRefreshService>();
         }
 
         services.AddTemporalClient(clientOptions =>
@@ -165,6 +169,29 @@ public static class TemporalServiceCollectionExtensions
         services.AddHostedService<TemporalOrphanReconciliationWorker>();
 
         return services;
+    }
+
+    private static (string Value, string? SourceKey, bool UsedFallback) ResolveAuthSetting(
+        IConfiguration configuration,
+        string sectionKey,
+        string? sectionValue,
+        params string[] fallbackKeys)
+    {
+        if (!string.IsNullOrWhiteSpace(sectionValue))
+        {
+            return (sectionValue.Trim(), sectionKey, false);
+        }
+
+        foreach (var key in fallbackKeys)
+        {
+            var candidate = configuration[key];
+            if (!string.IsNullOrWhiteSpace(candidate))
+            {
+                return (candidate.Trim(), key, true);
+            }
+        }
+
+        return (string.Empty, null, false);
     }
 }
 
