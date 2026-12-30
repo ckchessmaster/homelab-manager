@@ -81,7 +81,9 @@ builder.Services.AddScoped<IHostCorrelationService, HostCorrelationService>();
 builder.Services.Configure<AgentBinarySyncOptions>(builder.Configuration.GetSection(AgentBinarySyncOptions.SectionName));
 builder.Services.AddSingleton<AgentBinaryService>();
 builder.Services.AddSingleton<IAgentBinarySyncService, AgentBinarySyncService>();
-builder.Services.AddHostedService<AgentBinaryBackgroundService>();
+// NOTE: Agent binary sync is owned by the Temporal schedule (RecurringSyncActivities) when
+// Temporal is enabled and by TemporalFallbackWorker when it is disabled (see #35). Do not
+// re-register AgentBinaryBackgroundService here — it would duplicate the sync loop in both modes.
 builder.Services.AddScoped<IOrchestrationSettingsService, OrchestrationSettingsService>();
 builder.Services.AddScoped<MassAgentUpdateService>();
 builder.Services.AddScoped<ProxmoxProbeService>();

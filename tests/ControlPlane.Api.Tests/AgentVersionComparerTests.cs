@@ -15,6 +15,13 @@ public class AgentVersionComparerTests
     [InlineData("1.17.15", "1.17.15-rc.1", 1)]
     [InlineData("1.17.15-alpha.2", "1.17.15-alpha.10", -1)]
     [InlineData("1.17.15+build.1", "1.17.15+build.2", 0)]
+    // 4th segment (revision) must participate in ordering, not be discarded.
+    [InlineData("1.2.3.1", "1.2.3.2", -1)]
+    [InlineData("1.2.3.2", "1.2.3.1", 1)]
+    [InlineData("1.2.3.10", "1.2.3.9", 1)]
+    [InlineData("1.2.3", "1.2.3.0", 0)]
+    [InlineData("1.2.3.1", "1.2.3", 1)]
+    [InlineData("1.2.3.1-rc.1", "1.2.3.2", -1)]
     public void Compare_ReturnsExpectedOrdering(string left, string right, int expectedSign)
     {
         var result = AgentVersionComparer.Compare(left, right);
@@ -37,6 +44,8 @@ public class AgentVersionComparerTests
     [InlineData("1.13.1", "1.17.11", false)]
     [InlineData("1.17.11", "1.17.11", false)]
     [InlineData(null, "1.17.11", false)]
+    [InlineData("1.17.11.2", "1.17.11.1", true)]
+    [InlineData("1.17.11.1", "1.17.11.2", false)]
     public void IsStrictlyNewer_EnforcesUpgradeOnly(string? candidate, string? current, bool expected)
     {
         Assert.Equal(expected, AgentVersionComparer.IsStrictlyNewer(candidate, current));

@@ -5,7 +5,11 @@ namespace ControlPlane.Api.Features.Agents;
 /// </summary>
 public static class AgentVersionComparer
 {
-    public readonly record struct SemVersion(int Major, int Minor, int Patch, string? Prerelease);
+    /// <summary>
+    /// Parsed version. <see cref="Revision"/> carries an optional 4th numeric segment
+    /// (0 when absent) and participates in ordering so 1.2.3.1 &lt; 1.2.3.2 instead of comparing equal.
+    /// </summary>
+    public readonly record struct SemVersion(int Major, int Minor, int Patch, int Revision, string? Prerelease);
 
     public static bool TryParse(string? raw, out SemVersion version)
     {
@@ -53,12 +57,16 @@ public static class AgentVersionComparer
             return false;
         }
 
-        if (parts.Length == 4 && (!int.TryParse(parts[3], out var rev) || rev < 0))
+        var revision = 0;
+        if (parts.Length == 4)
         {
-            return false;
+            if (!int.TryParse(parts[3], out revision) || revision < 0)
+            {
+                return false;
+            }
         }
 
-        version = new SemVersion(major, minor, patch, prerelease);
+        version = new SemVersion(major, minor, patch, revision, prerelease);
         return true;
     }
 
@@ -80,6 +88,9 @@ public static class AgentVersionComparer
         if (cmp != 0) return cmp;
 
         cmp = l.Patch.CompareTo(r.Patch);
+        if (cmp != 0) return cmp;
+
+        cmp = l.Revision.CompareTo(r.Revision);
         if (cmp != 0) return cmp;
 
         // Per SemVer 2.0.0: a version with prerelease has lower precedence than one without.

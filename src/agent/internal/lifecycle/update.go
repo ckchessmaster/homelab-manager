@@ -232,6 +232,7 @@ type semVersion struct {
 	major      int
 	minor      int
 	patch      int
+	revision   int // optional 4th numeric segment (0 when absent); participates in ordering
 	prerelease string
 }
 
@@ -270,12 +271,15 @@ func parseSemver(raw string) (semVersion, bool) {
 	if err != nil || patch < 0 {
 		return semVersion{}, false
 	}
+	revision := 0
 	if len(parts) == 4 {
-		if rev, err := strconv.Atoi(parts[3]); err != nil || rev < 0 {
+		rev, err := strconv.Atoi(parts[3])
+		if err != nil || rev < 0 {
 			return semVersion{}, false
 		}
+		revision = rev
 	}
-	return semVersion{major: major, minor: minor, patch: patch, prerelease: prerelease}, true
+	return semVersion{major: major, minor: minor, patch: patch, revision: revision, prerelease: prerelease}, true
 }
 
 // compareSemver returns (-1, true) if a < b, (0, true) if a == b, (1, true) if a > b,
@@ -303,6 +307,12 @@ func compareSemver(a, b string) (int, bool) {
 	}
 	if la.patch != rb.patch {
 		if la.patch < rb.patch {
+			return -1, true
+		}
+		return 1, true
+	}
+	if la.revision != rb.revision {
+		if la.revision < rb.revision {
 			return -1, true
 		}
 		return 1, true

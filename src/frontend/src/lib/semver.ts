@@ -2,6 +2,8 @@ interface SemVersion {
   major: number
   minor: number
   patch: number
+  /** Optional 4th numeric segment (0 when absent); participates in ordering. */
+  revision: number
   prerelease: string | null
 }
 
@@ -36,6 +38,7 @@ function parseSemver(raw?: string | null): SemVersion | null {
     major: nums[0],
     minor: nums[1],
     patch: nums[2],
+    revision: nums[3] ?? 0,
     prerelease,
   }
 }
@@ -52,6 +55,7 @@ export function compareSemver(a: string, b: string): number | null {
   if (la.major !== rb.major) return la.major < rb.major ? -1 : 1
   if (la.minor !== rb.minor) return la.minor < rb.minor ? -1 : 1
   if (la.patch !== rb.patch) return la.patch < rb.patch ? -1 : 1
+  if (la.revision !== rb.revision) return la.revision < rb.revision ? -1 : 1
 
   if (la.prerelease === null && rb.prerelease === null) return 0
   if (la.prerelease === null) return 1
