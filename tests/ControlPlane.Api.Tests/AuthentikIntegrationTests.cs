@@ -722,6 +722,64 @@ public class AuthentikIntegrationTests
     }
 
     [Fact]
+    public async Task SyncNow_RepeatedSyncs_RefreshCacheWithoutDuplicateKeyFailure()
+    {
+        // Regression: the apps-cache refresh used to RemoveRange(existing) and re-Add the
+        // same AppSlug primary keys in one change tracker before SaveChanges. EF Core
+        // throws InvalidOperationException (duplicate tracked key) on every sync after
+        // the first, which permanently degraded syncs to error snapshots and skipped
+        // drift correlation + retention. The deletions must be committed first.
+        var (db, path) = CreateSqliteDb(d => d.AuthentikConfigs.Add(SeedConfig()));
+
+        try
+        {
+            var readClient = new StubReadClient
+            {
+                Applications = [new AuthentikApplicationRaw("1", "Homelab Manager", "homelab-manager", 10, "https://manage.example.com", null, null)],
+                OAuth2Providers =
+                [
+                    new AuthentikOAuth2ProviderRaw(10, "Homelab Manager OIDC", "client-1", "confidential",
+                        [new AuthentikRedirectUriItem("https://manage.example.com/oauth2/callback")], null, null)
+                ]
+            };
+            var drift = new StubDriftCorrelation();
+            var service = new AuthentikSyncService(
+                db,
+                readClient,
+                new StubEncryption(),
+                drift,
+                ConfigWith(),
+                NullLogger<AuthentikSyncService>.Instance);
+
+            var first = await service.SyncNowAsync();
+            Assert.True(first.Status == "ok", $"first sync failed: {first.ErrorMessage}");
+
+            var second = await service.SyncNowAsync();
+            Assert.True(second.Status == "ok", $"second sync failed: {second.ErrorMessage}");
+
+            var third = await service.SyncNowAsync();
+            Assert.True(third.Status == "ok", $"third sync failed: {third.ErrorMessage}");
+
+            // Drift correlation must run on every sync, not just the first.
+            Assert.Equal(3, drift.Calls);
+
+            // Cache is fully refreshed (no duplicates, no stale rows).
+            var cached = await db.AuthentikAppsCache.AsNoTracking().ToListAsync();
+            var row = Assert.Single(cached);
+            Assert.Equal("homelab-manager", row.AppSlug);
+            Assert.Equal("client-1", row.ClientId);
+
+            // All three snapshots were retained.
+            Assert.Equal(3, await db.AuthentikSnapshots.CountAsync());
+        }
+        finally
+        {
+            await db.DisposeAsync();
+            if (File.Exists(path)) { try { File.Delete(path); } catch { } }
+        }
+    }
+
+    [Fact]
     public async Task EnsureSelfProtectedRule_CaseInsensitiveDedup_NormalizesSlug()
     {
         var (db, path) = CreateSqliteDb(d =>

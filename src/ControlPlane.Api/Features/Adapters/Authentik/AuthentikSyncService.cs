@@ -128,9 +128,17 @@ public class AuthentikSyncService : IAuthentikSyncService
             _db.AuthentikSnapshots.Add(snapshot);
             await _db.SaveChangesAsync(ct);
 
-            // Refresh apps cache
+            // Refresh apps cache. AppSlug is the primary key: the stale rows must be
+            // DELETED AND SAVED before the refreshed rows are added back, otherwise EF
+            // Core throws a duplicate-tracked-key InvalidOperationException on every
+            // sync after the first (the deleted rows still occupy their key values in
+            // the change tracker until SaveChanges completes).
             var existingCache = await _db.AuthentikAppsCache.ToListAsync(ct);
-            _db.AuthentikAppsCache.RemoveRange(existingCache);
+            if (existingCache.Count > 0)
+            {
+                _db.AuthentikAppsCache.RemoveRange(existingCache);
+                await _db.SaveChangesAsync(ct);
+            }
 
             var bindingsByTarget = bindingsTask.Result
                 .Where(b => !string.IsNullOrEmpty(b.Target) && !string.IsNullOrEmpty(b.Group))
