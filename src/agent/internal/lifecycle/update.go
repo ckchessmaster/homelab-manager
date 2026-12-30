@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -42,11 +44,18 @@ func PerformSelfUpdate(
 	nodeID string,
 	downloadURL string,
 	targetVersion string,
+	currentVersion string,
 	token string,
 	insecure bool,
 	writeJSON func(interface{}) error,
 ) error {
-	log.Printf("[Agent] Self-update initiated for Job %s (Target: %s, URL: %s)...", jobID, targetVersion, downloadURL)
+	log.Printf("[Agent] Self-update initiated for Job %s (Current: %s, Target: %s, URL: %s)...", jobID, currentVersion, targetVersion, downloadURL)
+
+	// Hard-block downgrades and same-version reinstalls before any network request.
+	if cmp, ok := compareSemver(currentVersion, targetVersion); ok && cmp >= 0 {
+		msg := fmt.Sprintf("refusing to downgrade or reinstall: current v%s >= target v%s", strings.TrimPrefix(strings.TrimSpace(currentVersion), "v"), strings.TrimPrefix(strings.TrimSpace(targetVersion), "v"))
+		return failUpdate(writeJSON, nodeID, jobID, targetVersion, fmt.Errorf("%s", msg))
+	}
 
 	_ = writeJSON(UpdateCommencingMessage{
 		Type:          "UPDATE_COMMENCING",
@@ -217,4 +226,131 @@ func failUpdate(writeJSON func(interface{}) error, nodeID, jobID, targetVersion 
 		Timestamp:     time.Now().UTC().Format(time.RFC3339),
 	})
 	return err
+}
+
+type semVersion struct {
+	major      int
+	minor      int
+	patch      int
+	prerelease string
+}
+
+func parseSemver(raw string) (semVersion, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return semVersion{}, false
+	}
+	if strings.HasPrefix(s, "v") || strings.HasPrefix(s, "V") {
+		s = s[1:]
+	}
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
+	}
+	var prerelease string
+	if idx := strings.IndexByte(s, '-'); idx >= 0 {
+		prerelease = s[idx+1:]
+		if prerelease == "" {
+			return semVersion{}, false
+		}
+		s = s[:idx]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) < 3 || len(parts) > 4 {
+		return semVersion{}, false
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil || major < 0 {
+		return semVersion{}, false
+	}
+	minor, err := strconv.Atoi(parts[1])
+	if err != nil || minor < 0 {
+		return semVersion{}, false
+	}
+	patch, err := strconv.Atoi(parts[2])
+	if err != nil || patch < 0 {
+		return semVersion{}, false
+	}
+	if len(parts) == 4 {
+		if rev, err := strconv.Atoi(parts[3]); err != nil || rev < 0 {
+			return semVersion{}, false
+		}
+	}
+	return semVersion{major: major, minor: minor, patch: patch, prerelease: prerelease}, true
+}
+
+// compareSemver returns (-1, true) if a < b, (0, true) if a == b, (1, true) if a > b,
+// or (0, false) if either string is not valid SemVer.
+func compareSemver(a, b string) (int, bool) {
+	la, ok := parseSemver(a)
+	if !ok {
+		return 0, false
+	}
+	rb, ok := parseSemver(b)
+	if !ok {
+		return 0, false
+	}
+	if la.major != rb.major {
+		if la.major < rb.major {
+			return -1, true
+		}
+		return 1, true
+	}
+	if la.minor != rb.minor {
+		if la.minor < rb.minor {
+			return -1, true
+		}
+		return 1, true
+	}
+	if la.patch != rb.patch {
+		if la.patch < rb.patch {
+			return -1, true
+		}
+		return 1, true
+	}
+	if la.prerelease == "" && rb.prerelease == "" {
+		return 0, true
+	}
+	if la.prerelease == "" {
+		return 1, true
+	}
+	if rb.prerelease == "" {
+		return -1, true
+	}
+	lIds := strings.Split(la.prerelease, ".")
+	rIds := strings.Split(rb.prerelease, ".")
+	n := len(lIds)
+	if len(rIds) < n {
+		n = len(rIds)
+	}
+	for i := 0; i < n; i++ {
+		lNum, lErr := strconv.ParseInt(lIds[i], 10, 64)
+		rNum, rErr := strconv.ParseInt(rIds[i], 10, 64)
+		switch {
+		case lErr == nil && rErr == nil:
+			if lNum != rNum {
+				if lNum < rNum {
+					return -1, true
+				}
+				return 1, true
+			}
+		case lErr == nil:
+			return -1, true
+		case rErr == nil:
+			return 1, true
+		default:
+			if lIds[i] != rIds[i] {
+				if lIds[i] < rIds[i] {
+					return -1, true
+				}
+				return 1, true
+			}
+		}
+	}
+	if len(lIds) < len(rIds) {
+		return -1, true
+	}
+	if len(lIds) > len(rIds) {
+		return 1, true
+	}
+	return 0, true
 }

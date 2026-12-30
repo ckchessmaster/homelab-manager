@@ -1,5 +1,6 @@
 import { Server, Box, Layers, AlertTriangle, ArrowUpCircle, Cpu, Network, Shield, Router, Wifi, CheckCircle, AlertCircle, Clock } from 'lucide-react'
 import { Badge } from '../../components/ui/badge'
+import { isNewerVersion } from '../../lib/semver'
 import type { AgentState, HardwareHealthStatus, WindowsLicenseSummary } from '../../api/hosts'
 
 export function TargetTypeBadge({ type }: { type: string }) {
@@ -122,7 +123,7 @@ export function AgentStatusBadge({
   targetVersion,
 }: {
   agent: AgentState
-  targetVersion?: string
+  targetVersion?: string | null
 }) {
   if (!agent.installed) {
     return (
@@ -133,11 +134,7 @@ export function AgentStatusBadge({
   }
 
   const isOnline = checkIsOnline(agent)
-  const isOutdated = Boolean(
-    targetVersion &&
-    agent.version &&
-    agent.version.replace(/^v/, '') !== targetVersion.replace(/^v/, '')
-  )
+  const isOutdated = isNewerVersion(targetVersion, agent.version)
 
   if (isOnline) {
     return (

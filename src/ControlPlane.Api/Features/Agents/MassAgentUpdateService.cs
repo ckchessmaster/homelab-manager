@@ -32,37 +32,43 @@ public class MassAgentUpdateService
 
     public async Task<AgentVersionInfoDto> GetVersionInfoAsync(CancellationToken ct = default)
     {
-        var targetVersion = _binaryService.GetTargetVersion();
+        var targetVersion = _binaryService.GetSyncedTargetVersion();
+        var supportedArchitectures = _binaryService.GetAvailableArchitectures();
+        var binariesAvailable = !string.IsNullOrWhiteSpace(targetVersion) && supportedArchitectures.Count > 0;
         var hosts = await _db.Hosts.AsNoTracking().Where(h => h.Agent.Installed).ToListAsync(ct);
 
         var outdatedList = new List<OutdatedHostSummaryDto>();
         var onlineOutdatedCount = 0;
 
-        foreach (var host in hosts)
+        if (binariesAvailable)
         {
-            var isOutdated = IsAgentOutdated(host.Agent.Version, targetVersion);
-
-            if (isOutdated)
+            foreach (var host in hosts)
             {
-                var isOnline = _connectionManager.IsOnline(host.Id);
-                if (isOnline) onlineOutdatedCount++;
+                var isOutdated = IsAgentOutdated(host.Agent.Version, targetVersion);
 
-                outdatedList.Add(new OutdatedHostSummaryDto(
-                    host.Id,
-                    host.Hostname,
-                    host.Agent.Version ?? "unknown",
-                    isOnline
-                ));
+                if (isOutdated)
+                {
+                    var isOnline = _connectionManager.IsOnline(host.Id);
+                    if (isOnline) onlineOutdatedCount++;
+
+                    outdatedList.Add(new OutdatedHostSummaryDto(
+                        host.Id,
+                        host.Hostname,
+                        host.Agent.Version ?? "unknown",
+                        isOnline
+                    ));
+                }
             }
         }
 
         return new AgentVersionInfoDto(
-            ServerVersion: targetVersion,
-            SupportedArchitectures: _binaryService.GetAvailableArchitectures(),
+            ServerVersion: binariesAvailable ? targetVersion : null,
+            SupportedArchitectures: supportedArchitectures,
             TotalInstalledAgents: hosts.Count,
             OutdatedAgentsCount: outdatedList.Count,
             OnlineOutdatedCount: onlineOutdatedCount,
-            OutdatedHosts: outdatedList
+            OutdatedHosts: outdatedList,
+            BinariesAvailable: binariesAvailable
         );
     }
 
@@ -71,8 +77,23 @@ public class MassAgentUpdateService
         string serverBaseUrl,
         CancellationToken ct = default)
     {
-        var targetVersion = _binaryService.GetTargetVersion();
+        var targetVersion = _binaryService.GetSyncedTargetVersion();
+        var availableArchs = _binaryService.GetAvailableArchitectures();
         var batchId = Guid.NewGuid();
+
+        if (string.IsNullOrWhiteSpace(targetVersion) || availableArchs.Count == 0)
+        {
+            _logger.LogWarning("Mass agent update batch {BatchId} rejected: agent binaries are not synced on this server.", batchId);
+            return new MassUpdateBatchResult(
+                BatchId: batchId,
+                TotalTargeted: 0,
+                DispatchedCount: 0,
+                SkippedOfflineCount: 0,
+                Details: new List<HostUpdateStatusDto>(),
+                BinariesUnavailable: true,
+                ErrorMessage: "Agent binaries are not synced yet. Sync binaries in Settings before dispatching updates."
+            );
+        }
 
         _logger.LogInformation("Initiating mass agent update batch {BatchId} to version {TargetVersion}...", batchId, targetVersion);
 
@@ -115,6 +136,32 @@ public class MassAgentUpdateService
                 : (host.OsFamily?.Contains("windows", StringComparison.OrdinalIgnoreCase) ?? false)
                     ? "windows-amd64"
                     : "linux-amd64";
+
+            if (_binaryService.GetBinaryPath(arch) == null)
+            {
+                details.Add(new HostUpdateStatusDto(
+                    host.Id,
+                    host.Hostname,
+                    host.Agent.Version ?? "unknown",
+                    targetVersion,
+                    "SkippedMissingBinary",
+                    $"Agent binary for '{arch}' is not available on this server. Sync binaries in Settings."
+                ));
+                continue;
+            }
+
+            if (!IsAgentOutdated(host.Agent.Version, targetVersion))
+            {
+                details.Add(new HostUpdateStatusDto(
+                    host.Id,
+                    host.Hostname,
+                    host.Agent.Version ?? "unknown",
+                    targetVersion,
+                    "SkippedNotNewer",
+                    $"Agent v{host.Agent.Version?.TrimStart('v', 'V') ?? "unknown"} is already at or newer than target v{targetVersion}; downgrades are blocked."
+                ));
+                continue;
+            }
 
             var session = _connectionManager.GetSession(host.Id);
             string effectiveBaseUrl;
@@ -196,17 +243,20 @@ public class MassAgentUpdateService
         return result;
     }
 
-    public static bool IsAgentOutdated(string? agentVersion, string targetVersion)
+    public static bool IsAgentOutdated(string? agentVersion, string? targetVersion)
     {
+        if (string.IsNullOrWhiteSpace(targetVersion))
+        {
+            return false;
+        }
+
         if (string.IsNullOrWhiteSpace(agentVersion))
         {
             return true;
         }
 
-        return !string.Equals(
-            agentVersion.Trim().TrimStart('v', 'V'),
-            targetVersion.Trim().TrimStart('v', 'V'),
-            StringComparison.OrdinalIgnoreCase);
+        var cmp = AgentVersionComparer.Compare(agentVersion, targetVersion);
+        return cmp.HasValue && cmp.Value < 0;
     }
 
     public static string ResolveLanAddress(string defaultUrl, IConfiguration? config = null)
@@ -261,16 +311,19 @@ public record MassUpdateBatchResult(
     int TotalTargeted,
     int DispatchedCount,
     int SkippedOfflineCount,
-    List<HostUpdateStatusDto> Details
+    List<HostUpdateStatusDto> Details,
+    bool BinariesUnavailable = false,
+    string? ErrorMessage = null
 );
 
 public record AgentVersionInfoDto(
-    string ServerVersion,
+    string? ServerVersion,
     IReadOnlyList<string> SupportedArchitectures,
     int TotalInstalledAgents,
     int OutdatedAgentsCount,
     int OnlineOutdatedCount,
-    List<OutdatedHostSummaryDto> OutdatedHosts
+    List<OutdatedHostSummaryDto> OutdatedHosts,
+    bool BinariesAvailable = false
 );
 
 public record OutdatedHostSummaryDto(

@@ -42,7 +42,11 @@ export function MassAgentUpdateModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
   const outdatedHosts = versionInfo?.outdatedHosts ?? []
-  const serverVersion = versionInfo?.serverVersion ?? '1.1.0'
+  const serverVersion = versionInfo?.serverVersion ?? null
+  const binariesUnavailable =
+    !serverVersion ||
+    versionInfo?.binariesAvailable === false ||
+    (versionInfo?.supportedArchitectures?.length ?? 0) === 0
 
   const toggleSelectHost = (hostId: string) => {
     setUseAllOutdated(false)
@@ -109,7 +113,9 @@ export function MassAgentUpdateModal({
           <div>
             <DialogTitle>Mass Agent In-Band Update</DialogTitle>
             <p className="text-xs text-zinc-400 mt-0.5">
-              Upgrade daemon to v{serverVersion} across online compute nodes without re-adoption
+              {serverVersion
+                ? `Upgrade daemon to v${serverVersion} across online compute nodes without re-adoption`
+                : 'Upgrade daemon across online compute nodes without re-adoption'}
             </p>
           </div>
         </div>
@@ -123,11 +129,24 @@ export function MassAgentUpdateModal({
           </div>
         )}
 
+        {binariesUnavailable && (
+          <div className="p-3 bg-amber-950/40 border border-amber-800/50 rounded-lg text-xs text-amber-300 flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <span>
+              Agent binaries are not synced on the server yet. Go to Settings → Agent Binaries to sync before dispatching updates.
+            </span>
+          </div>
+        )}
+
         {/* Status Metrics Banner */}
         <div className="grid grid-cols-3 gap-3">
           <div className="p-3 bg-zinc-900/60 border border-zinc-800/80 rounded-xl">
             <span className="text-[11px] text-zinc-500 font-medium block">Target Version</span>
-            <span className="text-base font-bold text-sky-400 font-mono">v{serverVersion}</span>
+            {serverVersion ? (
+              <span className="text-base font-bold text-sky-400 font-mono">v{serverVersion}</span>
+            ) : (
+              <span className="text-base font-bold text-zinc-500">Unavailable</span>
+            )}
           </div>
           <div className="p-3 bg-zinc-900/60 border border-zinc-800/80 rounded-xl">
             <span className="text-[11px] text-zinc-500 font-medium block">Outdated Agents</span>
@@ -187,6 +206,16 @@ export function MassAgentUpdateModal({
                         Offline
                       </span>
                     )}
+                    {item.status === 'SkippedMissingBinary' && (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-amber-300 bg-amber-950/60 px-2 py-0.5 rounded-full border border-amber-700/50">
+                        Binary Missing
+                      </span>
+                    )}
+                    {item.status === 'SkippedNotNewer' && (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-zinc-300 bg-zinc-800/60 px-2 py-0.5 rounded-full border border-zinc-700/50">
+                        Blocked (Not Newer)
+                      </span>
+                    )}
                     {item.status === 'Failed' && (
                       <span className="inline-flex items-center gap-1 text-[11px] text-rose-300 bg-rose-950/60 px-2 py-0.5 rounded-full border border-rose-700/50">
                         <XCircle className="w-3 h-3 text-rose-400" />
@@ -235,7 +264,9 @@ export function MassAgentUpdateModal({
                 <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto" />
                 <p className="text-xs font-medium text-zinc-300">All agent daemons are up-to-date!</p>
                 <p className="text-[11px] text-zinc-500">
-                  Every monitored host is already running version v{serverVersion}.
+                  {serverVersion
+                    ? `Every monitored host is already running version v${serverVersion} or newer.`
+                    : 'Sync agent binaries in Settings to check for available updates.'}
                 </p>
               </div>
             ) : (
@@ -307,7 +338,13 @@ export function MassAgentUpdateModal({
                 variant="primary"
                 size="sm"
                 onClick={handleTriggerUpdate}
-                disabled={massUpdateMutation.isPending || (versionInfo?.onlineOutdatedCount ?? 0) === 0}
+                disabled={
+                  massUpdateMutation.isPending ||
+                  binariesUnavailable ||
+                  (useAllOutdated
+                    ? (versionInfo?.onlineOutdatedCount ?? 0) === 0
+                    : selectedHostIds.size === 0)
+                }
                 className="gap-1.5 bg-sky-600 hover:bg-sky-500 text-white border-sky-500"
               >
                 {massUpdateMutation.isPending ? (

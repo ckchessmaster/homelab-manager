@@ -133,6 +133,17 @@ public static class AgentManagementEndpoints
 
             var serverBaseUrl = $"{scheme}://{host}";
             var result = await service.TriggerMassUpdateAsync(request, serverBaseUrl, ct);
+            if (result.BinariesUnavailable)
+            {
+                return Results.Conflict(new { message = result.ErrorMessage ?? "Agent binaries are not synced yet. Sync binaries in Settings before dispatching updates." });
+            }
+
+            var onlineDetails = result.Details.Where(d => d.Status != "SkippedOffline").ToList();
+            if (result.DispatchedCount == 0 && onlineDetails.Count > 0 && onlineDetails.All(d => d.Status == "SkippedMissingBinary"))
+            {
+                return Results.Conflict(new { message = "Required agent binaries are missing on this server. Sync binaries in Settings before dispatching updates.", details = result.Details });
+            }
+
             return Results.Accepted($"/api/v1/agents/mass-update/{result.BatchId}", result);
         });
 

@@ -602,7 +602,7 @@ func runAgentSession(
 					}
 					go func(envelope UpdateEnvelope) {
 						log.Printf("[Agent] Handling CMD_SELF_UPDATE for Job %s (Target: %s)", envelope.JobID, envelope.TargetVersion)
-						_ = lifecycle.PerformSelfUpdate(ctx, envelope.JobID, cfg.NodeID, envelope.DownloadURL, envelope.TargetVersion, cfg.Token, cfg.Insecure, writeJSON)
+						_ = lifecycle.PerformSelfUpdate(ctx, envelope.JobID, cfg.NodeID, envelope.DownloadURL, envelope.TargetVersion, Version, cfg.Token, cfg.Insecure, writeJSON)
 					}(updateEnv)
 				}
 			} else if base.Type == "CMD_HARDWARE_SCAN" {

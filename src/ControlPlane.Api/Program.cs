@@ -81,6 +81,7 @@ builder.Services.AddScoped<IHostCorrelationService, HostCorrelationService>();
 builder.Services.Configure<AgentBinarySyncOptions>(builder.Configuration.GetSection(AgentBinarySyncOptions.SectionName));
 builder.Services.AddSingleton<AgentBinaryService>();
 builder.Services.AddSingleton<IAgentBinarySyncService, AgentBinarySyncService>();
+builder.Services.AddHostedService<AgentBinaryBackgroundService>();
 builder.Services.AddScoped<IOrchestrationSettingsService, OrchestrationSettingsService>();
 builder.Services.AddScoped<MassAgentUpdateService>();
 builder.Services.AddScoped<ProxmoxProbeService>();

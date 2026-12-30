@@ -190,11 +190,12 @@ public class AgentBinarySyncService : IAgentBinarySyncService
                 return new AgentBinarySyncResultDto(false, null, msg, Array.Empty<string>(), status);
             }
 
-            var currentInstalled = _binaryService.GetTargetVersion();
+            var currentInstalled = _binaryService.GetSyncedTargetVersion();
             var platformDetails = _binaryService.GetPlatformDetails();
             var allPlatformsAvailable = platformDetails.All(p => p.IsAvailable && (p.SizeBytes ?? 0) > 0);
 
-            var versionMatches = string.Equals(tagName.TrimStart('v'), currentInstalled.TrimStart('v'), StringComparison.OrdinalIgnoreCase);
+            var versionMatches = !string.IsNullOrWhiteSpace(currentInstalled) &&
+                string.Equals(tagName.TrimStart('v', 'V'), currentInstalled.TrimStart('v', 'V'), StringComparison.OrdinalIgnoreCase);
 
             if (!force && versionMatches && allPlatformsAvailable)
             {
