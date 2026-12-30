@@ -9,7 +9,7 @@ namespace ControlPlane.Api.Features.Orchestration.Temporal.Scheduling;
 public interface ICloudflareActivities
 {
     [Activity]
-    Task RunScheduledSyncAsync();
+    Task RunCloudflareSyncAsync();
 }
 
 public class CloudflareActivities : ICloudflareActivities
@@ -22,7 +22,7 @@ public class CloudflareActivities : ICloudflareActivities
     }
 
     [Activity]
-    public Task RunScheduledSyncAsync() =>
+    public Task RunCloudflareSyncAsync() =>
         _worker.TryRunScheduledSyncAsync(ActivityExecutionContext.Current.CancellationToken);
 }
 
@@ -85,7 +85,7 @@ public class SnapshotRetentionActivities : ISnapshotRetentionActivities
 public interface IAgentBinaryActivities
 {
     [Activity]
-    Task RunScheduledSyncAsync();
+    Task RunAgentBinarySyncAsync();
 }
 
 public class AgentBinaryActivities : IAgentBinaryActivities
@@ -98,14 +98,14 @@ public class AgentBinaryActivities : IAgentBinaryActivities
     }
 
     [Activity]
-    public Task RunScheduledSyncAsync() =>
+    public Task RunAgentBinarySyncAsync() =>
         _syncService.SyncBinariesAsync(force: false, ActivityExecutionContext.Current.CancellationToken);
 }
 
 public interface IAuthentikActivities
 {
     [Activity]
-    Task RunScheduledSyncAsync();
+    Task RunAuthentikSyncAsync();
 }
 
 public class AuthentikActivities : IAuthentikActivities
@@ -118,6 +118,6 @@ public class AuthentikActivities : IAuthentikActivities
     }
 
     [Activity]
-    public Task RunScheduledSyncAsync() =>
+    public Task RunAuthentikSyncAsync() =>
         _syncService.SyncNowAsync(trigger: "scheduled", initiatedBy: "Scheduled", ct: ActivityExecutionContext.Current.CancellationToken);
 }

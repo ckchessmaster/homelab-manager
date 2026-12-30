@@ -15,7 +15,7 @@ public class CloudflareSyncWorkflow
     public async Task<string> RunAsync()
     {
         await Workflow.ExecuteActivityAsync<ICloudflareActivities>(
-            a => a.RunScheduledSyncAsync(),
+            a => a.RunCloudflareSyncAsync(),
             new ActivityOptions { StartToCloseTimeout = TimeSpan.FromMinutes(30) });
         return "completed";
     }
@@ -56,7 +56,7 @@ public class AgentBinarySyncWorkflow
     public async Task<string> RunAsync()
     {
         await Workflow.ExecuteActivityAsync<IAgentBinaryActivities>(
-            a => a.RunScheduledSyncAsync(),
+            a => a.RunAgentBinarySyncAsync(),
             new ActivityOptions { StartToCloseTimeout = TimeSpan.FromMinutes(30) });
         return "completed";
     }
@@ -69,7 +69,7 @@ public class AuthentikSyncWorkflow
     public async Task<string> RunAsync()
     {
         await Workflow.ExecuteActivityAsync<IAuthentikActivities>(
-            a => a.RunScheduledSyncAsync(),
+            a => a.RunAuthentikSyncAsync(),
             new ActivityOptions { StartToCloseTimeout = TimeSpan.FromMinutes(30) });
         return "completed";
     }
