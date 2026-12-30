@@ -1640,6 +1640,9 @@ public class SecurityAuditTests
         var worker = new SecurityAuditWorker(
             fixture.Provider.GetRequiredService<IServiceScopeFactory>(),
             NullLogger<SecurityAuditWorker>.Instance);
+        var reaper = new SecurityAuditStartupReaper(
+            fixture.Provider.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<SecurityAuditStartupReaper>.Instance);
 
         Guid orphanedRunId;
         using (var scope = fixture.Provider.CreateScope())
@@ -1657,8 +1660,8 @@ public class SecurityAuditTests
             orphanedRunId = orphanedRun.Id;
         }
 
-        // Startup recovery should mark leftover 'Running' runs as Failed in single-process SQLite mode.
-        await worker.RecoverOrphanedRunsOnStartupAsync(CancellationToken.None);
+        // Startup recovery should mark leftover 'Running' runs as Failed in single-process mode.
+        await reaper.StartAsync(CancellationToken.None);
 
         using (var scope = fixture.Provider.CreateScope())
         {

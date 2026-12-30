@@ -39,6 +39,16 @@ public class ControlPlaneDbContext : DbContext
 
     public DbSet<CloudflareSnapshot> CloudflareSnapshots => Set<CloudflareSnapshot>();
 
+    public DbSet<AuthentikConfig> AuthentikConfigs => Set<AuthentikConfig>();
+
+    public DbSet<AuthentikSnapshot> AuthentikSnapshots => Set<AuthentikSnapshot>();
+
+    public DbSet<AuthentikAppCache> AuthentikAppsCache => Set<AuthentikAppCache>();
+
+    public DbSet<AuthentikDriftRule> AuthentikDriftRules => Set<AuthentikDriftRule>();
+
+    public DbSet<NetworkDriftFinding> NetworkDriftFindings => Set<NetworkDriftFinding>();
+
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
     {
         base.OnConfiguring(optionsBuilder);

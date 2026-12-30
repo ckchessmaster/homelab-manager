@@ -5,13 +5,63 @@ using Microsoft.EntityFrameworkCore;
 namespace ControlPlane.Api.Features.SecurityAudit;
 
 /// <summary>
-/// Periodically triggers scheduled security audit scans. Coordinates across API replicas
-/// using the 'SECURITY_AUDIT_SCAN_LOCK' cluster lease and skips when a scan is already
-/// running or the configured interval has not elapsed.
+/// One-shot startup reaper that marks orphaned "Running" security scans as failed
+/// when the API restarts and sweeps stale ad-hoc SBOM command jobs / stuck
+/// 'Collecting' host statuses. The recurring scan trigger is owned by the Temporal
+/// schedule <c>security-audit-schedule</c> (or <c>TemporalFallbackWorker</c> when
+/// Temporal is disabled).
 /// </summary>
-public class SecurityAuditWorker : BackgroundService
+public class SecurityAuditStartupReaper : IHostedService
 {
-    private static readonly TimeSpan TickInterval = TimeSpan.FromMinutes(15);
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly ILogger<SecurityAuditStartupReaper> _logger;
+
+    public SecurityAuditStartupReaper(
+        IServiceScopeFactory scopeFactory,
+        ILogger<SecurityAuditStartupReaper> logger)
+    {
+        _scopeFactory = scopeFactory;
+        _logger = logger;
+    }
+
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var auditService = scope.ServiceProvider.GetRequiredService<ISecurityAuditService>();
+
+            if (auditService is SecurityAuditService concrete)
+            {
+                await concrete.ReapStaleRunningScansAsync(db, DateTimeOffset.UtcNow, recoverOrphanedOnStartup: true, cancellationToken);
+
+                // Age-based sweep (never a blind startup wipe): converges orphaned
+                // ad-hoc SBOM command jobs and stuck 'Collecting' host statuses left
+                // behind by a previous pod eviction/crash on THIS or any replica.
+                await concrete.ReapStaleAdhocJobsAndSbomStatusesAsync(db, DateTimeOffset.UtcNow, cancellationToken);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Ignore shutdown cancellation
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Unhandled error recovering orphaned security scan runs on startup");
+        }
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
+/// <summary>
+/// Executes scheduled security audit scans. Invoked by the Temporal schedule
+/// <c>security-audit-schedule</c>; retains the <c>SECURITY_AUDIT_SCAN_LOCK</c> cluster
+/// lease as a duplicate-run guard across concurrent replicas.
+/// </summary>
+public class SecurityAuditWorker
+{
     private static readonly string HolderIdentifier =
         $"{Environment.MachineName}:{Environment.ProcessId}";
 
@@ -26,71 +76,7 @@ public class SecurityAuditWorker : BackgroundService
         _logger = logger;
     }
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        _logger.LogInformation("Security audit background worker started (tick: {Tick}m, lease holder: {Holder}).",
-            TickInterval.TotalMinutes, HolderIdentifier);
-
-        try
-        {
-            await RecoverOrphanedRunsOnStartupAsync(stoppingToken);
-        }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-            return;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Unhandled error recovering orphaned security scan runs on startup");
-        }
-
-        using var timer = new PeriodicTimer(TickInterval);
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            try
-            {
-                await TryRunScheduledScanAsync(stoppingToken);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Unhandled error in scheduled security audit tick");
-            }
-
-            try
-            {
-                await timer.WaitForNextTickAsync(stoppingToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-        }
-
-        _logger.LogInformation("Security audit background worker stopped.");
-    }
-
-    internal async Task RecoverOrphanedRunsOnStartupAsync(CancellationToken ct)
-    {
-        using var scope = _scopeFactory.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
-        var auditService = scope.ServiceProvider.GetRequiredService<ISecurityAuditService>();
-
-        if (auditService is SecurityAuditService concrete)
-        {
-            await concrete.ReapStaleRunningScansAsync(db, DateTimeOffset.UtcNow, recoverOrphanedOnStartup: true, ct);
-
-            // Age-based sweep (never a blind startup wipe): converges orphaned
-            // ad-hoc SBOM command jobs and stuck 'Collecting' host statuses left
-            // behind by a previous pod eviction/crash on THIS or any replica.
-            await concrete.ReapStaleAdhocJobsAndSbomStatusesAsync(db, DateTimeOffset.UtcNow, ct);
-        }
-    }
-
-    internal async Task TryRunScheduledScanAsync(CancellationToken ct)
+    public async Task TryRunScheduledScanAsync(CancellationToken ct)
     {
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
@@ -123,7 +109,6 @@ public class SecurityAuditWorker : BackgroundService
             await concrete.ReapStaleRunningScansAsync(db, now, recoverOrphanedOnStartup: false, ct);
         }
 
-        // Skip if another replica (or this one) already has a scan running.
         var running = await db.SecurityScanRuns.AnyAsync(r => r.Status == "Running", ct);
         if (running)
         {
@@ -131,7 +116,6 @@ public class SecurityAuditWorker : BackgroundService
             return;
         }
 
-        // Skip if the last completed/failed run is newer than the configured interval.
         var lastRun = await db.SecurityScanRuns
             .AsNoTracking()
             .OrderByDescending(r => r.StartedAt)
@@ -142,7 +126,6 @@ public class SecurityAuditWorker : BackgroundService
             return;
         }
 
-        // Multi-replica coordination via cluster lease.
         if (!await TryAcquireLeaseAsync(db, now, ct))
         {
             _logger.LogDebug("Security audit lease held by another replica; skipping tick.");

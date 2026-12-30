@@ -5,6 +5,7 @@ using Temporalio.Extensions.Hosting;
 using Temporalio.Workflows;
 using ControlPlane.Api.Features.Orchestration.Temporal.Activities;
 using ControlPlane.Api.Features.Orchestration.Temporal.Auth;
+using ControlPlane.Api.Features.Orchestration.Temporal.Scheduling;
 using ControlPlane.Api.Features.Orchestration.Temporal.Workflows;
 
 namespace ControlPlane.Api.Features.Orchestration.Temporal;
@@ -16,6 +17,14 @@ public static class TemporalServiceCollectionExtensions
         IConfiguration configuration)
     {
         var options = configuration.GetSection(TemporalOptions.SectionName).Get<TemporalOptions>() ?? new TemporalOptions();
+
+        // Always register ITemporalScheduleService so callers can inject it safely when
+        // Temporal is disabled (it becomes a structured-log no-op).
+        services.AddSingleton<ITemporalScheduleService>(sp =>
+            new TemporalScheduleService(
+                sp.GetService<ITemporalClient>(),
+                sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<TemporalOptions>>(),
+                sp.GetRequiredService<ILogger<TemporalScheduleService>>()));
 
         if (!options.Enabled)
         {
@@ -104,6 +113,11 @@ public static class TemporalServiceCollectionExtensions
         services.AddScoped<IHealthProbeActivities, HealthProbeActivities>();
         services.AddScoped<IUpdateJobActivities, UpdateJobActivities>();
         services.AddScoped<IWindowsLicenseActivities, WindowsLicenseActivities>();
+        services.AddScoped<ICloudflareActivities, CloudflareActivities>();
+        services.AddScoped<ISecurityAuditActivities, SecurityAuditActivities>();
+        services.AddScoped<ISnapshotRetentionActivities, SnapshotRetentionActivities>();
+        services.AddScoped<IAgentBinaryActivities, AgentBinaryActivities>();
+        services.AddScoped<IAuthentikActivities, AuthentikActivities>();
 
         // Register OAuth2 M2M Auth services if enabled
         if (options.Auth.Enabled)
@@ -127,13 +141,25 @@ public static class TemporalServiceCollectionExtensions
             .AddWorkflow<Workflows.RollingUpgradeWorkflow>()
             .AddWorkflow<Workflows.WindowsLicenseRearmWorkflow>()
             .AddWorkflow<SystemPingWorkflow>()
+            .AddWorkflow<CloudflareSyncWorkflow>()
+            .AddWorkflow<SecurityAuditWorkflow>()
+            .AddWorkflow<SnapshotRetentionWorkflow>()
+            .AddWorkflow<AgentBinarySyncWorkflow>()
+            .AddWorkflow<AuthentikSyncWorkflow>()
             .AddScopedActivities<Activities.PreflightActivities>()
             .AddScopedActivities<Activities.ProxmoxActivities>()
             .AddScopedActivities<Activities.KubernetesActivities>()
             .AddScopedActivities<Activities.AgentActivities>()
             .AddScopedActivities<Activities.HealthProbeActivities>()
             .AddScopedActivities<Activities.UpdateJobActivities>()
-            .AddScopedActivities<Activities.WindowsLicenseActivities>();
+            .AddScopedActivities<Activities.WindowsLicenseActivities>()
+            .AddScopedActivities<CloudflareActivities>()
+            .AddScopedActivities<SecurityAuditActivities>()
+            .AddScopedActivities<SnapshotRetentionActivities>()
+            .AddScopedActivities<AgentBinaryActivities>()
+            .AddScopedActivities<AuthentikActivities>();
+
+        services.AddHostedService<TemporalScheduleReconciler>();
 
         services.AddHealthChecks().AddCheck<TemporalHealthCheck>("temporal", tags: ["dependencies"]);
 

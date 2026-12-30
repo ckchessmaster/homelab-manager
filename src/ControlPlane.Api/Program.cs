@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text.Json.Serialization;
+using ControlPlane.Api.Features.Adapters.Authentik;
 using ControlPlane.Api.Features.Adapters.Cloudflare;
 using ControlPlane.Api.Features.Adapters.Config;
 using ControlPlane.Api.Features.Adapters.Kubernetes;
@@ -25,6 +26,7 @@ using ControlPlane.Api.Features.Orchestration;
 using ControlPlane.Api.Features.Orchestration.Pipelines;
 using ControlPlane.Api.Features.Orchestration.Temporal;
 using ControlPlane.Api.Features.Orchestration.Temporal.Endpoints;
+using ControlPlane.Api.Features.Orchestration.Temporal.Scheduling;
 using ControlPlane.Api.Features.Security;
 using ControlPlane.Api.Features.Security.Tokens;
 using ControlPlane.Api.Features.SecurityAudit;
@@ -65,6 +67,10 @@ builder.Services.AddSingleton<IStepLogConsumer, StepLogStreamConsumer>();
 builder.Services.AddSingleton<IPipelineCatalog, PipelineCatalog>();
 builder.Services.AddSingleton<JobOrchestratorService>();
 builder.Services.AddTemporalOrchestration(builder.Configuration);
+// When Temporal is disabled (standby runner / local dev / tests), run the recurring jobs
+// (Cloudflare sync, security audit, snapshot retention, agent binary sync, Authentik sync)
+// in-process. No-op when Temporal is enabled — schedules are owned by Temporal then.
+builder.Services.AddRecurringJobFallbacks(builder.Configuration);
 
 builder.Services.AddScoped<ISshBootstrapper, SshBootstrapper>();
 builder.Services.AddScoped<NodeAdoptionService>();
@@ -75,7 +81,6 @@ builder.Services.AddScoped<IHostCorrelationService, HostCorrelationService>();
 builder.Services.Configure<AgentBinarySyncOptions>(builder.Configuration.GetSection(AgentBinarySyncOptions.SectionName));
 builder.Services.AddSingleton<AgentBinaryService>();
 builder.Services.AddSingleton<IAgentBinarySyncService, AgentBinarySyncService>();
-builder.Services.AddHostedService<AgentBinaryBackgroundService>();
 builder.Services.AddScoped<IOrchestrationSettingsService, OrchestrationSettingsService>();
 builder.Services.AddScoped<MassAgentUpdateService>();
 builder.Services.AddScoped<ProxmoxProbeService>();
@@ -92,7 +97,6 @@ builder.Services.AddScoped<IProxmoxClientFactory, ProxmoxClientFactory>();
 builder.Services.AddSingleton<ProxmoxVitalsCache>();
 builder.Services.AddScoped<IProxmoxClient, ProxmoxClient>();
 builder.Services.AddScoped<ISnapshotRetentionService, SnapshotRetentionService>();
-builder.Services.AddHostedService<SnapshotRetentionWorker>();
 builder.Services.AddScoped<IRedfishClient, RedfishClient>();
 builder.Services.AddScoped<AgentIpmiExecutor>();
 builder.Services.AddScoped<IIdracClient, IdracClient>();
@@ -106,7 +110,12 @@ builder.Services.AddScoped<IHomeAssistantClientFactory, HomeAssistantClientFacto
 builder.Services.AddScoped<ICloudflareClient, CloudflareClient>();
 builder.Services.AddScoped<ICloudflareService, CloudflareService>();
 builder.Services.AddScoped<ICloudflareDriftAuditService, CloudflareDriftAuditService>();
-builder.Services.AddHostedService<CloudflareSyncWorker>();
+builder.Services.AddSingleton<CloudflareSyncWorker>();
+builder.Services.AddScoped<IAuthentikReadClient, AuthentikReadClient>();
+builder.Services.AddScoped<IAuthentikWriteClient, AuthentikWriteClient>();
+builder.Services.AddScoped<IAuthentikDriftCorrelationService, AuthentikDriftCorrelationService>();
+builder.Services.AddScoped<IAuthentikSyncService, AuthentikSyncService>();
+builder.Services.AddScoped<IAuthentikOnboardingService, AuthentikOnboardingService>();
 builder.Services.AddSingleton<IRegistryCredentialStore, RegistryCredentialStore>();
 builder.Services.AddSingleton<IHelmRepoStore, HelmRepoStore>();
 builder.Services.AddSingleton<IHelmClient, HelmClient>();
@@ -167,6 +176,12 @@ builder.Services.AddHttpClient(HomeAssistantClient.InsecureHttpClientName)
         ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
     });
 builder.Services.AddHttpClient(CloudflareConstants.HttpClientName);
+builder.Services.AddHttpClient(AuthentikConstants.HttpClientName);
+builder.Services.AddHttpClient(AuthentikConstants.InsecureHttpClientName)
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+    {
+        ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
+    });
 builder.Services.AddHttpClient(ImageUpdateService.HttpClientName);
 builder.Services.AddHttpClient(HelmUpdateService.HttpClientName);
 builder.Services.AddHttpClient(AgentBinarySyncService.HttpClientName);
@@ -334,6 +349,7 @@ app.MapUniFiEndpoints();
 app.MapOPNsenseEndpoints();
 app.MapHomeAssistantEndpoints();
 app.MapCloudflareEndpoints();
+app.MapAuthentikEndpoints();
 app.MapKubernetesEndpoints();
 app.MapWorkloadEndpoints();
 app.MapDiscoveryEndpoints();

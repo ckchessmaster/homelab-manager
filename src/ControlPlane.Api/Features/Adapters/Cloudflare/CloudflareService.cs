@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using ControlPlane.Api.Features.Orchestration.Temporal.Scheduling;
 using ControlPlane.Api.Features.Security;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
@@ -46,17 +47,20 @@ public class CloudflareService : ICloudflareService
     private readonly ControlPlaneDbContext _db;
     private readonly ICloudflareClient _client;
     private readonly ISecretEncryptionService _encryption;
+    private readonly ITemporalScheduleService? _scheduleService;
     private readonly ILogger<CloudflareService> _logger;
 
     public CloudflareService(
         ControlPlaneDbContext db,
         ICloudflareClient client,
         ISecretEncryptionService encryption,
-        ILogger<CloudflareService> logger)
+        ILogger<CloudflareService> logger,
+        ITemporalScheduleService? scheduleService = null)
     {
         _db = db;
         _client = client;
         _encryption = encryption;
+        _scheduleService = scheduleService;
         _logger = logger;
     }
 
@@ -171,6 +175,20 @@ public class CloudflareService : ICloudflareService
         }
         await _db.SaveChangesAsync(ct);
 
+        // Reconcile the Temporal schedule immediately so a freshly saved token is not
+        // left paused until the next API restart. The schedule runs on the fixed poll
+        // tick; the worker's per-zone cutoff decides when each zone is actually due.
+        if (_scheduleService != null)
+        {
+            await _scheduleService.EnsureIntervalScheduleAsync(
+                TemporalScheduleIds.CloudflareSync,
+                nameof(Orchestration.Temporal.Scheduling.CloudflareSyncWorkflow),
+                [],
+                RecurringSyncCadence.DueCheckPollTick,
+                paused: false,
+                ct);
+        }
+
         _logger.LogInformation("Saved Cloudflare API config and discovered {ZoneCount} zone(s).", remoteZones.Count);
         return await GetConfigAsync(ct);
     }
@@ -185,6 +203,20 @@ public class CloudflareService : ICloudflareService
 
         _db.CloudflareConfigs.Remove(cfg);
         await _db.SaveChangesAsync(ct);
+
+        // Pause the schedule immediately (mirrors the startup reconciler's state for an
+        // unconfigured deployment) instead of leaving it running against a deleted token.
+        if (_scheduleService != null)
+        {
+            await _scheduleService.EnsureIntervalScheduleAsync(
+                TemporalScheduleIds.CloudflareSync,
+                nameof(Orchestration.Temporal.Scheduling.CloudflareSyncWorkflow),
+                [],
+                RecurringSyncCadence.DueCheckPollTick,
+                paused: true,
+                ct);
+        }
+
         _logger.LogInformation("Removed Cloudflare API token configuration.");
         return true;
     }

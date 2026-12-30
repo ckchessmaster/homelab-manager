@@ -292,6 +292,12 @@ mcp:
   # Model Context Protocol (MCP) Streamable HTTP Server for AI pair programmers
   # Disabled by default for production security
   enabled: false
+  # Separate gated-write flags (both default to false for least-privilege safety)
+  allowCloudflareWrites: false
+  allowAuthentikWrites: false
+  # Optional explicit allowlist / denylist of MCP tool names
+  allowedTools: []
+  deniedTools: []
   ingress:
     # If ingress is enabled, route /mcp to the API pod
     enabled: false

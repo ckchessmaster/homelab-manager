@@ -8,6 +8,14 @@ data:
   ASPNETCORE_ENVIRONMENT: "Production"
   ASPNETCORE_HTTP_PORTS: "8080"
   ENABLE_MCP_SERVER: {{ .Values.mcp.enabled | quote }}
+  ControlPlane__Mcp__AllowCloudflareWrites: {{ .Values.mcp.allowCloudflareWrites | default false | quote }}
+  ControlPlane__Mcp__AllowAuthentikWrites: {{ .Values.mcp.allowAuthentikWrites | default false | quote }}
+  {{- range $i, $tool := .Values.mcp.allowedTools }}
+  ControlPlane__Mcp__AllowedTools__{{ $i }}: {{ $tool | quote }}
+  {{- end }}
+  {{- range $i, $tool := .Values.mcp.deniedTools }}
+  ControlPlane__Mcp__DeniedTools__{{ $i }}: {{ $tool | quote }}
+  {{- end }}
   {{- if .Values.push }}
   Push__Enabled: {{ .Values.push.enabled | quote }}
   Push__VapidSubject: {{ .Values.push.vapidSubject | default "mailto:admin@controlplane.local" | quote }}
