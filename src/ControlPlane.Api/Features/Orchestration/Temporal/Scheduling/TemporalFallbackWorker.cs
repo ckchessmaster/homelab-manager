@@ -31,8 +31,8 @@ public class TemporalFallbackWorker : BackgroundService
     internal const string AuthentikSyncJob = "authentik-sync";
 
     private static readonly TimeSpan TickInterval = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan CloudflareJobInterval = TimeSpan.FromMinutes(15);
-    private static readonly TimeSpan SecurityAuditJobInterval = TimeSpan.FromMinutes(15);
+    internal static readonly TimeSpan CloudflareJobInterval = RecurringSyncCadence.DueCheckPollTick;
+    internal static readonly TimeSpan SecurityAuditJobInterval = RecurringSyncCadence.DueCheckPollTick;
     internal static readonly TimeSpan AgentStartupDelay = TimeSpan.FromSeconds(5);
 
     private readonly IServiceScopeFactory _scopeFactory;

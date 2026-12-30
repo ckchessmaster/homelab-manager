@@ -20,6 +20,22 @@ public static class TemporalScheduleIds
 }
 
 /// <summary>
+/// Shared cadence policy for recurring schedules and in-process workers.
+/// </summary>
+public static class RecurringSyncCadence
+{
+    /// <summary>
+    /// Fixed poll tick for due-check style workers (Cloudflare sync, security audit).
+    /// Schedules fire at this interval and the worker's internal cutoff/interval checks
+    /// decide what is actually due. Scheduling these jobs at their exact due interval
+    /// (SyncIntervalMinutes / IntervalHours) instead makes the cutoff check skip every
+    /// other trigger under timer jitter or a preceding manual run, stretching the
+    /// effective period to ~2x the configured value.
+    /// </summary>
+    public static readonly TimeSpan DueCheckPollTick = TimeSpan.FromMinutes(15);
+}
+
+/// <summary>
 /// Runs once on startup to reconcile all recurring Temporal Schedules against current
 /// database and appsettings configuration. Safe no-op when Temporal is disabled.
 /// </summary>
@@ -52,27 +68,31 @@ public class TemporalScheduleReconciler : IHostedService
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
 
-            // 1. Cloudflare sync schedule
+            // 1. Cloudflare sync schedule. Fixed poll tick: CloudflareSyncWorker applies
+            // its own per-zone cutoff (LastSyncedAt <= now - SyncIntervalMinutes), so the
+            // schedule must fire faster than the configured interval or the cutoff check
+            // skips every other trigger (~2x effective period). Only the paused state
+            // depends on configuration.
             var cfConfig = await db.CloudflareConfigs.AsNoTracking().FirstOrDefaultAsync(c => c.Id == 1, cancellationToken);
-            var cfInterval = cfConfig != null
-                ? TimeSpan.FromMinutes(Math.Clamp(cfConfig.SyncIntervalMinutes, 15, 1440))
-                : TimeSpan.FromMinutes(15);
             var cfPaused = cfConfig == null || string.IsNullOrWhiteSpace(cfConfig.EncryptedApiToken);
             await _scheduleService.EnsureIntervalScheduleAsync(
                 TemporalScheduleIds.CloudflareSync,
                 nameof(CloudflareSyncWorkflow),
                 [],
-                cfInterval,
+                RecurringSyncCadence.DueCheckPollTick,
                 cfPaused,
                 cancellationToken);
 
-            // 2. Security audit schedule
+            // 2. Security audit schedule. Fixed poll tick for the same reason:
+            // TryRunScheduledScanAsync skips when lastRun + IntervalHours has not elapsed,
+            // so an exact-interval schedule double-stretches scans. Enabled/IntervalHours
+            // changes are reconciled live by SecurityAuditService.UpdateSettingsAsync.
             var secSettings = await SecurityAuditService.LoadSettingsAsync(db, cancellationToken);
             await _scheduleService.EnsureIntervalScheduleAsync(
                 TemporalScheduleIds.SecurityAudit,
                 nameof(SecurityAuditWorkflow),
                 [],
-                TimeSpan.FromHours(Math.Max(1, secSettings.IntervalHours)),
+                RecurringSyncCadence.DueCheckPollTick,
                 !secSettings.Enabled,
                 cancellationToken);
 

@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using ControlPlane.Api.Features.Notifications;
+using ControlPlane.Api.Features.Orchestration.Temporal.Scheduling;
 using ControlPlane.Api.Features.SecurityAudit.Enrichment;
 using ControlPlane.Api.Hubs;
 using ControlPlane.Api.Storage;
@@ -60,16 +61,19 @@ public class SecurityAuditService : ISecurityAuditService
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly SecurityAuditOptions _options;
+    private readonly ITemporalScheduleService? _scheduleService;
     private readonly ILogger<SecurityAuditService> _logger;
 
     public SecurityAuditService(
         IServiceScopeFactory scopeFactory,
         ILogger<SecurityAuditService> logger,
-        IOptions<SecurityAuditOptions>? options = null)
+        IOptions<SecurityAuditOptions>? options = null,
+        ITemporalScheduleService? scheduleService = null)
     {
         _scopeFactory = scopeFactory;
         _logger = logger;
         _options = options?.Value ?? new SecurityAuditOptions();
+        _scheduleService = scheduleService;
     }
 
     // ---------------------------------------------------------------------
@@ -690,6 +694,22 @@ public class SecurityAuditService : ISecurityAuditService
         entity.ValueJson = JsonSerializer.Serialize(settings, SettingsJsonOptions);
         entity.UpdatedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(ct);
+
+        // Reconcile the Temporal schedule immediately so Enabled/IntervalHours changes
+        // take effect without an API restart (the startup reconciler alone would leave
+        // a paused/stale schedule until the next boot). The schedule fires on the fixed
+        // poll tick; TryRunScheduledScanAsync's internal interval check decides when a
+        // scan is actually due.
+        if (_scheduleService != null)
+        {
+            await _scheduleService.EnsureIntervalScheduleAsync(
+                TemporalScheduleIds.SecurityAudit,
+                nameof(Orchestration.Temporal.Scheduling.SecurityAuditWorkflow),
+                [],
+                RecurringSyncCadence.DueCheckPollTick,
+                !settings.Enabled,
+                ct);
+        }
 
         _logger.LogInformation("Security audit settings updated: Enabled={Enabled}, IntervalHours={Interval}, Notify={Notify}, MinSeverity={Min}, Sbom={Sbom}, K8sMisconfig={Misconfig}, Nvd={Nvd}, Msrc={Msrc}, KevResurface={Resurface}, SbomTimeoutMin={SbomTimeoutMin}, SbomExcludes={SbomExcludes}",
             settings.Enabled, settings.IntervalHours, settings.NotifyCriticalHigh, settings.MinSeverityToReport,
