@@ -2010,6 +2010,21 @@ public class SecurityAuditEnhancementsTests
         return http;
     }
 
+    private static Microsoft.AspNetCore.Http.DefaultHttpContext HttpContextWithQueryToken(string? token)
+    {
+        var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        if (token is not null)
+        {
+            http.Request.Query = new Microsoft.AspNetCore.Http.QueryCollection(
+                new Dictionary<string, Microsoft.Extensions.Primitives.StringValues>
+                {
+                    ["token"] = token,
+                });
+        }
+
+        return http;
+    }
+
     [Fact]
     public void SbomAuth_RequiresApiKeyWhenConfigured_RejectsHostGuid()
     {
@@ -2047,6 +2062,80 @@ public class SecurityAuditEnhancementsTests
         Assert.False(HostSbomEndpoints.FixedTimeEquals("same-token", "other-token"));
         Assert.False(HostSbomEndpoints.FixedTimeEquals("short", "a-much-longer-token"));
         Assert.False(HostSbomEndpoints.FixedTimeEquals("", "x"));
+    }
+
+    [Fact]
+    public void SbomAuth_WhitespaceOnlyBearerHeader_FallsBackToQueryToken()
+    {
+        // Regression guard: an empty 'Authorization: Bearer ' header used to
+        // yield "" (not null), which blocked the ?? fallback to ?token= and
+        // produced a spurious 401 for agents that only send the query token.
+        var host = new HostEntity { Id = Guid.NewGuid(), Hostname = "win-tita-server" };
+        var monitor = new FixedOptionsMonitor { CurrentValue = new ApiKeyAuthenticationOptions { ApiKey = "secret-key" } };
+
+        var http = HttpContextWithBearer("   ");
+        http.Request.Query = new Microsoft.AspNetCore.Http.QueryCollection(
+            new Dictionary<string, Microsoft.Extensions.Primitives.StringValues>
+            {
+                ["token"] = "secret-key",
+            });
+
+        Assert.True(HostSbomEndpoints.IsAgentAuthorized(http, host, monitor));
+    }
+
+    [Fact]
+    public void SbomAuth_TrimmedQueryTokenAndConfiguredApiKey_Match()
+    {
+        // Accidental whitespace in a query string or config value must never
+        // produce a spurious 401.
+        var host = new HostEntity { Id = Guid.NewGuid(), Hostname = "win-tita-server" };
+        var monitor = new FixedOptionsMonitor { CurrentValue = new ApiKeyAuthenticationOptions { ApiKey = "  secret-key  " } };
+
+        Assert.True(HostSbomEndpoints.IsAgentAuthorized(
+            HttpContextWithQueryToken("  secret-key \n"), host, monitor));
+        Assert.False(HostSbomEndpoints.IsAgentAuthorized(
+            HttpContextWithQueryToken("  wrong-key "), host, monitor));
+    }
+
+    [Fact]
+    public void SbomAuth_HostGuidStillRejected_WhenApiKeyConfigured_WithQueryToken()
+    {
+        // The security contract holds for BOTH credential channels: with an API
+        // key configured, the (non-secret) host GUID must never authorize.
+        var host = new HostEntity { Id = Guid.NewGuid(), Hostname = "win-tita-server" };
+        var monitor = new FixedOptionsMonitor { CurrentValue = new ApiKeyAuthenticationOptions { ApiKey = "secret-key" } };
+
+        Assert.False(HostSbomEndpoints.IsAgentAuthorized(
+            HttpContextWithQueryToken(host.Id.ToString()), host, monitor));
+        Assert.False(HostSbomEndpoints.IsAgentAuthorized(
+            HttpContextWithQueryToken(null), host, monitor));
+    }
+
+    [Fact]
+    public void SbomAuth_FailureReason_NeverLeaksTokenOrKeyValues()
+    {
+        var host = new HostEntity { Id = Guid.NewGuid(), Hostname = "win-tita-server" };
+        var monitor = new FixedOptionsMonitor { CurrentValue = new ApiKeyAuthenticationOptions { ApiKey = "secret-key" } };
+
+        // Wrong token: the reason describes the failure mode WITHOUT echoing
+        // the supplied credential or the configured key.
+        var reason = HostSbomEndpoints.GetAuthFailureReason(
+            HttpContextWithBearer("supplied-token-value"), monitor);
+        Assert.DoesNotContain("supplied-token-value", reason, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret-key", reason, StringComparison.Ordinal);
+        Assert.Contains("API key", reason, StringComparison.Ordinal);
+
+        // Missing credential.
+        reason = HostSbomEndpoints.GetAuthFailureReason(
+            HttpContextWithBearer(null), monitor);
+        Assert.Contains("no bearer token", reason, StringComparison.Ordinal);
+
+        // No API key configured: GUID mismatch reason.
+        var noKey = new FixedOptionsMonitor { CurrentValue = new ApiKeyAuthenticationOptions() };
+        reason = HostSbomEndpoints.GetAuthFailureReason(
+            HttpContextWithBearer("wrong"), noKey);
+        Assert.Contains("host GUID", reason, StringComparison.Ordinal);
+        Assert.DoesNotContain("wrong", reason, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -3053,5 +3142,257 @@ public class SecurityAuditEnhancementsTests
         using var verifyScope = fixture.Provider.CreateScope();
         var verifyDb = verifyScope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
         Assert.Equal(0, await verifyDb.SecurityFindings.CountAsync());
+    }
+
+    // -----------------------------------------------------------------
+    // Age-based reaper: orphaned ad-hoc command jobs + stuck 'Collecting'
+    // SBOM host statuses left behind by API pod evictions/crashes
+    // -----------------------------------------------------------------
+
+    private sealed class ReaperFixture : IDisposable
+    {
+        public string DbPath { get; }
+        public ServiceProvider Provider { get; }
+        public SecurityAuditOptions Options { get; } = new();
+
+        public ReaperFixture()
+        {
+            DbPath = Path.Combine(Path.GetTempPath(), $"cp-reaper-{Guid.NewGuid():N}.db");
+
+            var services = new ServiceCollection();
+            services.AddLogging();
+            services.AddDbContext<ControlPlaneDbContext>(opts => opts.UseSqlite($"Data Source={DbPath}"));
+            services.AddSingleton(Microsoft.Extensions.Options.Options.Create(Options));
+            services.AddScoped<ISecurityAuditService, SecurityAuditService>();
+            Provider = services.BuildServiceProvider();
+
+            using var scope = Provider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            db.Database.EnsureCreated();
+        }
+
+        public SecurityAuditService CreateService() => new(
+            Provider.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<SecurityAuditService>.Instance,
+            Microsoft.Extensions.Options.Options.Create(Options));
+
+        public SecurityAuditWorker CreateWorker() => new(
+            Provider.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<SecurityAuditWorker>.Instance);
+
+        public ControlPlaneDbContext CreateDb() =>
+            Provider.CreateScope().ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+
+        /// <summary>Persists a security_audit settings row (Web-default JSON, as the service writes).</summary>
+        public async Task SeedSettingsAsync(SecurityAuditSettings settings)
+        {
+            using var scope = Provider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            db.SystemSettings.Add(new SystemSetting
+            {
+                Key = SecurityAuditSettings.SettingKey,
+                ValueJson = JsonSerializer.Serialize(settings, new JsonSerializerOptions(JsonSerializerDefaults.Web)),
+                UpdatedAt = DateTimeOffset.UtcNow
+            });
+            await db.SaveChangesAsync();
+        }
+
+        public void Dispose()
+        {
+            Provider.Dispose();
+            if (File.Exists(DbPath))
+            {
+                try { File.Delete(DbPath); } catch { }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Reaper_AdhocJobs_StaleRunningReaped_FreshAndDagJobsUntouched()
+    {
+        using var fixture = new ReaperFixture();
+        using var db = fixture.CreateDb();
+
+        var host = new HostEntity { Hostname = "win-tita-server", IpAddress = "10.0.0.5", OsFamily = "windows" };
+        host.Agent.Installed = true;
+        db.Hosts.Add(host);
+        await db.SaveChangesAsync();
+
+        var now = DateTimeOffset.UtcNow;
+        // Default settings: StaleRunTimeoutMinutes=30, SbomScanTimeout=15+4m headroom
+        // → cutoff = 30m.
+        var staleAdhoc = new UpdateJob
+        {
+            PipelineId = "adhoc-command", TargetHostId = host.Id, InitiatedBy = "Operator",
+            Status = "Running", StartedAt = now.AddMinutes(-60), ActiveStep = "Command Execution"
+        };
+        var staleCommand = new UpdateJob
+        {
+            PipelineId = "command", TargetHostId = host.Id, InitiatedBy = "AI Agent via MCP",
+            Status = "Running", StartedAt = now.AddMinutes(-45), ActiveStep = "Command Execution"
+        };
+        var freshAdhoc = new UpdateJob
+        {
+            PipelineId = "adhoc-command", TargetHostId = host.Id, InitiatedBy = "Operator",
+            Status = "Running", StartedAt = now.AddMinutes(-5), ActiveStep = "Command Execution"
+        };
+        var dagJob = new UpdateJob
+        {
+            PipelineId = "standard-os-upgrade", TargetHostId = host.Id, InitiatedBy = "Operator",
+            Status = "Running", StartedAt = now.AddMinutes(-120)
+        };
+        db.UpdateJobs.AddRange(staleAdhoc, staleCommand, freshAdhoc, dagJob);
+        await db.SaveChangesAsync();
+
+        var (jobsReaped, hostStatusesReaped) =
+            await fixture.CreateService().ReapStaleAdhocJobsAndSbomStatusesAsync(db, now);
+
+        Assert.Equal(2, jobsReaped);
+        Assert.Equal(0, hostStatusesReaped);
+
+        var stored = await db.UpdateJobs.AsNoTracking().ToListAsync();
+        var reapedAdhoc = stored.Single(j => j.Id == staleAdhoc.Id);
+        Assert.Equal("Failed", reapedAdhoc.Status);
+        Assert.Equal(now, reapedAdhoc.CompletedAt);
+        Assert.Contains("orphaned/timed out after 30 minutes", reapedAdhoc.FailureReason, StringComparison.Ordinal);
+
+        var reapedCommand = stored.Single(j => j.Id == staleCommand.Id);
+        Assert.Equal("Failed", reapedCommand.Status);
+        Assert.NotNull(reapedCommand.CompletedAt);
+
+        // Fresh ad-hoc job and non-adhoc DAG pipeline job are untouched.
+        Assert.Equal("Running", stored.Single(j => j.Id == freshAdhoc.Id).Status);
+        Assert.Null(stored.Single(j => j.Id == freshAdhoc.Id).CompletedAt);
+        Assert.Equal("Running", stored.Single(j => j.Id == dagJob.Id).Status);
+        Assert.Null(stored.Single(j => j.Id == dagJob.Id).CompletedAt);
+    }
+
+    [Fact]
+    public async Task Reaper_Hosts_StuckCollectingReaped_FreshAndTerminalUntouched()
+    {
+        using var fixture = new ReaperFixture();
+        using var db = fixture.CreateDb();
+
+        var now = DateTimeOffset.UtcNow;
+        var stuck = new HostEntity { Hostname = "stuck-host", IpAddress = "10.0.0.6", OsFamily = "linux_ubuntu" };
+        stuck.Agent.Installed = true;
+        stuck.Agent.LastSbomCollectStatus = SbomCollectStatuses.Collecting;
+        stuck.Agent.LastSbomCollectAttemptAt = now.AddMinutes(-90);
+
+        var stuckNoAttempt = new HostEntity { Hostname = "stuck-no-attempt", IpAddress = "10.0.0.7", OsFamily = "linux_ubuntu" };
+        stuckNoAttempt.Agent.Installed = true;
+        stuckNoAttempt.Agent.LastSbomCollectStatus = SbomCollectStatuses.Collecting;
+        stuckNoAttempt.Agent.LastSbomCollectAttemptAt = null;
+
+        var fresh = new HostEntity { Hostname = "fresh-host", IpAddress = "10.0.0.8", OsFamily = "linux_ubuntu" };
+        fresh.Agent.Installed = true;
+        fresh.Agent.LastSbomCollectStatus = SbomCollectStatuses.Collecting;
+        fresh.Agent.LastSbomCollectAttemptAt = now.AddMinutes(-5);
+
+        var done = new HostEntity { Hostname = "done-host", IpAddress = "10.0.0.9", OsFamily = "linux_ubuntu" };
+        done.Agent.Installed = true;
+        done.Agent.LastSbomCollectStatus = SbomCollectStatuses.Succeeded;
+        done.Agent.LastSbomCollectAttemptAt = now.AddMinutes(-90);
+
+        db.Hosts.AddRange(stuck, stuckNoAttempt, fresh, done);
+        await db.SaveChangesAsync();
+
+        var (jobsReaped, hostStatusesReaped) =
+            await fixture.CreateService().ReapStaleAdhocJobsAndSbomStatusesAsync(db, now);
+
+        Assert.Equal(0, jobsReaped);
+        Assert.Equal(2, hostStatusesReaped);
+
+        var stored = await db.Hosts.AsNoTracking().ToListAsync();
+        var reapedStuck = stored.Single(h => h.Id == stuck.Id);
+        Assert.Equal(SbomCollectStatuses.Failed, reapedStuck.Agent.LastSbomCollectStatus);
+        Assert.Contains("orphaned/timed out after 30 minutes", reapedStuck.Agent.LastSbomCollectError, StringComparison.Ordinal);
+        Assert.Equal(now, reapedStuck.Agent.LastSbomCollectAttemptAt);
+
+        var reapedNoAttempt = stored.Single(h => h.Id == stuckNoAttempt.Id);
+        Assert.Equal(SbomCollectStatuses.Failed, reapedNoAttempt.Agent.LastSbomCollectStatus);
+        Assert.NotNull(reapedNoAttempt.Agent.LastSbomCollectError);
+
+        // Fresh 'Collecting' host and terminal-state hosts are untouched.
+        Assert.Equal(SbomCollectStatuses.Collecting, stored.Single(h => h.Id == fresh.Id).Agent.LastSbomCollectStatus);
+        Assert.Null(stored.Single(h => h.Id == fresh.Id).Agent.LastSbomCollectError);
+        Assert.Equal(SbomCollectStatuses.Succeeded, stored.Single(h => h.Id == done.Id).Agent.LastSbomCollectStatus);
+    }
+
+    [Fact]
+    public async Task Reaper_Cutoff_ExpandsWithSbomScanTimeoutSetting()
+    {
+        // SbomScanTimeoutMinutes=120 + 4m dispatcher headroom = 124m budget,
+        // which exceeds StaleRunTimeoutMinutes=30 → the cutoff must stretch so
+        // a legitimately long collection is never reaped prematurely.
+        using var fixture = new ReaperFixture();
+        await fixture.SeedSettingsAsync(new SecurityAuditSettings { SbomScanTimeoutMinutes = 120 });
+
+        using var db = fixture.CreateDb();
+        var host = new HostEntity { Hostname = "longscan-host", IpAddress = "10.0.1.1", OsFamily = "linux_ubuntu" };
+        host.Agent.Installed = true;
+        db.Hosts.Add(host);
+        await db.SaveChangesAsync();
+
+        var now = DateTimeOffset.UtcNow;
+        var withinBudget = new UpdateJob
+        {
+            PipelineId = "adhoc-command", TargetHostId = host.Id, InitiatedBy = "Operator",
+            Status = "Running", StartedAt = now.AddMinutes(-60), ActiveStep = "Command Execution"
+        };
+        var beyondBudget = new UpdateJob
+        {
+            PipelineId = "adhoc-command", TargetHostId = host.Id, InitiatedBy = "Operator",
+            Status = "Running", StartedAt = now.AddMinutes(-130), ActiveStep = "Command Execution"
+        };
+        db.UpdateJobs.AddRange(withinBudget, beyondBudget);
+        await db.SaveChangesAsync();
+
+        var (jobsReaped, _) =
+            await fixture.CreateService().ReapStaleAdhocJobsAndSbomStatusesAsync(db, now);
+
+        Assert.Equal(1, jobsReaped);
+        var stored = await db.UpdateJobs.AsNoTracking().ToListAsync();
+        Assert.Equal("Running", stored.Single(j => j.Id == withinBudget.Id).Status);
+        Assert.Equal("Failed", stored.Single(j => j.Id == beyondBudget.Id).Status);
+        Assert.Contains("124 minutes", stored.Single(j => j.Id == beyondBudget.Id).FailureReason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Worker_ScheduledTick_ReapsAdhocJobs_EvenWhenScansDisabled()
+    {
+        // Orphaned ad-hoc SBOM jobs suppress HostOffline push alerts and must
+        // converge on every worker tick — even when scheduled security scans
+        // are disabled via settings.
+        using var fixture = new ReaperFixture();
+        await fixture.SeedSettingsAsync(new SecurityAuditSettings { Enabled = false });
+
+        using (var seedScope = fixture.Provider.CreateScope())
+        {
+            var db = seedScope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var host = new HostEntity { Hostname = "orphan-host", IpAddress = "10.0.1.2", OsFamily = "windows" };
+            host.Agent.Installed = true;
+            host.Agent.LastSbomCollectStatus = SbomCollectStatuses.Collecting;
+            host.Agent.LastSbomCollectAttemptAt = DateTimeOffset.UtcNow.AddMinutes(-120);
+            db.Hosts.Add(host);
+            db.UpdateJobs.Add(new UpdateJob
+            {
+                PipelineId = "adhoc-command", TargetHostId = host.Id, InitiatedBy = "Operator",
+                Status = "Running", StartedAt = DateTimeOffset.UtcNow.AddMinutes(-120),
+                ActiveStep = "Command Execution"
+            });
+            await db.SaveChangesAsync();
+        }
+
+        await fixture.CreateWorker().TryRunScheduledScanAsync(CancellationToken.None);
+
+        using var verifyScope = fixture.Provider.CreateScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+        var job = await verifyDb.UpdateJobs.AsNoTracking().SingleAsync();
+        Assert.Equal("Failed", job.Status);
+        Assert.NotNull(job.CompletedAt);
+
+        var reapedHost = await verifyDb.Hosts.AsNoTracking().SingleAsync();
+        Assert.Equal(SbomCollectStatuses.Failed, reapedHost.Agent.LastSbomCollectStatus);
     }
 }

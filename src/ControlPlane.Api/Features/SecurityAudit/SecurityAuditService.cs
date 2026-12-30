@@ -3,8 +3,10 @@ using System.Text;
 using System.Text.Json;
 using ControlPlane.Api.Features.Notifications;
 using ControlPlane.Api.Features.SecurityAudit.Enrichment;
+using ControlPlane.Api.Hubs;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
@@ -869,6 +871,126 @@ public class SecurityAuditService : ISecurityAuditService
         return reaped;
     }
 
+    /// <summary>
+    /// Age-based reaper for the two row classes an API pod eviction/crash leaves
+    /// behind mid-collection (e.g. the trivy-cache emptyDir evictions on
+    /// controlplane-api): orphaned 'Running' ad-hoc command UpdateJobs (created
+    /// by StepLogStreamConsumer for standalone collect_sbom/command frames) and
+    /// hosts pinned to 'Collecting' SBOM status with no live dispatcher task.
+    /// Orphaned 'Running' UpdateJobs also suppress HostOffline push alerts
+    /// (AgentLivenessBackgroundService skips hosts with active jobs), so reaping
+    /// them restores offline alerting too.
+    /// </summary>
+    /// <remarks>
+    /// Strictly AGE-based (never a blind startup sweep): a newly started replica
+    /// must not kill ad-hoc jobs or collections actively hosted on its healthy
+    /// sibling. The cutoff is max(StaleRunTimeoutMinutes, configured SBOM scan
+    /// timeout + dispatcher headroom) so a legitimately long-running collection
+    /// (e.g. SbomScanTimeoutMinutes=60 + 4m headroom = 64m) is never reaped
+    /// prematurely. Pure LINQ — portable across PostgreSQL and SQLite.
+    ///
+    /// Liveness semantics: SbomCollectionDispatcher HEARTBEATS
+    /// LastSbomCollectAttemptAt every 60s (and on dispatch-gate acquisition) for
+    /// as long as a collection is queued OR running, so the age check below
+    /// measures time since the last LIVENESS SIGNAL — not time since dispatch.
+    /// A wave-2 host actively running past the cutoff, or a wave-3+ host queued
+    /// behind stalled peers, keeps a fresh stamp and is never flipped to 'Failed'
+    /// (which the dispatcher's post-gate status guard would then silently skip).
+    /// Only rows whose dispatcher task died with the pod stop heartbeating and
+    /// age past the cutoff.
+    /// </remarks>
+    internal async Task<(int JobsReaped, int HostStatusesReaped)> ReapStaleAdhocJobsAndSbomStatusesAsync(
+        ControlPlaneDbContext db,
+        DateTimeOffset now,
+        CancellationToken ct = default)
+    {
+        var settings = await LoadSettingsAsync(db, ct);
+        var sbomBudgetMinutes = Math.Clamp(
+                settings.SbomScanTimeoutMinutes,
+                SecurityAuditSettings.MinSbomScanTimeoutMinutes,
+                SecurityAuditSettings.MaxSbomScanTimeoutMinutes)
+            + (int)SbomCollectionDispatcher.CollectionHeadroom.TotalMinutes;
+        var staleMinutes = Math.Max(Math.Max(1, _options.StaleRunTimeoutMinutes), sbomBudgetMinutes);
+        var cutoff = now - TimeSpan.FromMinutes(staleMinutes);
+
+        // 1) Orphaned ad-hoc command jobs (StepLogStreamConsumer's PipelineIds).
+        // The EF Core SQLite provider cannot translate DateTimeOffset
+        // column-vs-parameter comparisons, so (mirroring
+        // ReapStaleRunningScansAsync) the status filter runs in SQL and the age
+        // filter is applied in memory over the small 'Running' candidate set —
+        // portable across PostgreSQL (cluster) and SQLite (standby CLI).
+        var runningJobs = await db.UpdateJobs
+            .Where(j => j.Status == "Running")
+            .ToListAsync(ct);
+
+        var staleJobs = runningJobs
+            .Where(j => (j.PipelineId == "adhoc-command" || j.PipelineId == "command")
+                && j.StartedAt.HasValue
+                && j.StartedAt.Value <= cutoff)
+            .ToList();
+
+        foreach (var job in staleJobs)
+        {
+            job.Status = "Failed";
+            job.CompletedAt = now;
+            job.FailureReason = $"Ad-hoc job orphaned/timed out after {staleMinutes} minutes without completing.";
+        }
+
+        // 2) Hosts stuck in 'Collecting' whose dispatcher task died with the pod.
+        // Live dispatcher tasks heartbeat LastSbomCollectAttemptAt every 60s while
+        // queued/running, so anything past the cutoff here is a genuine orphan.
+        var collectingHosts = await db.Hosts
+            .Where(h => h.Agent.LastSbomCollectStatus == SbomCollectStatuses.Collecting)
+            .ToListAsync(ct);
+
+        var stuckHosts = collectingHosts
+            .Where(h => h.Agent.LastSbomCollectAttemptAt == null
+                || h.Agent.LastSbomCollectAttemptAt.Value <= cutoff)
+            .ToList();
+
+        foreach (var host in stuckHosts)
+        {
+            host.Agent.LastSbomCollectStatus = SbomCollectStatuses.Failed;
+            host.Agent.LastSbomCollectError = $"SBOM collection orphaned/timed out after {staleMinutes} minutes without completing.";
+            host.Agent.LastSbomCollectAttemptAt = now;
+        }
+
+        if (staleJobs.Count == 0 && stuckHosts.Count == 0)
+        {
+            return (0, 0);
+        }
+
+        await db.SaveChangesAsync(ct);
+        _logger.LogWarning(
+            "Reaped {Jobs} orphaned ad-hoc command job(s) and {Hosts} stuck 'Collecting' SBOM status(es) (age cutoff: {Minutes}m).",
+            staleJobs.Count, stuckHosts.Count, staleMinutes);
+
+        // Best-effort SignalR broadcast so open job detail views converge to
+        // 'Failed' without a manual refresh. Resolved optionally via GetService:
+        // the standby CLI topology registers no SignalR hubs.
+        if (staleJobs.Count > 0)
+        {
+            try
+            {
+                using var hubScope = _scopeFactory.CreateScope();
+                var hubContext = hubScope.ServiceProvider.GetService<IHubContext<JobLogHub, IJobClient>>();
+                if (hubContext is not null)
+                {
+                    foreach (var job in staleJobs)
+                    {
+                        _ = hubContext.Clients.Group(job.Id.ToString()).JobStatusChanged(job.Id, "Failed", job.FailureReason);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Best-effort JobStatusChanged broadcast for reaped ad-hoc jobs failed.");
+            }
+        }
+
+        return (staleJobs.Count, stuckHosts.Count);
+    }
+
     private async Task UpsertScanLeaseAsync(ControlPlaneDbContext db, DateTimeOffset now, CancellationToken ct)
     {
         var lease = await db.ClusterLeases
@@ -1183,6 +1305,21 @@ public class SecurityAuditService : ISecurityAuditService
         finally
         {
             await ReleaseScanLeaseAsync(db);
+
+            // Best-effort trivy scan-cache reclaim after every trivy-touching run:
+            // `trivy clean --scan-cache` drops the ephemeral fanal/image extraction
+            // artifacts that pushed the size-limited trivy-cache emptyDir past its
+            // eviction limit (exitCode 137 on controlplane-api), while KEEPING the
+            // vulnerability + Java DBs so the next run does not re-download them.
+            // CancellationToken.None so cancelled/timed-out scans also reclaim the
+            // space; skipped when trivy is unavailable or the scope never invoked it
+            // ('appliances' runs OPNsense only).
+            var touchedTrivy = run.Scope is "all" or "hosts" or "kubernetes" or "sbom" or "misconfigs";
+            if (touchedTrivy && KubernetesVulnerabilityScanner.IsTrivyAvailableStatic(_options.TrivyPath))
+            {
+                await TrivyProcessHelper.CleanScanCacheAsync(
+                    _options.TrivyPath, _options.TrivyCacheDir, _logger, CancellationToken.None);
+            }
         }
     }
 
