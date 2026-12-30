@@ -123,6 +123,24 @@ func TestSelectExcludesAndSource(t *testing.T) {
 		"**/AppData/Local/Microsoft/**",
 		"**/AppData/Local/Packages/**",
 		"**/.cache/**",
+		// Heavy package caches, virtual disk images, game libraries, and
+		// personal media/doc trees that stall syft indexing on Windows.
+		"**/node_modules/**",
+		"**/.nuget/**",
+		"**/.cargo/**",
+		"**/.m2/**",
+		"**/.gradle/**",
+		"**/.git/**",
+		"**/SteamLibrary/**",
+		"**/Program Files (x86)/Steam/**",
+		"**/*.vhdx",
+		"**/*.vmdk",
+		"**/*.iso",
+		"**/AppData/Roaming/**",
+		"**/Users/*/Downloads/**",
+		"**/Users/*/Documents/**",
+		"**/Users/*/Videos/**",
+		"**/Users/*/Pictures/**",
 	} {
 		if !strings.Contains(joinedWin, expected) {
 			t.Errorf("expected windows excludes to contain %q", expected)

@@ -223,6 +223,29 @@ var windowsExcludes = []string{
 	"**/AppData/Local/Packages/**",
 	"**/.cache/**",
 	"**/__pycache__/**",
+	// Heavy package caches, virtual disk images, game libraries, and personal
+	// media/doc trees that stall syft indexing on Windows workstations/servers.
+	// Trade-off: npm/Electron packages under node_modules and per-user app data
+	// under AppData/Roaming will not appear in Windows host SBOMs; global
+	// runtimes under Program Files, Program Files (x86), ProgramData, and
+	// AppData/Local/Programs remain scanned. All patterns are forward-slash,
+	// root-relative globs (syft slash-normalizes every indexed path).
+	"**/node_modules/**",
+	"**/.nuget/**",
+	"**/.cargo/**",
+	"**/.m2/**",
+	"**/.gradle/**",
+	"**/.git/**",
+	"**/SteamLibrary/**",
+	"**/Program Files (x86)/Steam/**",
+	"**/*.vhdx",
+	"**/*.vmdk",
+	"**/*.iso",
+	"**/AppData/Roaming/**",
+	"**/Users/*/Downloads/**",
+	"**/Users/*/Documents/**",
+	"**/Users/*/Videos/**",
+	"**/Users/*/Pictures/**",
 }
 
 // SelectExcludes returns the platform-appropriate syft --exclude patterns.

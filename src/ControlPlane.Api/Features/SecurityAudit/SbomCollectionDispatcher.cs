@@ -72,13 +72,15 @@ public interface ISbomCollectionDispatcher
 /// + per-host patterns) as '--exclude' args. Both settings are read AFTER the
 /// dispatch gate is acquired, so queued hosts always pick up the latest tweaks.
 ///
-/// Concurrency is bounded by a dispatch gate sized to the SBOM upload throttle
-/// (<see cref="HostSbomEndpoints.UploadThrottleConcurrency"/>). The agent's
-/// two-phase collector no longer holds an HTTP connection during the syft scan
-/// (it buffers to a temp file, then uploads), so the gate exists to keep at most
-/// N concurrent syft scans hammering the shared hypervisors' CPU/IO — not to
-/// reserve upload slots. Collections beyond the gate capacity are queued here
-/// (per-host deduplication still applies) and run in waves as slots free up.
+/// Concurrency is bounded by a dispatch gate (<see cref="MaxConcurrentCollections"/>)
+/// that is DECOUPLED from the SBOM upload throttle
+/// (<see cref="HostSbomEndpoints.UploadThrottleConcurrency"/>): the agent's
+/// two-phase collector buffers to a temp file and uploads only after the syft
+/// scan completes, so a scan never reserves an upload slot. The gate exists to
+/// keep at most N concurrent syft scans hammering the shared hypervisors'
+/// CPU/IO, while the upload throttle separately bounds concurrent decompression
+/// memory on the 1Gi API pods. Collections beyond the gate capacity are queued
+/// here (per-host deduplication still applies) and run in waves as slots free up.
 ///
 /// Cancellation is multi-replica safe: a cancel landing on a pod that does not
 /// host the task still flips the persisted status to 'Cancelled' and routes a
@@ -86,6 +88,17 @@ public interface ISbomCollectionDispatcher
 /// pods through the agent message bus); queued hosts re-check their persisted
 /// status after acquiring the dispatch gate and skip starting if a peer already
 /// canceled them.
+///
+/// Liveness heartbeat: while an entry is in flight (QUEUED at the dispatch gate
+/// or RUNNING), the dispatcher refreshes Host.Agent.LastSbomCollectAttemptAt
+/// every <see cref="CollectionHeartbeatInterval"/> — and again immediately on
+/// gate acquisition — so the age-based reaper
+/// (SecurityAuditService.ReapStaleAdhocJobsAndSbomStatusesAsync) measures time
+/// since the LAST LIVENESS SIGNAL, not time since dispatch. A wave-2 host still
+/// actively running past the reaper cutoff, or a wave-3+ host legitimately queued
+/// behind stalled peers, is never prematurely flipped to 'Failed' (which the
+/// post-gate status guard would then silently skip); a collection orphaned by a
+/// pod crash stops heartbeating and is reaped after the cutoff as before.
 /// </summary>
 public class SbomCollectionDispatcher : ISbomCollectionDispatcher
 {
@@ -94,6 +107,21 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
     /// download (2m) + upload retries (1m+ with backoff).
     /// </summary>
     internal static readonly TimeSpan CollectionHeadroom = TimeSpan.FromMinutes(4);
+
+    /// <summary>
+    /// Interval between liveness heartbeats that refresh
+    /// <c>Host.Agent.LastSbomCollectAttemptAt</c> while a collection is queued or
+    /// running. Must stay well below the reaper's minimum age cutoff
+    /// (max(StaleRunTimeoutMinutes, SbomScanTimeoutMinutes floor 1 + 4m headroom)
+    /// = 5m), so a live dispatcher task is never mistaken for an orphan.
+    /// </summary>
+    internal static readonly TimeSpan CollectionHeartbeatInterval = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// Per-instance heartbeat interval override (tests shorten it to exercise the
+    /// loop quickly); defaults to <see cref="CollectionHeartbeatInterval"/>.
+    /// </summary>
+    internal TimeSpan HeartbeatInterval { get; init; } = CollectionHeartbeatInterval;
 
     /// <summary>
     /// Computes the effective SBOM collection budget from the configured
@@ -132,11 +160,14 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
     }
 
     /// <summary>
-    /// Maximum number of collections running simultaneously. Mirrors the SBOM
-    /// upload throttle capacity so concurrent scans/uploads never queue behind
-    /// each other on the upload endpoint.
+    /// Maximum number of agent-side syft scans running simultaneously across the fleet.
+    /// Decoupled from <see cref="HostSbomEndpoints.UploadThrottleConcurrency"/> because
+    /// the two-phase collector buffers to a temp file before uploading; scans no longer
+    /// hold upload slots open, so 4 concurrent scans prevent a stalled host from
+    /// monopolizing half the queue while upload decompression stays capped at 2 to
+    /// protect the 1Gi API pod memory limit.
     /// </summary>
-    internal const int MaxConcurrentCollections = HostSbomEndpoints.UploadThrottleConcurrency;
+    internal const int MaxConcurrentCollections = 4;
 
     /// <summary>
     /// Sentinel in the agent's completion error that marks an operator-initiated
@@ -221,11 +252,19 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
         // the gate wait always carries CancelRequested=1 and takes the other
         // branch).
         var dispatcherTimeout = BuildCommandBudget(SecurityAuditSettings.DefaultSbomScanTimeoutMinutes).DispatcherTimeout;
+
+        // Liveness heartbeat: refresh LastSbomCollectAttemptAt while this entry is
+        // in flight (queued at the gate OR running) so the age-based reaper never
+        // mistakes an actively hosted collection for an orphan — including hosts
+        // that queue behind stalled peers for longer than the reaper cutoff.
+        using var heartbeatCts = new CancellationTokenSource();
+        var heartbeatTask = HeartbeatLoopAsync(hostId, heartbeatCts.Token);
         try
         {
             // Record 'Collecting' BEFORE queueing on the dispatch gate so the UI
             // (and per-host deduplication) sees every dispatched host immediately,
-            // even while it waits for a concurrency slot.
+            // even while it waits for a concurrency slot. The heartbeat keeps this
+            // stamp fresh from here until the collection converges.
             await UpdateStatusAsync(hostId, SbomCollectStatuses.Collecting, error: null);
 
             // Queued hosts unblock immediately when canceled (the gate wait is
@@ -233,6 +272,11 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
             await _dispatchGate.WaitAsync(entry.Cts.Token);
             try
             {
+                // Refresh the liveness stamp the moment the gate is acquired: the
+                // queued wait may have outlasted the initial stamp, and the reaper
+                // must see this host as live for its entire RUNNING phase too.
+                await TouchAttemptAtAsync(hostId);
+
                 // Cross-replica queued-cancel guard: a peer replica may have
                 // flipped this host to 'Cancelled' (or resolved it another way)
                 // while it sat in the queue. Re-check the persisted status and
@@ -328,8 +372,84 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
         }
         finally
         {
+            // Remove the entry FIRST (unchanged convergence window: a re-dispatch
+            // must not wait on heartbeat teardown), then stop the heartbeat so the
+            // stamp freezes once the collection converges and the reaper's age
+            // check stays meaningful for genuine orphans. The heartbeat only
+            // touches rows still 'Collecting', so any in-flight tick that races
+            // the terminal write is a harmless no-op either way.
             _inFlight.TryRemove(hostId, out _);
             entry.Cts.Dispose();
+
+            heartbeatCts.Cancel();
+            try
+            {
+                await heartbeatTask;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "SBOM collection heartbeat task for {HostId} ended unexpectedly.", hostId);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Liveness heartbeat loop: every <see cref="HeartbeatInterval"/>, refreshes
+    /// <c>LastSbomCollectAttemptAt</c> (via <see cref="TouchAttemptAtAsync"/>) for
+    /// as long as this collection is queued/running. Runs until the caller cancels
+    /// <paramref name="ct"/> in the RunAsync finally block — so a pod crash ends
+    /// the heartbeat with the pod, which is exactly what lets the age-based reaper
+    /// converge orphaned 'Collecting' rows.
+    /// </summary>
+    private async Task HeartbeatLoopAsync(Guid hostId, CancellationToken ct)
+    {
+        while (true)
+        {
+            try
+            {
+                await Task.Delay(HeartbeatInterval, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            try
+            {
+                await TouchAttemptAtAsync(hostId);
+            }
+            catch (Exception ex)
+            {
+                // Transient DB hiccup: keep the loop alive and retry next tick —
+                // a single failed heartbeat must never kill the collection.
+                _logger.LogDebug(ex, "SBOM collection heartbeat for {HostId} failed; retrying on the next tick.", hostId);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Refreshes <c>Host.Agent.LastSbomCollectAttemptAt</c> as a single atomic
+    /// UPDATE (ExecuteUpdateAsync — portable across PostgreSQL and SQLite, and
+    /// owned-reference friendly) and ONLY while the persisted status is still
+    /// 'Collecting': terminal ('Succeeded'/'Failed'/'Cancelled') rows are never
+    /// touched, so a late heartbeat can never resurrect or restamp a converged
+    /// collection. Diagnostics-only path: failures are logged, never propagated.
+    /// </summary>
+    private async Task TouchAttemptAtAsync(Guid hostId)
+    {
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            await db.Hosts
+                .Where(h => h.Id == hostId && h.Agent.LastSbomCollectStatus == SbomCollectStatuses.Collecting)
+                .ExecuteUpdateAsync(s => s.SetProperty(
+                    h => h.Agent.LastSbomCollectAttemptAt,
+                    DateTimeOffset.UtcNow));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not persist SBOM collection heartbeat for host {HostId}.", hostId);
         }
     }
 
