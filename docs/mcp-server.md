@@ -116,6 +116,20 @@ The workspace is pre-configured via `.agents/mcp_config.json`:
 | `trigger_security_scan` | Security | Triggers an on-demand security audit scan across hosts, Kubernetes workloads/images, Helm releases, and OPNsense appliances (`scope`: `all`, `hosts`, `kubernetes`, `appliances`, `sbom`, `misconfigs`). |
 | `update_vulnerability_status` | Security | Updates a security finding's lifecycle status (`Ignored` with an optional recorded `reason`, `Resolved`, or `Open`) for triage and snoozing. |
 
+### Identity & SSO (Authentik)
+Read/audit tools require `Viewer`; `authentik_sync_now` requires `Operator`. The two gated-write tools additionally require `Operator` **and** `ControlPlane:Mcp:AllowAuthentikWrites=true` (separate from `AllowCloudflareWrites`, default `false`). All write actions are audited with `InitiatedBy = "AI Agent via MCP"`.
+
+| Tool Name | Category | Description |
+| :--- | :--- | :--- |
+| `authentik_list_apps` | Identity | Lists cached Authentik applications with provider type, launch URL, bound groups, and protected-app flag. |
+| `authentik_list_providers` | Identity | Lists cached OAuth2/OIDC providers with client ID, client type, redirect URIs, signing key, and bound app. |
+| `authentik_get_health_status` | Identity | Returns outpost health, signing cert expiry warnings, failed-login spike metrics, last sync status, and drift finding count. |
+| `authentik_get_drift_audit` | Identity | Returns Authentik findings from the unified `network_drift_findings` table (cert expiry, failed-login spike, redirect URI hygiene, orphaned OIDC apps). |
+| `authentik_list_groups` | Identity | Lists Authentik groups available for OIDC policy/group bindings (live read-only API call). |
+| `authentik_sync_now` | Identity | Triggers an immediate read-only sync snapshot and refreshes cross-layer drift findings. |
+| `authentik_create_oidc_app` | Identity (gated write) | Atomically creates an OAuth2/OIDC Provider + Application + Group Binding(s). The raw `client_secret` is **never** returned over MCP: confidential clients get a `client_id` plus Authentik UI handoff instructions, and public (PKCE) clients have no secret. |
+| `authentik_update_oidc_redirect_uris` | Identity (gated write) | Full-replaces redirect URIs on an OAuth2/OIDC provider after strict HTTPS validation. Protected apps require an explicit `confirmProtectedApp=true` acknowledgment to prevent self-lockout. |
+
 ---
 
 ## 5. AI Agent Operational Guidelines & Best Practices

@@ -96,6 +96,25 @@ public class TemporalScheduleReconciler : IHostedService
                 !agent.Enabled,
                 cancellationToken);
 
+            // 5. Authentik sync schedule: active when configured with a read token,
+            // removed entirely when Authentik is not configured (POST/DELETE /config
+            // manage the same schedule, so startup reconciliation must match).
+            var authentikConfig = await db.AuthentikConfigs.AsNoTracking().FirstOrDefaultAsync(c => c.Id == 1, cancellationToken);
+            if (authentikConfig != null && !string.IsNullOrWhiteSpace(authentikConfig.ReadTokenEncrypted))
+            {
+                await _scheduleService.EnsureIntervalScheduleAsync(
+                    TemporalScheduleIds.AuthentikSync,
+                    nameof(AuthentikSyncWorkflow),
+                    [],
+                    TimeSpan.FromMinutes(Math.Clamp(authentikConfig.SyncIntervalMinutes, 15, 1440)),
+                    paused: false,
+                    cancellationToken);
+            }
+            else
+            {
+                await _scheduleService.DeleteScheduleAsync(TemporalScheduleIds.AuthentikSync, cancellationToken);
+            }
+
             _logger.LogInformation("Temporal schedule reconciliation completed.");
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

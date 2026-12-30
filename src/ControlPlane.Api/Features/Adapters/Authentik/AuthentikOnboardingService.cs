@@ -284,14 +284,18 @@ public class AuthentikOnboardingService : IAuthentikOnboardingService
 
         var pkStr = providerPk.ToString();
         var cachedApp = await _db.AuthentikAppsCache.AsNoTracking().FirstOrDefaultAsync(a => a.ProviderPk == pkStr, ct);
-        var isProtected = cachedApp?.IsProtected ?? false;
-        if (!isProtected && cachedApp != null)
-        {
-            isProtected = await _db.AuthentikDriftRules.AnyAsync(
-                r => r.RuleType == AuthentikConstants.RuleProtectedApp &&
-                     r.MatchPattern == cachedApp.AppSlug,
-                ct);
-        }
+
+        // Protected-app guardrail: compare patterns case-insensitively (slugs are stored
+        // lowercase but rules may be seeded with mixed case) so protection can never be
+        // silently bypassed by casing differences.
+        var protectedPatterns = (await _db.AuthentikDriftRules.AsNoTracking()
+                .Where(r => r.RuleType == AuthentikConstants.RuleProtectedApp)
+                .Select(r => r.MatchPattern)
+                .ToListAsync(ct))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var isProtected = cachedApp != null &&
+                          (cachedApp.IsProtected || protectedPatterns.Contains(cachedApp.AppSlug));
 
         if (isProtected && !request.ConfirmProtectedApp)
         {
@@ -300,6 +304,19 @@ public class AuthentikOnboardingService : IAuthentikOnboardingService
                 true,
                 cachedApp?.AppSlug,
                 $"Application '{cachedApp?.AppSlug}' is protected. Confirm modification to prevent self-lockout.",
+                [],
+                []);
+        }
+
+        if (cachedApp == null && !request.ConfirmProtectedApp)
+        {
+            // Fail closed: a provider missing from the local cache cannot be proven
+            // unprotected (the cache may be stale or the app may be a protected SSO app).
+            return new UpdateRedirectUrisResult(
+                false,
+                true,
+                null,
+                $"Provider {providerPk} is not in the local Authentik cache and may be protected. Run a sync, or confirm to proceed anyway.",
                 [],
                 []);
         }

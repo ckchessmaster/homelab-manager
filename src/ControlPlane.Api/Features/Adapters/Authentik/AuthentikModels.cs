@@ -16,6 +16,24 @@ public static class AuthentikConstants
 }
 
 /// <summary>
+/// Allowlist validation for Authentik drift rule types. Shared by the REST API and
+/// future MCP tools so arbitrary rule types can never be persisted.
+/// </summary>
+public static class AuthentikDriftRuleValidator
+{
+    public static readonly IReadOnlyList<string> AllowedRuleTypes =
+    [
+        AuthentikConstants.RulePublicAllowlist,
+        AuthentikConstants.RuleExternalApp,
+        AuthentikConstants.RuleProtectedApp
+    ];
+
+    public static bool IsAllowedRuleType(string? ruleType) =>
+        !string.IsNullOrWhiteSpace(ruleType) &&
+        AllowedRuleTypes.Contains(ruleType.Trim(), StringComparer.Ordinal);
+}
+
+/// <summary>
 /// Authentik 2024.10+ redirect_uris object schema.
 /// </summary>
 public sealed record AuthentikRedirectUriItem(

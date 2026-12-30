@@ -7,6 +7,7 @@ using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -54,7 +55,7 @@ public static class AuthentikEndpoints
                 cfg.LastReadTokenCheckAt,
                 cfg.LastWriteTokenCheckAt,
                 cfg.UpdatedAt));
-        }).RequireAuthorization(AuthConstants.RoleViewer);
+        }).RequireAuthorization(AuthConstants.RequireViewer);
 
         group.MapPost("/config/test-read", async (
             AuthentikTestConnectionRequest req,
@@ -63,7 +64,7 @@ public static class AuthentikEndpoints
         {
             var result = await readClient.TestReadTokenAsync(req.BaseUrl, req.Token, req.AllowSelfSignedCert, ct);
             return Results.Ok(result);
-        }).RequireAuthorization(AuthConstants.RoleAdmin);
+        }).RequireAuthorization(AuthConstants.RequireAdmin);
 
         group.MapPost("/config/test-write", async (
             AuthentikTestConnectionRequest req,
@@ -72,7 +73,7 @@ public static class AuthentikEndpoints
         {
             var result = await writeClient.TestWriteTokenAsync(req.BaseUrl, req.Token, req.AllowSelfSignedCert, ct);
             return Results.Ok(result);
-        }).RequireAuthorization(AuthConstants.RoleAdmin);
+        }).RequireAuthorization(AuthConstants.RequireAdmin);
 
         group.MapPost("/config", async (
             AuthentikConfigRequest req,
@@ -124,7 +125,7 @@ public static class AuthentikEndpoints
                 ct);
 
             return Results.Ok(new { saved = true });
-        }).RequireAuthorization(AuthConstants.RoleAdmin);
+        }).RequireAuthorization(AuthConstants.RequireAdmin);
 
         group.MapPatch("/config/defaults", async (
             AuthentikDefaultsPatchRequest req,
@@ -153,7 +154,7 @@ public static class AuthentikEndpoints
 
             await db.SaveChangesAsync(ct);
             return Results.Ok(new { saved = true });
-        }).RequireAuthorization(AuthConstants.RoleAdmin);
+        }).RequireAuthorization(AuthConstants.RequireAdmin);
 
         group.MapDelete("/config", async (
             ControlPlaneDbContext db,
@@ -169,7 +170,7 @@ public static class AuthentikEndpoints
 
             await scheduleService.DeleteScheduleAsync(TemporalScheduleIds.AuthentikSync, ct);
             return Results.Ok(new { removed = true });
-        }).RequireAuthorization(AuthConstants.RoleAdmin);
+        }).RequireAuthorization(AuthConstants.RequireAdmin);
 
         group.MapGet("/defaults/options", async (
             ControlPlaneDbContext db,
@@ -189,7 +190,7 @@ public static class AuthentikEndpoints
             var scopes = await readClient.ListScopeMappingsAsync(cfg.BaseUrl, token, cfg.AllowSelfSignedCert, ct);
 
             return Results.Ok(new AuthentikDefaultsOptionsDto(flows, keys, scopes));
-        }).RequireAuthorization(AuthConstants.RoleAdmin);
+        }).RequireAuthorization(AuthConstants.RequireAdmin);
 
         group.MapGet("/health", async (ControlPlaneDbContext db, CancellationToken ct) =>
         {
@@ -199,9 +200,10 @@ public static class AuthentikEndpoints
                 return Results.Ok(new AuthentikHealthDto(false, null, null, null, 0, 0, [], [], null, 0));
             }
 
-            var latest = await db.AuthentikSnapshots.AsNoTracking()
-                .OrderByDescending(s => s.CapturedAt)
-                .FirstOrDefaultAsync(ct);
+            // SQLite cannot translate DateTimeOffset ORDER BY (dual-topology invariant);
+            // snapshots are bounded to MaxSnapshots rows, so order in memory.
+            var recentSnapshots = await db.AuthentikSnapshots.AsNoTracking().ToListAsync(ct);
+            var latest = recentSnapshots.OrderByDescending(s => s.CapturedAt).FirstOrDefault();
             var driftCount = await db.NetworkDriftFindings.CountAsync(f => f.Source == "authentik", ct);
 
             if (latest == null)
@@ -224,7 +226,7 @@ public static class AuthentikEndpoints
                 certs,
                 events,
                 driftCount));
-        }).RequireAuthorization(AuthConstants.RoleViewer);
+        }).RequireAuthorization(AuthConstants.RequireViewer);
 
         group.MapGet("/apps", async (ControlPlaneDbContext db, CancellationToken ct) =>
         {
@@ -247,7 +249,7 @@ public static class AuthentikEndpoints
                 a.IsProtected,
                 a.SyncedAt)).ToList();
             return Results.Ok(result);
-        }).RequireAuthorization(AuthConstants.RoleViewer);
+        }).RequireAuthorization(AuthConstants.RequireViewer);
 
         group.MapGet("/providers", async (ControlPlaneDbContext db, CancellationToken ct) =>
         {
@@ -267,7 +269,7 @@ public static class AuthentikEndpoints
                 signingKeyName = a.SigningKeyName,
                 isProtected = a.IsProtected
             }));
-        }).RequireAuthorization(AuthConstants.RoleViewer);
+        }).RequireAuthorization(AuthConstants.RequireViewer);
 
         group.MapGet("/groups", async (
             ControlPlaneDbContext db,
@@ -284,23 +286,26 @@ public static class AuthentikEndpoints
             var token = encryption.Decrypt(cfg.ReadTokenEncrypted);
             var groups = await readClient.ListGroupsAsync(cfg.BaseUrl, token, cfg.AllowSelfSignedCert, ct);
             return Results.Ok(groups);
-        }).RequireAuthorization(AuthConstants.RoleViewer);
+        }).RequireAuthorization(AuthConstants.RequireViewer);
 
         group.MapGet("/drift-findings", async (ControlPlaneDbContext db, CancellationToken ct) =>
         {
+            // SQLite cannot translate DateTimeOffset ORDER BY (dual-topology invariant);
+            // authentik findings are bounded per sync, so order in memory.
             var findings = await db.NetworkDriftFindings.AsNoTracking()
                 .Where(f => f.Source == "authentik")
-                .OrderByDescending(f => f.LastSeenAt)
                 .ToListAsync(ct);
-            return Results.Ok(findings);
-        }).RequireAuthorization(AuthConstants.RoleViewer);
+            return Results.Ok(findings.OrderByDescending(f => f.LastSeenAt).ToList());
+        }).RequireAuthorization(AuthConstants.RequireViewer);
 
         group.MapPost("/sync", async (
             IAuthentikSyncService syncService,
-            ITemporalClient? temporalClient,
             IOptions<TemporalOptions> temporalOptions,
             HttpContext http,
-            CancellationToken ct) =>
+            CancellationToken ct,
+            // [FromServices] + default so Minimal API never treats the Temporal client as a
+            // body parameter, and stays null when Temporal:Enabled=false (no ITemporalClient registered).
+            [FromServices] ITemporalClient? temporalClient = null) =>
         {
             var actor = http.User.Identity?.Name ?? "Operator";
             if (temporalClient != null && temporalOptions.Value.Enabled)
@@ -314,7 +319,7 @@ public static class AuthentikEndpoints
 
             var snapshot = await syncService.SyncNowAsync(trigger: "manual", initiatedBy: actor, ct: ct);
             return Results.Ok(snapshot);
-        }).RequireAuthorization(AuthConstants.RoleOperator);
+        }).RequireAuthorization(AuthConstants.RequireOperator);
 
         group.MapGet("/rules", async (ControlPlaneDbContext db, CancellationToken ct) =>
         {
@@ -323,7 +328,7 @@ public static class AuthentikEndpoints
                 .Select(r => new AuthentikDriftRuleDto(r.Id, r.RuleType, r.MatchPattern, r.Reason, r.CreatedBy, r.CreatedAt))
                 .ToListAsync(ct);
             return Results.Ok(rules);
-        }).RequireAuthorization(AuthConstants.RoleViewer);
+        }).RequireAuthorization(AuthConstants.RequireViewer);
 
         group.MapPost("/rules", async (
             AuthentikDriftRuleRequest req,
@@ -331,13 +336,25 @@ public static class AuthentikEndpoints
             HttpContext http,
             CancellationToken ct) =>
         {
-            if (string.IsNullOrWhiteSpace(req.RuleType) || string.IsNullOrWhiteSpace(req.MatchPattern))
+            // Trim once and use the trimmed values for both validation and persistence so
+            // the duplicate check can never disagree with what gets stored.
+            var ruleType = req.RuleType?.Trim() ?? string.Empty;
+            var pattern = req.MatchPattern?.Trim().ToLowerInvariant() ?? string.Empty;
+
+            if (string.IsNullOrEmpty(ruleType) || string.IsNullOrEmpty(pattern))
             {
                 return Results.BadRequest(new { error = "RuleType and MatchPattern are required." });
             }
 
-            var pattern = req.MatchPattern.Trim().ToLowerInvariant();
-            var exists = await db.AuthentikDriftRules.AnyAsync(r => r.RuleType == req.RuleType && r.MatchPattern == pattern, ct);
+            if (!AuthentikDriftRuleValidator.IsAllowedRuleType(ruleType))
+            {
+                return Results.BadRequest(new
+                {
+                    error = $"RuleType must be one of: {string.Join(", ", AuthentikDriftRuleValidator.AllowedRuleTypes)}."
+                });
+            }
+
+            var exists = await db.AuthentikDriftRules.AnyAsync(r => r.RuleType == ruleType && r.MatchPattern == pattern, ct);
             if (exists)
             {
                 return Results.Conflict(new { error = "Rule already exists." });
@@ -345,7 +362,7 @@ public static class AuthentikEndpoints
 
             var rule = new AuthentikDriftRule
             {
-                RuleType = req.RuleType.Trim(),
+                RuleType = ruleType,
                 MatchPattern = pattern,
                 Reason = req.Reason?.Trim(),
                 CreatedBy = http.User.Identity?.Name ?? "Admin"
@@ -355,7 +372,7 @@ public static class AuthentikEndpoints
 
             return Results.Created($"/api/v1/security/authentik/rules/{rule.Id}",
                 new AuthentikDriftRuleDto(rule.Id, rule.RuleType, rule.MatchPattern, rule.Reason, rule.CreatedBy, rule.CreatedAt));
-        }).RequireAuthorization(AuthConstants.RoleAdmin);
+        }).RequireAuthorization(AuthConstants.RequireAdmin);
 
         group.MapDelete("/rules/{id:long}", async (
             long id,
@@ -378,7 +395,7 @@ public static class AuthentikEndpoints
             db.AuthentikDriftRules.Remove(rule);
             await db.SaveChangesAsync(ct);
             return Results.Ok(new { deleted = true });
-        }).RequireAuthorization(AuthConstants.RoleAdmin);
+        }).RequireAuthorization(AuthConstants.RequireAdmin);
 
         group.MapPost("/oidc-apps/preview", async (
             OidcAppPreviewRequest req,
@@ -391,7 +408,7 @@ public static class AuthentikEndpoints
                 return Results.Conflict(preview);
             }
             return Results.Ok(preview);
-        }).RequireAuthorization(AuthConstants.RoleOperator);
+        }).RequireAuthorization(AuthConstants.RequireOperator);
 
         group.MapPost("/oidc-apps", async (
             OidcAppPreviewRequest req,
@@ -404,7 +421,7 @@ public static class AuthentikEndpoints
             var actor = http.User.Identity?.Name ?? "Operator";
             var result = await onboarding.CreateOidcAppAsync(req, actor, ct);
             return result.Success ? Results.Ok(result) : Results.BadRequest(result);
-        }).RequireAuthorization(AuthConstants.RoleOperator);
+        }).RequireAuthorization(AuthConstants.RequireOperator);
 
         group.MapPatch("/providers/{providerPk:int}/redirect-uris", async (
             int providerPk,
@@ -420,7 +437,7 @@ public static class AuthentikEndpoints
                 return Results.Conflict(result);
             }
             return result.Success ? Results.Ok(result) : Results.BadRequest(result);
-        }).RequireAuthorization(AuthConstants.RoleOperator);
+        }).RequireAuthorization(AuthConstants.RequireOperator);
 
         return app;
     }

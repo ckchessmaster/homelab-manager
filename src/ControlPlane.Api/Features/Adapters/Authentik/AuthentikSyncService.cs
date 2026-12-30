@@ -201,11 +201,14 @@ public class AuthentikSyncService : IAuthentikSyncService
             // Reconcile drift findings in unified network_drift_findings table
             await _driftService.ReconcileFindingsAsync(config, certSummaries, eventMetrics, ct);
 
-            // Retain last 30 snapshots
-            var oldSnapshots = await _db.AuthentikSnapshots
+            // Retain last 30 snapshots. SQLite cannot translate DateTimeOffset
+            // ORDER BY (dual-topology invariant), and the table is bounded to
+            // MaxSnapshots rows, so order in memory.
+            var allSnapshots = await _db.AuthentikSnapshots.ToListAsync(ct);
+            var oldSnapshots = allSnapshots
                 .OrderByDescending(s => s.CapturedAt)
                 .Skip(AuthentikConstants.MaxSnapshots)
-                .ToListAsync(ct);
+                .ToList();
             if (oldSnapshots.Count > 0)
             {
                 _db.AuthentikSnapshots.RemoveRange(oldSnapshots);
@@ -220,11 +223,37 @@ public class AuthentikSyncService : IAuthentikSyncService
             _logger.LogError(ex, "Authentik sync failed.");
             snapshot.Status = "error";
             snapshot.ErrorMessage = ex.Message;
-            if (snapshot.Id == 0)
+
+            // The failure may itself have been a SaveChanges error (e.g. a partial cache
+            // refresh), which leaves failed entities tracked on the context. Detach
+            // everything else so the error snapshot can still be persisted.
+            try
             {
-                _db.AuthentikSnapshots.Add(snapshot);
+                foreach (var entry in _db.ChangeTracker.Entries().ToList())
+                {
+                    if (ReferenceEquals(entry.Entity, snapshot) || entry.State == EntityState.Detached)
+                    {
+                        continue;
+                    }
+                    entry.State = EntityState.Detached;
+                }
+
+                if (snapshot.Id == 0)
+                {
+                    _db.AuthentikSnapshots.Add(snapshot);
+                }
+                else
+                {
+                    // Snapshot row was already committed before the failure; update it in place.
+                    _db.Entry(snapshot).State = EntityState.Modified;
+                }
+
+                await _db.SaveChangesAsync(CancellationToken.None);
             }
-            await _db.SaveChangesAsync(ct);
+            catch (Exception persistEx)
+            {
+                _logger.LogError(persistEx, "Failed to persist Authentik sync error snapshot.");
+            }
         }
 
         return snapshot;
@@ -239,11 +268,16 @@ public class AuthentikSyncService : IAuthentikSyncService
             return;
         }
 
-        var exists = await _db.AuthentikDriftRules.AnyAsync(
-            r => r.RuleType == AuthentikConstants.RuleProtectedApp &&
-                 r.MatchPattern == slug,
-            ct);
-        if (exists)
+        var normalizedSlug = slug.Trim().ToLowerInvariant();
+
+        // Case-insensitive: MatchPattern is stored lowercase, but an existing rule seeded
+        // with different casing must still count as present (no duplicate per sync).
+        var protectedPatterns = (await _db.AuthentikDriftRules.AsNoTracking()
+                .Where(r => r.RuleType == AuthentikConstants.RuleProtectedApp)
+                .Select(r => r.MatchPattern)
+                .ToListAsync(ct))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (protectedPatterns.Contains(normalizedSlug))
         {
             return;
         }
@@ -251,7 +285,7 @@ public class AuthentikSyncService : IAuthentikSyncService
         _db.AuthentikDriftRules.Add(new AuthentikDriftRule
         {
             RuleType = AuthentikConstants.RuleProtectedApp,
-            MatchPattern = slug,
+            MatchPattern = normalizedSlug,
             Reason = "Auto-seeded from Oidc:Authority to prevent accidental self-lockout.",
             CreatedBy = "System"
         });

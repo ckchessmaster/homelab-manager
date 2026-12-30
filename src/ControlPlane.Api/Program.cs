@@ -26,6 +26,7 @@ using ControlPlane.Api.Features.Orchestration;
 using ControlPlane.Api.Features.Orchestration.Pipelines;
 using ControlPlane.Api.Features.Orchestration.Temporal;
 using ControlPlane.Api.Features.Orchestration.Temporal.Endpoints;
+using ControlPlane.Api.Features.Orchestration.Temporal.Scheduling;
 using ControlPlane.Api.Features.Security;
 using ControlPlane.Api.Features.Security.Tokens;
 using ControlPlane.Api.Features.SecurityAudit;
@@ -66,6 +67,10 @@ builder.Services.AddSingleton<IStepLogConsumer, StepLogStreamConsumer>();
 builder.Services.AddSingleton<IPipelineCatalog, PipelineCatalog>();
 builder.Services.AddSingleton<JobOrchestratorService>();
 builder.Services.AddTemporalOrchestration(builder.Configuration);
+// When Temporal is disabled (standby runner / local dev / tests), run the recurring jobs
+// (Cloudflare sync, security audit, snapshot retention, agent binary sync, Authentik sync)
+// in-process. No-op when Temporal is enabled — schedules are owned by Temporal then.
+builder.Services.AddRecurringJobFallbacks(builder.Configuration);
 
 builder.Services.AddScoped<ISshBootstrapper, SshBootstrapper>();
 builder.Services.AddScoped<NodeAdoptionService>();

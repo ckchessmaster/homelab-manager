@@ -1,4 +1,6 @@
 using System.ComponentModel;
+using System.Text.Json;
+using ControlPlane.Api.Features.Adapters.Authentik;
 using ControlPlane.Api.Features.Adapters.Cloudflare;
 using ControlPlane.Api.Features.Adapters.Config;
 using ControlPlane.Api.Features.Adapters.Idrac;
@@ -52,6 +54,10 @@ public class ControlPlaneMcpTools
     private readonly Features.SecurityAudit.ISecurityAuditService? _securityAuditService;
     private readonly ICloudflareService? _cloudflareService;
     private readonly ICloudflareDriftAuditService? _cloudflareDriftAuditService;
+    private readonly IAuthentikSyncService? _authentikSyncService;
+    private readonly IAuthentikOnboardingService? _authentikOnboardingService;
+    private readonly IAuthentikReadClient? _authentikReadClient;
+    private readonly Features.Security.ISecretEncryptionService? _secretEncryption;
     private readonly McpToolAuthorizationFilter? _mcpAuthFilter;
 
     public ControlPlaneMcpTools(
@@ -78,6 +84,10 @@ public class ControlPlaneMcpTools
         Features.SecurityAudit.ISecurityAuditService? securityAuditService = null,
         ICloudflareService? cloudflareService = null,
         ICloudflareDriftAuditService? cloudflareDriftAuditService = null,
+        IAuthentikSyncService? authentikSyncService = null,
+        IAuthentikOnboardingService? authentikOnboardingService = null,
+        IAuthentikReadClient? authentikReadClient = null,
+        Features.Security.ISecretEncryptionService? secretEncryption = null,
         McpToolAuthorizationFilter? mcpAuthFilter = null)
     {
         _db = db;
@@ -103,6 +113,10 @@ public class ControlPlaneMcpTools
         _securityAuditService = securityAuditService;
         _cloudflareService = cloudflareService;
         _cloudflareDriftAuditService = cloudflareDriftAuditService;
+        _authentikSyncService = authentikSyncService;
+        _authentikOnboardingService = authentikOnboardingService;
+        _authentikReadClient = authentikReadClient;
+        _secretEncryption = secretEncryption;
         _mcpAuthFilter = mcpAuthFilter;
     }
 
@@ -2213,6 +2227,314 @@ public class ControlPlaneMcpTools
                 McpToolAuthorizationFilter.McpAuditActor,
                 ct);
             return new { applied = true, dryRun = false, result };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    private object? GuardAuthentikTool(string toolName, string requiredRole, McpWriteGate writeGate)
+    {
+        if (_mcpAuthFilter == null)
+        {
+            return null;
+        }
+
+        var decision = _mcpAuthFilter.CheckToolAccess(toolName, requiredRole, writeGate);
+        return decision.Allowed
+            ? null
+            : new { error = "forbidden", tool = toolName, reason = decision.Reason };
+    }
+
+    // --- Authentik Read / Audit Tools (5) ---
+
+    [McpServerTool(Name = "authentik_list_apps")]
+    [Description("List cached Authentik applications with provider type, launch URL, bound groups, and protected-app flag.")]
+    public async Task<object> authentik_list_apps(CancellationToken ct = default)
+    {
+        if (GuardAuthentikTool("authentik_list_apps", AuthConstants.RoleViewer, McpWriteGate.None) is { } denied) return denied;
+
+        var rows = await _db.AuthentikAppsCache.AsNoTracking().OrderBy(a => a.Name).ToListAsync(ct);
+        return rows.Select(a => new
+        {
+            appSlug = a.AppSlug,
+            appPk = a.AppPk,
+            name = a.Name,
+            launchUrl = a.LaunchUrl,
+            description = a.Description,
+            providerPk = a.ProviderPk,
+            providerType = a.ProviderType,
+            clientId = a.ClientId,
+            clientType = a.ClientType,
+            redirectUris = JsonSerializer.Deserialize<List<AuthentikRedirectUriItem>>(a.RedirectUrisJson) ?? [],
+            signingKeyName = a.SigningKeyName,
+            scopeNames = JsonSerializer.Deserialize<List<string>>(a.ScopeNamesJson) ?? [],
+            boundGroups = JsonSerializer.Deserialize<List<string>>(a.BoundGroupsJson) ?? [],
+            isProtected = a.IsProtected,
+            syncedAt = a.SyncedAt
+        }).ToList<object>();
+    }
+
+    [McpServerTool(Name = "authentik_list_providers")]
+    [Description("List cached Authentik OAuth2/OIDC providers with client ID, client type, redirect URIs, signing key, and bound app.")]
+    public async Task<object> authentik_list_providers(CancellationToken ct = default)
+    {
+        if (GuardAuthentikTool("authentik_list_providers", AuthConstants.RoleViewer, McpWriteGate.None) is { } denied) return denied;
+
+        var rows = await _db.AuthentikAppsCache.AsNoTracking()
+            .Where(a => a.ProviderPk != null)
+            .OrderBy(a => a.Name)
+            .ToListAsync(ct);
+        return rows.Select(a => new
+        {
+            providerPk = a.ProviderPk,
+            providerType = a.ProviderType,
+            appSlug = a.AppSlug,
+            appName = a.Name,
+            clientId = a.ClientId,
+            clientType = a.ClientType,
+            redirectUris = JsonSerializer.Deserialize<List<AuthentikRedirectUriItem>>(a.RedirectUrisJson) ?? [],
+            signingKeyName = a.SigningKeyName,
+            isProtected = a.IsProtected
+        }).ToList<object>();
+    }
+
+    [McpServerTool(Name = "authentik_get_health_status")]
+    [Description("Return Authentik outpost health, signing cert expiry warnings, failed-login spike metrics, last sync status, and drift finding count.")]
+    public async Task<object> authentik_get_health_status(CancellationToken ct = default)
+    {
+        if (GuardAuthentikTool("authentik_get_health_status", AuthConstants.RoleViewer, McpWriteGate.None) is { } denied) return denied;
+
+        var cfg = await _db.AuthentikConfigs.AsNoTracking().FirstOrDefaultAsync(c => c.Id == 1, ct);
+        if (cfg == null)
+        {
+            return new { configured = false, driftCount = 0 };
+        }
+
+        // SQLite cannot translate DateTimeOffset ORDER BY (dual-topology invariant);
+        // snapshots are bounded to MaxSnapshots rows, so order in memory.
+        var recentSnapshots = await _db.AuthentikSnapshots.AsNoTracking().ToListAsync(ct);
+        var latest = recentSnapshots.OrderByDescending(s => s.CapturedAt).FirstOrDefault();
+        var driftCount = await _db.NetworkDriftFindings.CountAsync(f => f.Source == "authentik", ct);
+
+        if (latest == null)
+        {
+            return new
+            {
+                configured = true,
+                lastSyncAt = (DateTimeOffset?)null,
+                lastSyncStatus = (string?)null,
+                lastError = (string?)null,
+                appCount = 0,
+                providerCount = 0,
+                outposts = Array.Empty<AuthentikOutpostSummaryDto>(),
+                certificates = Array.Empty<AuthentikCertSummaryDto>(),
+                events = (AuthentikEventMetricsDto?)null,
+                driftCount
+            };
+        }
+
+        var outposts = JsonSerializer.Deserialize<List<AuthentikOutpostSummaryDto>>(latest.OutpostSummaryJson) ?? [];
+        var certs = JsonSerializer.Deserialize<List<AuthentikCertSummaryDto>>(latest.CertSummaryJson) ?? [];
+        var events = JsonSerializer.Deserialize<AuthentikEventMetricsDto>(latest.EventMetricsJson);
+
+        return new
+        {
+            configured = true,
+            latest.CapturedAt,
+            latest.Status,
+            latest.ErrorMessage,
+            latest.AppCount,
+            latest.ProviderCount,
+            outposts,
+            certificates = certs,
+            events,
+            driftCount
+        };
+    }
+
+    [McpServerTool(Name = "authentik_get_drift_audit")]
+    [Description("Return Authentik-related findings from the unified network drift table (cert expiry, failed-login spike, redirect URI hygiene, orphaned OIDC apps).")]
+    public async Task<object> authentik_get_drift_audit(CancellationToken ct = default)
+    {
+        if (GuardAuthentikTool("authentik_get_drift_audit", AuthConstants.RoleViewer, McpWriteGate.None) is { } denied) return denied;
+
+        // SQLite cannot translate DateTimeOffset ORDER BY (dual-topology invariant);
+        // authentik findings are bounded per sync, so order in memory.
+        var findings = await _db.NetworkDriftFindings.AsNoTracking()
+            .Where(f => f.Source == "authentik")
+            .ToListAsync(ct);
+        return findings.OrderByDescending(f => f.LastSeenAt).ToList();
+    }
+
+    [McpServerTool(Name = "authentik_list_groups")]
+    [Description("List Authentik groups available for OIDC policy/group bindings (live read-only API call).")]
+    public async Task<object> authentik_list_groups(CancellationToken ct = default)
+    {
+        if (GuardAuthentikTool("authentik_list_groups", AuthConstants.RoleViewer, McpWriteGate.None) is { } denied) return denied;
+        if (_authentikReadClient == null || _secretEncryption == null)
+        {
+            return new { error = "Authentik read client is unavailable." };
+        }
+
+        var cfg = await _db.AuthentikConfigs.AsNoTracking().FirstOrDefaultAsync(c => c.Id == 1, ct);
+        if (cfg == null || string.IsNullOrWhiteSpace(cfg.ReadTokenEncrypted))
+        {
+            return new { error = "Authentik is not configured (missing read-only token)." };
+        }
+
+        try
+        {
+            var token = _secretEncryption.Decrypt(cfg.ReadTokenEncrypted);
+            return await _authentikReadClient.ListGroupsAsync(cfg.BaseUrl, token, cfg.AllowSelfSignedCert, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { error = ex.Message };
+        }
+    }
+
+    [McpServerTool(Name = "authentik_sync_now")]
+    [Description("Trigger an immediate read-only Authentik sync snapshot and refresh cross-layer drift findings.")]
+    public async Task<object> authentik_sync_now(CancellationToken ct = default)
+    {
+        if (GuardAuthentikTool("authentik_sync_now", AuthConstants.RoleOperator, McpWriteGate.None) is { } denied) return denied;
+        if (_authentikSyncService == null)
+        {
+            return new { error = "Authentik sync service is unavailable." };
+        }
+
+        try
+        {
+            var snapshot = await _authentikSyncService.SyncNowAsync(
+                trigger: "manual",
+                initiatedBy: McpToolAuthorizationFilter.McpAuditActor,
+                ct: ct);
+            return new { initiatedBy = McpToolAuthorizationFilter.McpAuditActor, snapshot };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    // --- Authentik Gated Write Tools (2, behind ControlPlane:Mcp:AllowAuthentikWrites) ---
+
+    [McpServerTool(Name = "authentik_create_oidc_app")]
+    [Description("Atomically create an OAuth2/OIDC Provider + Application + Group Binding(s) in Authentik (gated write). The raw client secret is NEVER returned over MCP: confidential clients get a client_id plus Authentik UI handoff instructions so secrets never enter LLM/agent logs.")]
+    public async Task<object> authentik_create_oidc_app(
+        [Description("Human-readable application name.")] string name,
+        [Description("Optional application slug; derived from the name when omitted.")] string? slug = null,
+        [Description("Optional application launch URL.")] string? launchUrl = null,
+        [Description("Optional application description.")] string? description = null,
+        [Description("Optional application icon URL.")] string? iconUrl = null,
+        [Description("Strict https:// redirect URIs for the OAuth2 provider.")] List<string>? redirectUris = null,
+        [Description("Optional Authentik group IDs to bind as allowed access.")] List<string>? allowedGroupIds = null,
+        [Description("'confidential' (default) or 'public' (PKCE, no secret).")] string clientType = "confidential",
+        [Description("Reserved: include the openid profile groups scope mapping.")] bool includeGroupsScope = false,
+        CancellationToken ct = default)
+    {
+        if (GuardAuthentikTool("authentik_create_oidc_app", AuthConstants.RoleOperator, McpWriteGate.Authentik) is { } denied) return denied;
+        if (_authentikOnboardingService == null)
+        {
+            return new { error = "Authentik onboarding service is unavailable." };
+        }
+
+        try
+        {
+            var result = await _authentikOnboardingService.CreateOidcAppAsync(
+                new OidcAppPreviewRequest(
+                    name,
+                    slug,
+                    launchUrl,
+                    description,
+                    iconUrl,
+                    redirectUris ?? [],
+                    allowedGroupIds ?? [],
+                    clientType,
+                    includeGroupsScope),
+                McpToolAuthorizationFilter.McpAuditActor,
+                ct);
+
+            if (!result.Success)
+            {
+                return new
+                {
+                    success = false,
+                    error = result.Error,
+                    failedStep = result.FailedStep,
+                    rollbackStatus = result.RollbackStatus,
+                    orphanedResources = result.OrphanedResources
+                };
+            }
+
+            // Secret policy (Option B): the one-time client secret produced by Authentik is
+            // deliberately dropped here so it can never enter MCP/LLM/AgentMesh logs.
+            var wasConfidential = !string.IsNullOrEmpty(result.ClientSecret);
+            return new
+            {
+                success = true,
+                initiatedBy = McpToolAuthorizationFilter.McpAuditActor,
+                appSlug = result.AppSlug,
+                providerPk = result.ProviderPk,
+                clientId = result.ClientId,
+                issuerUrl = result.IssuerUrl,
+                secretHandoffNote = wasConfidential
+                    ? "The one-time client secret was intentionally withheld from MCP responses so it never enters agent logs. Retrieve or rotate it in the Authentik admin UI (Providers), or recreate the app as a public (PKCE) client via MCP."
+                    : "Public (PKCE) clients do not use a client secret.",
+                orphanedResources = result.OrphanedResources
+            };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    [McpServerTool(Name = "authentik_update_oidc_redirect_uris")]
+    [Description("Full-replace redirect URIs on an existing Authentik OAuth2/OIDC provider after strict HTTPS validation (gated write). Protected apps require an explicit confirmation flag to prevent self-lockout.")]
+    public async Task<object> authentik_update_oidc_redirect_uris(
+        [Description("Authentik OAuth2 provider primary key.")] int providerPk,
+        [Description("New strict https:// redirect URIs (full replace).")] List<string>? redirectUris = null,
+        [Description("Must be true to modify a protected application (self-lockout guardrail).")] bool confirmProtectedApp = false,
+        CancellationToken ct = default)
+    {
+        if (GuardAuthentikTool("authentik_update_oidc_redirect_uris", AuthConstants.RoleOperator, McpWriteGate.Authentik) is { } denied) return denied;
+        if (_authentikOnboardingService == null)
+        {
+            return new { error = "Authentik onboarding service is unavailable." };
+        }
+
+        try
+        {
+            var result = await _authentikOnboardingService.UpdateRedirectUrisAsync(
+                providerPk,
+                new UpdateRedirectUrisRequest(redirectUris ?? [], confirmProtectedApp),
+                McpToolAuthorizationFilter.McpAuditActor,
+                ct);
+
+            if (result.RequiresProtectedConfirmation)
+            {
+                return new
+                {
+                    success = false,
+                    requiresProtectedConfirmation = true,
+                    appSlug = result.AppSlug,
+                    warning = result.Warning,
+                    hint = "This application is protected (self-lockout guardrail). Re-run with confirmProtectedApp=true only after confirming the redirect change will not lock users out."
+                };
+            }
+
+            return new
+            {
+                success = result.Success,
+                initiatedBy = McpToolAuthorizationFilter.McpAuditActor,
+                appSlug = result.AppSlug,
+                warning = result.Warning,
+                errors = result.Errors,
+                redirectUris = result.RedirectUris
+            };
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
