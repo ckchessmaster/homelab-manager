@@ -581,6 +581,89 @@ public class AuthentikIntegrationTests
     }
 
     [Fact]
+    public async Task ConfigDefaults_EmptyStringClearsSavedFlowAndKeyDefaults()
+    {
+        // Regression: the UI "Not set" selection used to be omitted from the PATCH
+        // payload (|| undefined), and the endpoint only updated on != null, so saved
+        // defaults were stuck forever. '' (and whitespace) must clear to null.
+        await using var h = await BuildEndpointAppAsync("admin");
+
+        var save = await h.Client.PostAsJsonAsync("/api/v1/security/authentik/config", new
+        {
+            baseUrl = "https://auth.example.com",
+            readToken = "read-token"
+        });
+        Assert.Equal(HttpStatusCode.OK, save.StatusCode);
+
+        var setDefaults = await h.Client.PatchAsJsonAsync("/api/v1/security/authentik/config/defaults", new
+        {
+            defaultAuthFlowId = "flow-1",
+            defaultInvalFlowId = "inval-1",
+            defaultSigningKeyId = "key-1"
+        });
+        Assert.Equal(HttpStatusCode.OK, setDefaults.StatusCode);
+
+        var configured = await (await h.Client.GetAsync("/api/v1/security/authentik/config")).Content.ReadAsStringAsync();
+        Assert.Contains("flow-1", configured);
+        Assert.Contains("key-1", configured);
+
+        // Clear the auth flow with '' and the signing key with whitespace.
+        var clearDefaults = await h.Client.PatchAsJsonAsync("/api/v1/security/authentik/config/defaults", new
+        {
+            defaultAuthFlowId = "",
+            defaultSigningKeyId = "   "
+        });
+        Assert.Equal(HttpStatusCode.OK, clearDefaults.StatusCode);
+
+        using (var scope = h.App.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var cfg = await db.AuthentikConfigs.AsNoTracking().SingleAsync();
+            Assert.Null(cfg.DefaultAuthFlowId);
+            Assert.Null(cfg.DefaultSigningKeyId);
+            // Untouched field (omitted from the patch) keeps its value.
+            Assert.Equal("inval-1", cfg.DefaultInvalFlowId);
+        }
+
+        var afterClear = await (await h.Client.GetAsync("/api/v1/security/authentik/config")).Content.ReadAsStringAsync();
+        Assert.DoesNotContain("flow-1", afterClear);
+        Assert.Contains("inval-1", afterClear);
+    }
+
+    [Fact]
+    public async Task Preview_NormalizesEmptyFlowRefsToNullInProviderPayload()
+    {
+        // '' stored in the config (legacy data) must never reach Authentik as
+        // authorization_flow / invalidation_flow / signing_key.
+        var (db, path) = CreateSqliteDb(d =>
+        {
+            var cfg = SeedConfig();
+            cfg.DefaultAuthFlowId = "";
+            cfg.DefaultInvalFlowId = "  ";
+            cfg.DefaultSigningKeyId = "key-9";
+            d.AuthentikConfigs.Add(cfg);
+            d.SaveChanges();
+        });
+
+        try
+        {
+            var service = BuildOnboarding(db, new StubWriteClient());
+            var preview = await service.PreviewOidcAppAsync(
+                new OidcAppPreviewRequest("My App", null, null, null, null, ["https://app.example.com/cb"], []));
+
+            var payloadJson = JsonSerializer.Serialize(preview.ProviderPayload);
+            Assert.Contains("\"authorization_flow\":null", payloadJson);
+            Assert.Contains("\"invalidation_flow\":null", payloadJson);
+            Assert.Contains("\"signing_key\":\"key-9\"", payloadJson);
+        }
+        finally
+        {
+            await db.DisposeAsync();
+            if (File.Exists(path)) { try { File.Delete(path); } catch { } }
+        }
+    }
+
+    [Fact]
     public async Task RulesEndpoint_ValidateAllowlistTrimDuplicatesAndProtectedDelete()
     {
         await using var h = await BuildEndpointAppAsync("admin");

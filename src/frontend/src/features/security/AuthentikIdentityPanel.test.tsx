@@ -668,6 +668,38 @@ describe('AuthentikIdentityPanel', () => {
   })
 
   // -------------------------------------------------------------------------
+  // Clearing saved defaults must send '' (not omit the field)
+  // -------------------------------------------------------------------------
+
+  it('sends "" when a saved default is cleared so the backend can clear it', async () => {
+    renderPanel()
+    await waitForHealthData()
+
+    // The defaults selects render once the (Admin-only) options load.
+    await screen.findByTestId('authentik-scope-mappings-list')
+    const flowSelect = screen.getByTestId('authentik-default-auth-flow')
+    expect(flowSelect).toHaveValue('')
+
+    // Pick a flow -> payload carries the pk.
+    fireEvent.change(flowSelect, { target: { value: 'flow-1' } })
+    fireEvent.click(screen.getByTestId('authentik-save-defaults'))
+    await waitFor(() => expect(authentikApi.patchAuthentikDefaults).toHaveBeenCalledTimes(1))
+    expect(
+      vi.mocked(authentikApi.patchAuthentikDefaults).mock.calls[0][0].defaultAuthFlowId
+    ).toBe('flow-1')
+
+    // Back to "Not set" -> the payload must carry '' verbatim. Omitting the
+    // field (undefined) would mean "keep existing" on the backend and make
+    // saved defaults impossible to clear.
+    fireEvent.change(flowSelect, { target: { value: '' } })
+    fireEvent.click(screen.getByTestId('authentik-save-defaults'))
+    await waitFor(() => expect(authentikApi.patchAuthentikDefaults).toHaveBeenCalledTimes(2))
+    const clearedPayload = vi.mocked(authentikApi.patchAuthentikDefaults).mock.calls[1][0]
+    expect(clearedPayload.defaultAuthFlowId).toBe('')
+    expect(clearedPayload.defaultAuthFlowId).toBeDefined()
+  })
+
+  // -------------------------------------------------------------------------
   // Role gating (Viewer / Operator / Admin)
   // -------------------------------------------------------------------------
 

@@ -145,9 +145,12 @@ public static class AuthentikEndpoints
                 cfg.WriteTokenEncrypted = encryption.Encrypt(req.WriteToken.Trim());
             }
 
-            if (req.DefaultAuthFlowId != null) cfg.DefaultAuthFlowId = req.DefaultAuthFlowId;
-            if (req.DefaultInvalFlowId != null) cfg.DefaultInvalFlowId = req.DefaultInvalFlowId;
-            if (req.DefaultSigningKeyId != null) cfg.DefaultSigningKeyId = req.DefaultSigningKeyId;
+            // '' (UI "Not set") clears the saved default; whitespace normalizes to null
+            // so an empty string is never persisted and never sent to Authentik as
+            // authorization_flow / invalidation_flow / signing_key.
+            if (req.DefaultAuthFlowId != null) cfg.DefaultAuthFlowId = AuthentikOptionalRefs.Normalize(req.DefaultAuthFlowId);
+            if (req.DefaultInvalFlowId != null) cfg.DefaultInvalFlowId = AuthentikOptionalRefs.Normalize(req.DefaultInvalFlowId);
+            if (req.DefaultSigningKeyId != null) cfg.DefaultSigningKeyId = AuthentikOptionalRefs.Normalize(req.DefaultSigningKeyId);
             if (req.DefaultScopeMappings != null) cfg.DefaultScopeMappingsJson = JsonSerializer.Serialize(req.DefaultScopeMappings);
             if (req.AllowWildcardRedirectUris.HasValue) cfg.AllowWildcardRedirectUris = req.AllowWildcardRedirectUris.Value;
             cfg.UpdatedAt = DateTimeOffset.UtcNow;

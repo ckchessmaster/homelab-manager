@@ -235,9 +235,12 @@ export function AuthentikConnectionSettingsCard() {
     defaultsMutation.mutate(
       {
         writeToken: defaultsForm.writeToken.trim() || undefined,
-        defaultAuthFlowId: defaultsForm.defaultAuthFlowId || undefined,
-        defaultInvalFlowId: defaultsForm.defaultInvalFlowId || undefined,
-        defaultSigningKeyId: defaultsForm.defaultSigningKeyId || undefined,
+        // Send '' verbatim for cleared selects ("Not set"): the backend normalizes
+        // empty/whitespace to null so the saved default is actually cleared. Omitting
+        // the field (undefined) would mean "keep existing" and make defaults sticky.
+        defaultAuthFlowId: defaultsForm.defaultAuthFlowId.trim(),
+        defaultInvalFlowId: defaultsForm.defaultInvalFlowId.trim(),
+        defaultSigningKeyId: defaultsForm.defaultSigningKeyId.trim(),
         defaultScopeMappings: defaultsForm.scopeMappings,
         allowWildcardRedirectUris: defaultsForm.allowWildcardRedirectUris,
       },

@@ -16,6 +16,17 @@ public static class AuthentikConstants
 }
 
 /// <summary>
+/// Normalization for optional Authentik object references (flow / signing-key PKs).
+/// Empty or whitespace values collapse to null so '' is never persisted as a default
+/// and never sent to Authentik as authorization_flow / invalidation_flow / signing_key.
+/// </summary>
+public static class AuthentikOptionalRefs
+{
+    public static string? Normalize(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+}
+
+/// <summary>
 /// Allowlist validation for Authentik drift rule types. Shared by the REST API and
 /// future MCP tools so arbitrary rule types can never be persisted.
 /// </summary>

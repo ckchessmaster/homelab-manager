@@ -92,9 +92,11 @@ public class AuthentikOnboardingService : IAuthentikOnboardingService
         var providerPayload = new
         {
             name = providerName,
-            authorization_flow = config.DefaultAuthFlowId,
-            invalidation_flow = config.DefaultInvalFlowId,
-            signing_key = config.DefaultSigningKeyId,
+            // Normalize defensively: an empty-string default (legacy data) must never be
+            // sent to Authentik as authorization_flow / invalidation_flow / signing_key.
+            authorization_flow = AuthentikOptionalRefs.Normalize(config.DefaultAuthFlowId),
+            invalidation_flow = AuthentikOptionalRefs.Normalize(config.DefaultInvalFlowId),
+            signing_key = AuthentikOptionalRefs.Normalize(config.DefaultSigningKeyId),
             client_type = clientType,
             redirect_uris = uriValidation.Normalized,
             property_mappings = scopeMappings
