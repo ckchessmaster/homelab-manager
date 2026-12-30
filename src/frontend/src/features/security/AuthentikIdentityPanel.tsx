@@ -35,6 +35,7 @@ import {
 import { Sheet, SheetBody, SheetFooter, SheetHeader, SheetTitle } from '../../components/ui/sheet'
 import { Button } from '../../components/ui/button'
 import { Badge } from '../../components/ui/badge'
+import { RoleGate } from '../auth/RoleGate'
 import { useIsMobile } from '../../hooks/useMediaQuery'
 import {
   isSyncStarted,
@@ -514,22 +515,25 @@ export function AuthentikIdentityPanel() {
               }`}
             />
           </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={handleSyncNow}
-            disabled={!configured || syncMutation.isPending}
-            title={configured ? 'Capture a fresh Authentik snapshot now' : 'Configure Authentik first'}
-            className="gap-1.5 min-h-[44px] sm:min-h-0"
-            data-testid="authentik-sync-now"
-          >
-            {syncMutation.isPending ? (
-              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <RefreshCw className="h-3.5 w-3.5" />
-            )}
-            <span>{syncMutation.isPending ? 'Syncing...' : 'Sync Now'}</span>
-          </Button>
+          {/* POST /sync is Operator-only server-side. */}
+          <RoleGate requiredRole="Operator" mode="disable">
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={handleSyncNow}
+              disabled={!configured || syncMutation.isPending}
+              title={configured ? 'Capture a fresh Authentik snapshot now' : 'Configure Authentik first'}
+              className="gap-1.5 min-h-[44px] sm:min-h-0"
+              data-testid="authentik-sync-now"
+            >
+              {syncMutation.isPending ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              <span>{syncMutation.isPending ? 'Syncing...' : 'Sync Now'}</span>
+            </Button>
+          </RoleGate>
         </div>
       </div>
 
@@ -699,18 +703,21 @@ export function AuthentikIdentityPanel() {
             />
           </TableToolbarGroup>
           <TableToolbarActions>
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => setWizardOpen(true)}
-              disabled={!configured}
-              title={configured ? 'Provision a new OIDC application' : 'Configure Authentik first'}
-              className="gap-1.5 min-h-[44px] sm:min-h-0"
-              data-testid="authentik-new-oidc-app"
-            >
-              <Plus className="h-4 w-4" />
-              New OIDC App
-            </Button>
+            {/* POST /oidc-apps (and its preview) is Operator-only server-side. */}
+            <RoleGate requiredRole="Operator" mode="disable">
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => setWizardOpen(true)}
+                disabled={!configured}
+                title={configured ? 'Provision a new OIDC application' : 'Configure Authentik first'}
+                className="gap-1.5 min-h-[44px] sm:min-h-0"
+                data-testid="authentik-new-oidc-app"
+              >
+                <Plus className="h-4 w-4" />
+                New OIDC App
+              </Button>
+            </RoleGate>
           </TableToolbarActions>
         </TableToolbar>
 
@@ -912,16 +919,19 @@ export function AuthentikIdentityPanel() {
                   {provider.redirectUris.length} redirect URI(s)
                   {provider.signingKeyName && ` · key: ${provider.signingKeyName}`}
                 </div>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="min-h-[44px] w-full gap-1.5"
-                  onClick={() => setRedirectProvider(provider)}
-                  data-testid={`authentik-edit-redirect-uris-${provider.providerPk}`}
-                >
-                  <Link2 className="h-3 w-3" />
-                  Edit Redirect URIs
-                </Button>
+                {/* PATCH /providers/{pk}/redirect-uris is Operator-only server-side. */}
+                <RoleGate requiredRole="Operator" mode="hide">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="min-h-[44px] w-full gap-1.5"
+                    onClick={() => setRedirectProvider(provider)}
+                    data-testid={`authentik-edit-redirect-uris-${provider.providerPk}`}
+                  >
+                    <Link2 className="h-3 w-3" />
+                    Edit Redirect URIs
+                  </Button>
+                </RoleGate>
               </div>
             ))}
           </div>
@@ -977,17 +987,20 @@ export function AuthentikIdentityPanel() {
                             PROTECTED
                           </Badge>
                         )}
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-8 gap-1.5"
-                          onClick={() => setRedirectProvider(provider)}
-                          title="Edit redirect URIs"
-                          data-testid={`authentik-edit-redirect-uris-${provider.providerPk}`}
-                        >
-                          <Link2 className="h-3.5 w-3.5" />
-                          Edit URIs
-                        </Button>
+                        {/* PATCH /providers/{pk}/redirect-uris is Operator-only server-side. */}
+                        <RoleGate requiredRole="Operator" mode="hide">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-8 gap-1.5"
+                            onClick={() => setRedirectProvider(provider)}
+                            title="Edit redirect URIs"
+                            data-testid={`authentik-edit-redirect-uris-${provider.providerPk}`}
+                          >
+                            <Link2 className="h-3.5 w-3.5" />
+                            Edit URIs
+                          </Button>
+                        </RoleGate>
                       </div>
                     </TableCell>
                   </TableRow>

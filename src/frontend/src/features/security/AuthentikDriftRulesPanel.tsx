@@ -12,6 +12,7 @@ import {
   TableHeader,
   TableRow,
 } from '../../components/ui/table'
+import { RoleGate } from '../auth/RoleGate'
 import { useIsMobile } from '../../hooks/useMediaQuery'
 import {
   AUTHENTIK_RULE_TYPES,
@@ -148,20 +149,23 @@ export function AuthentikDriftRulesPanel() {
           >
             <RefreshCw className={`h-3.5 w-3.5 ${rulesQuery.isFetching ? 'animate-spin' : ''}`} />
           </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={() => {
-              setForm(EMPTY_FORM)
-              setFormOpen((v) => !v)
-              setNotice(null)
-            }}
-            className="gap-1.5 min-h-[44px] sm:min-h-0"
-            data-testid="authentik-new-rule-button"
-          >
-            <Plus className="h-4 w-4" />
-            New Rule
-          </Button>
+          {/* POST /rules is Admin-only server-side. */}
+          <RoleGate requiredRole="Admin" mode="disable">
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => {
+                setForm(EMPTY_FORM)
+                setFormOpen((v) => !v)
+                setNotice(null)
+              }}
+              className="gap-1.5 min-h-[44px] sm:min-h-0"
+              data-testid="authentik-new-rule-button"
+            >
+              <Plus className="h-4 w-4" />
+              New Rule
+            </Button>
+          </RoleGate>
         </div>
       </div>
 
@@ -188,86 +192,88 @@ export function AuthentikDriftRulesPanel() {
       )}
 
       {formOpen && (
-        <div
-          className="p-4 bg-zinc-950/60 border border-zinc-800 rounded-xl space-y-3"
-          data-testid="authentik-rule-form"
-        >
-          <h4 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            New drift rule
-          </h4>
+        <RoleGate requiredRole="Admin" mode="hide">
+          <div
+            className="p-4 bg-zinc-950/60 border border-zinc-800 rounded-xl space-y-3"
+            data-testid="authentik-rule-form"
+          >
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+              New drift rule
+            </h4>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="space-y-1">
-              <span className="block text-[11px] text-zinc-500">Rule type</span>
-              <Select
-                value={form.ruleType}
-                onChange={(e) =>
-                  setForm((f) => ({ ...f, ruleType: e.target.value as AuthentikRuleType }))
-                }
-                className="bg-zinc-950/80 border-zinc-800 text-xs h-9"
-                aria-label="Rule type"
-                data-testid="authentik-rule-type"
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="space-y-1">
+                <span className="block text-[11px] text-zinc-500">Rule type</span>
+                <Select
+                  value={form.ruleType}
+                  onChange={(e) =>
+                    setForm((f) => ({ ...f, ruleType: e.target.value as AuthentikRuleType }))
+                  }
+                  className="bg-zinc-950/80 border-zinc-800 text-xs h-9"
+                  aria-label="Rule type"
+                  data-testid="authentik-rule-type"
+                >
+                  {AUTHENTIK_RULE_TYPES.map((t) => (
+                    <option key={t.value} value={t.value}>
+                      {t.label}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+
+              <div className="space-y-1">
+                <span className="block text-[11px] text-zinc-500">
+                  Match pattern <span className="text-rose-400">*</span>
+                </span>
+                <Input
+                  value={form.matchPattern}
+                  onChange={(e) => setForm((f) => ({ ...f, matchPattern: e.target.value }))}
+                  placeholder="e.g. grafana or app.example.com"
+                  className="bg-zinc-950/80 border-zinc-800 text-xs font-mono text-zinc-100"
+                  aria-label="Match pattern"
+                  data-testid="authentik-rule-match-pattern"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <span className="block text-[11px] text-zinc-500">Reason (optional)</span>
+                <Input
+                  value={form.reason}
+                  onChange={(e) => setForm((f) => ({ ...f, reason: e.target.value }))}
+                  placeholder="Operator justification..."
+                  maxLength={500}
+                  className="bg-zinc-950/80 border-zinc-800 text-xs text-zinc-100"
+                  aria-label="Reason"
+                  data-testid="authentik-rule-reason"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={!formValid || pending}
+                onClick={handleCreate}
+                className="min-h-[44px] sm:min-h-0"
+                data-testid="authentik-rule-save"
               >
-                {AUTHENTIK_RULE_TYPES.map((t) => (
-                  <option key={t.value} value={t.value}>
-                    {t.label}
-                  </option>
-                ))}
-              </Select>
-            </div>
-
-            <div className="space-y-1">
-              <span className="block text-[11px] text-zinc-500">
-                Match pattern <span className="text-rose-400">*</span>
-              </span>
-              <Input
-                value={form.matchPattern}
-                onChange={(e) => setForm((f) => ({ ...f, matchPattern: e.target.value }))}
-                placeholder="e.g. grafana or app.example.com"
-                className="bg-zinc-950/80 border-zinc-800 text-xs font-mono text-zinc-100"
-                aria-label="Match pattern"
-                data-testid="authentik-rule-match-pattern"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <span className="block text-[11px] text-zinc-500">Reason (optional)</span>
-              <Input
-                value={form.reason}
-                onChange={(e) => setForm((f) => ({ ...f, reason: e.target.value }))}
-                placeholder="Operator justification..."
-                maxLength={500}
-                className="bg-zinc-950/80 border-zinc-800 text-xs text-zinc-100"
-                aria-label="Reason"
-                data-testid="authentik-rule-reason"
-              />
+                {createMutation.isPending ? 'Creating...' : 'Save Rule'}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setFormOpen(false)
+                  setForm(EMPTY_FORM)
+                }}
+                className="min-h-[44px] sm:min-h-0"
+              >
+                Cancel
+              </Button>
             </div>
           </div>
-
-          <div className="flex items-center gap-2">
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={!formValid || pending}
-              onClick={handleCreate}
-              className="min-h-[44px] sm:min-h-0"
-              data-testid="authentik-rule-save"
-            >
-              {createMutation.isPending ? 'Creating...' : 'Save Rule'}
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                setFormOpen(false)
-                setForm(EMPTY_FORM)
-              }}
-              className="min-h-[44px] sm:min-h-0"
-            >
-              Cancel
-            </Button>
-          </div>
-        </div>
+        </RoleGate>
       )}
 
       {rulesQuery.isLoading ? (
@@ -308,17 +314,20 @@ export function AuthentikDriftRulesPanel() {
                 <span className="truncate">{rule.createdBy ?? 'unknown'}</span>
                 <span className="shrink-0">{formatDateTime(rule.createdAt)}</span>
               </div>
-              <Button
-                variant="outline"
-                size="sm"
-                className="min-h-[44px] w-full gap-1.5 text-rose-300 border-rose-800/60"
-                onClick={() => openDeleteDialog(rule)}
-                aria-label={`Delete rule ${rule.matchPattern}`}
-                data-testid={`authentik-delete-rule-${rule.id}`}
-              >
-                <Trash2 className="h-3 w-3" />
-                Delete
-              </Button>
+              {/* DELETE /rules/{id} is Admin-only server-side. */}
+              <RoleGate requiredRole="Admin" mode="hide">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="min-h-[44px] w-full gap-1.5 text-rose-300 border-rose-800/60"
+                  onClick={() => openDeleteDialog(rule)}
+                  aria-label={`Delete rule ${rule.matchPattern}`}
+                  data-testid={`authentik-delete-rule-${rule.id}`}
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Delete
+                </Button>
+              </RoleGate>
             </div>
           ))}
         </div>
@@ -363,17 +372,20 @@ export function AuthentikDriftRulesPanel() {
                     {formatDateTime(rule.createdAt)}
                   </TableCell>
                   <TableCell className="text-right">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="h-8 min-w-[32px] text-rose-400 hover:text-rose-300"
-                      onClick={() => openDeleteDialog(rule)}
-                      title="Delete rule"
-                      aria-label={`Delete rule ${rule.matchPattern}`}
-                      data-testid={`authentik-delete-rule-${rule.id}`}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
+                    {/* DELETE /rules/{id} is Admin-only server-side. */}
+                    <RoleGate requiredRole="Admin" mode="hide">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-8 min-w-[32px] text-rose-400 hover:text-rose-300"
+                        onClick={() => openDeleteDialog(rule)}
+                        title="Delete rule"
+                        aria-label={`Delete rule ${rule.matchPattern}`}
+                        data-testid={`authentik-delete-rule-${rule.id}`}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </RoleGate>
                   </TableCell>
                 </TableRow>
               ))}

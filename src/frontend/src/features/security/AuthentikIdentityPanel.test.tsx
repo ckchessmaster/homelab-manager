@@ -1,6 +1,8 @@
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { AuthContext } from '../auth/AuthContext'
+import type { AuthState } from '../auth/AuthTypes'
 import { AuthentikIdentityPanel } from './AuthentikIdentityPanel'
 import * as authentikApi from '../../api/authentik'
 import { ApiError } from '../../api/client'
@@ -162,13 +164,39 @@ const CONFIG: AuthentikConfigDto = {
   updatedAt: HOUR_AGO,
 }
 
-function renderPanel() {
+function createMockAuth(roles: AuthState['roles'] = ['Admin']): AuthState {
+  return {
+    authMode: 'oidc',
+    isAuthenticated: true,
+    isLoading: false,
+    isBypass: true,
+    user: {
+      id: 'user-1',
+      name: 'Test Admin',
+      email: 'admin@example.com',
+      roles,
+    },
+    token: 'jwt-token',
+    roles,
+    activeRole: roles[0] ?? 'Viewer',
+    login: vi.fn(),
+    logout: vi.fn(),
+    hasRole: (role) => roles.includes(role) || roles.includes('Admin'),
+    isAdmin: roles.includes('Admin'),
+    isOperator: roles.includes('Admin') || roles.includes('Operator'),
+    isViewer: true,
+  }
+}
+
+function renderPanel(roles: AuthState['roles'] = ['Admin']) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   })
   return render(
     <QueryClientProvider client={queryClient}>
-      <AuthentikIdentityPanel />
+      <AuthContext.Provider value={createMockAuth(roles)}>
+        <AuthentikIdentityPanel />
+      </AuthContext.Provider>
     </QueryClientProvider>
   )
 }
@@ -585,5 +613,130 @@ describe('AuthentikIdentityPanel', () => {
     ).toHaveTextContent(/CONFLICT: An Authentik application with slug 'grafana' already exists/)
     // Create stays disabled while the preview is invalid.
     expect(screen.getByTestId('wizard-create-button')).toBeDisabled()
+  })
+
+  // -------------------------------------------------------------------------
+  // Scope mappings persist Authentik PKs, not display names
+  // -------------------------------------------------------------------------
+
+  it('submits scope mapping PKs (not display names) in the PATCH /config/defaults payload', async () => {
+    renderPanel()
+    await waitForHealthData()
+
+    // The checkbox list renders once the (Admin-only) defaults options load.
+    const list = await screen.findByTestId('authentik-scope-mappings-list')
+    expect(within(list).getByText('authentik default OAuth Mapping')).toBeInTheDocument()
+    expect(within(list).getByText('openid profile email')).toBeInTheDocument()
+
+    const checkbox = within(list).getByTestId('authentik-scope-mapping-sm-1')
+    expect(checkbox).not.toBeChecked()
+
+    fireEvent.click(checkbox)
+    expect(checkbox).toBeChecked()
+
+    fireEvent.click(screen.getByTestId('authentik-save-defaults'))
+
+    await waitFor(() => expect(authentikApi.patchAuthentikDefaults).toHaveBeenCalledTimes(1))
+    const payload = vi.mocked(authentikApi.patchAuthentikDefaults).mock.calls[0][0]
+    // The pk goes on the wire verbatim — the backend forwards it as
+    // `property_mappings` to Authentik's provider create endpoint.
+    expect(payload.defaultScopeMappings).toEqual(['sm-1'])
+    expect(payload.defaultScopeMappings).not.toContain('authentik default OAuth Mapping')
+
+    // Toggling off again filters by pk, not by name.
+    fireEvent.click(checkbox)
+    expect(checkbox).not.toBeChecked()
+    fireEvent.click(screen.getByTestId('authentik-save-defaults'))
+    await waitFor(() => expect(authentikApi.patchAuthentikDefaults).toHaveBeenCalledTimes(2))
+    expect(
+      vi.mocked(authentikApi.patchAuthentikDefaults).mock.calls[1][0].defaultScopeMappings
+    ).toEqual([])
+  })
+
+  // -------------------------------------------------------------------------
+  // Role gating (Viewer / Operator / Admin)
+  // -------------------------------------------------------------------------
+
+  it('never fires the Admin-only defaults/options query and hides Admin controls for Viewer', async () => {
+    renderPanel(['Viewer'])
+
+    await waitFor(() => expect(screen.getByText('Apps:')).toBeInTheDocument())
+    await waitForHealthData()
+    // Wait for a Viewer-accessible query to settle so a stray Admin-only
+    // fetch would have had time to fire.
+    await screen.findByTestId('authentik-app-row-grafana')
+
+    expect(authentikApi.fetchAuthentikDefaultsOptions).not.toHaveBeenCalled()
+
+    // The settings card header stays visible but its Admin-only body is hidden.
+    expect(screen.getByTestId('authentik-settings-card')).toBeInTheDocument()
+    expect(screen.getByTestId('authentik-settings-admin-only')).toBeInTheDocument()
+    expect(screen.queryByTestId('authentik-save-connection')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('authentik-save-defaults')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('authentik-remove-config')).not.toBeInTheDocument()
+
+    // Operator-gated triggers render but are inert (RoleGate mode="disable").
+    expect(
+      screen.getByTestId('authentik-sync-now').closest('[title*="Requires Operator"]')
+    ).toBeInTheDocument()
+    expect(
+      screen.getByTestId('authentik-new-oidc-app').closest('[title*="Requires Operator"]')
+    ).toBeInTheDocument()
+
+    // Operator-gated provider action is hidden for Viewer.
+    expect(screen.queryByTestId('authentik-edit-redirect-uris-10')).not.toBeInTheDocument()
+
+    // Admin-only drift rule mutations are gated too.
+    expect(
+      screen.getByTestId('authentik-new-rule-button').closest('[title*="Requires Admin"]')
+    ).toBeInTheDocument()
+  })
+
+  it('loads defaults options and keeps Admin controls enabled for Admin', async () => {
+    renderPanel(['Admin'])
+
+    await waitForHealthData()
+    await screen.findByTestId('authentik-app-row-grafana')
+
+    // Configured + Admin -> the Admin-only options query fires.
+    await waitFor(() => expect(authentikApi.fetchAuthentikDefaultsOptions).toHaveBeenCalled())
+
+    // Settings body renders with enabled Admin controls (no fallback notice).
+    expect(screen.queryByTestId('authentik-settings-admin-only')).not.toBeInTheDocument()
+    expect(screen.getByTestId('authentik-save-connection')).toBeEnabled()
+    expect(screen.getByTestId('authentik-save-defaults')).toBeEnabled()
+    expect(screen.getByTestId('authentik-remove-config')).toBeInTheDocument()
+
+    // Operator/Admin-gated controls are not wrapped in a disabled gate.
+    expect(screen.getByTestId('authentik-sync-now').closest('[title*="Requires"]')).toBeNull()
+    expect(screen.getByTestId('authentik-new-oidc-app').closest('[title*="Requires"]')).toBeNull()
+    expect(screen.getByTestId('authentik-new-rule-button').closest('[title*="Requires"]')).toBeNull()
+    expect(screen.getByTestId('authentik-edit-redirect-uris-10')).toBeInTheDocument()
+  })
+
+  it('gates drift rule create/delete for Operator (Admin-only endpoints)', async () => {
+    vi.mocked(authentikApi.fetchAuthentikDriftRules).mockResolvedValue([
+      {
+        id: 5,
+        ruleType: 'public_allowlist',
+        matchPattern: 'grafana',
+        reason: null,
+        createdBy: 'admin',
+        createdAt: NOW,
+      },
+    ])
+
+    renderPanel(['Operator'])
+    await waitForHealthData()
+
+    // GET /rules is readable by Operator...
+    await screen.findByTestId('authentik-drift-rule-row')
+
+    // ...but POST/DELETE /rules are Admin-only: creation is disabled and the
+    // delete actions are hidden.
+    expect(
+      screen.getByTestId('authentik-new-rule-button').closest('[title*="Requires Admin"]')
+    ).toBeInTheDocument()
+    expect(screen.queryByTestId('authentik-delete-rule-5')).not.toBeInTheDocument()
   })
 })
