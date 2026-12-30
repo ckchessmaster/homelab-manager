@@ -847,18 +847,22 @@ public class SyftProvisioningTests
     }
 
     [Fact]
-    public async Task Dispatcher_QueuesBeyondCapacity_NeverExceedsUploadThrottleConcurrency()
+    public async Task Dispatcher_QueuesBeyondCapacity_NeverExceedsDispatchGateCapacity()
     {
-        // The dispatcher cap must track the upload endpoint's throttle capacity:
-        // each streaming syft scan holds one upload slot for its ENTIRE duration,
-        // so more concurrent collections than slots would push queued uploads past
-        // the 60s slot wait and fail them with HTTP 503.
-        Assert.Equal(
+        // The dispatch gate (scan concurrency) is DECOUPLED from the upload
+        // throttle: the two-phase collector buffers to a temp file before
+        // uploading, so scans no longer hold upload slots open. 4 concurrent
+        // scans keep a stalled host from monopolizing half the fleet queue,
+        // while upload decompression stays capped at 2 to protect the 1Gi API
+        // pod memory limit.
+        Assert.Equal(4, SbomCollectionDispatcher.MaxConcurrentCollections);
+        Assert.Equal(2, HostSbomEndpoints.UploadThrottleConcurrency);
+        Assert.NotEqual(
             HostSbomEndpoints.UploadThrottleConcurrency,
             SbomCollectionDispatcher.MaxConcurrentCollections);
 
         var executor = new ConcurrencyTrackingCommandExecutor();
-        using var fixture = new DispatcherFixture(hostCount: 5, executor: executor);
+        using var fixture = new DispatcherFixture(hostCount: 6, executor: executor);
 
         foreach (var hostId in fixture.HostIds)
         {
@@ -989,9 +993,9 @@ public class SyftProvisioningTests
     public async Task Dispatcher_CancelAsync_CancelsQueuedHostWithoutDispatching()
     {
         var executor = new CancellableCommandExecutor();
-        using var fixture = new DispatcherFixture(hostCount: 3, executor: executor);
+        using var fixture = new DispatcherFixture(hostCount: 5, executor: executor);
 
-        // Three hosts dispatch against the 2-slot gate: two run, one queues.
+        // Five hosts dispatch against the 4-slot gate: four run, one queues.
         // Task.Run scheduling order is not deterministic, so identify the queued
         // host empirically (the one the executor never started).
         foreach (var hostId in fixture.HostIds)
@@ -1009,7 +1013,7 @@ public class SyftProvisioningTests
         var dispatchedIds = executor.Calls.Select(c => c.HostId).ToHashSet();
         var queued = fixture.HostIds.First(id => !dispatchedIds.Contains(id));
 
-        // All three are visible as 'Collecting' (queued hosts included).
+        // All five are visible as 'Collecting' (queued hosts included).
         var statuses = await fixture.WaitForStatusesAsync(
             s => s.Values.Count(v => v == SbomCollectStatuses.Collecting) == fixture.HostIds.Count);
         Assert.Equal(SbomCollectStatuses.Collecting, statuses[queued]);
@@ -1081,7 +1085,7 @@ public class SyftProvisioningTests
         // while it waits on THIS pod's dispatch gate. When the gate opens, the
         // queued task must re-check the persisted status and skip dispatching.
         var executor = new CancellableCommandExecutor();
-        using var fixture = new DispatcherFixture(hostCount: 3, executor: executor);
+        using var fixture = new DispatcherFixture(hostCount: 5, executor: executor);
 
         foreach (var hostId in fixture.HostIds)
         {
@@ -1095,7 +1099,7 @@ public class SyftProvisioningTests
         }
 
         // Identify the queued host empirically (Task.Run scheduling order is not
-        // deterministic — the third dispatch may not be the one that queues).
+        // deterministic — one of the five dispatches is the one that queues).
         var dispatchedIds = executor.Calls.Select(c => c.HostId).ToHashSet();
         var queued = fixture.HostIds.First(id => !dispatchedIds.Contains(id));
         var collecting = await fixture.WaitForStatusesAsync(
@@ -1113,13 +1117,15 @@ public class SyftProvisioningTests
             await db.SaveChangesAsync();
         }
 
-        // Free the gate: hosts 1-2 run to completion, the queued host acquires the
-        // gate and must skip dispatch because its status is no longer 'Collecting'.
+        // Free the gate: the four running hosts complete, the queued host acquires
+        // the gate and must skip dispatch because its status is no longer
+        // 'Collecting'.
         executor.Release();
 
         await fixture.WaitForStatusesAsync(
-            s => s[fixture.HostIds[0]] == SbomCollectStatuses.Succeeded
-                && s[fixture.HostIds[1]] == SbomCollectStatuses.Succeeded,
+            s => fixture.HostIds
+                .Where(id => id != queued)
+                .All(id => s[id] == SbomCollectStatuses.Succeeded),
             timeoutMs: 15_000);
         await Task.Delay(500);
 
@@ -1132,7 +1138,7 @@ public class SyftProvisioningTests
     public async Task Dispatcher_CancelAllAsync_CancelsRunningAndQueuedHosts()
     {
         var executor = new CancellableCommandExecutor();
-        using var fixture = new DispatcherFixture(hostCount: 4, executor: executor);
+        using var fixture = new DispatcherFixture(hostCount: 5, executor: executor);
 
         foreach (var hostId in fixture.HostIds)
         {
@@ -1153,7 +1159,7 @@ public class SyftProvisioningTests
             s => s.Values.All(v => v == SbomCollectStatuses.Cancelled), timeoutMs: 15_000);
         Assert.All(fixture.HostIds, id => Assert.Equal(SbomCollectStatuses.Cancelled, statuses[id]));
 
-        // Only the two gate-holders were ever dispatched; queued hosts never started.
+        // Only the gate-holders were ever dispatched; the queued host never started.
         Assert.Equal(SbomCollectionDispatcher.MaxConcurrentCollections, executor.Calls.Count);
 
         executor.Release();
@@ -1222,12 +1228,22 @@ public class SyftProvisioningTests
         Assert.Contains("1 skipped", message);
         Assert.DoesNotContain("queued", message, StringComparison.Ordinal);
 
-        // Beyond dispatch capacity: the message must tell the operator the
-        // remainder are queued (rather than racing the upload throttle).
+        // Exactly at dispatch capacity (4): still no queuing note.
         message = HostSbomEndpoints.BuildCollectAllMessage(
-            5, new List<CollectSbomSkipDto>());
-        Assert.Contains("dispatched to 5 host(s)", message);
+            SbomCollectionDispatcher.MaxConcurrentCollections, new List<CollectSbomSkipDto>());
+        Assert.Contains($"dispatched to {SbomCollectionDispatcher.MaxConcurrentCollections} host(s)", message);
+        Assert.DoesNotContain("queued", message, StringComparison.Ordinal);
+
+        // Beyond dispatch capacity: the message must tell the operator the
+        // remainder are queued, citing the DISPATCH GATE capacity (decoupled
+        // from the upload throttle).
+        message = HostSbomEndpoints.BuildCollectAllMessage(
+            SbomCollectionDispatcher.MaxConcurrentCollections + 1, new List<CollectSbomSkipDto>());
+        Assert.Contains($"dispatched to {SbomCollectionDispatcher.MaxConcurrentCollections + 1} host(s)", message);
         Assert.Contains("queued", message, StringComparison.Ordinal);
+        Assert.Contains(
+            $"Collections run {SbomCollectionDispatcher.MaxConcurrentCollections} at a time",
+            message, StringComparison.Ordinal);
 
         // Nothing dispatched with MIXED skip reasons: report the actual per-reason
         // counts instead of the old hardcoded 'offline or scanning disabled'.

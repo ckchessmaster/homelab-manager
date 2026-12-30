@@ -72,13 +72,15 @@ public interface ISbomCollectionDispatcher
 /// + per-host patterns) as '--exclude' args. Both settings are read AFTER the
 /// dispatch gate is acquired, so queued hosts always pick up the latest tweaks.
 ///
-/// Concurrency is bounded by a dispatch gate sized to the SBOM upload throttle
-/// (<see cref="HostSbomEndpoints.UploadThrottleConcurrency"/>). The agent's
-/// two-phase collector no longer holds an HTTP connection during the syft scan
-/// (it buffers to a temp file, then uploads), so the gate exists to keep at most
-/// N concurrent syft scans hammering the shared hypervisors' CPU/IO — not to
-/// reserve upload slots. Collections beyond the gate capacity are queued here
-/// (per-host deduplication still applies) and run in waves as slots free up.
+/// Concurrency is bounded by a dispatch gate (<see cref="MaxConcurrentCollections"/>)
+/// that is DECOUPLED from the SBOM upload throttle
+/// (<see cref="HostSbomEndpoints.UploadThrottleConcurrency"/>): the agent's
+/// two-phase collector buffers to a temp file and uploads only after the syft
+/// scan completes, so a scan never reserves an upload slot. The gate exists to
+/// keep at most N concurrent syft scans hammering the shared hypervisors'
+/// CPU/IO, while the upload throttle separately bounds concurrent decompression
+/// memory on the 1Gi API pods. Collections beyond the gate capacity are queued
+/// here (per-host deduplication still applies) and run in waves as slots free up.
 ///
 /// Cancellation is multi-replica safe: a cancel landing on a pod that does not
 /// host the task still flips the persisted status to 'Cancelled' and routes a
@@ -132,11 +134,14 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
     }
 
     /// <summary>
-    /// Maximum number of collections running simultaneously. Mirrors the SBOM
-    /// upload throttle capacity so concurrent scans/uploads never queue behind
-    /// each other on the upload endpoint.
+    /// Maximum number of agent-side syft scans running simultaneously across the fleet.
+    /// Decoupled from <see cref="HostSbomEndpoints.UploadThrottleConcurrency"/> because
+    /// the two-phase collector buffers to a temp file before uploading; scans no longer
+    /// hold upload slots open, so 4 concurrent scans prevent a stalled host from
+    /// monopolizing half the queue while upload decompression stays capped at 2 to
+    /// protect the 1Gi API pod memory limit.
     /// </summary>
-    internal const int MaxConcurrentCollections = HostSbomEndpoints.UploadThrottleConcurrency;
+    internal const int MaxConcurrentCollections = 4;
 
     /// <summary>
     /// Sentinel in the agent's completion error that marks an operator-initiated

@@ -82,6 +82,11 @@ public class SecurityAuditWorker : BackgroundService
         if (auditService is SecurityAuditService concrete)
         {
             await concrete.ReapStaleRunningScansAsync(db, DateTimeOffset.UtcNow, recoverOrphanedOnStartup: true, ct);
+
+            // Age-based sweep (never a blind startup wipe): converges orphaned
+            // ad-hoc SBOM command jobs and stuck 'Collecting' host statuses left
+            // behind by a previous pod eviction/crash on THIS or any replica.
+            await concrete.ReapStaleAdhocJobsAndSbomStatusesAsync(db, DateTimeOffset.UtcNow, ct);
         }
     }
 
@@ -92,6 +97,19 @@ public class SecurityAuditWorker : BackgroundService
         var auditService = scope.ServiceProvider.GetRequiredService<ISecurityAuditService>();
 
         var settings = await SecurityAuditService.LoadSettingsAsync(db, ct);
+
+        // Age-based reaping of orphaned ad-hoc SBOM command jobs and stuck
+        // 'Collecting' host statuses runs EVERY tick, BEFORE the Enabled check:
+        // these rows suppress HostOffline push alerts and pin hosts to 'Collecting'
+        // forever when an API pod is evicted mid-collection, and must converge even
+        // when scheduled security scans are disabled. Strictly age-based, so it is
+        // safe across concurrent replicas (a fresh pod never kills a sibling's
+        // active work).
+        if (auditService is SecurityAuditService reaper)
+        {
+            await reaper.ReapStaleAdhocJobsAndSbomStatusesAsync(db, DateTimeOffset.UtcNow, ct);
+        }
+
         if (!settings.Enabled)
         {
             _logger.LogDebug("Scheduled security audit is disabled via settings.");

@@ -31,10 +31,12 @@ public static class HostSbomEndpoints
     /// Maximum number of SBOM upload streams processed concurrently. Uploads now
     /// happen AFTER the agent's syft scan completes (the two-phase collector
     /// buffers to a temp file first), so this throttle guards concurrent
-    /// decompression/validation memory rather than held-open scan streams. The
-    /// capacity still bounds how many collections <see cref="SbomCollectionDispatcher"/>
-    /// may run simultaneously, keeping concurrent scans gentle on shared
-    /// hypervisors and upload bursts within pod memory.
+    /// decompression/validation memory rather than held-open scan streams.
+    /// Deliberately DECOUPLED from <see cref="SbomCollectionDispatcher.MaxConcurrentCollections"/>:
+    /// 4 concurrent scans may finish around the same time, but only 2 may be
+    /// decompressed/validated at once, bounding peak memory on the 1Gi API pods
+    /// (each upload can hold up to MaxSbomUploadBytes compressed +
+    /// MaxSbomUncompressedBytes inflated transiently).
     /// </summary>
     internal const int UploadThrottleConcurrency = 2;
 
@@ -65,6 +67,7 @@ public static class HostSbomEndpoints
             ControlPlaneDbContext db,
             IOptions<SecurityAuditOptions> options,
             IOptionsMonitor<ApiKeyAuthenticationOptions> apiKeyOptions,
+            ILoggerFactory loggerFactory,
             CancellationToken ct) =>
         {
             var host = await db.Hosts.FirstOrDefaultAsync(h => h.Id == hostId, ct);
@@ -75,6 +78,14 @@ public static class HostSbomEndpoints
 
             if (!IsAgentAuthorized(http, host, apiKeyOptions))
             {
+                // Structured diagnostic for stale node tokens (the WIN-TITA-SERVER
+                // failure mode: a host adopted before ApiKey was configured dials the
+                // WebSocket hub with its host GUID, appears online, accepts collect_sbom
+                // commands, then fails here with 401). Never log token/key VALUES.
+                var logger = loggerFactory.CreateLogger("ControlPlane.Api.Features.SecurityAudit.HostSbomEndpoints");
+                logger.LogWarning(
+                    "Rejected SBOM upload for host {Hostname} ({HostId}) with HTTP 401: {Reason}. If this host was adopted before ApiKey was configured, re-adopt it or re-run the agent installer with the current API key.",
+                    host.Hostname, host.Id, GetAuthFailureReason(http, apiKeyOptions));
                 return Results.Unauthorized();
             }
 
@@ -317,9 +328,10 @@ public static class HostSbomEndpoints
             {
                 // TryDispatch never rejects for concurrency reasons: collections
                 // beyond the dispatch gate's capacity are QUEUED inside the
-                // dispatcher (so at most UploadThrottleConcurrency syft scans
-                // stream uploads concurrently and none can 503 on the throttle).
-                // A false return means only per-host deduplication.
+                // dispatcher (so at most SbomCollectionDispatcher.MaxConcurrentCollections
+                // syft scans run concurrently and the upload throttle never 503s
+                // beyond its bounded 60s slot wait). A false return means only
+                // per-host deduplication.
                 if (sbomDispatcher.TryDispatch(host.Id, host.Hostname, "bulk_collect"))
                 {
                     dispatched++;
@@ -448,8 +460,8 @@ public static class HostSbomEndpoints
     {
         if (dispatched > 0)
         {
-            var queuedNote = dispatched > UploadThrottleConcurrency
-                ? $" Collections run {UploadThrottleConcurrency} at a time to respect the upload throttle; the remainder are queued."
+            var queuedNote = dispatched > SbomCollectionDispatcher.MaxConcurrentCollections
+                ? $" Collections run {SbomCollectionDispatcher.MaxConcurrentCollections} at a time; the remainder are queued."
                 : string.Empty;
             return $"SBOM collection dispatched to {dispatched} host(s); {skipped.Count} skipped.{queuedNote}";
         }
@@ -521,17 +533,47 @@ public static class HostSbomEndpoints
         var opts = apiKeyOptions.CurrentValue;
         if (opts.BypassAuth) return true;
 
+        // Trim both credential sources so accidental whitespace in a query
+        // string or config value never produces a spurious 401.
         var token = ExtractBearerToken(http)
-                    ?? http.Request.Query["token"].ToString();
+                    ?? http.Request.Query["token"].ToString().Trim();
 
         if (string.IsNullOrWhiteSpace(token)) return false;
 
         if (!string.IsNullOrWhiteSpace(opts.ApiKey))
         {
-            return FixedTimeEquals(token, opts.ApiKey);
+            // Security contract: when an API key IS configured it is REQUIRED
+            // (constant-time compare). The host GUID is never accepted.
+            return FixedTimeEquals(token, opts.ApiKey.Trim());
         }
 
         return string.Equals(token, host.Id.ToString(), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Human-readable (secret-free) reason an upload request was rejected with
+    /// HTTP 401, for structured diagnostic logging. NEVER includes the supplied
+    /// token or the configured API key — only the failure mode.
+    /// </summary>
+    internal static string GetAuthFailureReason(
+        HttpContext http,
+        IOptionsMonitor<ApiKeyAuthenticationOptions> apiKeyOptions)
+    {
+        var opts = apiKeyOptions.CurrentValue;
+        var token = ExtractBearerToken(http)
+                    ?? http.Request.Query["token"].ToString().Trim();
+
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return "no bearer token or ?token= credential was supplied";
+        }
+
+        if (!string.IsNullOrWhiteSpace(opts.ApiKey))
+        {
+            return "the supplied token does not match the configured API key (stale node token — the host was likely adopted before ApiKey was configured; re-adopt it or re-run the agent installer with the current API key)";
+        }
+
+        return "the supplied token does not match the host GUID (no API key configured)";
     }
 
     /// <summary>
@@ -552,7 +594,10 @@ public static class HostSbomEndpoints
             var authStr = authHeader.ToString();
             if (authStr.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
             {
-                return authStr["Bearer ".Length..].Trim();
+                var token = authStr["Bearer ".Length..].Trim();
+                // A whitespace-only 'Authorization: Bearer ' yields null (not "")
+                // so the caller's ?? cleanly falls back to the ?token= credential.
+                return token.Length > 0 ? token : null;
             }
         }
 

@@ -23,6 +23,13 @@ internal static class TrivyProcessHelper
     internal const int DbRefreshTimeoutSeconds = 120;
 
     /// <summary>
+    /// Bounded timeout (seconds) for the post-run `trivy clean --scan-cache`
+    /// reclaim pass. Cleanup is strictly best effort: a failure or timeout is
+    /// logged and the (already completed) scan is never failed or retried.
+    /// </summary>
+    internal const int CacheCleanupTimeoutSeconds = 30;
+
+    /// <summary>
     /// Best-effort termination of an entire trivy process tree. Never throws.
     /// </summary>
     internal static void KillTree(Process? process)
@@ -162,6 +169,61 @@ internal static class TrivyProcessHelper
         }
 
         return firstFailure;
+    }
+
+    /// <summary>
+    /// Best-effort reclaim of the trivy SCAN cache (fanal extraction/analysis
+    /// artifacts) after a scan run: `trivy clean --scan-cache --quiet` under
+    /// <see cref="CacheCleanupTimeoutSeconds"/> with TRIVY_CACHE_DIR set. This
+    /// keeps the size-limited trivy-cache emptyDir well under its eviction
+    /// threshold between runs. The vulnerability DB and Java DB are NOT touched
+    /// (only --scan-cache is cleaned), so the next scan does not re-download
+    /// them. Never throws and never fails the caller's run: failures/timeouts
+    /// are logged as warnings and swallowed.
+    /// </summary>
+    internal static async Task CleanScanCacheAsync(
+        string trivyPath,
+        string? cacheDir,
+        ILogger logger,
+        CancellationToken ct)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = trivyPath,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("clean");
+            psi.ArgumentList.Add("--scan-cache");
+            psi.ArgumentList.Add("--quiet");
+
+            if (!string.IsNullOrWhiteSpace(cacheDir))
+            {
+                psi.Environment["TRIVY_CACHE_DIR"] = cacheDir;
+            }
+
+            var (_, error) = await RunAsync(psi, CacheCleanupTimeoutSeconds, "trivy scan-cache cleanup", ct);
+            if (error is not null)
+            {
+                logger.LogWarning(
+                    "Trivy scan-cache cleanup failed (best effort; cache left as-is). {Error}", error);
+            }
+            else
+            {
+                logger.LogInformation(
+                    "Trivy scan cache cleaned (best effort); vulnerability/Java DBs retained.");
+            }
+        }
+        catch (Exception ex)
+        {
+            // Includes caller cancellation surfacing through RunAsync: cleanup is
+            // diagnostic-only and must never propagate.
+            logger.LogWarning(ex, "Trivy scan-cache cleanup threw (best effort; cache left as-is).");
+        }
     }
 
     internal static string Truncate(string value, int max) =>

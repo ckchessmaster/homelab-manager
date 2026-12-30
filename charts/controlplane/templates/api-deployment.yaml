@@ -182,7 +182,7 @@ spec:
             claimName: {{ .Values.securityAudit.trivyCache.existingClaim }}
           {{- else }}
           emptyDir:
-            sizeLimit: {{ .Values.securityAudit.trivyCache.sizeLimit | default "2Gi" }}
+            sizeLimit: {{ .Values.securityAudit.trivyCache.sizeLimit | default "6Gi" }}
           {{- end }}
         {{- end }}
         {{- if and .Values.securityAudit .Values.securityAudit.syftCache .Values.securityAudit.syftCache.enabled }}
