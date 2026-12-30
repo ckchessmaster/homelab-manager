@@ -533,6 +533,20 @@ describe('AuthentikIdentityPanel', () => {
     )
   })
 
+  it('offers Edit URIs only for OAuth2 providers (proxy/other types cannot be patched)', async () => {
+    renderPanel()
+    await waitForHealthData()
+    await screen.findByTestId('authentik-provider-row-10')
+
+    // OAuth2 provider (pk 10) -> Edit URIs available.
+    expect(screen.getByTestId('authentik-edit-redirect-uris-10')).toBeInTheDocument()
+
+    // Proxy provider (pk 11) -> row renders but no Edit URIs action: the backend only
+    // patches /api/v3/providers/oauth2/{pk}/, so offering the editor would always fail.
+    expect(screen.getByTestId('authentik-provider-row-11')).toBeInTheDocument()
+    expect(screen.queryByTestId('authentik-edit-redirect-uris-11')).not.toBeInTheDocument()
+  })
+
   it('wizard previews, creates, and shows the one-time client secret with copy affordance', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', {

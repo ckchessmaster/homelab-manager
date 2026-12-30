@@ -919,19 +919,22 @@ export function AuthentikIdentityPanel() {
                   {provider.redirectUris.length} redirect URI(s)
                   {provider.signingKeyName && ` · key: ${provider.signingKeyName}`}
                 </div>
-                {/* PATCH /providers/{pk}/redirect-uris is Operator-only server-side. */}
-                <RoleGate requiredRole="Operator" mode="hide">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="min-h-[44px] w-full gap-1.5"
-                    onClick={() => setRedirectProvider(provider)}
-                    data-testid={`authentik-edit-redirect-uris-${provider.providerPk}`}
-                  >
-                    <Link2 className="h-3 w-3" />
-                    Edit Redirect URIs
-                  </Button>
-                </RoleGate>
+                {/* Redirect-URI editing only applies to OAuth2/OIDC providers (the backend
+                    patches /api/v3/providers/oauth2/{pk}/), and is Operator-only server-side. */}
+                {provider.providerType === 'oauth2' && (
+                  <RoleGate requiredRole="Operator" mode="hide">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="min-h-[44px] w-full gap-1.5"
+                      onClick={() => setRedirectProvider(provider)}
+                      data-testid={`authentik-edit-redirect-uris-${provider.providerPk}`}
+                    >
+                      <Link2 className="h-3 w-3" />
+                      Edit Redirect URIs
+                    </Button>
+                  </RoleGate>
+                )}
               </div>
             ))}
           </div>
@@ -987,20 +990,23 @@ export function AuthentikIdentityPanel() {
                             PROTECTED
                           </Badge>
                         )}
-                        {/* PATCH /providers/{pk}/redirect-uris is Operator-only server-side. */}
-                        <RoleGate requiredRole="Operator" mode="hide">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-8 gap-1.5"
-                            onClick={() => setRedirectProvider(provider)}
-                            title="Edit redirect URIs"
-                            data-testid={`authentik-edit-redirect-uris-${provider.providerPk}`}
-                          >
-                            <Link2 className="h-3.5 w-3.5" />
-                            Edit URIs
-                          </Button>
-                        </RoleGate>
+                        {/* Redirect-URI editing only applies to OAuth2/OIDC providers (the backend
+                            patches /api/v3/providers/oauth2/{pk}/), and is Operator-only server-side. */}
+                        {provider.providerType === 'oauth2' && (
+                          <RoleGate requiredRole="Operator" mode="hide">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-8 gap-1.5"
+                              onClick={() => setRedirectProvider(provider)}
+                              title="Edit redirect URIs"
+                              data-testid={`authentik-edit-redirect-uris-${provider.providerPk}`}
+                            >
+                              <Link2 className="h-3.5 w-3.5" />
+                              Edit URIs
+                            </Button>
+                          </RoleGate>
+                        )}
                       </div>
                     </TableCell>
                   </TableRow>
