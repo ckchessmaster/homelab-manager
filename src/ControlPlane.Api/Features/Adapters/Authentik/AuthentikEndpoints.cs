@@ -165,6 +165,34 @@ public static class AuthentikEndpoints
             if (cfg != null)
             {
                 db.AuthentikConfigs.Remove(cfg);
+
+                // Detaching Authentik must clear every cached projection of the previous
+                // deployment (the UI promises cached data is cleared): apps cache rows,
+                // Authentik drift findings, and snapshots. Cloudflare findings share the
+                // unified table and must survive. Delete children before snapshots so the
+                // SnapshotId FK (ON DELETE SET NULL) can never dangle.
+                var cachedApps = await db.AuthentikAppsCache.ToListAsync(ct);
+                if (cachedApps.Count > 0)
+                {
+                    db.AuthentikAppsCache.RemoveRange(cachedApps);
+                }
+
+                var authentikFindings = await db.NetworkDriftFindings
+                    .Where(f => f.Source == "authentik")
+                    .ToListAsync(ct);
+                if (authentikFindings.Count > 0)
+                {
+                    db.NetworkDriftFindings.RemoveRange(authentikFindings);
+                }
+
+                await db.SaveChangesAsync(ct);
+
+                var snapshots = await db.AuthentikSnapshots.ToListAsync(ct);
+                if (snapshots.Count > 0)
+                {
+                    db.AuthentikSnapshots.RemoveRange(snapshots);
+                }
+
                 await db.SaveChangesAsync(ct);
             }
 

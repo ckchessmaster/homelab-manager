@@ -530,9 +530,54 @@ public class AuthentikIntegrationTests
         Assert.Contains(AuthentikConstants.MaskedPlaceholder, configJson);
         Assert.Contains("\"configured\":true", configJson.Replace(" ", ""));
 
+        // Seed cached projections of the "previous deployment": apps cache, snapshots,
+        // Authentik drift findings, and a Cloudflare finding that must survive removal.
+        using (var seedScope = h.App.Services.CreateScope())
+        {
+            var seedDb = seedScope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            seedDb.AuthentikSnapshots.Add(new AuthentikSnapshot { Status = "ok", Trigger = "scheduled" });
+            seedDb.SaveChanges();
+            var snapshotId = seedDb.AuthentikSnapshots.Select(s => s.Id).First();
+            seedDb.AuthentikAppsCache.Add(new AuthentikAppCache
+            {
+                AppSlug = "grafana",
+                AppPk = "5",
+                Name = "Grafana",
+                SnapshotId = snapshotId
+            });
+            seedDb.NetworkDriftFindings.Add(new NetworkDriftFinding
+            {
+                Id = "authentik:cert_expiry:1",
+                Source = "authentik",
+                Category = "cert_expiry_warning",
+                Severity = "warning"
+            });
+            seedDb.NetworkDriftFindings.Add(new NetworkDriftFinding
+            {
+                Id = "cloudflare:record:1",
+                Source = "cloudflare",
+                Category = "proxy_warning",
+                Severity = "warning"
+            });
+            seedDb.SaveChanges();
+        }
+
         var delete = await h.Client.DeleteAsync("/api/v1/security/authentik/config");
         Assert.Equal(HttpStatusCode.OK, delete.StatusCode);
         Assert.Contains(TemporalScheduleIds.AuthentikSync, h.Schedules.Deleted);
+
+        // Regression: DELETE /config used to leave the apps cache, snapshots, and
+        // Authentik drift findings behind even though the UI promises they are cleared.
+        using (var verifyScope = h.App.Services.CreateScope())
+        {
+            var verifyDb = verifyScope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            Assert.Equal(0, await verifyDb.AuthentikConfigs.CountAsync());
+            Assert.Equal(0, await verifyDb.AuthentikAppsCache.CountAsync());
+            Assert.Equal(0, await verifyDb.AuthentikSnapshots.CountAsync());
+            Assert.Equal(0, await verifyDb.NetworkDriftFindings.CountAsync(f => f.Source == "authentik"));
+            // Cloudflare findings share the unified table and must not be touched.
+            Assert.Equal(1, await verifyDb.NetworkDriftFindings.CountAsync(f => f.Source == "cloudflare"));
+        }
     }
 
     [Fact]
