@@ -533,6 +533,16 @@ describe('SecurityAuditView', () => {
     expect(within(sbomPanel).getByText('812')).toBeInTheDocument()
   })
 
+  it('exposes the Identity (Authentik) sub-tab alongside the other sections', async () => {
+    renderWithProviders(<SecurityAuditView />)
+    await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
+
+    // Findings | Suppression Rules | Host SBOMs | Identity (Authentik)
+    expect(screen.getAllByRole('tab')).toHaveLength(4)
+    const identityTab = screen.getByTestId('security-tab-identity')
+    expect(identityTab).toHaveTextContent('Identity (Authentik)')
+  })
+
   it('renders the Collecting badge and a Cancel action while an SBOM collection is in flight', async () => {
     vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
       hosts: [

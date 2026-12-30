@@ -21,6 +21,7 @@ import {
   Wrench,
   Ban,
   FileArchive,
+  FingerprintPattern,
 } from 'lucide-react'
 import { MetricStrip } from '../../components/ui/metric-strip'
 import {
@@ -46,6 +47,7 @@ import { SecuritySeverityBadge } from './SecuritySeverityBadge'
 import { VulnerabilityInspectorSheet } from './VulnerabilityInspectorSheet'
 import { SuppressionRulesPanel } from './SuppressionRulesPanel'
 import { HostSbomStatusPanel } from './HostSbomStatusPanel'
+import { AuthentikIdentityPanel } from './AuthentikIdentityPanel'
 import {
   SECURITY_ASSET_SUMMARIES_QUERY_KEY,
   SECURITY_QUERY_KEY,
@@ -92,7 +94,7 @@ const STATUS_BADGE_VARIANT: Record<FindingStatus, 'destructive' | 'success' | 'd
   Ignored: 'default',
 }
 
-type SecurityTab = 'findings' | 'rules' | 'sboms'
+type SecurityTab = 'findings' | 'rules' | 'sboms' | 'identity'
 
 const SCAN_SCOPES: { value: ScanScope; label: string }[] = [
   { value: 'all', label: 'All' },
@@ -329,6 +331,7 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
         { id: 'findings' as const, label: 'Findings', icon: ShieldAlert },
         { id: 'rules' as const, label: 'Suppression Rules', icon: Ban },
         { id: 'sboms' as const, label: 'Host SBOMs', icon: FileArchive },
+        { id: 'identity' as const, label: 'Identity (Authentik)', icon: FingerprintPattern },
       ],
     []
   )
@@ -448,6 +451,8 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
       {activeTab === 'rules' && <SuppressionRulesPanel />}
 
       {activeTab === 'sboms' && <HostSbomStatusPanel />}
+
+      {activeTab === 'identity' && <AuthentikIdentityPanel />}
 
       {activeTab === 'findings' && (
         <>

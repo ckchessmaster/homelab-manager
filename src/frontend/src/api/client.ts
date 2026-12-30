@@ -42,6 +42,7 @@ export function getSignalRAccessToken(explicitToken?: string | null): string {
 export interface ApiErrorResponse {
   message?: string
   errorMessage?: string
+  error?: string
   title?: string
   detail?: string
   errors?: Record<string, string[]>
@@ -51,12 +52,24 @@ export interface ApiErrorResponse {
 export class ApiError extends Error {
   status: number
   errors?: Record<string, string[]>
+  /**
+   * Raw parsed error body (when JSON), for endpoints that return structured
+   * conflict payloads (e.g. Authentik 409 requiresProtectedConfirmation flows).
+   * Shape varies per endpoint; consumers narrow with a cast.
+   */
+  responseBody?: unknown
 
-  constructor(message: string, status: number, errors?: Record<string, string[]>) {
+  constructor(
+    message: string,
+    status: number,
+    errors?: Record<string, string[]>,
+    responseBody?: unknown
+  ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.errors = errors
+    this.responseBody = responseBody
   }
 }
 
@@ -106,11 +119,12 @@ export async function apiClient<T>(
       errorData.errorMessage ||
       errorData.message ||
       errorData.detail ||
+      errorData.error ||
       (errorData.errors
         ? Object.values(errorData.errors).flat().join(' ')
         : errorData.title || `HTTP error ${response.status}`)
 
-    throw new ApiError(message, response.status, errorData.errors)
+    throw new ApiError(message, response.status, errorData.errors, errorData)
   }
 
   if (response.status === 204) {
