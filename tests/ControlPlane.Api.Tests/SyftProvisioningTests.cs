@@ -11,6 +11,7 @@ using ControlPlane.Api.Storage.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using HostEntity = ControlPlane.Api.Storage.Entities.Host;
 
@@ -515,6 +516,17 @@ public class SyftProvisioningTests
             return state;
         }
 
+        /// <summary>Reads one host's LastSbomCollectAttemptAt heartbeat stamp.</summary>
+        public async Task<DateTimeOffset?> ReadAttemptAtForAsync(Guid hostId)
+        {
+            using var scope = Provider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            return await db.Hosts.AsNoTracking()
+                .Where(h => h.Id == hostId)
+                .Select(h => h.Agent.LastSbomCollectAttemptAt)
+                .FirstOrDefaultAsync();
+        }
+
         /// <summary>Reads one host's collection status (null when the host does not exist).</summary>
         public async Task<string?> ReadStatusForAsync(Guid hostId)
         {
@@ -926,6 +938,165 @@ public class SyftProvisioningTests
         }
 
         Assert.All(fixture.HostIds, id => Assert.Equal(SbomCollectStatuses.Succeeded, statuses[id]));
+    }
+
+    // ------------------------------------------------------------------
+    // Liveness heartbeat (age-based reaper protection for queued/running hosts)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Builds a dispatcher with a shortened heartbeat interval (the production
+    /// 60s cadence is far too slow to observe in a unit test; the reaper's
+    /// minimum cutoff is 5m, so any interval below that proves the loop).
+    /// </summary>
+    private static SbomCollectionDispatcher CreateHeartbeatDispatcher(
+        DispatcherFixture fixture,
+        IAgentCommandExecutor executor,
+        TimeSpan? interval = null) =>
+        new(
+            fixture.Provider.GetRequiredService<IServiceScopeFactory>(),
+            executor,
+            NullLogger<SbomCollectionDispatcher>.Instance)
+        {
+            HeartbeatInterval = interval ?? TimeSpan.FromMilliseconds(25)
+        };
+
+    [Fact]
+    public async Task Dispatcher_RunningHost_HeartbeatsAttemptAt_WhileCommandRuns()
+    {
+        // The age-based reaper flips 'Collecting' hosts older than its cutoff to
+        // 'Failed'. A RUNNING collection must keep LastSbomCollectAttemptAt fresh
+        // (heartbeats) so a long scan that outlives the cutoff is never
+        // prematurely reaped mid-flight.
+        var executor = new ConcurrencyTrackingCommandExecutor();
+        using var fixture = new DispatcherFixture(hostCount: 1, executor: executor);
+        var dispatcher = CreateHeartbeatDispatcher(fixture, executor);
+
+        Assert.True(dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline && executor.Active < 1)
+        {
+            await Task.Delay(25);
+        }
+
+        Assert.Equal(1, executor.Active);
+        var first = await fixture.ReadAttemptAtForAsync(fixture.HostId);
+        Assert.NotNull(first);
+        Assert.Equal(SbomCollectStatuses.Collecting, await fixture.ReadStatusForAsync(fixture.HostId));
+
+        // Several heartbeat ticks elapse while the command is still gated.
+        await Task.Delay(400);
+        var second = await fixture.ReadAttemptAtForAsync(fixture.HostId);
+        Assert.NotNull(second);
+        Assert.True(second > first,
+            "Expected the heartbeat to advance LastSbomCollectAttemptAt while the command runs.");
+        Assert.Equal(SbomCollectStatuses.Collecting, await fixture.ReadStatusForAsync(fixture.HostId));
+
+        executor.Release();
+        var terminal = await fixture.WaitForTerminalStatusAsync();
+        Assert.Equal(SbomCollectStatuses.Succeeded, terminal.Status);
+    }
+
+    [Fact]
+    public async Task Dispatcher_QueuedHosts_HeartbeatAttemptAt_SurviveReaperCutoffAndRunAfterRelease()
+    {
+        // Regression (PR #36 review): RunAsync stamped LastSbomCollectAttemptAt
+        // BEFORE queueing on the dispatch gate and never refreshed it, so under
+        // the default 30m cutoff a wave-2 host ACTIVELY RUNNING past the cutoff —
+        // and wave-3+ hosts legitimately QUEUED behind stalled peers — were
+        // flipped to 'Failed' by the age-based reaper; the queued hosts were then
+        // silently skipped by the post-gate status guard. Heartbeats keep every
+        // in-flight (queued OR running) host's stamp fresh until it converges.
+        var executor = new ConcurrencyTrackingCommandExecutor();
+        using var fixture = new DispatcherFixture(hostCount: 6, executor: executor);
+        var dispatcher = CreateHeartbeatDispatcher(fixture, executor);
+
+        foreach (var hostId in fixture.HostIds)
+        {
+            Assert.True(dispatcher.TryDispatch(hostId, $"sbom-host-{hostId:N}", "bulk_collect"));
+        }
+
+        // Wait for the gate to saturate at capacity with the wave stalled.
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline &&
+               executor.Active < SbomCollectionDispatcher.MaxConcurrentCollections)
+        {
+            await Task.Delay(25);
+        }
+
+        var statuses = await fixture.WaitForStatusesAsync(
+            s => s.Values.Count(v => v == SbomCollectStatuses.Collecting) == fixture.HostIds.Count);
+        Assert.Equal(fixture.HostIds.Count, statuses.Values.Count(v => v == SbomCollectStatuses.Collecting));
+
+        // Identify the queued hosts empirically (Task.Run ordering is not
+        // deterministic): the hosts the executor never started.
+        var started = executor.StartedHosts.ToHashSet();
+        var queued = fixture.HostIds.Where(id => !started.Contains(id)).ToList();
+        Assert.Equal(fixture.HostIds.Count - SbomCollectionDispatcher.MaxConcurrentCollections, queued.Count);
+
+        // Record the queued hosts' stamps, let several heartbeat ticks elapse,
+        // and confirm every queued host's stamp ADVANCED while it stays 'Collecting'
+        // — i.e. the reaper's age check can never catch it.
+        var before = new Dictionary<Guid, DateTimeOffset>();
+        foreach (var id in queued)
+        {
+            var stamp = await fixture.ReadAttemptAtForAsync(id);
+            Assert.NotNull(stamp);
+            before[id] = stamp!.Value;
+        }
+
+        await Task.Delay(400);
+
+        foreach (var id in queued)
+        {
+            var after = await fixture.ReadAttemptAtForAsync(id);
+            Assert.NotNull(after);
+            Assert.True(after > before[id],
+                $"Queued host {id} heartbeat did not advance LastSbomCollectAttemptAt.");
+        }
+
+        statuses = await fixture.ReadAllStatusesAsync();
+        Assert.All(queued, id => Assert.Equal(SbomCollectStatuses.Collecting, statuses[id]));
+
+        // Release the stalled wave: the queued hosts must acquire the gate, RUN,
+        // and converge to 'Succeeded' — the post-gate guard sees 'Collecting'
+        // (the heartbeat kept it that way), so nothing is silently skipped.
+        executor.Release();
+
+        deadline = DateTime.UtcNow.AddSeconds(15);
+        while (DateTime.UtcNow < deadline && executor.Completed < fixture.HostIds.Count)
+        {
+            await Task.Delay(25);
+        }
+
+        Assert.Equal(fixture.HostIds.Count, executor.Completed);
+        Assert.All(queued, id => Assert.Contains(id, executor.StartedHosts));
+
+        statuses = await fixture.WaitForStatusesAsync(
+            s => s.Values.Count(v => v == SbomCollectStatuses.Succeeded) == fixture.HostIds.Count);
+        Assert.All(fixture.HostIds, id => Assert.Equal(SbomCollectStatuses.Succeeded, statuses[id]));
+    }
+
+    [Fact]
+    public async Task Dispatcher_HeartbeatStopsAfterConvergence_SoOrphanStampStaysReapable()
+    {
+        // The heartbeat must STOP once the collection converges: the stamp then
+        // freezes at the terminal write, and (critically) a pod crash ends the
+        // heartbeat with the pod — which is what lets the age-based reaper
+        // converge genuinely orphaned 'Collecting' rows after the cutoff.
+        using var fixture = new DispatcherFixture(hostCount: 1);
+        var dispatcher = CreateHeartbeatDispatcher(fixture, fixture.FakeExecutor);
+
+        Assert.True(dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
+        var terminal = await fixture.WaitForTerminalStatusAsync();
+        Assert.Equal(SbomCollectStatuses.Succeeded, terminal.Status);
+        Assert.NotNull(terminal.AttemptAt);
+
+        // Far beyond the heartbeat interval: a surviving loop would have ticked.
+        await Task.Delay(400);
+        var after = await fixture.ReadAttemptAtForAsync(fixture.HostId);
+        Assert.Equal(terminal.AttemptAt, after);
     }
 
     // ------------------------------------------------------------------

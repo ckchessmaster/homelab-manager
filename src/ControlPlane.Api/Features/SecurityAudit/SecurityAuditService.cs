@@ -888,6 +888,16 @@ public class SecurityAuditService : ISecurityAuditService
     /// timeout + dispatcher headroom) so a legitimately long-running collection
     /// (e.g. SbomScanTimeoutMinutes=60 + 4m headroom = 64m) is never reaped
     /// prematurely. Pure LINQ — portable across PostgreSQL and SQLite.
+    ///
+    /// Liveness semantics: SbomCollectionDispatcher HEARTBEATS
+    /// LastSbomCollectAttemptAt every 60s (and on dispatch-gate acquisition) for
+    /// as long as a collection is queued OR running, so the age check below
+    /// measures time since the last LIVENESS SIGNAL — not time since dispatch.
+    /// A wave-2 host actively running past the cutoff, or a wave-3+ host queued
+    /// behind stalled peers, keeps a fresh stamp and is never flipped to 'Failed'
+    /// (which the dispatcher's post-gate status guard would then silently skip).
+    /// Only rows whose dispatcher task died with the pod stop heartbeating and
+    /// age past the cutoff.
     /// </remarks>
     internal async Task<(int JobsReaped, int HostStatusesReaped)> ReapStaleAdhocJobsAndSbomStatusesAsync(
         ControlPlaneDbContext db,
@@ -926,7 +936,9 @@ public class SecurityAuditService : ISecurityAuditService
             job.FailureReason = $"Ad-hoc job orphaned/timed out after {staleMinutes} minutes without completing.";
         }
 
-        // 2) Hosts stuck in 'Collecting' (their dispatcher task died with the pod).
+        // 2) Hosts stuck in 'Collecting' whose dispatcher task died with the pod.
+        // Live dispatcher tasks heartbeat LastSbomCollectAttemptAt every 60s while
+        // queued/running, so anything past the cutoff here is a genuine orphan.
         var collectingHosts = await db.Hosts
             .Where(h => h.Agent.LastSbomCollectStatus == SbomCollectStatuses.Collecting)
             .ToListAsync(ct);
