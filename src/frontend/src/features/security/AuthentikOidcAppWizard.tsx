@@ -186,7 +186,11 @@ export function AuthentikOidcAppWizard({ open, onClose }: AuthentikOidcAppWizard
             return
           }
         }
+        // Non-400 failures (403/500/network, or a 400 without a structured body)
+        // must also transition: createError is only rendered on the result step,
+        // so staying on Preview would show the user nothing.
         setCreateError(err instanceof Error ? err.message : 'Application creation failed.')
+        setStep('result')
       },
     })
   }

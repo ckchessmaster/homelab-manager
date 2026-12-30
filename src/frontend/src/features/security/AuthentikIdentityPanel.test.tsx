@@ -595,6 +595,38 @@ describe('AuthentikIdentityPanel', () => {
     expect(within(dialog).getAllByText('client-grafana').length).toBeGreaterThan(0)
   })
 
+  it('wizard surfaces non-400 creation failures on the result step instead of sticking on Preview', async () => {
+    // Regression: 403/500/network errors set createError without transitioning
+    // to the result step — and createError is only rendered there — so the user
+    // got no feedback and stayed stuck on Preview.
+    vi.mocked(authentikApi.createOidcApp).mockRejectedValueOnce(
+      new ApiError('Internal server error', 500)
+    )
+
+    renderPanel()
+    await waitForHealthData()
+    await screen.findByTestId('authentik-app-row-grafana')
+
+    fireEvent.click(screen.getByTestId('authentik-new-oidc-app'))
+    fireEvent.change(screen.getByTestId('wizard-name'), { target: { value: 'Grafana' } })
+    fireEvent.change(screen.getByTestId('wizard-redirect-uris'), {
+      target: { value: 'https://grafana.example.com/login/generic_oauth' },
+    })
+    fireEvent.click(screen.getByTestId('wizard-preview-button'))
+    await screen.findByTestId('wizard-preview-slug')
+
+    fireEvent.click(screen.getByTestId('wizard-create-button'))
+
+    // The failure alert now renders (scoped to the dialog) and the wizard moved
+    // off Preview: the Create button is gone, replaced by the result-step Done.
+    const dialog = screen.getByRole('dialog')
+    const alert = await within(dialog).findByRole('alert')
+    expect(alert).toHaveTextContent('Internal server error')
+    expect(screen.getByTestId('wizard-done-button')).toBeInTheDocument()
+    expect(screen.queryByTestId('wizard-create-button')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('wizard-back-button')).not.toBeInTheDocument()
+  })
+
   it('wizard surfaces duplicate-slug 409 conflicts from the preview endpoint', async () => {
     vi.mocked(authentikApi.previewOidcApp).mockRejectedValueOnce(
       new ApiError('Conflict', 409, undefined, {
