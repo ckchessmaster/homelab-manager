@@ -1147,6 +1147,181 @@ public class AuthentikIntegrationTests
         }
     }
 
+    /// <summary>
+    /// Minimal <see cref="Microsoft.EntityFrameworkCore.Storage.IExecutionStrategy"/> for the
+    /// Authentik sync test. EF Core 10 routes all async DB work — including the
+    /// <c>Database.CreateExecutionStrategy().ExecuteAsync(...)</c> wrapper around the
+    /// transactional cache refresh — through the internal
+    /// <c>ExecuteAsync&lt;TState,TResult&gt;</c> member, where a retrying strategy performs
+    /// its retry loop. This stand-in mirrors that: every operation is a pass-through, and a
+    /// single transient (TimeoutException) failure is retried once, like the Npgsql
+    /// retrying execution strategy (EnableRetryOnFailure) in cluster mode.
+    /// </summary>
+    private sealed class CountingRetryExecutionStrategy : Microsoft.EntityFrameworkCore.Storage.IExecutionStrategy
+    {
+        public int InnerAsyncInvocations { get; private set; }
+        public int TransientRetries { get; private set; }
+        public bool SawNestedOperation { get; private set; }
+        private int _activeOperations;
+        public Func<DbContext> DbContextAccessor { get; set; } = () => throw new InvalidOperationException("DbContextAccessor not set");
+
+        // Faithful to NpgsqlRetryingExecutionStrategy: this strategy retries failures.
+        public bool RetriesOnFailure => true;
+
+        public bool ShouldRetryOn(Exception exception) => exception is TimeoutException;
+
+        public async Task<TResult> ExecuteAsync<TState, TResult>(
+            TState state,
+            Func<DbContext, TState, CancellationToken, Task<TResult>> operation,
+            Func<DbContext, TState, CancellationToken, Task<Microsoft.EntityFrameworkCore.Storage.ExecutionResult<TResult>>>? onCompleted = null,
+            CancellationToken cancellationToken = default)
+        {
+            InnerAsyncInvocations++;
+            if (_activeOperations > 0)
+            {
+                // An operation invoked another strategy operation: proof the caller
+                // wrapped a composite unit of work (the transactional cache refresh)
+                // in a strategy ExecuteAsync, so transient retries re-run the whole
+                // unit including transaction creation.
+                SawNestedOperation = true;
+            }
+
+            _activeOperations++;
+            try
+            {
+                return await operation(DbContextAccessor(), state, cancellationToken);
+            }
+            catch (TimeoutException) when (TransientRetries == 0)
+            {
+                // One transient failure, then a clean retry — mirrors the strategy's
+                // retry loop around whatever operation (query or SaveChanges) failed.
+                TransientRetries++;
+                return await operation(DbContextAccessor(), state, cancellationToken);
+            }
+            finally
+            {
+                _activeOperations--;
+            }
+        }
+
+        public void Execute(Action operation) => operation();
+
+        public TState Execute<TState>(Func<TState> operation, TState state) => operation();
+
+        public TResult Execute<TState, TResult>(
+            TState state,
+            Func<DbContext, TState, TResult> operation,
+            Func<DbContext, TState, Microsoft.EntityFrameworkCore.Storage.ExecutionResult<TResult>>? onCompleted = null)
+            => operation(DbContextAccessor(), state);
+    }
+
+    /// <summary>
+    /// Throws one simulated transient (TimeoutException) on the Nth SaveChanges call —
+    /// with the fix in place, call #2 is the stale-cache deletion inside the strategy
+    /// operation, so the retry exercises strategy re-entry and tracker cleanup.
+    /// </summary>
+    private sealed class FlakySaveChangesInterceptor : Microsoft.EntityFrameworkCore.Diagnostics.SaveChangesInterceptor
+    {
+        public int SaveChangesCount { get; private set; }
+        public int TransientThrows { get; private set; }
+        public int ThrowOnCallNumber { get; set; } = 2;
+
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int>> SavingChangesAsync(
+            Microsoft.EntityFrameworkCore.Diagnostics.DbContextEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            SaveChangesCount++;
+            if (SaveChangesCount == ThrowOnCallNumber)
+            {
+                TransientThrows++;
+                throw new TimeoutException("simulated transient PostgreSQL failure");
+            }
+
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    [Fact]
+    public async Task SyncNow_CacheRefreshRunsThroughExecutionStrategy_AndRecoversFromTransientFailure()
+    {
+        // Regression: the transactional cache refresh called BeginTransactionAsync
+        // directly. PostgreSQL runs with EnableRetryOnFailure (a retrying execution
+        // strategy), for which EF Core requires transactions and all dependent
+        // operations to run through Database.CreateExecutionStrategy().ExecuteAsync —
+        // the documented pattern. This test injects a counting strategy + a one-shot
+        // transient SaveChanges failure and proves the refresh is routed through the
+        // strategy, recovers via retry, and still refreshes the cache correctly.
+        var path = Path.Combine(Path.GetTempPath(), $"cp-authentik-strategy-{Guid.NewGuid():N}.db");
+        var strategy = new CountingRetryExecutionStrategy();
+        var interceptor = new FlakySaveChangesInterceptor();
+
+        // Create/schema-seed with a plain context: EF internal infrastructure
+        // (EnsureCreated) routes through the execution strategy's advanced members,
+        // which the minimal test strategy does not implement. The strategy-injected
+        // context below only runs the sync, whose sole strategy interaction is the
+        // cache-refresh ExecuteAsync wrapper under test.
+        var plainOptions = new DbContextOptionsBuilder<ControlPlaneDbContext>()
+            .UseSqlite($"Data Source={path}")
+            .Options;
+
+        await using (var seedDb = new ControlPlaneDbContext(plainOptions))
+        {
+            seedDb.Database.EnsureCreated();
+            seedDb.AuthentikConfigs.Add(SeedConfig());
+            seedDb.AuthentikAppsCache.Add(new AuthentikAppCache
+            {
+                AppSlug = "old-app",
+                AppPk = "1",
+                Name = "Old App",
+                ProviderType = "oauth2"
+            });
+            seedDb.SaveChanges();
+        }
+
+        var options = new DbContextOptionsBuilder<ControlPlaneDbContext>()
+            .UseSqlite($"Data Source={path}", sqlite => sqlite.ExecutionStrategy(_ => strategy))
+            .AddInterceptors(interceptor)
+            .Options;
+
+        await using (var db = new ControlPlaneDbContext(options))
+        {
+            strategy.DbContextAccessor = () => db;
+
+            var readClient = new StubReadClient
+            {
+                Applications = [new AuthentikApplicationRaw("2", "New App", "new-app", null, null, null, null)]
+            };
+            var service = new AuthentikSyncService(
+                db,
+                readClient,
+                new StubEncryption(),
+                new StubDriftCorrelation(),
+                ConfigWith(),
+                NullLogger<AuthentikSyncService>.Instance);
+
+            var snapshot = await service.SyncNowAsync();
+
+            Assert.True(snapshot.Status == "ok",
+                $"sync failed: {snapshot.ErrorMessage} | inner={strategy.InnerAsyncInvocations} retries={strategy.TransientRetries} saveChanges={interceptor.SaveChangesCount} throws={interceptor.TransientThrows}");
+
+            // The cache refresh (and all async DB work) routed through the execution
+            // strategy, and the one transient failure was retried cleanly.
+            Assert.True(strategy.InnerAsyncInvocations > 0, "EF async work should route through the execution strategy");
+            Assert.True(strategy.SawNestedOperation,
+                "the transactional cache refresh must run inside a strategy ExecuteAsync operation " +
+                "(Database.CreateExecutionStrategy().ExecuteAsync wrapper) so retries re-run the whole unit");
+            Assert.Equal(1, strategy.TransientRetries);
+            Assert.Equal(1, interceptor.TransientThrows);
+
+            var cached = await db.AuthentikAppsCache.AsNoTracking().ToListAsync();
+            var row = Assert.Single(cached);
+            Assert.Equal("new-app", row.AppSlug);
+        }
+
+        if (File.Exists(path)) { try { File.Delete(path); } catch { } }
+    }
+
     [Fact]
     public async Task CreateOidcApp_ApplicationFailure_RollsBackProvider()
     {

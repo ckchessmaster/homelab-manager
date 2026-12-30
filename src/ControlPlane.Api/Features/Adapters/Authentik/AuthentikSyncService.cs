@@ -134,82 +134,102 @@ public class AuthentikSyncService : IAuthentikSyncService
             // on every sync after the first. The whole delete→re-add sequence runs inside
             // one transaction so a mid-refresh failure rolls back and can never leave
             // authentik_apps_cache empty until the next successful sync.
-            await using var cacheTransaction = await _db.Database.BeginTransactionAsync(ct);
-
-            var existingCache = await _db.AuthentikAppsCache.ToListAsync(ct);
-            if (existingCache.Count > 0)
+            //
+            // PostgreSQL configures EnableRetryOnFailure (a retrying execution strategy),
+            // so the transaction and every dependent operation must run through
+            // Database.CreateExecutionStrategy().ExecuteAsync — the documented pattern
+            // for transactions under a retrying execution strategy. It also gives
+            // transient cluster failures (deadlocks, connection resets) a proper retry
+            // instead of degrading the whole sync to an error snapshot.
+            await _db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
             {
-                _db.AuthentikAppsCache.RemoveRange(existingCache);
+                // On a strategy retry, the previous attempt's cache changes are still
+                // tracked; detach them so the re-run starts from a clean slate.
+                foreach (var staleEntry in _db.ChangeTracker.Entries().ToList())
+                {
+                    if (staleEntry.Entity is AuthentikAppCache && staleEntry.State != EntityState.Detached)
+                    {
+                        staleEntry.State = EntityState.Detached;
+                    }
+                }
+
+                await using var cacheTransaction = await _db.Database.BeginTransactionAsync(ct);
+
+                var existingCache = await _db.AuthentikAppsCache.ToListAsync(ct);
+                if (existingCache.Count > 0)
+                {
+                    _db.AuthentikAppsCache.RemoveRange(existingCache);
+                    await _db.SaveChangesAsync(ct);
+                }
+
+                var bindingsByTarget = bindingsTask.Result
+                    .Where(b => !string.IsNullOrEmpty(b.Target) && !string.IsNullOrEmpty(b.Group))
+                    .GroupBy(b => b.Target!, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(g => g.Key, g => g.Select(b => groupByPk.TryGetValue(b.Group!, out var gn) ? gn : b.Group!).Distinct().ToList(), StringComparer.OrdinalIgnoreCase);
+
+                foreach (var app in apps)
+                {
+                    string? providerType = null;
+                    string? clientId = null;
+                    string? clientType = null;
+                    string? signingKeyName = null;
+                    var redirectUris = new List<AuthentikRedirectUriItem>();
+                    var scopeNames = new List<string>();
+
+                    if (app.Provider.HasValue && oauth2ByPk.TryGetValue(app.Provider.Value, out var oauth))
+                    {
+                        providerType = "oauth2";
+                        clientId = oauth.ClientId;
+                        clientType = oauth.ClientType;
+                        redirectUris = oauth.RedirectUris ?? [];
+                        if (!string.IsNullOrEmpty(oauth.SigningKey) && certByPk.TryGetValue(oauth.SigningKey, out var ck))
+                        {
+                            signingKeyName = ck.Name;
+                        }
+                        if (oauth.PropertyMappings is { Count: > 0 })
+                        {
+                            scopeNames = oauth.PropertyMappings
+                                .Select(pm => scopeByPk.TryGetValue(pm, out var sn) ? sn : pm)
+                                .ToList();
+                        }
+                    }
+                    else if (app.Provider.HasValue && proxyByPk.TryGetValue(app.Provider.Value, out _))
+                    {
+                        providerType = "proxy";
+                    }
+                    else if (app.Provider.HasValue)
+                    {
+                        providerType = "other";
+                    }
+
+                    var boundGroups = bindingsByTarget.TryGetValue(app.Pk, out var bg) ? bg : [];
+
+                    _db.AuthentikAppsCache.Add(new AuthentikAppCache
+                    {
+                        AppSlug = app.Slug,
+                        AppPk = app.Pk,
+                        Name = app.Name,
+                        LaunchUrl = app.MetaLaunchUrl,
+                        Description = app.MetaDescription,
+                        IconUrl = app.MetaIcon,
+                        ProviderPk = app.Provider?.ToString(),
+                        ProviderType = providerType,
+                        ClientId = clientId,
+                        ClientType = clientType,
+                        RedirectUrisJson = JsonSerializer.Serialize(redirectUris),
+                        SigningKeyName = signingKeyName,
+                        ScopeNamesJson = JsonSerializer.Serialize(scopeNames),
+                        BoundGroupsJson = JsonSerializer.Serialize(boundGroups),
+                        IsProtected = protectedSlugs.Contains(app.Slug),
+                        SnapshotId = snapshot.Id,
+                        SyncedAt = now
+                    });
+                }
+
                 await _db.SaveChangesAsync(ct);
-            }
 
-            var bindingsByTarget = bindingsTask.Result
-                .Where(b => !string.IsNullOrEmpty(b.Target) && !string.IsNullOrEmpty(b.Group))
-                .GroupBy(b => b.Target!, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(g => g.Key, g => g.Select(b => groupByPk.TryGetValue(b.Group!, out var gn) ? gn : b.Group!).Distinct().ToList(), StringComparer.OrdinalIgnoreCase);
-
-            foreach (var app in apps)
-            {
-                string? providerType = null;
-                string? clientId = null;
-                string? clientType = null;
-                string? signingKeyName = null;
-                var redirectUris = new List<AuthentikRedirectUriItem>();
-                var scopeNames = new List<string>();
-
-                if (app.Provider.HasValue && oauth2ByPk.TryGetValue(app.Provider.Value, out var oauth))
-                {
-                    providerType = "oauth2";
-                    clientId = oauth.ClientId;
-                    clientType = oauth.ClientType;
-                    redirectUris = oauth.RedirectUris ?? [];
-                    if (!string.IsNullOrEmpty(oauth.SigningKey) && certByPk.TryGetValue(oauth.SigningKey, out var ck))
-                    {
-                        signingKeyName = ck.Name;
-                    }
-                    if (oauth.PropertyMappings is { Count: > 0 })
-                    {
-                        scopeNames = oauth.PropertyMappings
-                            .Select(pm => scopeByPk.TryGetValue(pm, out var sn) ? sn : pm)
-                            .ToList();
-                    }
-                }
-                else if (app.Provider.HasValue && proxyByPk.TryGetValue(app.Provider.Value, out _))
-                {
-                    providerType = "proxy";
-                }
-                else if (app.Provider.HasValue)
-                {
-                    providerType = "other";
-                }
-
-                var boundGroups = bindingsByTarget.TryGetValue(app.Pk, out var bg) ? bg : [];
-
-                _db.AuthentikAppsCache.Add(new AuthentikAppCache
-                {
-                    AppSlug = app.Slug,
-                    AppPk = app.Pk,
-                    Name = app.Name,
-                    LaunchUrl = app.MetaLaunchUrl,
-                    Description = app.MetaDescription,
-                    IconUrl = app.MetaIcon,
-                    ProviderPk = app.Provider?.ToString(),
-                    ProviderType = providerType,
-                    ClientId = clientId,
-                    ClientType = clientType,
-                    RedirectUrisJson = JsonSerializer.Serialize(redirectUris),
-                    SigningKeyName = signingKeyName,
-                    ScopeNamesJson = JsonSerializer.Serialize(scopeNames),
-                    BoundGroupsJson = JsonSerializer.Serialize(boundGroups),
-                    IsProtected = protectedSlugs.Contains(app.Slug),
-                    SnapshotId = snapshot.Id,
-                    SyncedAt = now
-                });
-            }
-
-            await _db.SaveChangesAsync(ct);
-
-            await cacheTransaction.CommitAsync(ct);
+                await cacheTransaction.CommitAsync(ct);
+            });
 
             // Reconcile drift findings in unified network_drift_findings table
             await _driftService.ReconcileFindingsAsync(config, certSummaries, eventMetrics, ct);
