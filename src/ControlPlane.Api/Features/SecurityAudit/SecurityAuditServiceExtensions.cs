@@ -52,7 +52,8 @@ public static class SecurityAuditServiceExtensions
         // fire-and-forget background tasks; DB writes go through fresh DI scopes).
         services.AddSingleton<ISbomCollectionDispatcher, SbomCollectionDispatcher>();
 
-        services.AddHostedService<SecurityAuditWorker>();
+        services.AddSingleton<SecurityAuditWorker>();
+        services.AddHostedService<SecurityAuditStartupReaper>();
 
         return services;
     }

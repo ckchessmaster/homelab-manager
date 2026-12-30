@@ -2,18 +2,20 @@ using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace ControlPlane.Api.Features.Adapters.Cloudflare;
 
 /// <summary>
-/// Periodically syncs enabled Cloudflare zones using a PostgreSQL cluster lease
-/// ('CLOUDFLARE_SYNC_LOCK') to prevent duplicate concurrent syncs across replicas.
+/// Executes scheduled Cloudflare zone syncs. The periodic trigger is owned by the
+/// Temporal schedule <c>cloudflare-sync-schedule</c> (see
+/// <see cref="Orchestration.Temporal.Scheduling.TemporalScheduleReconciler"/>); this
+/// class no longer runs its own <c>BackgroundService</c> polling loop. The
+/// <c>CLOUDFLARE_SYNC_LOCK</c> cluster lease is retained as a lightweight duplicate-run
+/// guard for concurrent replicas.
 /// </summary>
-public class CloudflareSyncWorker : BackgroundService
+public class CloudflareSyncWorker
 {
-    private static readonly TimeSpan TickInterval = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(10);
     private static readonly string HolderIdentifier = $"{Environment.MachineName}:{Environment.ProcessId}";
 
@@ -26,41 +28,7 @@ public class CloudflareSyncWorker : BackgroundService
         _logger = logger;
     }
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        _logger.LogInformation("Cloudflare sync worker started (tick: {Tick}m, holder: {Holder}).",
-            TickInterval.TotalMinutes, HolderIdentifier);
-
-        using var timer = new PeriodicTimer(TickInterval);
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            try
-            {
-                await TryRunScheduledSyncAsync(stoppingToken);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Unhandled error during Cloudflare scheduled sync tick.");
-            }
-
-            try
-            {
-                await timer.WaitForNextTickAsync(stoppingToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-        }
-
-        _logger.LogInformation("Cloudflare sync worker stopped.");
-    }
-
-    internal async Task TryRunScheduledSyncAsync(CancellationToken ct)
+    public async Task TryRunScheduledSyncAsync(CancellationToken ct)
     {
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
@@ -89,7 +57,7 @@ public class CloudflareSyncWorker : BackgroundService
 
         if (!await TryAcquireLeaseAsync(db, HolderIdentifier, now, ct))
         {
-            _logger.LogDebug("Cloudflare sync lease held by another replica; skipping tick.");
+            _logger.LogDebug("Cloudflare sync lease held by another replica; skipping scheduled sync.");
             return;
         }
 
@@ -100,7 +68,7 @@ public class CloudflareSyncWorker : BackgroundService
         }
     }
 
-    internal static async Task<bool> TryAcquireLeaseAsync(
+    public static async Task<bool> TryAcquireLeaseAsync(
         ControlPlaneDbContext db,
         string holderIdentifier,
         DateTimeOffset now,

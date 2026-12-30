@@ -11,6 +11,12 @@ public class McpAuthorizationOptions
     public bool AllowCloudflareWrites { get; set; } = false;
 
     /// <summary>
+    /// Controls whether the 2 gated-write Authentik MCP tools may execute mutations.
+    /// Kept separate from AllowCloudflareWrites; defaults to false.
+    /// </summary>
+    public bool AllowAuthentikWrites { get; set; } = false;
+
+    /// <summary>
     /// Optional explicit allowlist of MCP tool names. When null or empty, all tools
     /// allowed by role and write flags are permitted.
     /// </summary>

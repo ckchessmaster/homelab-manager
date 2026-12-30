@@ -6,6 +6,13 @@ using Microsoft.Extensions.Options;
 
 namespace ControlPlane.Api.Features.Mcp;
 
+public enum McpWriteGate
+{
+    None,
+    Cloudflare,
+    Authentik
+}
+
 public record McpAuthorizationDecision(bool Allowed, string? Reason = null);
 
 /// <summary>
@@ -30,20 +37,23 @@ public class McpToolAuthorizationFilter
         _logger = logger;
     }
 
-    public McpAuthorizationDecision CheckToolAccess(string toolName, string requiredRole, bool isCloudflareWrite = false)
+    public McpAuthorizationDecision CheckToolAccess(string toolName, string requiredRole, bool isCloudflareWrite = false) =>
+        CheckToolAccess(toolName, requiredRole, isCloudflareWrite ? McpWriteGate.Cloudflare : McpWriteGate.None);
+
+    public McpAuthorizationDecision CheckToolAccess(string toolName, string requiredRole, McpWriteGate writeGate)
     {
         var user = _httpContextAccessor.HttpContext?.User;
-        var decision = Evaluate(user, _options.Value, toolName, requiredRole, isCloudflareWrite);
+        var decision = Evaluate(user, _options.Value, toolName, requiredRole, writeGate);
         var caller = user?.Identity?.Name ?? "unknown";
 
         if (!decision.Allowed)
         {
             _logger.LogWarning("MCP tool '{Tool}' denied for caller '{Caller}': {Reason}", toolName, caller, decision.Reason);
         }
-        else if (isCloudflareWrite)
+        else if (writeGate != McpWriteGate.None)
         {
-            _logger.LogInformation("MCP write tool '{Tool}' authorized (InitiatedBy={Actor}, Caller={Caller}).",
-                toolName, McpAuditActor, caller);
+            _logger.LogInformation("MCP write tool '{Tool}' authorized (Gate={Gate}, InitiatedBy={Actor}, Caller={Caller}).",
+                toolName, writeGate, McpAuditActor, caller);
         }
 
         return decision;
@@ -83,7 +93,15 @@ public class McpToolAuthorizationFilter
         McpAuthorizationOptions opts,
         string toolName,
         string requiredRole,
-        bool isCloudflareWrite)
+        bool isCloudflareWrite) =>
+        Evaluate(user, opts, toolName, requiredRole, isCloudflareWrite ? McpWriteGate.Cloudflare : McpWriteGate.None);
+
+    public static McpAuthorizationDecision Evaluate(
+        ClaimsPrincipal? user,
+        McpAuthorizationOptions opts,
+        string toolName,
+        string requiredRole,
+        McpWriteGate writeGate)
     {
         var listDecision = EvaluateListPolicy(opts, toolName);
         if (!listDecision.Allowed)
@@ -101,10 +119,16 @@ public class McpToolAuthorizationFilter
             return new McpAuthorizationDecision(false, $"Tool '{toolName}' requires role '{requiredRole}'.");
         }
 
-        if (isCloudflareWrite && !opts.AllowCloudflareWrites)
+        if (writeGate == McpWriteGate.Cloudflare && !opts.AllowCloudflareWrites)
         {
             return new McpAuthorizationDecision(false,
                 "Cloudflare write MCP tools are disabled (set ControlPlane:Mcp:AllowCloudflareWrites=true to enable).");
+        }
+
+        if (writeGate == McpWriteGate.Authentik && !opts.AllowAuthentikWrites)
+        {
+            return new McpAuthorizationDecision(false,
+                "Authentik write MCP tools are disabled (set ControlPlane:Mcp:AllowAuthentikWrites=true to enable).");
         }
 
         return new McpAuthorizationDecision(true);
