@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import {
   Package,
   Loader2,
@@ -41,6 +41,9 @@ interface InstallHelmModalProps {
 
 const EMPTY_NAMESPACES: string[] = []
 
+const RESET_NOTICE =
+  "Values cleared — saving will reset this release to chart defaults (--reset-values). Check 'Reuse existing release values' under Advanced to keep current cluster values instead."
+
 export function InstallHelmModal({
   open,
   onClose,
@@ -70,6 +73,11 @@ export function InstallHelmModal({
   const [infoMessage, setInfoMessage] = useState<string | null>(null)
   const [isReloadingLiveValues, setIsReloadingLiveValues] = useState(false)
   const [isCreateSecretOpen, setIsCreateSecretOpen] = useState(false)
+  const [autoResetFromClear, setAutoResetFromClear] = useState(false)
+
+  // Tracks whether the user has touched the values textarea since the modal opened,
+  // so a late live-values fetch can never overwrite (or resurrect) user edits/clears.
+  const hasEditedValuesRef = useRef(false)
 
   const isUpgrade = Boolean(initialData?.releaseName && initialData?.chartName)
   const { data: catalog = [] } = useHelmCatalog()
@@ -78,6 +86,9 @@ export function InstallHelmModal({
 
   useEffect(() => {
     if (open) {
+      hasEditedValuesRef.current = false
+      setAutoResetFromClear(false)
+
       const initRel = initialData?.releaseName || ''
       const initNs = initialData?.namespace || availableNamespaces[0] || 'default'
       const initChart = initialData?.chartName || ''
@@ -119,23 +130,26 @@ export function InstallHelmModal({
       }
       setShowPassword(false)
 
-      // If opening an upgrade without values, attempt local storage backup or fetch live from cluster
+      // Live cluster state is always the source of truth when opening an upgrade
+      // without values: never auto-fill from the helm_values_... localStorage backup
+      // (the explicit "Restore Backup" button remains available for intentional
+      // recovery). The fetch is cancelled on close and skipped if the user already
+      // edited the textarea so a late response can never resurrect stale values.
       if (initRel && initNs && !initialValues) {
-        const cachedBackup = localStorage.getItem(`helm_values_${clusterId}_${initNs}_${initRel}`)
-        if (cachedBackup) {
-          setValuesYaml(cachedBackup)
-          setInfoMessage('Loaded configuration values from previous local session backup.')
-        } else {
-          getHelmReleaseDetail(clusterId, initNs, initRel)
-            .then((detail) => {
-              if (detail.valuesYaml) {
-                setValuesYaml(detail.valuesYaml)
-                setInfoMessage('Loaded live custom values from cluster.')
-              } else if (detail.computedValuesYaml) {
-                setInfoMessage('Release has no custom overrides; running on chart defaults.')
-              }
-            })
-            .catch(() => {})
+        let cancelled = false
+        getHelmReleaseDetail(clusterId, initNs, initRel)
+          .then((detail) => {
+            if (cancelled || hasEditedValuesRef.current) return
+            if (detail.valuesYaml) {
+              setValuesYaml(detail.valuesYaml)
+              setInfoMessage('Loaded live custom values from cluster.')
+            } else {
+              setInfoMessage('Release has no custom overrides; running on chart defaults.')
+            }
+          })
+          .catch(() => {})
+        return () => {
+          cancelled = true
         }
       }
     }
@@ -166,6 +180,32 @@ export function InstallHelmModal({
     )
   })
 
+  // Applies non-empty YAML loaded from an explicit user action (reload live, restore
+  // backup, catalog template): marks the textarea as user-edited and drops any
+  // auto-enabled --reset-values so the loaded values do not carry a stale reset flag.
+  const applyLoadedValues = (yaml: string, message: string) => {
+    hasEditedValuesRef.current = true
+    setValuesYaml(yaml)
+    if (autoResetFromClear) {
+      setResetValues(false)
+      setAutoResetFromClear(false)
+    }
+    setInfoMessage(message)
+  }
+
+  const handleClearValues = () => {
+    hasEditedValuesRef.current = true
+    setValuesYaml('')
+    if (isUpgrade) {
+      setResetValues(true)
+      setReuseValues(false)
+      setAutoResetFromClear(true)
+      setInfoMessage(RESET_NOTICE)
+    } else {
+      setInfoMessage(null)
+    }
+  }
+
   const handleReloadLiveValues = async () => {
     if (!trimmedRelease || !trimmedNs) return
     setIsReloadingLiveValues(true)
@@ -174,11 +214,9 @@ export function InstallHelmModal({
     try {
       const detail = await getHelmReleaseDetail(clusterId, trimmedNs, trimmedRelease)
       if (detail.valuesYaml) {
-        setValuesYaml(detail.valuesYaml)
-        setInfoMessage('Reloaded live custom values from cluster.')
+        applyLoadedValues(detail.valuesYaml, 'Reloaded live custom values from cluster.')
       } else if (detail.computedValuesYaml) {
-        setValuesYaml(detail.computedValuesYaml)
-        setInfoMessage('No custom values set; loaded full computed values from cluster.')
+        applyLoadedValues(detail.computedValuesYaml, 'No custom values set; loaded full computed values from cluster.')
       } else {
         setInfoMessage('No values found on cluster for this release.')
       }
@@ -192,15 +230,13 @@ export function InstallHelmModal({
   const handleRestoreFromBackup = () => {
     const backup = localStorage.getItem(localBackupKey)
     if (backup) {
-      setValuesYaml(backup)
-      setInfoMessage('Restored values from previous deployment session.')
+      applyLoadedValues(backup, 'Restored values from previous deployment session.')
     }
   }
 
   const handleLoadCatalogTemplate = () => {
     if (matchingCatalogItem?.defaultValuesYaml) {
-      setValuesYaml(matchingCatalogItem.defaultValuesYaml)
-      setInfoMessage(`Loaded default values template from ${matchingCatalogItem.name}.`)
+      applyLoadedValues(matchingCatalogItem.defaultValuesYaml, `Loaded default values template from ${matchingCatalogItem.name}.`)
     }
   }
 
@@ -233,6 +269,10 @@ export function InstallHelmModal({
         }
         if (valuesYaml.trim()) {
           localStorage.setItem(localBackupKey, valuesYaml.trim())
+        } else {
+          // Saving with empty values removes the stale backup so it can never
+          // resurrect old configuration on the next open.
+          localStorage.removeItem(localBackupKey)
         }
         onSuccess?.(trimmedRelease)
         onClose()
@@ -597,7 +637,7 @@ export function InstallHelmModal({
                 {valuesYaml && (
                   <button
                     type="button"
-                    onClick={() => setValuesYaml('')}
+                    onClick={handleClearValues}
                     className="text-[11px] text-zinc-500 hover:text-zinc-300 px-1.5 py-0.5"
                     title="Clear values text"
                   >
@@ -608,7 +648,13 @@ export function InstallHelmModal({
             </div>
 
             {infoMessage && (
-              <div className="mb-2 p-2 rounded bg-indigo-950/30 border border-indigo-800/40 text-[11px] text-indigo-300 flex items-center justify-between">
+              <div
+                className={`mb-2 p-2 rounded border text-[11px] flex items-center justify-between ${
+                  resetValues && !valuesYaml.trim() && infoMessage === RESET_NOTICE
+                    ? 'bg-amber-950/30 border-amber-800/40 text-amber-200'
+                    : 'bg-indigo-950/30 border-indigo-800/40 text-indigo-300'
+                }`}
+              >
                 <span>{infoMessage}</span>
                 <button
                   type="button"
@@ -625,8 +671,26 @@ export function InstallHelmModal({
               placeholder={`# Custom values override\ncontroller:\n  service:\n    type: LoadBalancer`}
               value={valuesYaml}
               onChange={(e) => {
-                setValuesYaml(e.target.value)
-                if (infoMessage) setInfoMessage(null)
+                const next = e.target.value
+                const hadValues = valuesYaml.trim().length > 0
+                const isNowEmpty = next.trim().length === 0
+                hasEditedValuesRef.current = true
+                setValuesYaml(next)
+
+                if (isUpgrade && hadValues && isNowEmpty) {
+                  // Deleting all values on an upgrade must reset the release to chart
+                  // defaults instead of implicitly reusing the previous values.
+                  setResetValues(true)
+                  setReuseValues(false)
+                  setAutoResetFromClear(true)
+                  setInfoMessage(RESET_NOTICE)
+                } else if (!isNowEmpty && autoResetFromClear) {
+                  setResetValues(false)
+                  setAutoResetFromClear(false)
+                  setInfoMessage(null)
+                } else if (infoMessage) {
+                  setInfoMessage(null)
+                }
               }}
               className="w-full bg-zinc-950 font-mono text-xs text-zinc-200 border border-zinc-800 rounded-md p-3 focus:outline-none focus:ring-1 focus:ring-indigo-500 leading-relaxed"
             />
@@ -654,7 +718,11 @@ export function InstallHelmModal({
                         checked={reuseValues}
                         onChange={(e) => {
                           setReuseValues(e.target.checked)
-                          if (e.target.checked) setResetValues(false)
+                          if (e.target.checked) {
+                            setResetValues(false)
+                            setAutoResetFromClear(false)
+                            if (infoMessage === RESET_NOTICE) setInfoMessage(null)
+                          }
                         }}
                         className="rounded border-zinc-700 bg-zinc-900 text-indigo-600 focus:ring-indigo-500 w-4 h-4 mt-0.5"
                       />
@@ -675,7 +743,12 @@ export function InstallHelmModal({
                         checked={resetValues}
                         onChange={(e) => {
                           setResetValues(e.target.checked)
-                          if (e.target.checked) setReuseValues(false)
+                          setAutoResetFromClear(false)
+                          if (e.target.checked) {
+                            setReuseValues(false)
+                          } else if (infoMessage === RESET_NOTICE) {
+                            setInfoMessage(null)
+                          }
                         }}
                         className="rounded border-zinc-700 bg-zinc-900 text-indigo-600 focus:ring-indigo-500 w-4 h-4 mt-0.5"
                       />

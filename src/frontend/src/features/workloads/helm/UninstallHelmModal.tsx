@@ -48,6 +48,7 @@ export function UninstallHelmModal({
       if (result.success) {
         try {
           localStorage.removeItem(`helm_repo_${clusterId}_${release.namespace}_${release.name}`)
+          localStorage.removeItem(`helm_values_${clusterId}_${release.namespace}_${release.name}`)
         } catch {
           // ignore storage errors
         }

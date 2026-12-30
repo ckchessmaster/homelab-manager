@@ -197,4 +197,61 @@ describe('HelmReleasesView', () => {
     expect(latestInstallModalProps?.initialData?.version).toBe('6.16.6')
     localStorage.removeItem('helm_chart_repo_promtail')
   })
+
+  it('does not resurrect a cached helm_values_ backup when live release values are empty', async () => {
+    localStorage.setItem('helm_values_cluster-1_monitoring_promtail', 'image:\n  tag: 1.0.2')
+
+    vi.mocked(helmApi.getHelmReleases).mockResolvedValue([
+      {
+        name: 'promtail',
+        namespace: 'monitoring',
+        revision: 2,
+        updated: '2026-10-03T00:00:00Z',
+        status: 'deployed',
+        chart: 'promtail-6.16.6',
+        chartName: 'promtail',
+        chartVersion: '6.16.6',
+        appVersion: '2.9.3',
+        repoUrl: null,
+        updateInfo: null,
+      },
+    ])
+    vi.mocked(helmApi.getHelmReleaseDetail).mockResolvedValue({
+      name: 'promtail',
+      namespace: 'monitoring',
+      revision: 2,
+      updated: '2026-10-03T00:00:00Z',
+      status: 'deployed',
+      chart: 'promtail-6.16.6',
+      chartName: 'promtail',
+      chartVersion: '6.16.6',
+      appVersion: '2.9.3',
+      repoUrl: null,
+      valuesYaml: null,
+    })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider value={createMockAuth()}>
+          <HelmReleasesView activeClusterId="cluster-1" />
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    )
+
+    const upgradeButton = await screen.findByTitle('Upgrade / Reconfigure Release')
+    fireEvent.click(upgradeButton)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('install-helm-modal-mock')).toBeInTheDocument()
+    })
+
+    // Live cluster state (empty) is the source of truth; the stale backup must not leak in.
+    expect(latestInstallModalProps?.initialData?.valuesYaml).toBe('')
+
+    localStorage.removeItem('helm_values_cluster-1_monitoring_promtail')
+  })
 })
