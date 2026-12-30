@@ -112,6 +112,41 @@ public class HelmClient : IHelmClient
         return (isOciRepo || isOciChart, effectiveChart);
     }
 
+    /// <summary>
+    /// Normalizes the output of <c>helm get values -o yaml</c>. Helm frequently emits
+    /// <c>null</c>, <c>~</c>, <c>{}</c>, or a bare <c>---</c> document marker when a release has no
+    /// user-supplied overrides; callers treat those as "no values" so the UI never resurrects
+    /// stale content. Non-empty YAML is returned verbatim (including YAML that happens to contain
+    /// <c>null</c> field values like <c>tag: null</c>).
+    /// </summary>
+    public static string? NormalizeValuesYaml(string? yaml)
+    {
+        if (string.IsNullOrWhiteSpace(yaml))
+            return null;
+
+        var trimmed = yaml.Trim();
+
+        // Strip a single leading YAML document start marker if present
+        if (trimmed.StartsWith("---", StringComparison.Ordinal))
+        {
+            var afterMarker = trimmed.Substring(3).TrimStart();
+            if (afterMarker.Length == 0 || trimmed.Length == 3 || char.IsWhiteSpace(trimmed[3]))
+            {
+                trimmed = afterMarker;
+            }
+        }
+
+        if (trimmed.Length == 0 ||
+            trimmed == "{}" ||
+            string.Equals(trimmed, "null", StringComparison.OrdinalIgnoreCase) ||
+            trimmed == "~")
+        {
+            return null;
+        }
+
+        return yaml;
+    }
+
     public static string BuildInstallArguments(
         InstallHelmReleaseRequestDto request,
         string? tempKubeconfig = null,
@@ -318,12 +353,12 @@ public class HelmClient : IHelmClient
             // 2. Get user values
             var valArgs = $"get values \"{releaseName}\" -n \"{namespaceName}\" {revArg} -o yaml {kcArg}";
             var (valExit, valOut, _) = await RunCommandAsync(helmPath, valArgs, 30, ct);
-            var valuesYaml = valExit == 0 ? (valOut.Trim() == "{}" ? null : valOut) : null;
+            var valuesYaml = valExit == 0 ? NormalizeValuesYaml(valOut) : null;
 
             // 2b. Get computed (all) values
             var allValArgs = $"get values \"{releaseName}\" -n \"{namespaceName}\" -a {revArg} -o yaml {kcArg}";
             var (allExit, allOut, _) = await RunCommandAsync(helmPath, allValArgs, 30, ct);
-            var computedValuesYaml = allExit == 0 ? (allOut.Trim() == "{}" ? null : allOut) : null;
+            var computedValuesYaml = allExit == 0 ? NormalizeValuesYaml(allOut) : null;
 
             // 3. Get manifest
             var manArgs = $"get manifest \"{releaseName}\" -n \"{namespaceName}\" {revArg} {kcArg}";

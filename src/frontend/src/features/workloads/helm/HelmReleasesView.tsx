@@ -177,13 +177,13 @@ export function HelmReleasesView({
           ? rel.updateInfo.latestVersion
           : rel.chartVersion
 
-      const cachedBackup =
-        localStorage.getItem(`helm_values_${activeClusterId}_${rel.namespace}_${rel.name}`) || ''
-
+      // Live cluster values are always the source of truth: never auto-restore a stale
+      // helm_values_... localStorage backup here (the explicit "Restore Backup" button in
+      // InstallHelmModal remains available for intentional recovery).
       const resolvedValues =
         overrideValuesYaml !== undefined
           ? overrideValuesYaml
-          : (detail?.valuesYaml || cachedBackup || '')
+          : (detail?.valuesYaml || '')
 
       setInstallInitialData({
         releaseName: rel.name,
@@ -192,7 +192,7 @@ export function HelmReleasesView({
         repoUrl: storedRepo,
         version: targetVersion,
         valuesYaml: resolvedValues,
-        reuseValues: !resolvedValues && !overrideValuesYaml,
+        reuseValues: !resolvedValues && overrideValuesYaml === undefined,
       })
       setIsInstallOpen(true)
       setDetailRelease(null)

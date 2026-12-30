@@ -226,6 +226,62 @@ public class HelmClientTests
     }
 
     [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("{}")]
+    [InlineData("null")]
+    [InlineData("NULL")]
+    [InlineData("~")]
+    [InlineData("---\nnull\n")]
+    [InlineData("---\n{}\n")]
+    [InlineData("---\n")]
+    [InlineData("---")]
+    public void NormalizeValuesYaml_ReturnsNull_ForEmptyOrPlaceholderYaml(string? yaml)
+    {
+        Assert.Null(HelmClient.NormalizeValuesYaml(yaml));
+    }
+
+    [Fact]
+    public void NormalizeValuesYaml_PreservesNonEmptyYamlVerbatim()
+    {
+        var yaml = "image:\n  repository: nginx\n  tag: 1.0.2";
+        Assert.Equal(yaml, HelmClient.NormalizeValuesYaml(yaml));
+    }
+
+    [Fact]
+    public void NormalizeValuesYaml_PreservesYamlWithNullFieldValues()
+    {
+        var yaml = "image:\n  tag: null\n  pullPolicy: IfNotPresent";
+        Assert.Equal(yaml, HelmClient.NormalizeValuesYaml(yaml));
+    }
+
+    [Fact]
+    public void NormalizeValuesYaml_PreservesNonEmptyYamlAfterDocumentMarker()
+    {
+        var yaml = "---\nreplicaCount: 1";
+        Assert.Equal(yaml, HelmClient.NormalizeValuesYaml(yaml));
+    }
+
+    [Fact]
+    public void BuildInstallArguments_ResetValuesWithNoValuesYaml_EmitsResetFlagOnly()
+    {
+        var request = new InstallHelmReleaseRequestDto(
+            ReleaseName: "my-app",
+            Namespace: "prod",
+            ChartName: "my-chart",
+            ValuesYaml: null,
+            ResetValues: true
+        );
+
+        var args = HelmClient.BuildInstallArguments(request);
+
+        Assert.Contains("--reset-values", args);
+        Assert.DoesNotContain("--reuse-values", args);
+        Assert.DoesNotContain("--values ", args);
+    }
+
+    [Theory]
     [InlineData("cert-manager-v1.14.4", "cert-manager", "v1.14.4")]
     [InlineData("ingress-nginx-4.10.0", "ingress-nginx", "4.10.0")]
     [InlineData("kube-prometheus-stack-58.2.0", "kube-prometheus-stack", "58.2.0")]
