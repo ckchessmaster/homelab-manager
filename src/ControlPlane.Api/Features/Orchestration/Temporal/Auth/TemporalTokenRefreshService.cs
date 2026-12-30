@@ -43,27 +43,7 @@ public class TemporalTokenRefreshService : BackgroundService
             try
             {
                 await Task.Delay(_checkInterval, stoppingToken);
-
-                using var scope = _serviceProvider.CreateScope();
-                var tokenProvider = scope.ServiceProvider.GetService<ITemporalTokenProvider>();
-                var client = scope.ServiceProvider.GetService<ITemporalClient>();
-
-                if (tokenProvider != null && client != null)
-                {
-                    var token = await tokenProvider.GetAccessTokenAsync(stoppingToken);
-                    if (!string.IsNullOrWhiteSpace(token))
-                    {
-                        if (!string.Equals(client.Connection.ApiKey, token, StringComparison.Ordinal))
-                        {
-                            client.Connection.ApiKey = token;
-                            _logger.LogDebug("Rotated OAuth2 M2M token on active Temporal connection.");
-                        }
-                    }
-                    else
-                    {
-                        _logger.LogDebug("No OAuth2 M2M token available during refresh tick (provider may be in failure backoff).");
-                    }
-                }
+                await RefreshOnceAsync(stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -72,6 +52,30 @@ public class TemporalTokenRefreshService : BackgroundService
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Error while executing Temporal OAuth2 M2M token refresh.");
+            }
+        }
+    }
+
+    internal async Task RefreshOnceAsync(CancellationToken cancellationToken)
+    {
+        using var scope = _serviceProvider.CreateScope();
+        var tokenProvider = scope.ServiceProvider.GetService<ITemporalTokenProvider>();
+        var client = scope.ServiceProvider.GetService<ITemporalClient>();
+
+        if (tokenProvider != null && client != null)
+        {
+            var token = await tokenProvider.GetAccessTokenAsync(cancellationToken);
+            if (!string.IsNullOrWhiteSpace(token))
+            {
+                if (!string.Equals(client.Connection.ApiKey, token, StringComparison.Ordinal))
+                {
+                    client.Connection.ApiKey = token;
+                    _logger.LogDebug("Rotated OAuth2 M2M token on active Temporal connection.");
+                }
+            }
+            else
+            {
+                _logger.LogDebug("No OAuth2 M2M token available during refresh tick (provider may be in failure backoff).");
             }
         }
     }

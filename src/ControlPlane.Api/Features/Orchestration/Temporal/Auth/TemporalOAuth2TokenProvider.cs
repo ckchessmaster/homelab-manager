@@ -10,6 +10,8 @@ namespace ControlPlane.Api.Features.Orchestration.Temporal.Auth;
 
 public class TemporalOAuth2TokenProvider : ITemporalTokenProvider
 {
+    public const string HttpClientName = "TemporalOAuth2";
+
     private static readonly TimeSpan[] FailureBackoffSchedule =
     [
         TimeSpan.FromMinutes(2),
@@ -19,7 +21,7 @@ public class TemporalOAuth2TokenProvider : ITemporalTokenProvider
         TimeSpan.FromMinutes(60),
     ];
 
-    private readonly HttpClient _httpClient;
+    private readonly IHttpClientFactory _httpClientFactory;
     private readonly IOptions<TemporalOptions> _options;
     private readonly ILogger<TemporalOAuth2TokenProvider> _logger;
     private readonly TimeProvider _timeProvider;
@@ -32,12 +34,12 @@ public class TemporalOAuth2TokenProvider : ITemporalTokenProvider
     private DateTimeOffset _nextRetryAt = DateTimeOffset.MinValue;
 
     public TemporalOAuth2TokenProvider(
-        HttpClient httpClient,
+        IHttpClientFactory httpClientFactory,
         IOptions<TemporalOptions> options,
         ILogger<TemporalOAuth2TokenProvider> logger,
         TimeProvider? timeProvider = null)
     {
-        _httpClient = httpClient;
+        _httpClientFactory = httpClientFactory;
         _options = options;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
@@ -132,8 +134,9 @@ public class TemporalOAuth2TokenProvider : ITemporalTokenProvider
             HttpResponseMessage? response = null;
             try
             {
+                using var httpClient = _httpClientFactory.CreateClient(HttpClientName);
                 using var initialRequest = BuildTokenRequest(tokenUrl, clientId, clientSecret, scopes, useBasicAuth);
-                response = await _httpClient.SendAsync(initialRequest, ct);
+                response = await httpClient.SendAsync(initialRequest, ct);
 
                 if (!response.IsSuccessStatusCode)
                 {
@@ -153,7 +156,7 @@ public class TemporalOAuth2TokenProvider : ITemporalTokenProvider
                         useBasicAuth = true;
 
                         using var basicRequest = BuildTokenRequest(tokenUrl, clientId, clientSecret, scopes, useBasicAuth: true);
-                        response = await _httpClient.SendAsync(basicRequest, ct);
+                        response = await httpClient.SendAsync(basicRequest, ct);
 
                         if (!response.IsSuccessStatusCode)
                         {
