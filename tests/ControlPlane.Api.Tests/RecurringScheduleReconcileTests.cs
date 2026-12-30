@@ -159,8 +159,14 @@ public class RecurringScheduleReconcileTests
     }
 
     [Fact]
-    public async Task SecurityAuditSettings_Update_ReconcilesSchedulePauseStateImmediately()
+    public async Task SecurityAuditSettings_Update_ReconcilesScheduleWithoutPausing_ForReaperInvariant()
     {
+        // Regression (PR #36 invariant): the security-audit schedule must NEVER be
+        // paused by the Enabled toggle — TryRunScheduledScanAsync reaps stale ad-hoc
+        // SBOM command jobs and stuck 'Collecting' host statuses on every tick BEFORE
+        // the Enabled check (those rows suppress HostOffline alerts). The worker's
+        // internal Enabled check gates the scan itself; pausing the schedule would
+        // strand orphaned jobs/host statuses until the next API restart.
         var (db, path) = CreateSqliteDb();
         try
         {
@@ -172,17 +178,16 @@ public class RecurringScheduleReconcileTests
                 options: null,
                 scheduleService: schedules);
 
-            // Disabling scheduled scans must pause the schedule immediately.
+            // Disabling scheduled scans reconciles immediately but stays UNPAUSED.
             await service.UpdateSettingsAsync(new UpdateSecurityAuditSettingsRequest(Enabled: false));
             var disable = Assert.Single(schedules.Ensured);
             Assert.Equal(TemporalScheduleIds.SecurityAudit, disable.ScheduleId);
             Assert.Equal(nameof(SecurityAuditWorkflow), disable.WorkflowType);
             Assert.Equal(RecurringSyncCadence.DueCheckPollTick, disable.Interval);
-            Assert.True(disable.Paused);
+            Assert.False(disable.Paused);
 
-            // Re-enabling with a long interval must unpause — and still schedule on the
-            // fixed poll tick (IntervalHours=48 is enforced by the worker's internal
-            // due-check, not by the schedule cadence).
+            // Re-enabling with a long interval keeps the same fixed poll tick
+            // (IntervalHours=48 is enforced by the worker's internal due-check).
             await service.UpdateSettingsAsync(new UpdateSecurityAuditSettingsRequest(Enabled: true, IntervalHours: 48));
             Assert.Equal(2, schedules.Ensured.Count);
             var enable = schedules.Ensured[1];
@@ -198,10 +203,14 @@ public class RecurringScheduleReconcileTests
     }
 
     [Fact]
-    public async Task Reconciler_UsesPollTickAndLivePausedState_ForCloudflareAndSecurityAudit()
+    public async Task Reconciler_UsesPollTick_AndKeepsSecurityAuditUnpaused_EvenWhenScansDisabled()
     {
         // Startup reconciliation must match the live-reconcile cadence: fixed 15-minute
-        // poll tick with paused state derived from current configuration.
+        // poll tick. Cloudflare's paused state tracks configuration (no token → paused),
+        // but the security-audit schedule must stay UNPAUSED even when scans are
+        // disabled — its per-tick reaper converges orphaned ad-hoc SBOM jobs and stuck
+        // 'Collecting' host statuses (PR #36 invariant), and the worker gates scans
+        // internally via its own Enabled check.
         var (db, path) = CreateSqliteDb(d =>
         {
             d.CloudflareConfigs.Add(new CloudflareConfig
@@ -237,7 +246,7 @@ public class RecurringScheduleReconcileTests
 
             var security = Assert.Single(schedules.Ensured, e => e.ScheduleId == TemporalScheduleIds.SecurityAudit);
             Assert.Equal(TimeSpan.FromMinutes(15), security.Interval);
-            Assert.True(security.Paused); // Enabled=false in settings
+            Assert.False(security.Paused); // Enabled=false, but the reaper must keep ticking
         }
         finally
         {

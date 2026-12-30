@@ -695,11 +695,13 @@ public class SecurityAuditService : ISecurityAuditService
         entity.UpdatedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(ct);
 
-        // Reconcile the Temporal schedule immediately so Enabled/IntervalHours changes
-        // take effect without an API restart (the startup reconciler alone would leave
-        // a paused/stale schedule until the next boot). The schedule fires on the fixed
-        // poll tick; TryRunScheduledScanAsync's internal interval check decides when a
-        // scan is actually due.
+        // Reconcile the Temporal schedule immediately so schedule changes take effect
+        // without an API restart (the startup reconciler alone would leave a stale
+        // schedule until the next boot). The schedule fires on the fixed poll tick and
+        // STAYS UNPAUSED regardless of the Enabled toggle: TryRunScheduledScanAsync
+        // reaps stale ad-hoc SBOM jobs / stuck 'Collecting' host statuses on every tick
+        // before the Enabled check (PR #36 invariant), and its internal checks gate both
+        // the Enabled state and the scan interval itself.
         if (_scheduleService != null)
         {
             await _scheduleService.EnsureIntervalScheduleAsync(
@@ -707,7 +709,7 @@ public class SecurityAuditService : ISecurityAuditService
                 nameof(Orchestration.Temporal.Scheduling.SecurityAuditWorkflow),
                 [],
                 RecurringSyncCadence.DueCheckPollTick,
-                !settings.Enabled,
+                paused: false,
                 ct);
         }
 

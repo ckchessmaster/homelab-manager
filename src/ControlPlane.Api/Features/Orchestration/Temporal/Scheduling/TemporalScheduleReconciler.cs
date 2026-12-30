@@ -85,15 +85,19 @@ public class TemporalScheduleReconciler : IHostedService
 
             // 2. Security audit schedule. Fixed poll tick for the same reason:
             // TryRunScheduledScanAsync skips when lastRun + IntervalHours has not elapsed,
-            // so an exact-interval schedule double-stretches scans. Enabled/IntervalHours
-            // changes are reconciled live by SecurityAuditService.UpdateSettingsAsync.
-            var secSettings = await SecurityAuditService.LoadSettingsAsync(db, cancellationToken);
+            // so an exact-interval schedule double-stretches scans.
+            // The schedule must stay UNPAUSED even when scheduled scans are disabled:
+            // TryRunScheduledScanAsync reaps stale ad-hoc SBOM command jobs and stuck
+            // 'Collecting' host statuses on EVERY tick before the Enabled check (PR #36
+            // invariant — those rows suppress HostOffline alerts), and the worker's
+            // internal Enabled check gates the scan itself. Pausing the schedule here
+            // would strand orphaned jobs/host statuses until the next API restart.
             await _scheduleService.EnsureIntervalScheduleAsync(
                 TemporalScheduleIds.SecurityAudit,
                 nameof(SecurityAuditWorkflow),
                 [],
                 RecurringSyncCadence.DueCheckPollTick,
-                !secSettings.Enabled,
+                paused: false,
                 cancellationToken);
 
             // 3. Proxmox snapshot retention schedule
