@@ -8,7 +8,8 @@ export interface OutdatedHostSummary {
 }
 
 export interface AgentVersionInfo {
-  serverVersion: string
+  serverVersion: string | null
+  binariesAvailable?: boolean
   supportedArchitectures: string[]
   totalInstalledAgents: number
   outdatedAgentsCount: number
@@ -21,7 +22,7 @@ export interface HostUpdateStatus {
   hostname: string
   currentVersion: string
   targetVersion: string
-  status: 'Dispatched' | 'SkippedOffline' | 'Failed' | string
+  status: 'Dispatched' | 'SkippedOffline' | 'SkippedMissingBinary' | 'SkippedNotNewer' | 'Failed' | string
   message?: string
 }
 

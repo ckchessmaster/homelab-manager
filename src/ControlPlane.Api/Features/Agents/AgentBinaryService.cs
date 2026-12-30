@@ -43,7 +43,12 @@ public class AgentBinaryService
         }
     }
 
-    public virtual string GetTargetVersion()
+    /// <summary>
+    /// Returns the synced agent version from <c>version.json</c> (without leading 'v'),
+    /// or <c>null</c> when no valid <c>version.json</c> is present. Never falls back to
+    /// <see cref="DefaultAgentVersion"/> so callers never target a stale hardcoded version.
+    /// </summary>
+    public virtual string? GetSyncedTargetVersion()
     {
         try
         {
@@ -53,18 +58,31 @@ public class AgentBinaryService
             {
                 var json = File.ReadAllText(versionFile);
                 using var doc = JsonDocument.Parse(json);
-                if (doc.RootElement.TryGetProperty("version", out var prop) && !string.IsNullOrWhiteSpace(prop.GetString()))
+                if (doc.RootElement.TryGetProperty("version", out var prop))
                 {
-                    return prop.GetString()!.TrimStart('v');
+                    var raw = prop.GetString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(raw))
+                    {
+                        return raw.TrimStart('v', 'V');
+                    }
                 }
             }
         }
         catch
         {
-            // Fall back to default version
+            // Treat unreadable/corrupt version.json as unsynced
         }
 
-        return DefaultAgentVersion;
+        return null;
+    }
+
+    /// <summary>
+    /// Legacy display/fallback version accessor. Do NOT use for update targeting;
+    /// use <see cref="GetSyncedTargetVersion"/> instead.
+    /// </summary>
+    public virtual string GetTargetVersion()
+    {
+        return GetSyncedTargetVersion() ?? DefaultAgentVersion;
     }
 
     public virtual string? GetBinaryPath(string arch)

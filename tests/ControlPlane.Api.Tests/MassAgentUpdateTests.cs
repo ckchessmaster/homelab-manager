@@ -20,11 +20,39 @@ public class MassAgentUpdateTests
 {
     private class AgentUpdateAppFactory : WebApplicationFactory<Program>
     {
+        // Simulates a fully synced server: version.json + platform binaries present in the dist dir.
+        internal const string SyncedVersion = "9.9.9";
+
         private readonly string _tempDbFile = Path.Combine(Path.GetTempPath(), $"cp-test-agents-{Guid.NewGuid():N}.db");
         private readonly string _tempDistDir = Path.Combine(Path.GetTempPath(), $"cp-test-dist-{Guid.NewGuid():N}");
 
+        /// <summary>
+        /// Seeds the factory's agent-dist directory with a valid version.json and dummy
+        /// platform binaries so mass-update targeting works deterministically, independent
+        /// of whether real compiled agents exist in src/agent/dist on the build machine.
+        /// </summary>
+        internal void SeedSyncedDistDir()
+        {
+            Directory.CreateDirectory(_tempDistDir);
+            File.WriteAllText(
+                Path.Combine(_tempDistDir, "version.json"),
+                System.Text.Json.JsonSerializer.Serialize(new { version = SyncedVersion }));
+
+            var dummyBinary = new string((char)('a' + 1), 2048); // >1000 bytes
+            foreach (var fileName in new[]
+            {
+                "controlplane-agent-linux-amd64",
+                "controlplane-agent-linux-arm64",
+                "controlplane-agent-windows-amd64.exe"
+            })
+            {
+                File.WriteAllText(Path.Combine(_tempDistDir, fileName), dummyBinary);
+            }
+        }
+
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
+            SeedSyncedDistDir();
             builder.UseSetting("Temporal:Enabled", "false");
         var pgConnStr = SharedTestPostgres.CreateDatabase().ConnectionString;
             builder.UseSetting("ConnectionStrings:ControlPlaneDatabase", pgConnStr);
@@ -103,7 +131,7 @@ public class MassAgentUpdateTests
                 Agent = new AgentState
                 {
                     Installed = true,
-                    Version = AgentBinaryService.CurrentAgentVersion
+                    Version = AgentUpdateAppFactory.SyncedVersion
                 }
             };
 
@@ -131,7 +159,8 @@ public class MassAgentUpdateTests
         });
 
         Assert.NotNull(info);
-        Assert.Equal(AgentBinaryService.CurrentAgentVersion, info.ServerVersion);
+        Assert.True(info.BinariesAvailable);
+        Assert.Equal(AgentUpdateAppFactory.SyncedVersion, info.ServerVersion);
         Assert.True(info.TotalInstalledAgents >= 2);
         Assert.True(info.OutdatedAgentsCount >= 1);
         Assert.Contains(info.OutdatedHosts, h => h.Hostname == "node-outdated-offline");

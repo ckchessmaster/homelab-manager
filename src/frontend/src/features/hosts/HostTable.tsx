@@ -530,7 +530,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
       )}
 
       {/* Outdated Agents Banner */}
-      {(agentVersionInfo?.onlineOutdatedCount ?? 0) > 0 && (
+      {Boolean(agentVersionInfo?.serverVersion) && agentVersionInfo?.binariesAvailable !== false && (agentVersionInfo?.onlineOutdatedCount ?? 0) > 0 && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 bg-gradient-to-r from-amber-950/50 via-zinc-900/70 to-zinc-900/50 border border-amber-800/50 rounded-xl backdrop-blur-md shadow-lg shadow-amber-950/10 animate-in fade-in">
           <div className="flex items-center gap-3">
             <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-400 shrink-0">
@@ -767,7 +767,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
 
                 {/* Agent Status */}
                 <TableCell>
-                  <AgentStatusBadge agent={host.agent} targetVersion={agentVersionInfo?.serverVersion} />
+                  <AgentStatusBadge agent={host.agent} targetVersion={agentVersionInfo?.binariesAvailable === false ? null : agentVersionInfo?.serverVersion} />
                 </TableCell>
 
                 {/* Vitals */}
