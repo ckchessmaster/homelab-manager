@@ -345,8 +345,7 @@ public sealed record OidcAppPreviewRequest(
     string? IconUrl,
     List<string> RedirectUris,
     List<string> AllowedGroupIds,
-    string ClientType = "confidential",
-    bool IncludeGroupsScope = false);
+    string ClientType = "confidential");
 
 public sealed record OidcAppPreviewResponse(
     bool Valid,

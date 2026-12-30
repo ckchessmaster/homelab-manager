@@ -256,7 +256,6 @@ export interface OidcAppPreviewRequest {
   redirectUris: string[]
   allowedGroupIds: string[]
   clientType: OidcClientType
-  includeGroupsScope?: boolean
 }
 
 export interface OidcAppPreviewResponse {

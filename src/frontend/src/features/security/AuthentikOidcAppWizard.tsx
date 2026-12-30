@@ -45,7 +45,6 @@ interface WizardFormState {
   iconUrl: string
   redirectUris: string
   clientType: 'confidential' | 'public'
-  includeGroupsScope: boolean
 }
 
 const EMPTY_FORM: WizardFormState = {
@@ -56,7 +55,6 @@ const EMPTY_FORM: WizardFormState = {
   iconUrl: '',
   redirectUris: '',
   clientType: 'confidential',
-  includeGroupsScope: false,
 }
 
 function parseUris(text: string): string[] {
@@ -147,7 +145,6 @@ export function AuthentikOidcAppWizard({ open, onClose }: AuthentikOidcAppWizard
     redirectUris: parseUris(form.redirectUris),
     allowedGroupIds: selectedGroupIds,
     clientType: form.clientType,
-    includeGroupsScope: form.includeGroupsScope,
   })
 
   const handlePreview = () => {
@@ -296,16 +293,6 @@ export function AuthentikOidcAppWizard({ open, onClose }: AuthentikOidcAppWizard
                 <option value="confidential">Confidential (server-side, gets a secret)</option>
                 <option value="public">Public (SPA / native, no secret)</option>
               </Select>
-              <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none min-h-[44px] sm:min-h-0 sm:pt-5">
-                <input
-                  type="checkbox"
-                  checked={form.includeGroupsScope}
-                  onChange={(e) => setForm((f) => ({ ...f, includeGroupsScope: e.target.checked }))}
-                  className="accent-sky-500 h-4 w-4"
-                  data-testid="wizard-include-groups-scope"
-                />
-                Request groups scope (openid + groups claims)
-              </label>
             </div>
 
             {/* Allowed groups multi-select */}

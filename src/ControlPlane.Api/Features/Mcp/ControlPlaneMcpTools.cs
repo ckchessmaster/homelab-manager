@@ -2432,7 +2432,6 @@ public class ControlPlaneMcpTools
         [Description("Strict https:// redirect URIs for the OAuth2 provider.")] List<string>? redirectUris = null,
         [Description("Optional Authentik group IDs to bind as allowed access.")] List<string>? allowedGroupIds = null,
         [Description("'confidential' (default) or 'public' (PKCE, no secret).")] string clientType = "confidential",
-        [Description("Reserved: include the openid profile groups scope mapping.")] bool includeGroupsScope = false,
         CancellationToken ct = default)
     {
         if (GuardAuthentikTool("authentik_create_oidc_app", AuthConstants.RoleOperator, McpWriteGate.Authentik) is { } denied) return denied;
@@ -2452,8 +2451,7 @@ public class ControlPlaneMcpTools
                     iconUrl,
                     redirectUris ?? [],
                     allowedGroupIds ?? [],
-                    clientType,
-                    includeGroupsScope),
+                    clientType),
                 McpToolAuthorizationFilter.McpAuditActor,
                 ct);
 
