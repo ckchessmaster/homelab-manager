@@ -137,6 +137,54 @@ public class SbomScanReliabilityTests
         Assert.Empty(await db.ClusterLeases.ToListAsync());
     }
 
+    [Theory]
+    [InlineData("""{"VulnerabilityID":"CVE-1","PkgName":"a","CVSS":{"ghsa":{"V3Score":9.1},"nvd":{"V40Score":7.4,"V3Score":6.8}}}""", 7.4)]
+    [InlineData("""{"VulnerabilityID":"CVE-2","PkgName":"b","CVSS":{"ghsa":{"V3Score":6.2},"redhat":{"V40Score":8.5}}}""", 8.5)]
+    [InlineData("""{"VulnerabilityID":"CVE-3","PkgName":"c","CVSS":{"nvd":{"V2Score":7.5}}}""", null)]
+    [InlineData("""{"VulnerabilityID":"CVE-4","PkgName":"d","CVSS":{"microsoft":{"score":5.9}}}""", 5.9)]
+    [InlineData("""{"VulnerabilityID":"CVE-5","PkgName":"e","score":4.3}""", 4.3)]
+    public async Task ParseTrivySbomStreamAsync_MatchesTrivyJsonExtractCvssScore(string vulnJson, double? expected)
+    {
+        using var doc = System.Text.Json.JsonDocument.Parse(vulnJson);
+        Assert.Equal(expected, TrivyJson.ExtractCvssScore(doc.RootElement));
+
+        var report = $$"""{"Results":[{"Vulnerabilities":[{{vulnJson}}]}]}""";
+        await using var stream = new SmallChunkStream(Encoding.UTF8.GetBytes(report), maxChunk: 11);
+        var findings = await HostVulnerabilityScanner.ParseTrivySbomStreamAsync(
+            stream,
+            MakeHost(),
+            new HashSet<string>(StringComparer.Ordinal),
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            CancellationToken.None);
+
+        var single = Assert.Single(findings);
+        Assert.Equal(expected, single.CvssScore);
+    }
+
+    [Fact]
+    public async Task RunToFileAsync_ReturnsErrorAndDeletesPartialOutput_OnNonZeroExit()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        var outFile = Path.GetTempFileName();
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = "/bin/sh",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        psi.ArgumentList.Add("-c");
+        psi.ArgumentList.Add($"printf '{{\"Results\":[' > '{outFile}'; echo 'fatal db error' >&2; exit 2");
+
+        var error = await TrivyProcessHelper.RunToFileAsync(psi, outFile, 10, "trivy sbom test", CancellationToken.None);
+
+        Assert.NotNull(error);
+        Assert.Contains("fatal db error", error, StringComparison.Ordinal);
+        Assert.False(File.Exists(outFile));
+    }
+
     private sealed class SmallChunkStream(byte[] data, int maxChunk) : Stream
     {
         private int _pos;

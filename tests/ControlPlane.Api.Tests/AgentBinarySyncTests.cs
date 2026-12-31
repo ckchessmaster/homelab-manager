@@ -45,6 +45,19 @@ public class AgentBinarySyncTests : IDisposable
         }
     }
 
+    private class AsyncMockHttpMessageHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, Task<HttpResponseMessage>> _responder;
+
+        public AsyncMockHttpMessageHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> responder)
+        {
+            _responder = responder;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            _responder(request);
+    }
+
     private class MockHttpMessageHandler : HttpMessageHandler
     {
         private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
@@ -498,6 +511,92 @@ public class AgentBinarySyncTests : IDisposable
             var miss2 = await sync.EnsureBinaryAvailableAsync("windows-amd64", "1.17.16");
             Assert.Null(miss2);
             Assert.Equal(2, githubRequests);
+
+            // 4) Requesting a version that differs from the already-present binary never returns the wrong version.
+            var mismatch = await sync.EnsureBinaryAvailableAsync("linux-amd64", "99.99.99");
+            Assert.Null(mismatch);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task EnsureBinaryAvailableAsync_ConcurrentCallerWaitsForActiveSyncAndVerifiesTarget()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"cp-coalesce-sync-{Guid.NewGuid()}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            // Seed a stale v1.17.11 binary on disk.
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "controlplane-agent-linux-amd64"), "old-binary");
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "version.json"), """{"version":"v1.17.11"}""");
+
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["ControlPlane:AgentDistDir"] = tempDir })
+                .Build();
+            var binaryService = new IsolatedAgentBinaryService(config, tempDir);
+            var options = Options.Create(new AgentBinarySyncOptions { Repository = "test/repo" });
+            var linuxTar = CreateSampleTarGz("controlplane-agent-linux-amd64", "new-v1.17.16");
+
+            var startedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var githubCalls = 0;
+
+            var handler = new AsyncMockHttpMessageHandler(async req =>
+            {
+                var url = req.RequestUri?.ToString() ?? "";
+                if (url.Contains("/releases/latest"))
+                {
+                    Interlocked.Increment(ref githubCalls);
+                    startedTcs.TrySetResult();
+                    await releaseTcs.Task;
+                    var release = new
+                    {
+                        tag_name = "v1.17.16",
+                        assets = new[]
+                        {
+                            new
+                            {
+                                name = "controlplane-agent_v1.17.16_linux_amd64.tar.gz",
+                                browser_download_url = "https://github.com/test/repo/releases/download/v1.17.16/controlplane-agent_v1.17.16_linux_amd64.tar.gz",
+                                size = linuxTar.Length
+                            }
+                        }
+                    };
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(JsonSerializer.Serialize(release), Encoding.UTF8, "application/json")
+                    };
+                }
+                if (url.Contains("linux_amd64.tar.gz"))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(linuxTar) };
+                }
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            });
+
+            var sync = new AgentBinarySyncService(
+                new FakeHttpClientFactory(handler),
+                binaryService,
+                options,
+                config,
+                NullLogger<AgentBinarySyncService>.Instance);
+
+            var firstTask = sync.EnsureBinaryAvailableAsync("linux-amd64", "1.17.16");
+            await startedTcs.Task;
+
+            // Second caller arrives while first sync is in flight: must wait, NOT return stale v1.17.11.
+            var secondTask = sync.EnsureBinaryAvailableAsync("linux-amd64", "1.17.16");
+            Assert.False(secondTask.IsCompleted);
+
+            releaseTcs.SetResult();
+            var results = await Task.WhenAll(firstTask, secondTask);
+
+            Assert.All(results, path => Assert.NotNull(path));
+            Assert.Equal("new-v1.17.16", await File.ReadAllTextAsync(results[0]!));
+            Assert.Equal(1, githubCalls);
         }
         finally
         {

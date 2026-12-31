@@ -82,6 +82,299 @@ namespace ControlPlane.Api.Migrations
                     b.ToTable("api_tokens", "controlplane");
                 });
 
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.AuthentikAppCache", b =>
+                {
+                    b.Property<string>("AppSlug")
+                        .HasColumnType("text")
+                        .HasColumnName("app_slug");
+
+                    b.Property<string>("AppPk")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("app_pk");
+
+                    b.Property<string>("BoundGroupsJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("[]")
+                        .HasColumnName("bound_groups_json");
+
+                    b.Property<string>("ClientId")
+                        .HasColumnType("text")
+                        .HasColumnName("client_id");
+
+                    b.Property<string>("ClientType")
+                        .HasColumnType("text")
+                        .HasColumnName("client_type");
+
+                    b.Property<string>("Description")
+                        .HasColumnType("text")
+                        .HasColumnName("description");
+
+                    b.Property<string>("IconUrl")
+                        .HasColumnType("text")
+                        .HasColumnName("icon_url");
+
+                    b.Property<bool>("IsProtected")
+                        .HasColumnType("boolean")
+                        .HasColumnName("is_protected");
+
+                    b.Property<string>("LaunchUrl")
+                        .HasColumnType("text")
+                        .HasColumnName("launch_url");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("name");
+
+                    b.Property<string>("ProviderPk")
+                        .HasColumnType("text")
+                        .HasColumnName("provider_pk");
+
+                    b.Property<string>("ProviderType")
+                        .HasColumnType("text")
+                        .HasColumnName("provider_type");
+
+                    b.Property<string>("RedirectUrisJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("[]")
+                        .HasColumnName("redirect_uris_json");
+
+                    b.Property<string>("ScopeNamesJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("[]")
+                        .HasColumnName("scope_names_json");
+
+                    b.Property<string>("SigningKeyName")
+                        .HasColumnType("text")
+                        .HasColumnName("signing_key_name");
+
+                    b.Property<long?>("SnapshotId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("snapshot_id");
+
+                    b.Property<DateTimeOffset>("SyncedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("synced_at");
+
+                    b.HasKey("AppSlug")
+                        .HasName("pk_authentik_apps_cache");
+
+                    b.HasIndex("SnapshotId")
+                        .HasDatabaseName("ix_authentik_apps_cache_snapshot_id");
+
+                    b.ToTable("authentik_apps_cache", "controlplane");
+                });
+
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.AuthentikConfig", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("integer")
+                        .HasColumnName("id");
+
+                    b.Property<bool>("AllowSelfSignedCert")
+                        .HasColumnType("boolean")
+                        .HasColumnName("allow_self_signed_cert");
+
+                    b.Property<bool>("AllowWildcardRedirectUris")
+                        .HasColumnType("boolean")
+                        .HasColumnName("allow_wildcard_redirect_uris");
+
+                    b.Property<string>("BaseUrl")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("base_url");
+
+                    b.Property<int>("CertCriticalDays")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(7)
+                        .HasColumnName("cert_critical_days");
+
+                    b.Property<int>("CertWarnDays")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(30)
+                        .HasColumnName("cert_warn_days");
+
+                    b.Property<string>("DefaultAuthFlowId")
+                        .HasColumnType("text")
+                        .HasColumnName("default_auth_flow_id");
+
+                    b.Property<string>("DefaultInvalFlowId")
+                        .HasColumnType("text")
+                        .HasColumnName("default_inval_flow_id");
+
+                    b.Property<string>("DefaultScopeMappingsJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("[]")
+                        .HasColumnName("default_scope_mappings_json");
+
+                    b.Property<string>("DefaultSigningKeyId")
+                        .HasColumnType("text")
+                        .HasColumnName("default_signing_key_id");
+
+                    b.Property<int>("FailedLoginThreshold")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(25)
+                        .HasColumnName("failed_login_threshold");
+
+                    b.Property<string>("IssuerUrlTemplate")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("issuer_url_template");
+
+                    b.Property<DateTimeOffset?>("LastReadTokenCheckAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_read_token_check_at");
+
+                    b.Property<DateTimeOffset?>("LastWriteTokenCheckAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_write_token_check_at");
+
+                    b.Property<string>("ReadTokenEncrypted")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("read_token_encrypted");
+
+                    b.Property<int>("SyncIntervalMinutes")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(60)
+                        .HasColumnName("sync_interval_minutes");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.Property<string>("WriteTokenEncrypted")
+                        .HasColumnType("text")
+                        .HasColumnName("write_token_encrypted");
+
+                    b.HasKey("Id")
+                        .HasName("pk_authentik_config");
+
+                    b.ToTable("authentik_config", "controlplane");
+                });
+
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.AuthentikDriftRule", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("CreatedBy")
+                        .HasColumnType("text")
+                        .HasColumnName("created_by");
+
+                    b.Property<string>("MatchPattern")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("match_pattern");
+
+                    b.Property<string>("Reason")
+                        .HasColumnType("text")
+                        .HasColumnName("reason");
+
+                    b.Property<string>("RuleType")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("rule_type");
+
+                    b.HasKey("Id")
+                        .HasName("pk_authentik_drift_rules");
+
+                    b.HasIndex("RuleType", "MatchPattern")
+                        .IsUnique()
+                        .HasDatabaseName("ix_authentik_drift_rules_rule_type_match_pattern");
+
+                    b.ToTable("authentik_drift_rules", "controlplane");
+                });
+
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.AuthentikSnapshot", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<int>("AppCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("app_count");
+
+                    b.Property<DateTimeOffset>("CapturedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("captured_at");
+
+                    b.Property<string>("CertSummaryJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("[]")
+                        .HasColumnName("cert_summary_json");
+
+                    b.Property<string>("ErrorMessage")
+                        .HasColumnType("text")
+                        .HasColumnName("error_message");
+
+                    b.Property<string>("EventMetricsJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("{}")
+                        .HasColumnName("event_metrics_json");
+
+                    b.Property<string>("InitiatedBy")
+                        .HasColumnType("text")
+                        .HasColumnName("initiated_by");
+
+                    b.Property<string>("OutpostSummaryJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("[]")
+                        .HasColumnName("outpost_summary_json");
+
+                    b.Property<int>("ProviderCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("provider_count");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("status");
+
+                    b.Property<string>("Trigger")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("scheduled")
+                        .HasColumnName("trigger");
+
+                    b.HasKey("Id")
+                        .HasName("pk_authentik_snapshots");
+
+                    b.ToTable("authentik_snapshots", "controlplane");
+                });
+
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.CloudflareConfig", b =>
                 {
                     b.Property<int>("Id")
@@ -404,6 +697,90 @@ namespace ControlPlane.Api.Migrations
                         .HasName("pk_host_sboms");
 
                     b.ToTable("host_sboms", "controlplane");
+                });
+
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.NetworkDriftFinding", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("text")
+                        .HasColumnName("id");
+
+                    b.Property<string>("AppSlug")
+                        .HasColumnType("text")
+                        .HasColumnName("app_slug");
+
+                    b.Property<string>("Category")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("category");
+
+                    b.Property<string>("CurrentTarget")
+                        .HasColumnType("text")
+                        .HasColumnName("current_target");
+
+                    b.Property<string>("Evidence")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("evidence");
+
+                    b.Property<string>("ExpectedTarget")
+                        .HasColumnType("text")
+                        .HasColumnName("expected_target");
+
+                    b.Property<DateTimeOffset>("FirstSeenAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("first_seen_at");
+
+                    b.Property<string>("Hostname")
+                        .HasColumnType("text")
+                        .HasColumnName("hostname");
+
+                    b.Property<DateTimeOffset>("LastSeenAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_seen_at");
+
+                    b.Property<string>("ProviderPk")
+                        .HasColumnType("text")
+                        .HasColumnName("provider_pk");
+
+                    b.Property<bool?>("Proxied")
+                        .HasColumnType("boolean")
+                        .HasColumnName("proxied");
+
+                    b.Property<string>("Recommendation")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("recommendation");
+
+                    b.Property<string>("RecordType")
+                        .HasColumnType("text")
+                        .HasColumnName("record_type");
+
+                    b.Property<string>("Severity")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("severity");
+
+                    b.Property<string>("Source")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("source");
+
+                    b.Property<string>("ZoneId")
+                        .HasColumnType("text")
+                        .HasColumnName("zone_id");
+
+                    b.Property<string>("ZoneName")
+                        .HasColumnType("text")
+                        .HasColumnName("zone_name");
+
+                    b.HasKey("Id")
+                        .HasName("pk_network_drift_findings");
+
+                    b.HasIndex("Source", "Severity")
+                        .HasDatabaseName("ix_network_drift_findings_source_severity");
+
+                    b.ToTable("network_drift_findings", "controlplane");
                 });
 
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.PushSubscription", b =>
@@ -940,6 +1317,15 @@ namespace ControlPlane.Api.Migrations
                         .HasDatabaseName("ix_update_jobs_target_host_id");
 
                     b.ToTable("update_jobs", "controlplane");
+                });
+
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.AuthentikAppCache", b =>
+                {
+                    b.HasOne("ControlPlane.Api.Storage.Entities.AuthentikSnapshot", null)
+                        .WithMany()
+                        .HasForeignKey("SnapshotId")
+                        .OnDelete(DeleteBehavior.SetNull)
+                        .HasConstraintName("fk_authentik_apps_cache_authentik_snapshots_snapshot_id");
                 });
 
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.CloudflareSnapshot", b =>

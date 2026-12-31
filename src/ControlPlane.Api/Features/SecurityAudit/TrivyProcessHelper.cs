@@ -150,7 +150,7 @@ internal static class TrivyProcessHelper
             await Task.WhenAll(stdoutTask, stderrTask);
 
             var hasOutput = File.Exists(outputFilePath) && new FileInfo(outputFilePath).Length > 0;
-            if (process.ExitCode != 0 && !hasOutput)
+            if (process.ExitCode != 0)
             {
                 var stderr = await stderrTask;
                 var stdout = await stdoutTask;
