@@ -585,7 +585,7 @@ public class SyftProvisioningTests
     // ------------------------------------------------------------------
 
     [Fact]
-    public void BuildCommandBudget_ClampsConfiguredMinutesAndDerivesAgentArgs()
+    public void BuildCommandBudget_UncappedTimeoutSemantics()
     {
         var (scan, dispatcher, args) = SbomCollectionDispatcher.BuildCommandBudget(
             SecurityAuditSettings.DefaultSbomScanTimeoutMinutes);
@@ -593,20 +593,74 @@ public class SyftProvisioningTests
         Assert.Equal(TimeSpan.FromMinutes(19), dispatcher); // +4m download/upload headroom
         Assert.Equal(new[] { "--timeout-seconds", "900" }, args);
 
-        // Out-of-range values clamp to [1, 120] minutes.
-        var (minScan, minDispatcher, minArgs) = SbomCollectionDispatcher.BuildCommandBudget(0);
-        Assert.Equal(TimeSpan.FromMinutes(1), minScan);
-        Assert.Equal(TimeSpan.FromMinutes(5), minDispatcher);
-        Assert.Equal(new[] { "--timeout-seconds", "60" }, minArgs);
+        // 0 = UNLIMITED: no wall-clock deadline anywhere (null budgets) and the
+        // agent receives --timeout-seconds 0. The PR #36 liveness heartbeat +
+        // StaleRunTimeoutMinutes reaper remain the dead-pod detector.
+        var (unlimitedScan, unlimitedDispatcher, unlimitedArgs) = SbomCollectionDispatcher.BuildCommandBudget(0);
+        Assert.Null(unlimitedScan);
+        Assert.Null(unlimitedDispatcher);
+        Assert.Equal(new[] { "--timeout-seconds", "0" }, unlimitedArgs);
 
+        // Large values are NOT clamped anymore (the old 120-minute cap is gone).
         var (maxScan, maxDispatcher, maxArgs) = SbomCollectionDispatcher.BuildCommandBudget(500);
-        Assert.Equal(TimeSpan.FromMinutes(120), maxScan);
-        Assert.Equal(TimeSpan.FromMinutes(124), maxDispatcher);
-        Assert.Equal(new[] { "--timeout-seconds", "7200" }, maxArgs);
+        Assert.Equal(TimeSpan.FromMinutes(500), maxScan);
+        Assert.Equal(TimeSpan.FromMinutes(504), maxDispatcher);
+        Assert.Equal(new[] { "--timeout-seconds", "30000" }, maxArgs);
 
+        // Negative values fall back to the default (15m) — invalid input never
+        // produces a negative deadline.
         var (negScan, _, negArgs) = SbomCollectionDispatcher.BuildCommandBudget(-5);
-        Assert.Equal(TimeSpan.FromMinutes(1), negScan);
-        Assert.Equal(new[] { "--timeout-seconds", "60" }, negArgs);
+        Assert.Equal(TimeSpan.FromMinutes(15), negScan);
+        Assert.Equal(new[] { "--timeout-seconds", "900" }, negArgs);
+    }
+
+    [Fact]
+    public void BuildCommandBudget_ChunkedOptionsAndRunIdArgs()
+    {
+        var runId = Guid.NewGuid();
+        var options = new SbomCollectOptions
+        {
+            Roots = new[] { "C:\\Program Files", "/usr" },
+            ChunkIds = new[] { "win-c-program-files" },
+            ChunkConcurrency = 2,
+            SplitUserDirs = true,
+            IncludeTier1Inventory = true,
+        };
+
+        var (_, _, args) = SbomCollectionDispatcher.BuildCommandBudget(15, null, options, runId);
+
+        // Timeout first (backward-compatible wire), then excludes (none), then
+        // run id, chunk concurrency, roots, chunk ids, and the bool flags.
+        Assert.Equal("--timeout-seconds", args[0]);
+        Assert.Equal("900", args[1]);
+        Assert.Contains("--run-id", args);
+        Assert.Equal(runId.ToString("D"), args[Array.IndexOf(args, "--run-id") + 1]);
+        Assert.Contains("--chunk-concurrency", args);
+        Assert.Equal("2", args[Array.IndexOf(args, "--chunk-concurrency") + 1]);
+        Assert.Equal(2, args.Count(a => a == "--root"));
+        Assert.Equal("C:\\Program Files", args[Array.IndexOf(args, "--root") + 1]);
+        Assert.Equal(1, args.Count(a => a == "--chunk-id"));
+        Assert.Contains("--split-user-dirs", args);
+        Assert.Contains("--include-tier1", args);
+
+        // Per-dispatch per-chunk timeout override: 0 => unlimited budgets even
+        // when the global setting is positive.
+        var (overrideScan, overrideDispatcher, overrideArgs) = SbomCollectionDispatcher.BuildCommandBudget(
+            15, null, new SbomCollectOptions { PerChunkTimeoutMinutes = 0 });
+        Assert.Null(overrideScan);
+        Assert.Null(overrideDispatcher);
+        Assert.Equal("0", overrideArgs[1]);
+
+        // A positive override replaces the global budget for the agent arg.
+        var (_, _, overrideArgs2) = SbomCollectionDispatcher.BuildCommandBudget(
+            15, null, new SbomCollectOptions { PerChunkTimeoutMinutes = 45 });
+        Assert.Equal("2700", overrideArgs2[1]);
+
+        // Blank roots/chunk-ids are skipped; concurrency < 1 is ignored.
+        var (_, _, filteredArgs) = SbomCollectionDispatcher.BuildCommandBudget(
+            15, null, new SbomCollectOptions { Roots = new[] { "  ", "/opt" }, ChunkConcurrency = 0 });
+        Assert.Equal(1, filteredArgs.Count(a => a == "--root"));
+        Assert.DoesNotContain("--chunk-concurrency", filteredArgs);
     }
 
     [Fact]
@@ -621,7 +675,12 @@ public class SyftProvisioningTests
         Assert.Equal(SbomCollectStatuses.Succeeded, status);
 
         var call = Assert.Single(fixture.FakeExecutor.Calls, c => c.Command == "collect_sbom");
-        Assert.Equal(new[] { "--timeout-seconds", "900" }, call.Args);
+        // Legacy wire shape preserved: timeout first, then the dispatcher-stamped
+        // chunked-run id (--run-id) so per-chunk uploads correlate with the run.
+        Assert.StartsWith("--timeout-seconds", call.Args[0], StringComparison.Ordinal);
+        Assert.Equal("900", call.Args[1]);
+        Assert.Contains("--run-id", call.Args);
+        Assert.Equal(4, call.Args.Length);
     }
 
     [Fact]
@@ -646,7 +705,9 @@ public class SyftProvisioningTests
         Assert.Equal(SbomCollectStatuses.Succeeded, status);
 
         var call = Assert.Single(fixture.FakeExecutor.Calls, c => c.Command == "collect_sbom");
-        Assert.Equal(new[] { "--timeout-seconds", "1800" }, call.Args);
+        Assert.Equal("--timeout-seconds", call.Args[0]);
+        Assert.Equal("1800", call.Args[1]);
+        Assert.Contains("--run-id", call.Args);
     }
 
     // ------------------------------------------------------------------
@@ -705,15 +766,20 @@ public class SyftProvisioningTests
 
         var call = Assert.Single(fixture.FakeExecutor.Calls, c => c.Command == "collect_sbom");
         // Global excludes first, then host-only; the duplicate is dropped once.
+        // The dispatcher-appended '--run-id <guid>' pair trails the excludes.
+        Assert.Equal("--timeout-seconds", call.Args[0]);
+        Assert.Equal("1200", call.Args[1]);
         Assert.Equal(
             new[]
             {
-                "--timeout-seconds", "1200",
                 "--exclude", "./data/custom/**",
                 "--exclude", "./shared/**",
                 "--exclude", "./host-only/**",
             },
-            call.Args);
+            call.Args.Skip(2).Take(6).ToArray());
+        Assert.Equal("--run-id", call.Args[8]);
+        Assert.True(Guid.TryParse(call.Args[9], out _));
+        Assert.Equal(10, call.Args.Length);
     }
 
     [Fact]

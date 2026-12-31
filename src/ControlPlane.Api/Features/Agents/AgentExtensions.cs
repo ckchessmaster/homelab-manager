@@ -8,6 +8,10 @@ public static class AgentExtensions
     {
         services.AddSingleton<AgentConnectionManager>();
         services.AddSingleton<AgentHeartbeatHandler>();
+        // Unified agent auth (Option A): single source of truth for the WS hub and
+        // all agent HTTP upload endpoints, plus one-time per-host token issuance.
+        services.AddSingleton<AgentAuthenticationService>();
+        services.AddSingleton<AgentTokenService>();
         services.AddHostedService<AgentLivenessBackgroundService>();
         services.AddHostedService<JobLogHubBridge>();
         return services;

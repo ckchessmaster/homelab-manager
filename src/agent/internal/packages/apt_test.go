@@ -238,11 +238,11 @@ func TestPackageSummaryJSONContract(t *testing.T) {
 
 func TestParseOsRelease(t *testing.T) {
 	tests := []struct {
-		name            string
-		content         string
-		wantID          string
-		wantVersion     string
-		wantCodename    string
+		name         string
+		content      string
+		wantID       string
+		wantVersion  string
+		wantCodename string
 	}{
 		{
 			name:         "ubuntu noble",

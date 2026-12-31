@@ -1,0 +1,625 @@
+using System.IO.Compression;
+using System.Security.Claims;
+using System.Text;
+using System.Text.Json;
+using ControlPlane.Api.Features.Agents;
+using ControlPlane.Api.Features.Mcp;
+using ControlPlane.Api.Features.SecurityAudit;
+using ControlPlane.Api.Security;
+using ControlPlane.Api.Storage;
+using ControlPlane.Api.Storage.Entities;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+using HostEntity = ControlPlane.Api.Storage.Entities.Host;
+
+namespace ControlPlane.Api.Tests;
+
+/// <summary>
+/// Tests for the Chunked Cross-Platform SBOM Collection & Fast OS Inventory v1
+/// backend: unified agent auth (Option A per-host scoped tokens), the
+/// deterministic CycloneDX merger, chunk rollup helpers, the dynamic fleet
+/// concurrency gate, Tier 1 inventory parsing, and the new MCP write gates.
+/// All SQLite-backed / pure (no Docker, no network).
+/// </summary>
+public class ChunkedSbomHostAuthTests : IDisposable
+{
+    private readonly string _dbPath;
+    private readonly ServiceProvider _provider;
+
+    public ChunkedSbomHostAuthTests()
+    {
+        _dbPath = Path.Combine(Path.GetTempPath(), $"cp-chunked-sbom-{Guid.NewGuid():N}.db");
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddDbContext<ControlPlaneDbContext>(opts => opts.UseSqlite($"Data Source={_dbPath}"));
+        _provider = services.BuildServiceProvider();
+
+        using var scope = _provider.CreateScope();
+        scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>().Database.EnsureCreated();
+    }
+
+    public void Dispose()
+    {
+        _provider.Dispose();
+        try { if (File.Exists(_dbPath)) File.Delete(_dbPath); } catch { }
+    }
+
+    private ControlPlaneDbContext CreateDb()
+    {
+        var options = new DbContextOptionsBuilder<ControlPlaneDbContext>()
+            .UseSqlite($"Data Source={_dbPath}")
+            .Options;
+        return new ControlPlaneDbContext(options);
+    }
+
+    private static AgentAuthenticationService CreateAuth(string? apiKey, bool bypass = false) =>
+        new(
+            new FixedOptionsMonitor { CurrentValue = new ApiKeyAuthenticationOptions { ApiKey = apiKey, BypassAuth = bypass } },
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentAuthenticationService>.Instance);
+
+    private sealed class FixedOptionsMonitor : Microsoft.Extensions.Options.IOptionsMonitor<ApiKeyAuthenticationOptions>
+    {
+        public ApiKeyAuthenticationOptions CurrentValue { get; set; } = new();
+        public ApiKeyAuthenticationOptions Get(string? name) => CurrentValue;
+        public IDisposable? OnChange(Action<ApiKeyAuthenticationOptions, string?> listener) => null;
+    }
+
+    private static Microsoft.AspNetCore.Http.DefaultHttpContext HttpContextWithBearer(string? token)
+    {
+        var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        if (token is not null)
+        {
+            http.Request.Headers["Authorization"] = $"Bearer {token}";
+        }
+
+        return http;
+    }
+
+    private async Task<HostEntity> SeedHostAsync(string hostname = "win-tita-server")
+    {
+        using var db = CreateDb();
+        var host = new HostEntity { Hostname = hostname, IpAddress = $"10.99.{Random.Shared.Next(250)}.{Random.Shared.Next(250)}", OsFamily = "windows" };
+        host.Agent.Installed = true;
+        db.Hosts.Add(host);
+        await db.SaveChangesAsync();
+        return host;
+    }
+
+    // -----------------------------------------------------------------
+    // AgentAuthenticationService — per-host scoped tokens (Option A)
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void HashToken_IsDeterministicLowercaseHexSha256()
+    {
+        var hash = AgentAuthenticationService.HashToken("cpat_example-token");
+        Assert.Equal(64, hash.Length);
+        Assert.Equal(hash, hash.ToUpperInvariant().ToLowerInvariant());
+        Assert.Equal(AgentAuthenticationService.HashToken("cpat_example-token"), hash);
+        Assert.NotEqual(hash, AgentAuthenticationService.HashToken("cpat_other-token"));
+    }
+
+    [Fact]
+    public void MatchesHostToken_AcceptsValidToken_RejectsRevokedAndForeign()
+    {
+        var host = new HostEntity { Hostname = "h1" };
+        var raw = "cpat_" + Convert.ToBase64String(new byte[32]).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        host.Agent.AgentTokenHash = AgentAuthenticationService.HashToken(raw);
+
+        Assert.True(AgentAuthenticationService.MatchesHostToken(host, raw));
+        Assert.False(AgentAuthenticationService.MatchesHostToken(host, raw + "x"));
+        Assert.False(AgentAuthenticationService.MatchesHostToken(host, host.Id.ToString()));
+        Assert.False(AgentAuthenticationService.MatchesHostToken(host, null));
+
+        // Revoked tokens never authenticate even when the hash matches.
+        host.Agent.AgentTokenRevokedAt = DateTimeOffset.UtcNow;
+        Assert.False(AgentAuthenticationService.MatchesHostToken(host, raw));
+    }
+
+    [Fact]
+    public void MatchesApiKey_RequiresConfiguredKeyAndConstantTimeMatch()
+    {
+        var auth = CreateAuth("secret-key");
+        Assert.True(auth.MatchesApiKey("secret-key"));
+        Assert.False(AgentAuthenticationService.FixedTimeEquals("secret-key", "secret-keY"));
+        Assert.False(auth.MatchesApiKey("wrong"));
+        Assert.False(auth.MatchesApiKey(null));
+
+        var keyless = CreateAuth(null);
+        Assert.False(keyless.MatchesApiKey("anything"));
+    }
+
+    [Fact]
+    public async Task AuthenticateUpload_PerHostToken_AuthorizedOnHttp()
+    {
+        var host = await SeedHostAsync();
+        var raw = "cpat_" + Convert.ToBase64String(Enumerable.Range(0, 32).Select(i => (byte)i).ToArray()).TrimEnd('=');
+        using var db = CreateDb();
+        var tracked = await db.Hosts.FirstAsync(h => h.Id == host.Id);
+        tracked.Agent.AgentTokenHash = AgentAuthenticationService.HashToken(raw);
+        await db.SaveChangesAsync();
+
+        var auth = CreateAuth("secret-key");
+        var result = await auth.AuthenticateUploadAsync(db, HttpContextWithBearer(raw), tracked, CancellationToken.None);
+
+        Assert.True(result.Authorized);
+        Assert.Equal(AgentAuthModes.HostToken, result.AuthMode);
+        Assert.Equal(AgentAuthModes.HostToken, tracked.Agent.LastHttpAuthMode);
+        Assert.Equal(200, tracked.Agent.LastHttpUploadStatus);
+        Assert.False(tracked.Agent.AuthMismatchDetected);
+        Assert.Null(tracked.Agent.LastHttpUploadError);
+    }
+
+    [Fact]
+    public async Task AuthenticateUpload_ApiKeyConfigured_RejectsLegacyGuid_StagesMismatchTelemetry()
+    {
+        var host = await SeedHostAsync();
+        using var db = CreateDb();
+        var tracked = await db.Hosts.FirstAsync(h => h.Id == host.Id);
+
+        var auth = CreateAuth("secret-key");
+        var result = await auth.AuthenticateUploadAsync(db, HttpContextWithBearer(host.Id.ToString()), tracked, CancellationToken.None);
+
+        // The WIN-TITA-SERVER failure mode: legacy GUID accepted on WS (grace) but
+        // strictly rejected on HTTP uploads, with persisted diagnostics + mismatch flag.
+        Assert.False(result.Authorized);
+        Assert.Equal(AgentAuthModes.HostGuidLegacy, result.AuthMode);
+        Assert.Equal(AgentAuthModes.HostGuidLegacy, tracked.Agent.LastHttpAuthMode);
+        Assert.Equal(401, tracked.Agent.LastHttpUploadStatus);
+        Assert.True(tracked.Agent.AuthMismatchDetected);
+        Assert.NotNull(tracked.Agent.LastHttpUploadError);
+        Assert.True(tracked.Agent.LastHttpUploadError!.Length <= 512);
+
+        // SECURITY: the diagnostic must never contain the supplied credential or the key.
+        Assert.DoesNotContain(host.Id.ToString(), tracked.Agent.LastHttpUploadError, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret-key", tracked.Agent.LastHttpUploadError, StringComparison.Ordinal);
+
+        // Shared ApiKey still authorizes.
+        var ok = await auth.AuthenticateUploadAsync(db, HttpContextWithBearer("secret-key"), tracked, CancellationToken.None);
+        Assert.True(ok.Authorized);
+        Assert.Equal(AgentAuthModes.ApiKey, ok.AuthMode);
+        Assert.False(tracked.Agent.AuthMismatchDetected);
+    }
+
+    [Fact]
+    public async Task AuthenticateUpload_KeylessMode_AcceptsHostGuid_BypassAcceptsAnything()
+    {
+        var host = await SeedHostAsync();
+        using var db = CreateDb();
+        var tracked = await db.Hosts.FirstAsync(h => h.Id == host.Id);
+
+        var keyless = CreateAuth(null);
+        var result = await keyless.AuthenticateUploadAsync(db, HttpContextWithBearer(host.Id.ToString()), tracked, CancellationToken.None);
+        Assert.True(result.Authorized);
+        Assert.Equal(AgentAuthModes.HostGuidLegacy, result.AuthMode);
+
+        var bypass = CreateAuth(null, bypass: true);
+        var bypassed = await bypass.AuthenticateUploadAsync(db, HttpContextWithBearer("whatever"), tracked, CancellationToken.None);
+        Assert.True(bypassed.Authorized);
+        Assert.Equal(AgentAuthModes.Bypass, bypassed.AuthMode);
+    }
+
+    [Fact]
+    public async Task AgentTokenService_IssueRevokeLifecycle()
+    {
+        var host = await SeedHostAsync("rotate-host");
+
+        var scopeFactory = _provider.GetRequiredService<IServiceScopeFactory>();
+        var tokenService = new AgentTokenService(
+            scopeFactory,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentTokenService>.Instance);
+
+        var issued = await tokenService.IssueHostTokenAsync(host.Id, "test", revokeExisting: true);
+        Assert.StartsWith(AgentAuthenticationService.HostTokenPrefix, issued.Token);
+        Assert.True(issued.Token.Length >= 40);
+        Assert.StartsWith("cpat_", issued.TokenPrefix);
+        Assert.True(issued.TokenPrefix.Length <= 16);
+
+        using (var db = CreateDb())
+        {
+            var stored = await db.Hosts.FirstAsync(h => h.Id == host.Id);
+            // SECURITY: only the hash + prefix persist — never the raw token.
+            Assert.Equal(AgentAuthenticationService.HashToken(issued.Token), stored.Agent.AgentTokenHash);
+            Assert.Equal(issued.TokenPrefix, stored.Agent.AgentTokenPrefix);
+            Assert.NotNull(stored.Agent.AgentTokenIssuedAt);
+            Assert.Null(stored.Agent.AgentTokenRevokedAt);
+            Assert.DoesNotContain(issued.Token, stored.Agent.AgentTokenHash, StringComparison.Ordinal);
+        }
+
+        // The issued token authenticates (WS/HTTP shared contract).
+        var auth = CreateAuth("secret-key");
+        using (var db = CreateDb())
+        {
+            var tracked = await db.Hosts.FirstAsync(h => h.Id == host.Id);
+            Assert.True(AgentAuthenticationService.MatchesHostToken(tracked, issued.Token));
+            var result = await auth.AuthenticateUploadAsync(db, HttpContextWithBearer(issued.Token), tracked, CancellationToken.None);
+            Assert.True(result.Authorized);
+        }
+
+        // Rotation issues a NEW token; the old one stops working.
+        var rotated = await tokenService.IssueHostTokenAsync(host.Id, "test", revokeExisting: true);
+        Assert.NotEqual(issued.Token, rotated.Token);
+        using (var db = CreateDb())
+        {
+            var tracked = await db.Hosts.FirstAsync(h => h.Id == host.Id);
+            Assert.False(AgentAuthenticationService.MatchesHostToken(tracked, issued.Token));
+            Assert.True(AgentAuthenticationService.MatchesHostToken(tracked, rotated.Token));
+        }
+
+        // Revocation clears the hash entirely.
+        Assert.True(await tokenService.RevokeHostTokenAsync(host.Id, "test"));
+        using (var db = CreateDb())
+        {
+            var stored = await db.Hosts.FirstAsync(h => h.Id == host.Id);
+            Assert.Null(stored.Agent.AgentTokenHash);
+            Assert.NotNull(stored.Agent.AgentTokenRevokedAt);
+        }
+
+        Assert.False(await tokenService.RevokeHostTokenAsync(Guid.NewGuid(), "test"));
+    }
+
+    // -----------------------------------------------------------------
+    // CycloneDxMerger — deterministic chunk merge
+    // -----------------------------------------------------------------
+
+    private static byte[] Gzip(string json)
+    {
+        using var ms = new MemoryStream();
+        using (var gz = new GZipStream(ms, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            gz.Write(Encoding.UTF8.GetBytes(json));
+        }
+
+        return ms.ToArray();
+    }
+
+    private const string ChunkADocument = """
+    {"bomFormat":"CycloneDX","specVersion":"1.6","components":[
+      {"type":"library","name":"express","version":"4.17.1","purl":"pkg:npm/express@4.17.1"},
+      {"type":"library","name":"aaa-only-in-a","version":"1.0.0","purl":"pkg:generic/aaa@1.0.0"}
+    ]}
+    """;
+
+    private const string ChunkBDocument = """
+    {"bomFormat":"CycloneDX","specVersion":"1.6","components":[
+      {"type":"library","name":"express","version":"4.17.1","purl":"pkg:npm/express@4.17.1"},
+      {"type":"library","name":"zzz-only-in-b","version":"2.0.0","purl":"pkg:generic/zzz@2.0.0"}
+    ]}
+    """;
+
+    private static CycloneDxMerger.MergeOptions MergeOptions(long maxUncompressed = 1024 * 1024) => new(
+        MaxUncompressedBytes: maxUncompressed,
+        RunId: Guid.Parse("11111111-2222-3333-4444-555555555555"),
+        ChunksCompleted: 2,
+        ChunksTotal: 2,
+        OverallStatus: SbomOverallStatuses.Completed,
+        SyftVersion: "1.58.0",
+        Timestamp: DateTimeOffset.Parse("2026-12-31T00:00:00Z"));
+
+    [Fact]
+    public void Merge_DeduplicatesComponentsAndIsByteDeterministic()
+    {
+        var chunks = new List<CycloneDxMerger.MergeChunk>
+        {
+            new("chunk-a", Gzip(ChunkADocument)),
+            new("chunk-b", Gzip(ChunkBDocument)),
+        };
+
+        var result = CycloneDxMerger.Merge(chunks, MergeOptions());
+
+        // 3 unique components: express (deduped), aaa-only-in-a, zzz-only-in-b.
+        Assert.Equal(3, result.ComponentCount);
+
+        using var doc = JsonDocument.Parse(CycloneDxMerger.DecompressWithCap(result.ContentGzip, 1024 * 1024, "merged"));
+        var root = doc.RootElement;
+        Assert.Equal("CycloneDX", root.GetProperty("bomFormat").GetString());
+        Assert.Equal("1.6", root.GetProperty("specVersion").GetString());
+
+        var names = root.GetProperty("components").EnumerateArray()
+            .Select(c => c.GetProperty("name").GetString() ?? string.Empty)
+            .ToList();
+        // Canonically sorted by DEDUP KEY (ordinal): 'pkg:generic/aaa...' <
+        // 'pkg:generic/zzz...' < 'pkg:npm/express...' — not by display name.
+        Assert.Equal(new[] { "aaa-only-in-a", "zzz-only-in-b", "express" }, names);
+
+        var metadata = root.GetProperty("metadata");
+        var properties = metadata.GetProperty("properties").EnumerateArray()
+            .ToDictionary(p => p.GetProperty("name").GetString()!, p => p.GetProperty("value").GetString());
+        Assert.Equal("11111111-2222-3333-4444-555555555555", properties["homelab:sbomRunId"]);
+        Assert.Equal("2", properties["homelab:chunksCompleted"]);
+        Assert.Equal("2", properties["homelab:chunksTotal"]);
+        Assert.Equal("Completed", properties["homelab:overallStatus"]);
+        Assert.Equal("1.58.0", metadata.GetProperty("tools")[0].GetProperty("version").GetString());
+
+        // Byte-determinism: same inputs => identical compressed output.
+        var again = CycloneDxMerger.Merge(chunks, MergeOptions());
+        Assert.Equal(result.ContentGzip, again.ContentGzip);
+    }
+
+    [Fact]
+    public void Merge_FallsBackToBomRefAndTypeGroupNameVersionKeys()
+    {
+        var docA = """{"bomFormat":"CycloneDX","components":[{"bom-ref":"ref-1","name":"x","version":"1"},{"type":"deb","name":"y","version":"2"},{"name":"z"}]}""";
+        var docB = """{"bomFormat":"CycloneDX","components":[{"bom-ref":"ref-1","name":"x","version":"1"}]}""";
+
+        var result = CycloneDxMerger.Merge(
+            new List<CycloneDxMerger.MergeChunk> { new("a", Gzip(docA)), new("b", Gzip(docB)) },
+            MergeOptions());
+
+        Assert.Equal(3, result.ComponentCount);
+    }
+
+    [Fact]
+    public void Merge_RejectsGzipBombAndNonCycloneDx()
+    {
+        // 4 MB of zeros gzips to a few KB but inflates past the 1 KiB cap.
+        var bomb = Gzip(new string('z', 4 * 1024 * 1024));
+        var bombEx = Assert.Throws<InvalidDataException>(
+            () => CycloneDxMerger.Merge(new List<CycloneDxMerger.MergeChunk> { new("bomb", bomb) }, MergeOptions(maxUncompressed: 1024)));
+        Assert.Contains("gzip bomb", bombEx.Message, StringComparison.OrdinalIgnoreCase);
+
+        var notCyclone = Assert.Throws<InvalidDataException>(
+            () => CycloneDxMerger.Merge(
+                new List<CycloneDxMerger.MergeChunk> { new("bad", Gzip("""{"hello":"world"}""")) },
+                MergeOptions()));
+        Assert.Contains("CycloneDX", notCyclone.Message, StringComparison.Ordinal);
+
+        var notGzip = Assert.Throws<InvalidDataException>(
+            () => CycloneDxMerger.Merge(
+                new List<CycloneDxMerger.MergeChunk> { new("plain", Encoding.UTF8.GetBytes("not-gzip")) },
+                MergeOptions()));
+        Assert.Contains("gzip", notGzip.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // -----------------------------------------------------------------
+    // Chunk rollup + ingestion helpers
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void ComputeOverallStatus_FailedPartialCompletedMatrix()
+    {
+        Assert.Equal(SbomOverallStatuses.Failed, HostSbomEndpoints.ComputeOverallStatus(0, 0, 0));
+        Assert.Equal(SbomOverallStatuses.Failed, HostSbomEndpoints.ComputeOverallStatus(0, 3, 3));
+        Assert.Equal(SbomOverallStatuses.Completed, HostSbomEndpoints.ComputeOverallStatus(3, 0, 3));
+        Assert.Equal(SbomOverallStatuses.Partial, HostSbomEndpoints.ComputeOverallStatus(2, 1, 3));
+        Assert.Equal(SbomOverallStatuses.Partial, HostSbomEndpoints.ComputeOverallStatus(1, 0, 5));
+    }
+
+    [Fact]
+    public void SerializeSampleWarnings_BoundsUniqueAndTruncates()
+    {
+        var warnings = Enumerable.Range(0, 50).Select(i => $"warning line {i} {new string('x', 300)}").ToList();
+        warnings.Add(warnings[0]); // duplicate
+
+        var json = HostSbomEndpoints.SerializeSampleWarnings(warnings);
+        Assert.NotNull(json);
+        var parsed = JsonSerializer.Deserialize<List<string>>(json!);
+        Assert.NotNull(parsed);
+        Assert.Equal(20, parsed!.Count); // bounded to 20 unique
+        Assert.All(parsed, w => Assert.True(w.Length <= 256));
+
+        Assert.Null(HostSbomEndpoints.SerializeSampleWarnings(null));
+        Assert.Null(HostSbomEndpoints.SerializeSampleWarnings(new List<string> { "  " }));
+        Assert.Null(HostSbomEndpoints.DeserializeSampleWarnings("not-json"));
+    }
+
+    [Theory]
+    [InlineData("Present", "Present")]
+    [InlineData("Absent", "Absent")]
+    [InlineData("Unknown", "Unknown")]
+    [InlineData("NotApplicable", "NotApplicable")]
+    [InlineData("present", null)]
+    [InlineData("bogus", null)]
+    [InlineData(null, null)]
+    public void NormalizeDefenderStatus_WhitelistOnly(string? input, string? expected)
+    {
+        Assert.Equal(expected, HostSbomEndpoints.NormalizeDefenderStatus(input));
+    }
+
+    [Fact]
+    public void SbomChunkStatuses_CoverAgentReportedStates()
+    {
+        Assert.Contains("Completed", SbomChunkStatuses.All);
+        Assert.Contains("TimedOut", SbomChunkStatuses.All);
+        Assert.Contains("Skipped", SbomChunkStatuses.All);
+        Assert.Equal(7, SbomChunkStatuses.All.Count);
+    }
+
+    // -----------------------------------------------------------------
+    // DynamicConcurrencyGate
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public async Task Gate_RespectsLimit_ReleasesOnDispose()
+    {
+        var gate = new DynamicConcurrencyGate(2);
+        var slot1 = await gate.WaitAsync(CancellationToken.None);
+        var slot2 = await gate.WaitAsync(CancellationToken.None);
+        Assert.Equal(2, gate.Active);
+
+        var queued = gate.WaitAsync(CancellationToken.None);
+        Assert.False(queued.IsCompleted);
+
+        slot1.Dispose();
+        Assert.True(await Task.WhenAny(queued, Task.Delay(2000)) == queued);
+        using var slot3 = await queued;
+        Assert.Equal(2, gate.Active);
+
+        slot2.Dispose();
+        slot3.Dispose();
+        Assert.Equal(0, gate.Active);
+    }
+
+    [Fact]
+    public async Task Gate_SetLimitRaise_ReleasesQueuedWaiters()
+    {
+        var gate = new DynamicConcurrencyGate(1);
+        var holder = await gate.WaitAsync(CancellationToken.None);
+        var queued = gate.WaitAsync(CancellationToken.None);
+        Assert.False(queued.IsCompleted);
+
+        gate.SetLimit(2);
+        using var admitted = await queued.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(2, gate.Active);
+
+        holder.Dispose();
+        admitted.Dispose();
+    }
+
+    [Fact]
+    public async Task Gate_CancelledQueuedWaiter_DoesNotLeakSlots()
+    {
+        var gate = new DynamicConcurrencyGate(1);
+        var holder = await gate.WaitAsync(CancellationToken.None);
+
+        using var cts = new CancellationTokenSource();
+        var queued = gate.WaitAsync(cts.Token);
+        Assert.False(queued.IsCompleted);
+
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued);
+
+        // The cancelled waiter must not consume a slot: releasing the holder and
+        // admitting a fresh waiter must work immediately.
+        holder.Dispose();
+        using var admitCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        using var next = await gate.WaitAsync(admitCts.Token);
+        Assert.Equal(1, gate.Active);
+        next.Dispose();
+    }
+
+    [Fact]
+    public async Task Gate_LoweringLimit_DoesNotAbortRunningHolders()
+    {
+        var gate = new DynamicConcurrencyGate(3);
+        var slots = new List<IDisposable>();
+        for (var i = 0; i < 3; i++)
+        {
+            slots.Add(await gate.WaitAsync(CancellationToken.None));
+        }
+
+        gate.SetLimit(1); // running holders are never aborted
+        Assert.Equal(1, gate.Limit);
+        Assert.All(slots, s => Assert.NotNull(s));
+
+        var queued = gate.WaitAsync(CancellationToken.None);
+        Assert.False(queued.IsCompleted);
+
+        foreach (var slot in slots) slot.Dispose();
+        using var admitted = await queued.WaitAsync(TimeSpan.FromSeconds(2));
+        admitted.Dispose();
+    }
+
+    // -----------------------------------------------------------------
+    // Tier 1 inventory parsing (HostInventoryEndpoints)
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void DecompressParseInventory_ExtractsSnapshotMetadata()
+    {
+        var json = """
+        {"collectedAt":"2026-12-31T00:00:00Z","osDistro":"ubuntu","osVersion":"24.04","osCodename":"noble",
+         "sources":["dpkg"],"warnings":["winget unavailable"],
+         "packages":[{"name":"curl","version":"8.5.0"},{"name":"git","version":"2.43.0"}]}
+        """;
+
+        var metadata = HostInventoryEndpoints.DecompressParseInventory(Gzip(json), 1024 * 1024);
+
+        Assert.Equal(2, metadata.PackageCount);
+        Assert.Equal(new[] { "dpkg" }, metadata.Sources);
+        Assert.Equal("ubuntu", metadata.OsDistro);
+        Assert.Equal("24.04", metadata.OsVersion);
+        Assert.Equal("noble", metadata.OsCodename);
+        Assert.Equal(new[] { "winget unavailable" }, metadata.Warnings);
+        Assert.NotNull(metadata.CollectedAt);
+        Assert.Equal(2026, metadata.CollectedAt!.Value.Year);
+    }
+
+    [Fact]
+    public void DecompressParseInventory_AcceptsBareArrayOfPackages()
+    {
+        var json = """[{"name":"a","version":"1"},{"name":"b","version":"2"},{"name":"c","version":"3"}]""";
+        var metadata = HostInventoryEndpoints.DecompressParseInventory(Gzip(json), 1024 * 1024);
+        Assert.Equal(3, metadata.PackageCount);
+    }
+
+    [Fact]
+    public void DecompressParseInventory_RejectsGzipBomb()
+    {
+        var bomb = Gzip(new string('q', 2 * 1024 * 1024));
+        var ex = Assert.Throws<InvalidDataException>(
+            () => HostInventoryEndpoints.DecompressParseInventory(bomb, 1024));
+        Assert.Contains("gzip bomb", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // -----------------------------------------------------------------
+    // MCP write gates (AllowSbomWrites / AllowHostAuthWrites default-deny)
+    // -----------------------------------------------------------------
+
+    private static ClaimsPrincipal MakeUser(string role) =>
+        new(new ClaimsIdentity(
+            [new Claim(ClaimTypes.Name, "tester"), new Claim(ClaimTypes.Role, role)], "Test"));
+
+    [Fact]
+    public void McpGates_SbomAndHostAuth_DefaultDeny_OptInAllows()
+    {
+        var closed = new McpAuthorizationOptions();
+        var open = new McpAuthorizationOptions { AllowSbomWrites = true, AllowHostAuthWrites = true };
+
+        // Default-deny: even Operator/Admin are refused while the gate is closed.
+        var sbomDenied = McpToolAuthorizationFilter.Evaluate(
+            MakeUser("Operator"), closed, "trigger_host_sbom_collection", AuthConstants.RoleOperator, McpWriteGate.Sbom);
+        Assert.False(sbomDenied.Allowed);
+        Assert.Contains("AllowSbomWrites", sbomDenied.Reason!, StringComparison.Ordinal);
+
+        var authDenied = McpToolAuthorizationFilter.Evaluate(
+            MakeUser("Admin"), closed, "rotate_host_auth_token", AuthConstants.RoleAdmin, McpWriteGate.HostAuth);
+        Assert.False(authDenied.Allowed);
+        Assert.Contains("AllowHostAuthWrites", authDenied.Reason!, StringComparison.Ordinal);
+
+        // Opt-in: role still enforced.
+        Assert.True(McpToolAuthorizationFilter.Evaluate(
+            MakeUser("Operator"), open, "trigger_host_sbom_collection", AuthConstants.RoleOperator, McpWriteGate.Sbom).Allowed);
+        Assert.False(McpToolAuthorizationFilter.Evaluate(
+            MakeUser("Viewer"), open, "trigger_host_sbom_collection", AuthConstants.RoleOperator, McpWriteGate.Sbom).Allowed);
+        Assert.True(McpToolAuthorizationFilter.Evaluate(
+            MakeUser("Admin"), open, "rotate_host_auth_token", AuthConstants.RoleAdmin, McpWriteGate.HostAuth).Allowed);
+        Assert.False(McpToolAuthorizationFilter.Evaluate(
+            MakeUser("Operator"), open, "rotate_host_auth_token", AuthConstants.RoleAdmin, McpWriteGate.HostAuth).Allowed);
+
+        // Read tools stay ungated by the new flags.
+        Assert.True(McpToolAuthorizationFilter.Evaluate(
+            MakeUser("Viewer"), closed, "get_host_sbom_chunks", AuthConstants.RoleViewer, McpWriteGate.None).Allowed);
+    }
+
+    // -----------------------------------------------------------------
+    // Auth-mode telemetry labels
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void ClassifyWebSocketAuthMode_LabelsEveryBranch()
+    {
+        var host = new HostEntity { Hostname = "h1" };
+        var raw = "cpat_" + new string('a', 43);
+        host.Agent.AgentTokenHash = AgentAuthenticationService.HashToken(raw);
+
+        var withKey = CreateAuth("secret-key");
+        Assert.Equal(AgentAuthModes.HostToken, withKey.ClassifyWebSocketAuthMode(host, raw));
+        Assert.Equal(AgentAuthModes.ApiKey, withKey.ClassifyWebSocketAuthMode(host, "secret-key"));
+        Assert.Equal(AgentAuthModes.HostGuidLegacy, withKey.ClassifyWebSocketAuthMode(host, host.Id.ToString()));
+
+        var bypass = CreateAuth(null, bypass: true);
+        Assert.Equal(AgentAuthModes.Bypass, bypass.ClassifyWebSocketAuthMode(host, "anything"));
+    }
+
+    [Fact]
+    public void BuildRemediation_ExplainsMismatchWithoutSecrets()
+    {
+        var remediation = AgentAuthEndpoints.BuildRemediation(AgentAuthModes.HostGuidLegacy, 401, true);
+        Assert.NotNull(remediation);
+        Assert.Contains("Rotate Token", remediation!, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Null(AgentAuthEndpoints.BuildRemediation(AgentAuthModes.HostToken, 200, false));
+    }
+}

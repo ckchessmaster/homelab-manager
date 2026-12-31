@@ -33,6 +33,10 @@ public class ControlPlaneDbContext : DbContext
 
     public DbSet<HostSbom> HostSboms => Set<HostSbom>();
 
+    public DbSet<HostSbomChunk> HostSbomChunks => Set<HostSbomChunk>();
+
+    public DbSet<HostOsInventory> HostOsInventories => Set<HostOsInventory>();
+
     public DbSet<CloudflareConfig> CloudflareConfigs => Set<CloudflareConfig>();
 
     public DbSet<CloudflareZone> CloudflareZones => Set<CloudflareZone>();

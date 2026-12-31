@@ -1,4 +1,5 @@
 import { apiClient } from './client'
+import type { HostAuthHealthDto } from './agents'
 
 export interface ProxmoxTarget {
   node: string
@@ -634,6 +635,77 @@ export async function rearmWindowsLicense(hostId: string, rebootAfter = false): 
   return apiClient<RearmWindowsLicenseResponse>(`/api/v1/hosts/${hostId}/windows-license/rearm`, {
     method: 'POST',
     body: JSON.stringify({ rebootAfter }),
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Host auth health + token lifecycle (Viewer reads; Admin mutations)
+// ---------------------------------------------------------------------------
+
+/** Single-host auth health: the fleet DTO plus a remediation hint. */
+export interface HostAuthHealthDetailDto extends HostAuthHealthDto {
+  /** Server-suggested remediation when a mismatch/stale token is detected. */
+  remediation: string | null
+}
+
+export async function fetchHostAuthHealth(hostId: string): Promise<HostAuthHealthDetailDto> {
+  return apiClient<HostAuthHealthDetailDto>(`/api/v1/hosts/${hostId}/auth-health`)
+}
+
+export interface RotateHostAuthTokenRequest {
+  /** Revoke the previously issued token immediately after rotation. */
+  revokeExisting?: boolean
+}
+
+export interface RotateHostAuthTokenResponse {
+  /** ONE-TIME secret — displayed once at rotation time, never retrievable later. */
+  token: string
+  tokenPrefix: string
+  issuedAt: string
+  /** Ready-to-run Windows installer/service command embedding the new token. */
+  windowsCommand: string
+  /** Ready-to-run Linux installer/service command embedding the new token. */
+  linuxCommand: string
+}
+
+/** Rotates the host token (Admin). Response is served with Cache-Control: no-store. */
+export async function rotateHostAuthToken(
+  hostId: string,
+  revokeExisting = false
+): Promise<RotateHostAuthTokenResponse> {
+  return apiClient<RotateHostAuthTokenResponse>(
+    `/api/v1/hosts/${hostId}/auth-token/rotate`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ revokeExisting } satisfies RotateHostAuthTokenRequest),
+    }
+  )
+}
+
+export interface RevokeHostAuthTokenResponse {
+  revoked: boolean
+  message: string
+}
+
+/** Revokes the host's current token (Admin); the agent must re-adopt afterwards. */
+export async function revokeHostAuthToken(hostId: string): Promise<RevokeHostAuthTokenResponse> {
+  return apiClient<RevokeHostAuthTokenResponse>(
+    `/api/v1/hosts/${hostId}/auth-token/revoke`,
+    { method: 'POST' }
+  )
+}
+
+export interface ReAdoptHostResponse {
+  reAdopted: boolean
+  /** Human-readable, ordered remediation steps executed server-side. */
+  steps: string[]
+  message: string
+}
+
+/** Re-runs host adoption to repair a stale/revoked agent identity (Admin). */
+export async function reAdoptHost(hostId: string): Promise<ReAdoptHostResponse> {
+  return apiClient<ReAdoptHostResponse>(`/api/v1/hosts/${hostId}/re-adopt`, {
+    method: 'POST',
   })
 }
 

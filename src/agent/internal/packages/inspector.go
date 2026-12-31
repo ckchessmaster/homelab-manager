@@ -50,6 +50,11 @@ func DetectInspector() Inspector {
 	if _, err := exec.LookPath("dnf"); err == nil {
 		return NewDnfInspector()
 	}
+	// Alpine hosts: apk provides `apk version -l '<'` for pending upgrades, so
+	// they no longer fall back to the noop inspector.
+	if _, err := exec.LookPath("apk"); err == nil {
+		return NewApkInspector()
+	}
 	return &noopInspector{}
 }
 

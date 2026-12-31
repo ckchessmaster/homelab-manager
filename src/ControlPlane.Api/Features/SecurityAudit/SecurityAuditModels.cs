@@ -96,14 +96,42 @@ public class SecurityAuditSettings
 
     public const int DefaultSbomScanTimeoutMinutes = 15;
     public const int MinSbomScanTimeoutMinutes = 1;
-    public const int MaxSbomScanTimeoutMinutes = 120;
 
     /// <summary>
-    /// Maximum minutes the agent-side syft SBOM scan may run per host (1–120).
-    /// The dispatcher adds fixed headroom on top for cold-cache syft download
-    /// and upload retries; takes effect on the next collect_sbom dispatch.
+    /// Default fleet-wide cap on simultaneously running agent-side SBOM collections
+    /// (configurable at runtime via <see cref="SbomMaxConcurrentCollections"/>).
+    /// </summary>
+    public const int DefaultSbomMaxConcurrentCollections = 4;
+
+    /// <summary>
+    /// Per-host syft SBOM scan budget in minutes — UNCAPPED:
+    /// 0 = unlimited (no wall-clock deadline; the dispatcher's 60s liveness
+    /// heartbeat remains the dead-pod detector via StaleRunTimeoutMinutes),
+    /// any integer >= 1 accepted with NO upper bound. Negative values are
+    /// rejected with HTTP 400. The dispatcher adds fixed headroom on top of
+    /// positive values for cold-cache syft download and upload retries.
     /// </summary>
     public int SbomScanTimeoutMinutes { get; set; } = DefaultSbomScanTimeoutMinutes;
+
+    /// <summary>
+    /// Fleet-wide maximum number of agent-side SBOM collections running
+    /// simultaneously (minimum 1). Read on every dispatch so the gate can be
+    /// resized without an API restart.
+    /// </summary>
+    public int SbomMaxConcurrentCollections { get; set; } = DefaultSbomMaxConcurrentCollections;
+
+    /// <summary>
+    /// Per-host chunk concurrency for the chunked syft runner (minimum 1): how
+    /// many chunk roots one host scans in parallel. Forwarded to the agent as
+    /// '--chunk-concurrency'.
+    /// </summary>
+    public int SbomPerHostChunkConcurrency { get; set; } = 1;
+
+    /// <summary>
+    /// Split Windows user profiles (C:\Users\*) into per-user chunks when the
+    /// user subtree is large. Forwarded to the agent as '--split-user-dirs'.
+    /// </summary>
+    public bool SbomSplitUserDirs { get; set; }
 
     /// <summary>
     /// Operator-configured syft --exclude patterns applied to EVERY host on the
@@ -224,9 +252,13 @@ public record SecurityAuditSettingsDto(
     bool EnableNvdEnrichment = true,
     bool EnableMsrcEnrichment = true,
     bool AutoResurfaceSuppressedOnKev = true,
+    // 0 = unlimited (no wall-clock deadline); any integer >= 1 with NO upper cap.
     int SbomScanTimeoutMinutes = SecurityAuditSettings.DefaultSbomScanTimeoutMinutes,
     // Trailing optional fields keep existing constructor call sites source-compatible.
-    IReadOnlyList<string>? SbomExtraExcludes = null
+    IReadOnlyList<string>? SbomExtraExcludes = null,
+    int SbomMaxConcurrentCollections = SecurityAuditSettings.DefaultSbomMaxConcurrentCollections,
+    int SbomPerHostChunkConcurrency = 1,
+    bool SbomSplitUserDirs = false
 );
 
 public record UpdateSecurityAuditSettingsRequest(
@@ -239,11 +271,58 @@ public record UpdateSecurityAuditSettingsRequest(
     bool? EnableNvdEnrichment = null,
     bool? EnableMsrcEnrichment = null,
     bool? AutoResurfaceSuppressedOnKev = null,
+    // 0 = unlimited; >= 1 uncapped; negative -> HTTP 400.
     int? SbomScanTimeoutMinutes = null,
     // Omitting SbomExtraExcludes leaves the persisted list untouched; sending
     // an EMPTY list explicitly clears it. Invalid patterns -> HTTP 400.
-    List<string>? SbomExtraExcludes = null
+    List<string>? SbomExtraExcludes = null,
+    int? SbomMaxConcurrentCollections = null,
+    int? SbomPerHostChunkConcurrency = null,
+    bool? SbomSplitUserDirs = null
 );
+
+/// <summary>
+/// Overall rollup states of a chunked SBOM run, persisted on Host.Agent
+/// (LastSbomOverallStatus) and surfaced by the chunks endpoint / UI / MCP.
+/// </summary>
+public static class SbomOverallStatuses
+{
+    public const string Collecting = "Collecting";
+    public const string Completed = "Completed";
+    public const string Partial = "Partial";
+    public const string Failed = "Failed";
+    public const string Cancelled = "Cancelled";
+}
+
+/// <summary>
+/// Per-dispatch overrides for the chunked SBOM collector (optional JSON body on
+/// POST /api/v1/security/sboms/{hostId}/collect). All fields optional; the
+/// dispatcher forwards them to the agent as extra collect_sbom args and older
+/// agents ignore unknown args (backward-compatible wire).
+/// </summary>
+public sealed record SbomCollectOptions
+{
+    /// <summary>Run id echoed to the agent (--run-id); generated when omitted.</summary>
+    public Guid? RunId { get; init; }
+
+    /// <summary>Restrict the run to these chunk roots (--root, repeatable).</summary>
+    public IReadOnlyList<string>? Roots { get; init; }
+
+    /// <summary>Restrict the run to these chunk ids (--chunk-id, repeatable).</summary>
+    public IReadOnlyList<string>? ChunkIds { get; init; }
+
+    /// <summary>Per-chunk timeout override in minutes (0 = unlimited, uncapped).</summary>
+    public int? PerChunkTimeoutMinutes { get; init; }
+
+    /// <summary>Per-host chunk concurrency override (--chunk-concurrency, min 1).</summary>
+    public int? ChunkConcurrency { get; init; }
+
+    /// <summary>Split C:\Users\* into per-user chunks for this run (--split-user-dirs).</summary>
+    public bool? SplitUserDirs { get; init; }
+
+    /// <summary>Run the Tier 1 fast OS inventory first for this run (--include-tier1).</summary>
+    public bool? IncludeTier1Inventory { get; init; }
+}
 
 // ---------------------------------------------------------------------------
 // Suppression rules
@@ -317,7 +396,25 @@ public record HostSbomStatusDto(
     // Dynamic /proc/mounts excludes reported on the last successful SBOM upload.
     IReadOnlyList<string>? DynamicExcludePatterns = null,
     // True when the last collection failed with an HTTP 401 stale-token error.
-    bool HasAuthError = false
+    bool HasAuthError = false,
+    // --- Chunked SBOM rollup (Tier 2) trailing fields ---
+    // Overall status of the most recent chunked run:
+    // 'Collecting' | 'Completed' | 'Partial' | 'Failed' | 'Cancelled'.
+    string? OverallStatus = null,
+    int ChunksCompleted = 0,
+    int ChunksFailed = 0,
+    int ChunksTotal = 0,
+    int SkippedPathsTotal = 0,
+    int WarningsTotal = 0,
+    // --- Unified agent auth telemetry (Option A) ---
+    string? WsAuthMode = null,
+    string? HttpAuthMode = null,
+    bool AuthMismatchDetected = false,
+    int? LastHttpUploadStatus = null,
+    string? DefenderTempExclusionStatus = null,
+    // --- Tier 1 fast OS inventory summary ---
+    DateTimeOffset? LastOsInventoryAt = null,
+    int OsInventoryPackageCount = 0
 );
 
 public record HostSbomListDto(List<HostSbomStatusDto> Hosts);
@@ -364,3 +461,121 @@ public record CancelSbomResponse(bool Cancelled, string Message);
 /// Result of canceling every in-progress/queued SBOM collection fleet-wide.
 /// </summary>
 public record CancelSbomAllResponse(int Cancelled, string Message);
+
+/// <summary>
+/// Optional JSON body for POST /api/v1/security/sboms/{hostId}/collect: targeted
+/// chunk retries ({ chunkIds, roots }), timeout/concurrency overrides, and the
+/// Tier 1 inventory toggle. Omitted entirely for the legacy full-host collect.
+/// </summary>
+public record CollectSbomRequest(
+    IReadOnlyList<string>? Roots = null,
+    IReadOnlyList<string>? ChunkIds = null,
+    int? PerChunkTimeoutMinutes = null,
+    int? ChunkConcurrency = null,
+    bool? SplitUserDirs = null,
+    bool? IncludeTier1Inventory = null
+);
+
+/// <summary>
+/// Per-chunk telemetry row for the chunked SBOM collector (GET
+/// /api/v1/security/sboms/{hostId}/chunks). Never contains the chunk payload.
+/// </summary>
+public record HostSbomChunkDto(
+    Guid Id,
+    string ChunkId,
+    string RootPath,
+    string Status,
+    DateTimeOffset? StartedAt,
+    DateTimeOffset? CompletedAt,
+    long DurationMs,
+    long CompressedBytes,
+    long UncompressedBytes,
+    int ComponentCount,
+    int SkippedPathsCount,
+    int WarningCount,
+    IReadOnlyList<string>? SampleWarnings,
+    string? ErrorSummary,
+    string? SyftVersion,
+    bool IsLatestForChunk,
+    string? DefenderExclusionStatus = null,
+    Guid? RunId = null
+);
+
+/// <summary>
+/// Chunk rollup for one host's most recent (or explicitly requested) chunked
+/// SBOM run: overall status + per-chunk telemetry.
+/// </summary>
+public record HostSbomChunksDto(
+    Guid HostId,
+    string Hostname,
+    Guid? RunId,
+    string? OverallStatus,
+    int ChunksCompleted,
+    int ChunksFailed,
+    int ChunksTotal,
+    string? DefenderTempExclusionStatus,
+    IReadOnlyList<HostSbomChunkDto> Chunks
+);
+
+/// <summary>
+/// One installed package from the Tier 1 fast native OS inventory.
+/// </summary>
+public record OsInventoryPackageDto(
+    string Name,
+    string Version,
+    string? Publisher,
+    string? Architecture,
+    string Source,
+    string? InstallDate
+);
+
+/// <summary>
+/// Tier 1 fast OS inventory detail for one host (metadata + optional paginated
+/// package list). GET /api/v1/security/inventory/{hostId}.
+/// </summary>
+public record HostOsInventoryDto(
+    Guid HostId,
+    string Hostname,
+    DateTimeOffset? LastInventoryAt,
+    IReadOnlyList<string> Sources,
+    int PackageCount,
+    string? OsDistro,
+    string? OsVersion,
+    bool IsStale,
+    IReadOnlyList<string>? Warnings,
+    IReadOnlyList<OsInventoryPackageDto>? Items,
+    int TotalCount = 0,
+    int Page = 1,
+    int PageSize = 50
+);
+
+/// <summary>
+/// Fleet-wide Tier 1 inventory metadata (GET /api/v1/security/inventory).
+/// </summary>
+public record HostOsInventorySummaryDto(
+    Guid HostId,
+    string Hostname,
+    string? FriendlyName,
+    DateTimeOffset? LastInventoryAt,
+    IReadOnlyList<string> Sources,
+    int PackageCount,
+    string? OsDistro,
+    string? OsVersion,
+    bool IsStale,
+    int WarningCount
+);
+
+public record HostOsInventoryListDto(IReadOnlyList<HostOsInventorySummaryDto> Hosts);
+
+/// <summary>
+/// Response for the per-chunk SBOM upload endpoint (POST
+/// /api/v1/agents/{hostId}/sbom/chunks).
+/// </summary>
+public record SbomChunkUploadAcceptedResponse(
+    bool Received,
+    string ChunkId,
+    Guid RunId,
+    string? OverallStatus,
+    bool Merged,
+    int? PackageCount
+);

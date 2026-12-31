@@ -2266,14 +2266,23 @@ public class SecurityAuditEnhancementsTests
         Assert.Equal(SecurityAuditSettings.DefaultSbomScanTimeoutMinutes, settings.SbomScanTimeoutMinutes);
         Assert.Equal(15, settings.SbomScanTimeoutMinutes);
 
-        // ToDto clamps legacy/hand-edited out-of-range values into [1, 120].
-        Assert.Equal(1, SecurityAuditService.ToDto(new SecurityAuditSettings { SbomScanTimeoutMinutes = 0 }).SbomScanTimeoutMinutes);
-        Assert.Equal(120, SecurityAuditService.ToDto(new SecurityAuditSettings { SbomScanTimeoutMinutes = 999 }).SbomScanTimeoutMinutes);
+        // UNCAPPED timeout semantics: 0 = unlimited (no deadline), >= 1 accepted
+        // as-is with NO upper bound; only negative (invalid) values normalize to
+        // the default in the DTO.
+        Assert.Equal(0, SecurityAuditService.ToDto(new SecurityAuditSettings { SbomScanTimeoutMinutes = 0 }).SbomScanTimeoutMinutes);
+        Assert.Equal(999, SecurityAuditService.ToDto(new SecurityAuditSettings { SbomScanTimeoutMinutes = 999 }).SbomScanTimeoutMinutes);
         Assert.Equal(30, SecurityAuditService.ToDto(new SecurityAuditSettings { SbomScanTimeoutMinutes = 30 }).SbomScanTimeoutMinutes);
+        Assert.Equal(15, SecurityAuditService.ToDto(new SecurityAuditSettings { SbomScanTimeoutMinutes = -5 }).SbomScanTimeoutMinutes);
+
+        // Chunking/concurrency settings default sanely.
+        var defaults = SecurityAuditService.ToDto(new SecurityAuditSettings());
+        Assert.Equal(SecurityAuditSettings.DefaultSbomMaxConcurrentCollections, defaults.SbomMaxConcurrentCollections);
+        Assert.Equal(1, defaults.SbomPerHostChunkConcurrency);
+        Assert.False(defaults.SbomSplitUserDirs);
     }
 
     [Fact]
-    public async Task UpdateSettings_PersistsAndClampsSbomScanTimeout()
+    public async Task UpdateSettings_PersistsUncappedSbomScanTimeout()
     {
         using var fixture = new SettingsFixture();
         using var scope = fixture.Provider.CreateScope();
@@ -2285,16 +2294,29 @@ public class SecurityAuditEnhancementsTests
         var persisted = await service.GetSettingsAsync();
         Assert.Equal(30, persisted.SbomScanTimeoutMinutes);
 
-        // Out-of-range values clamp server-side to [1, 120].
+        // 0 = unlimited persists as 0 (no lower clamp to 1 anymore).
         updated = await service.UpdateSettingsAsync(new UpdateSecurityAuditSettingsRequest(SbomScanTimeoutMinutes: 0));
-        Assert.Equal(1, updated.SbomScanTimeoutMinutes);
+        Assert.Equal(0, updated.SbomScanTimeoutMinutes);
+
+        // Large values persist UNCHANGED (no 120-minute upper cap anymore).
         updated = await service.UpdateSettingsAsync(new UpdateSecurityAuditSettingsRequest(SbomScanTimeoutMinutes: 999));
-        Assert.Equal(120, updated.SbomScanTimeoutMinutes);
+        Assert.Equal(999, updated.SbomScanTimeoutMinutes);
+
+        // Negative values are rejected with HTTP 400 semantics (ArgumentException).
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => service.UpdateSettingsAsync(new UpdateSecurityAuditSettingsRequest(SbomScanTimeoutMinutes: -5)));
 
         // Partial updates omitting the field preserve the persisted value.
         updated = await service.UpdateSettingsAsync(new UpdateSecurityAuditSettingsRequest(IntervalHours: 12));
-        Assert.Equal(120, updated.SbomScanTimeoutMinutes);
+        Assert.Equal(999, updated.SbomScanTimeoutMinutes);
         Assert.Equal(12, updated.IntervalHours);
+
+        // New chunking settings: concurrency floors at 1, split toggle persists.
+        updated = await service.UpdateSettingsAsync(new UpdateSecurityAuditSettingsRequest(
+            SbomMaxConcurrentCollections: 0, SbomPerHostChunkConcurrency: 3, SbomSplitUserDirs: true));
+        Assert.Equal(1, updated.SbomMaxConcurrentCollections);
+        Assert.Equal(3, updated.SbomPerHostChunkConcurrency);
+        Assert.True(updated.SbomSplitUserDirs);
     }
 
     [Fact]
@@ -3320,11 +3342,13 @@ public class SecurityAuditEnhancementsTests
     }
 
     [Fact]
-    public async Task Reaper_Cutoff_ExpandsWithSbomScanTimeoutSetting()
+    public async Task Reaper_Cutoff_StaysAnchoredToHeartbeatWindow_IgnoringUncappedSbomTimeout()
     {
-        // SbomScanTimeoutMinutes=120 + 4m dispatcher headroom = 124m budget,
-        // which exceeds StaleRunTimeoutMinutes=30 → the cutoff must stretch so
-        // a legitimately long collection is never reaped prematurely.
+        // UNCAPPED timeout semantics: SbomScanTimeoutMinutes=120 (or 0 = unlimited)
+        // no longer stretches the reaper cutoff. Live collections heartbeat
+        // LastSbomCollectAttemptAt every 60s (PR #36) regardless of scan duration,
+        // so the cutoff stays anchored to max(5, StaleRunTimeoutMinutes=30) and a
+        // genuinely orphaned row (no heartbeat) is reaped even mid-"long" scan.
         using var fixture = new ReaperFixture();
         await fixture.SeedSettingsAsync(new SecurityAuditSettings { SbomScanTimeoutMinutes = 120 });
 
@@ -3335,27 +3359,50 @@ public class SecurityAuditEnhancementsTests
         await db.SaveChangesAsync();
 
         var now = DateTimeOffset.UtcNow;
-        var withinBudget = new UpdateJob
+        var fresh = new UpdateJob
+        {
+            PipelineId = "adhoc-command", TargetHostId = host.Id, InitiatedBy = "Operator",
+            Status = "Running", StartedAt = now.AddMinutes(-5), ActiveStep = "Command Execution"
+        };
+        var orphaned = new UpdateJob
         {
             PipelineId = "adhoc-command", TargetHostId = host.Id, InitiatedBy = "Operator",
             Status = "Running", StartedAt = now.AddMinutes(-60), ActiveStep = "Command Execution"
         };
-        var beyondBudget = new UpdateJob
-        {
-            PipelineId = "adhoc-command", TargetHostId = host.Id, InitiatedBy = "Operator",
-            Status = "Running", StartedAt = now.AddMinutes(-130), ActiveStep = "Command Execution"
-        };
-        db.UpdateJobs.AddRange(withinBudget, beyondBudget);
+        db.UpdateJobs.AddRange(fresh, orphaned);
         await db.SaveChangesAsync();
 
         var (jobsReaped, _) =
             await fixture.CreateService().ReapStaleAdhocJobsAndSbomStatusesAsync(db, now);
 
+        // Only the 60-minute-old orphan crosses the 30-minute heartbeat cutoff;
+        // the 120-minute SBOM timeout no longer expands it.
         Assert.Equal(1, jobsReaped);
         var stored = await db.UpdateJobs.AsNoTracking().ToListAsync();
-        Assert.Equal("Running", stored.Single(j => j.Id == withinBudget.Id).Status);
-        Assert.Equal("Failed", stored.Single(j => j.Id == beyondBudget.Id).Status);
-        Assert.Contains("124 minutes", stored.Single(j => j.Id == beyondBudget.Id).FailureReason, StringComparison.Ordinal);
+        Assert.Equal("Running", stored.Single(j => j.Id == fresh.Id).Status);
+        Assert.Equal("Failed", stored.Single(j => j.Id == orphaned.Id).Status);
+        Assert.Contains("30 minutes", stored.Single(j => j.Id == orphaned.Id).FailureReason, StringComparison.Ordinal);
+
+        // A heartbeat-fresh 'Collecting' host survives even with an uncapped timeout,
+        // while a stale-stamped one (dispatcher died with its pod) is reaped.
+        var liveHost = new HostEntity { Hostname = "live-host", IpAddress = "10.0.1.5", OsFamily = "linux_ubuntu" };
+        liveHost.Agent.Installed = true;
+        liveHost.Agent.LastSbomCollectStatus = SbomCollectStatuses.Collecting;
+        liveHost.Agent.LastSbomCollectAttemptAt = now.AddMinutes(-1);
+        var deadHost = new HostEntity { Hostname = "dead-host", IpAddress = "10.0.1.6", OsFamily = "linux_ubuntu" };
+        deadHost.Agent.Installed = true;
+        deadHost.Agent.LastSbomCollectStatus = SbomCollectStatuses.Collecting;
+        deadHost.Agent.LastSbomCollectAttemptAt = now.AddMinutes(-45);
+        db.Hosts.AddRange(liveHost, deadHost);
+        await db.SaveChangesAsync();
+
+        var (_, hostStatusesReaped) =
+            await fixture.CreateService().ReapStaleAdhocJobsAndSbomStatusesAsync(db, now);
+
+        Assert.Equal(1, hostStatusesReaped);
+        var hosts = await db.Hosts.AsNoTracking().ToListAsync();
+        Assert.Equal(SbomCollectStatuses.Collecting, hosts.Single(h => h.Id == liveHost.Id).Agent.LastSbomCollectStatus);
+        Assert.Equal(SbomCollectStatuses.Failed, hosts.Single(h => h.Id == deadHost.Id).Agent.LastSbomCollectStatus);
     }
 
     [Fact]

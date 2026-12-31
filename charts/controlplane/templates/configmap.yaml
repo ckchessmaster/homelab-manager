@@ -10,6 +10,8 @@ data:
   ENABLE_MCP_SERVER: {{ .Values.mcp.enabled | quote }}
   ControlPlane__Mcp__AllowCloudflareWrites: {{ .Values.mcp.allowCloudflareWrites | default false | quote }}
   ControlPlane__Mcp__AllowAuthentikWrites: {{ .Values.mcp.allowAuthentikWrites | default false | quote }}
+  ControlPlane__Mcp__AllowSbomWrites: {{ .Values.mcp.allowSbomWrites | default false | quote }}
+  ControlPlane__Mcp__AllowHostAuthWrites: {{ .Values.mcp.allowHostAuthWrites | default false | quote }}
   {{- range $i, $tool := .Values.mcp.allowedTools }}
   ControlPlane__Mcp__AllowedTools__{{ $i }}: {{ $tool | quote }}
   {{- end }}

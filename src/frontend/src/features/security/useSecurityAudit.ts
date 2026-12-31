@@ -14,11 +14,15 @@ import {
   deleteSuppressionRule,
   fetchHostSboms,
   fetchSbomDefaultExcludes,
+  fetchHostSbomChunks,
   collectHostSbom,
   collectAllHostSboms,
   cancelHostSbom,
   cancelAllHostSboms,
   updateHostSbomSettings,
+  fetchOsInventory,
+  fetchHostOsInventory,
+  collectHostOsInventory,
   buildSecurityAssetIndex,
   type SecurityAssetType,
   type SecurityFindingDto,
@@ -31,7 +35,15 @@ import {
   type CreateSuppressionRuleRequest,
   type UpdateSuppressionRuleRequest,
   type UpdateHostSbomSettingsPayload,
+  type HostOsInventoryQuery,
 } from '../../api/security'
+import { fetchAgentsAuthHealth } from '../../api/agents'
+import {
+  fetchHostAuthHealth,
+  rotateHostAuthToken,
+  revokeHostAuthToken,
+  reAdoptHost,
+} from '../../api/hosts'
 
 export const SECURITY_QUERY_KEY = ['security']
 export const SECURITY_ASSET_SUMMARIES_QUERY_KEY = [...SECURITY_QUERY_KEY, 'asset-summaries']
@@ -40,6 +52,18 @@ export const SECURITY_SCANS_QUERY_KEY = [...SECURITY_QUERY_KEY, 'scans']
 export const SECURITY_SUPPRESSION_RULES_QUERY_KEY = [...SECURITY_QUERY_KEY, 'suppression-rules']
 export const SECURITY_SBOMS_QUERY_KEY = [...SECURITY_QUERY_KEY, 'sboms']
 export const SECURITY_SBOM_DEFAULTS_QUERY_KEY = [...SECURITY_QUERY_KEY, 'sbom-defaults']
+export const SECURITY_OS_INVENTORY_QUERY_KEY = [...SECURITY_QUERY_KEY, 'os-inventory']
+export const AGENTS_AUTH_HEALTH_QUERY_KEY = [...SECURITY_QUERY_KEY, 'agents-auth-health']
+
+/** Per-host chunk rollup query key (latest run unless a runId is pinned). */
+export function sbomChunksQueryKey(hostId: string, runId?: string) {
+  return [...SECURITY_SBOMS_QUERY_KEY, hostId, 'chunks', runId ?? 'latest']
+}
+
+/** Per-host auth health query key. */
+export function hostAuthHealthQueryKey(hostId: string) {
+  return ['hosts', hostId, 'auth-health']
+}
 
 export function useSbomDefaultExcludes() {
   return useQuery({
@@ -274,6 +298,153 @@ export function useUpdateHostSbomSettings() {
     // the custom exclude patterns can be updated independently.
     mutationFn: (payload: UpdateHostSbomSettingsPayload) => updateHostSbomSettings(payload),
     onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: SECURITY_SBOMS_QUERY_KEY })
+    },
+  })
+}
+
+/**
+ * Chunk-level rollup + per-chunk detail for one host's most recent SBOM
+ * collection run (optionally pinned to a specific runId). Polls every 5s while
+ * any chunk is still Pending/Running so the sheet flips without a manual
+ * refresh; idle sheets stay quiet.
+ */
+export function useHostSbomChunks(hostId: string | null, runId?: string) {
+  return useQuery({
+    queryKey: sbomChunksQueryKey(hostId ?? 'none', runId),
+    queryFn: () => fetchHostSbomChunks(hostId as string, runId),
+    enabled: Boolean(hostId),
+    refetchInterval: (query) => {
+      const chunks = query.state.data?.chunks
+      const active = chunks?.some((c) => c.status === 'Running' || c.status === 'Pending') ?? false
+      return active ? 5000 : false
+    },
+    retry: false,
+  })
+}
+
+/**
+ * Retries a single SBOM chunk by POSTing `{ chunkIds: [chunkId], roots:
+ * [rootPath] }` to the per-host collect endpoint (Operator). Invalidates both
+ * the chunk rollup and the fleet SBOM status list.
+ */
+export function useCollectHostSbomChunk() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (payload: { hostId: string; chunkId: string; rootPath: string }) =>
+      collectHostSbom(payload.hostId, {
+        chunkIds: [payload.chunkId],
+        roots: [payload.rootPath],
+      }),
+    onSuccess: (_result, payload) => {
+      invalidateSbomsWithRetry(queryClient)
+      queryClient.invalidateQueries({
+        queryKey: [...SECURITY_SBOMS_QUERY_KEY, payload.hostId, 'chunks'],
+      })
+    },
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1 OS package inventory
+// ---------------------------------------------------------------------------
+
+/** Fleet-wide Tier 1 inventory summary (host list). */
+export function useOsInventory() {
+  return useQuery({
+    queryKey: SECURITY_OS_INVENTORY_QUERY_KEY,
+    queryFn: fetchOsInventory,
+    retry: false,
+  })
+}
+
+/** Per-host Tier 1 inventory with optional package search/source filters. */
+export function useHostOsInventory(hostId: string | null, filters?: HostOsInventoryQuery) {
+  return useQuery({
+    queryKey: [...SECURITY_OS_INVENTORY_QUERY_KEY, hostId, filters],
+    queryFn: () => fetchHostOsInventory(hostId as string, filters),
+    enabled: Boolean(hostId),
+    retry: false,
+    placeholderData: (previousData) => previousData,
+  })
+}
+
+/** Dispatches a Tier 1 inventory collection for one host (Operator). */
+export function useCollectHostOsInventory() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (hostId: string) => collectHostOsInventory(hostId),
+    onSuccess: () => {
+      // The agent uploads asynchronously; refetch immediately and once more
+      // after a short delay so the fresh inventory lands without a manual
+      // refresh (mirrors the SBOM collect invalidation pattern).
+      queryClient.invalidateQueries({ queryKey: SECURITY_OS_INVENTORY_QUERY_KEY })
+      queryClient.invalidateQueries({ queryKey: SECURITY_SBOMS_QUERY_KEY })
+      setTimeout(() => {
+        queryClient.invalidateQueries({ queryKey: SECURITY_OS_INVENTORY_QUERY_KEY })
+      }, 1200)
+    },
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Agent auth health + token lifecycle
+// ---------------------------------------------------------------------------
+
+/** Fleet-wide agent auth health snapshot (WS vs HTTP identity + token state). */
+export function useAgentsAuthHealth() {
+  return useQuery({
+    queryKey: AGENTS_AUTH_HEALTH_QUERY_KEY,
+    queryFn: fetchAgentsAuthHealth,
+    retry: false,
+  })
+}
+
+/** Single-host auth health (includes the remediation hint). */
+export function useHostAuthHealth(hostId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: hostAuthHealthQueryKey(hostId ?? 'none'),
+    queryFn: () => fetchHostAuthHealth(hostId as string),
+    enabled: Boolean(hostId) && enabled,
+    retry: false,
+  })
+}
+
+/** Rotates the host token (Admin). Invalidates every auth-health surface. */
+export function useRotateHostAuthToken() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ hostId, revokeExisting }: { hostId: string; revokeExisting: boolean }) =>
+      rotateHostAuthToken(hostId, revokeExisting),
+    onSuccess: (_result, variables) => {
+      queryClient.invalidateQueries({ queryKey: hostAuthHealthQueryKey(variables.hostId) })
+      queryClient.invalidateQueries({ queryKey: AGENTS_AUTH_HEALTH_QUERY_KEY })
+      queryClient.invalidateQueries({ queryKey: SECURITY_SBOMS_QUERY_KEY })
+    },
+  })
+}
+
+/** Revokes the host token (Admin); the agent must re-adopt afterwards. */
+export function useRevokeHostAuthToken() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (hostId: string) => revokeHostAuthToken(hostId),
+    onSuccess: (_result, hostId) => {
+      queryClient.invalidateQueries({ queryKey: hostAuthHealthQueryKey(hostId) })
+      queryClient.invalidateQueries({ queryKey: AGENTS_AUTH_HEALTH_QUERY_KEY })
+      queryClient.invalidateQueries({ queryKey: SECURITY_SBOMS_QUERY_KEY })
+    },
+  })
+}
+
+/** Re-runs host adoption to repair a stale/revoked agent identity (Admin). */
+export function useReAdoptHost() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (hostId: string) => reAdoptHost(hostId),
+    onSuccess: (_result, hostId) => {
+      queryClient.invalidateQueries({ queryKey: hostAuthHealthQueryKey(hostId) })
+      queryClient.invalidateQueries({ queryKey: AGENTS_AUTH_HEALTH_QUERY_KEY })
       queryClient.invalidateQueries({ queryKey: SECURITY_SBOMS_QUERY_KEY })
     },
   })

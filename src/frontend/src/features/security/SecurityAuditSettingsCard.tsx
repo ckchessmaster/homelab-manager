@@ -18,8 +18,16 @@ import {
 } from '../../api/security'
 
 const SBOM_TIMEOUT_DEFAULT_MINUTES = 15
-const SBOM_TIMEOUT_MIN_MINUTES = 1
-const SBOM_TIMEOUT_MAX_MINUTES = 120
+/** 0 = unlimited (the run is then bounded only by the heartbeat reaper). */
+const SBOM_TIMEOUT_MIN_MINUTES = 0
+const FLEET_CONCURRENT_DEFAULT = 4
+const CHUNK_CONCURRENCY_DEFAULT = 1
+
+/** Parses a numeric input; falls back when empty/invalid or below `min`. */
+function parseBoundedInt(text: string, min: number, fallback: number): number {
+  const parsed = Number.parseInt(text, 10)
+  return Number.isFinite(parsed) && parsed >= min ? parsed : fallback
+}
 
 interface ToggleSwitchProps {
   checked: boolean
@@ -64,9 +72,11 @@ function ToggleSwitch({ checked, onChange, ariaLabel, label, disabled, testId }:
 
 /**
  * "Security audit" settings section: enable/disable the audit engine, scan interval,
- * critical/high push notifications, minimum reported severity, and the Trivy
+ * critical/high push notifications, minimum reported severity, the Trivy
  * enhancement toggles (SBOM scanning, K8s misconfig scanning, NVD/MSRC enrichment,
- * KEV auto-resurface). Persisted via PUT /api/v1/security/settings (Admin).
+ * KEV auto-resurface), and the chunked SBOM collection controls (timeout with
+ * 0 = unlimited, fleet/per-host concurrency, Windows user-profile splitting).
+ * Persisted via PUT /api/v1/security/settings (Admin).
  */
 export function SecurityAuditSettingsCard() {
   const { data: settings, isLoading } = useSecurityAuditSettings()
@@ -77,6 +87,13 @@ export function SecurityAuditSettingsCard() {
   const [enabled, setEnabled] = useState(true)
   const [intervalHours, setIntervalHours] = useState('24')
   const [sbomScanTimeoutMinutes, setSbomScanTimeoutMinutes] = useState(String(SBOM_TIMEOUT_DEFAULT_MINUTES))
+  const [sbomMaxConcurrentCollections, setSbomMaxConcurrentCollections] = useState(
+    String(FLEET_CONCURRENT_DEFAULT)
+  )
+  const [sbomPerHostChunkConcurrency, setSbomPerHostChunkConcurrency] = useState(
+    String(CHUNK_CONCURRENCY_DEFAULT)
+  )
+  const [sbomSplitUserDirs, setSbomSplitUserDirs] = useState(false)
   const [notifyCriticalHigh, setNotifyCriticalHigh] = useState(true)
   const [minSeverityToReport, setMinSeverityToReport] = useState<SecuritySeverity>('Low')
   const [enableSbomScanning, setEnableSbomScanning] = useState(true)
@@ -92,6 +109,13 @@ export function SecurityAuditSettingsCard() {
     setEnabled(settings.enabled)
     setIntervalHours(String(settings.intervalHours))
     setSbomScanTimeoutMinutes(String(settings.sbomScanTimeoutMinutes ?? SBOM_TIMEOUT_DEFAULT_MINUTES))
+    setSbomMaxConcurrentCollections(
+      String(settings.sbomMaxConcurrentCollections ?? FLEET_CONCURRENT_DEFAULT)
+    )
+    setSbomPerHostChunkConcurrency(
+      String(settings.sbomPerHostChunkConcurrency ?? CHUNK_CONCURRENCY_DEFAULT)
+    )
+    setSbomSplitUserDirs(settings.sbomSplitUserDirs ?? false)
     setNotifyCriticalHigh(settings.notifyCriticalHigh)
     setMinSeverityToReport(settings.minSeverityToReport)
     setEnableSbomScanning(settings.enableSbomScanning ?? true)
@@ -105,12 +129,13 @@ export function SecurityAuditSettingsCard() {
   const handleSave = async () => {
     setSaveNotice(null)
     const parsedInterval = Number.parseInt(intervalHours, 10)
-    // Clamp the SBOM timeout client-side to the API's [1, 120] range; invalid or
-    // non-positive input falls back to the default (the API clamps again).
+    // The API accepts 0 (unlimited — relies on the heartbeat reaper) or any
+    // integer >= 1. There is NO client-side maximum any more; invalid or empty
+    // input falls back to the default (the API validates again).
     const parsedSbomTimeout = Number.parseInt(sbomScanTimeoutMinutes, 10)
     const sbomTimeoutPayload =
-      Number.isFinite(parsedSbomTimeout) && parsedSbomTimeout > 0
-        ? Math.min(SBOM_TIMEOUT_MAX_MINUTES, Math.max(SBOM_TIMEOUT_MIN_MINUTES, parsedSbomTimeout))
+      Number.isFinite(parsedSbomTimeout) && parsedSbomTimeout >= SBOM_TIMEOUT_MIN_MINUTES
+        ? parsedSbomTimeout
         : SBOM_TIMEOUT_DEFAULT_MINUTES
 
     // Validate the extra exclude patterns client-side first (the server remains
@@ -139,6 +164,17 @@ export function SecurityAuditSettingsCard() {
         autoResurfaceSuppressedOnKev,
         sbomScanTimeoutMinutes: sbomTimeoutPayload,
         sbomExtraExcludes: extraExcludes,
+        sbomMaxConcurrentCollections: parseBoundedInt(
+          sbomMaxConcurrentCollections,
+          1,
+          FLEET_CONCURRENT_DEFAULT
+        ),
+        sbomPerHostChunkConcurrency: parseBoundedInt(
+          sbomPerHostChunkConcurrency,
+          1,
+          CHUNK_CONCURRENCY_DEFAULT
+        ),
+        sbomSplitUserDirs,
       })
       setSaveNotice('Security audit settings saved.')
       setTimeout(() => setSaveNotice(null), 4000)
@@ -206,7 +242,6 @@ export function SecurityAuditSettingsCard() {
             <Input
               type="number"
               min={SBOM_TIMEOUT_MIN_MINUTES}
-              max={SBOM_TIMEOUT_MAX_MINUTES}
               value={sbomScanTimeoutMinutes}
               onChange={(e) => setSbomScanTimeoutMinutes(e.target.value)}
               className="bg-zinc-950/80 border-zinc-800 text-xs text-zinc-100 min-h-[44px] sm:min-h-0"
@@ -214,7 +249,46 @@ export function SecurityAuditSettingsCard() {
               data-testid="input-sbom-timeout-minutes"
             />
             <span className="block text-[11px] text-zinc-500">
-              Per-host syft scan limit (1–120 min). API adds +4m headroom for download/upload retries.
+              Per-host syft scan limit in minutes. 0 = Unlimited — relies on the heartbeat reaper.
+              API adds +4m headroom for download/upload retries.
+            </span>
+          </div>
+        </RoleGate>
+        <RoleGate requiredRole="Admin" mode="disable">
+          <div className="space-y-1.5">
+            <span className="block text-xs font-medium text-zinc-300 tracking-wide">
+              Fleet Concurrent SBOM Collections
+            </span>
+            <Input
+              type="number"
+              min={1}
+              value={sbomMaxConcurrentCollections}
+              onChange={(e) => setSbomMaxConcurrentCollections(e.target.value)}
+              className="bg-zinc-950/80 border-zinc-800 text-xs text-zinc-100 min-h-[44px] sm:min-h-0"
+              aria-label="Fleet concurrent SBOM collections"
+              data-testid="input-sbom-max-concurrent"
+            />
+            <span className="block text-[11px] text-zinc-500">
+              Maximum number of hosts collecting SBOMs simultaneously (default 4).
+            </span>
+          </div>
+        </RoleGate>
+        <RoleGate requiredRole="Admin" mode="disable">
+          <div className="space-y-1.5">
+            <span className="block text-xs font-medium text-zinc-300 tracking-wide">
+              Per-Host Chunk Concurrency
+            </span>
+            <Input
+              type="number"
+              min={1}
+              value={sbomPerHostChunkConcurrency}
+              onChange={(e) => setSbomPerHostChunkConcurrency(e.target.value)}
+              className="bg-zinc-950/80 border-zinc-800 text-xs text-zinc-100 min-h-[44px] sm:min-h-0"
+              aria-label="Per-host chunk concurrency"
+              data-testid="input-sbom-chunk-concurrency"
+            />
+            <span className="block text-[11px] text-zinc-500">
+              Syft chunks collected in parallel per host (default 1).
             </span>
           </div>
         </RoleGate>
@@ -284,6 +358,14 @@ export function SecurityAuditSettingsCard() {
             label="Auto-resurface suppressed on KEV"
             disabled={updateMutation.isPending}
             testId="toggle-kev-resurface"
+          />
+          <ToggleSwitch
+            checked={sbomSplitUserDirs}
+            onChange={setSbomSplitUserDirs}
+            ariaLabel="Split Windows user profiles into separate SBOM chunks"
+            label="Split Windows User Profiles (C:\\Users\\*)"
+            disabled={updateMutation.isPending}
+            testId="toggle-split-user-dirs"
           />
         </div>
       </div>

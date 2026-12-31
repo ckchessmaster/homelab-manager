@@ -17,6 +17,19 @@ public class McpAuthorizationOptions
     public bool AllowAuthentikWrites { get; set; } = false;
 
     /// <summary>
+    /// Controls whether gated-write SBOM MCP tools (trigger_host_sbom_collection)
+    /// may dispatch collections. Defaults to false (default-deny).
+    /// </summary>
+    public bool AllowSbomWrites { get; set; } = false;
+
+    /// <summary>
+    /// Controls whether gated-write host auth MCP tools (rotate_host_auth_token)
+    /// may mint/rotate per-host tokens. Defaults to false (default-deny). MCP
+    /// output NEVER contains the raw token in either state.
+    /// </summary>
+    public bool AllowHostAuthWrites { get; set; } = false;
+
+    /// <summary>
     /// Optional explicit allowlist of MCP tool names. When null or empty, all tools
     /// allowed by role and write flags are permitted.
     /// </summary>

@@ -33,10 +33,17 @@ public interface ISbomCollectionDispatcher
     /// attempt as 'Collecting' and later resolving it to 'Succeeded'/'Failed'/'Cancelled'
     /// with a truncated error message. Concurrent dispatches for the same host are
     /// deduplicated; returns false when one is already in flight or queued.
-    /// Dispatches beyond <see cref="SbomCollectionDispatcher.MaxConcurrentCollections"/>
-    /// are QUEUED behind the dispatch gate (never rejected for concurrency reasons).
+    /// Dispatches beyond the configured fleet concurrency
+    /// (<see cref="SecurityAuditSettings.SbomMaxConcurrentCollections"/>, default
+    /// <see cref="SbomCollectionDispatcher.MaxConcurrentCollections"/>) are QUEUED
+    /// behind the dispatch gate (never rejected for concurrency reasons).
     /// </summary>
-    bool TryDispatch(Guid hostId, string hostname, string trigger);
+    /// <param name="options">
+    /// Optional per-dispatch overrides for the chunked collector (targeted
+    /// roots/chunk ids, per-chunk timeout, chunk concurrency, user-dir split,
+    /// Tier 1 inventory). Null keeps the legacy full-host behavior.
+    /// </param>
+    bool TryDispatch(Guid hostId, string hostname, string trigger, SbomCollectOptions? options = null);
 
     /// <summary>
     /// Cancels the in-progress or queued SBOM collection for one host: aborts the
@@ -125,28 +132,51 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
 
     /// <summary>
     /// Computes the effective SBOM collection budget from the configured
-    /// <see cref="SecurityAuditSettings.SbomScanTimeoutMinutes"/> value: clamps
-    /// to [Min, Max] minutes, derives the dispatcher timeout (scan + headroom),
-    /// and builds the agent-side '--timeout-seconds' args plus repeatable
-    /// '--exclude &lt;pattern&gt;' args for the merged operator-configured
-    /// excludes (global + per-host, already validated/deduplicated by the
-    /// caller). Older agents ignore unknown args and keep their compiled-in
-    /// excludes/timeout (backward compatible wire).
+    /// <see cref="SecurityAuditSettings.SbomScanTimeoutMinutes"/> value.
+    ///
+    /// UNCAPPED timeout semantics: 0 = unlimited (null ScanTimeout/
+    /// DispatcherTimeout — the dispatcher CTS carries ONLY the operator-cancel
+    /// token; PR #36's 60s liveness heartbeat + StaleRunTimeoutMinutes remain the
+    /// dead-pod detector), any integer >= 1 is accepted with NO upper cap, and
+    /// negative values fall back to the default. A per-dispatch
+    /// <see cref="SbomCollectOptions.PerChunkTimeoutMinutes"/> override (>= 0)
+    /// replaces the agent-side '--timeout-seconds' value; the dispatcher wall-clock
+    /// deadline is dropped whenever either the global or the effective per-chunk
+    /// budget is unlimited, so a legitimate multi-hour uncapped run is never
+    /// killed by a stale budget.
+    ///
+    /// Builds the agent-side '--timeout-seconds' args, repeatable
+    /// '--exclude &lt;pattern&gt;' args for the merged operator-configured excludes
+    /// (global + per-host, already validated/deduplicated by the caller), and —
+    /// when <paramref name="options"/> is provided — the chunked-collector args
+    /// ('--run-id', '--chunk-concurrency', repeatable '--root'/'--chunk-id',
+    /// '--split-user-dirs', '--include-tier1'). Older agents ignore unknown args
+    /// and keep their compiled-in excludes/timeout (backward compatible wire).
     /// </summary>
-    internal static (TimeSpan ScanTimeout, TimeSpan DispatcherTimeout, string[] Args) BuildCommandBudget(
+    internal static (TimeSpan? ScanTimeout, TimeSpan? DispatcherTimeout, string[] Args) BuildCommandBudget(
         int configuredMinutes,
-        IEnumerable<string>? extraExcludes = null)
+        IEnumerable<string>? extraExcludes = null,
+        SbomCollectOptions? options = null,
+        Guid? runId = null)
     {
-        var clamped = Math.Clamp(
-            configuredMinutes,
-            SecurityAuditSettings.MinSbomScanTimeoutMinutes,
-            SecurityAuditSettings.MaxSbomScanTimeoutMinutes);
-        var scanTimeout = TimeSpan.FromMinutes(clamped);
+        // Normalize the global budget: negative -> default; 0 -> unlimited; >= 1 uncapped.
+        var minutes = configuredMinutes < 0
+            ? SecurityAuditSettings.DefaultSbomScanTimeoutMinutes
+            : configuredMinutes;
+
+        // A per-dispatch per-chunk override (>= 0) wins for the agent-side budget.
+        if (options?.PerChunkTimeoutMinutes is { } overrideMinutes && overrideMinutes >= 0)
+        {
+            minutes = overrideMinutes;
+        }
+
+        var unlimited = minutes == 0;
         var args = new List<string>
         {
             "--timeout-seconds",
-            ((int)scanTimeout.TotalSeconds).ToString(CultureInfo.InvariantCulture),
+            (unlimited ? 0L : (long)minutes * 60L).ToString(CultureInfo.InvariantCulture),
         };
+
         foreach (var pattern in extraExcludes ?? Enumerable.Empty<string>())
         {
             if (string.IsNullOrWhiteSpace(pattern))
@@ -156,18 +186,75 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
             args.Add("--exclude");
             args.Add(pattern);
         }
+
+        if (runId is not null)
+        {
+            args.Add("--run-id");
+            args.Add(runId.Value.ToString("D"));
+        }
+
+        if (options is not null)
+        {
+            if (options.ChunkConcurrency is { } chunkConcurrency && chunkConcurrency >= 1)
+            {
+                args.Add("--chunk-concurrency");
+                args.Add(chunkConcurrency.ToString(CultureInfo.InvariantCulture));
+            }
+
+            foreach (var root in options.Roots ?? Array.Empty<string>())
+            {
+                if (string.IsNullOrWhiteSpace(root))
+                {
+                    continue;
+                }
+                args.Add("--root");
+                args.Add(root);
+            }
+
+            foreach (var chunkId in options.ChunkIds ?? Array.Empty<string>())
+            {
+                if (string.IsNullOrWhiteSpace(chunkId))
+                {
+                    continue;
+                }
+                args.Add("--chunk-id");
+                args.Add(chunkId);
+            }
+
+            if (options.SplitUserDirs == true)
+            {
+                args.Add("--split-user-dirs");
+            }
+
+            if (options.IncludeTier1Inventory == true)
+            {
+                args.Add("--include-tier1");
+            }
+        }
+
+        if (unlimited)
+        {
+            // No wall-clock deadline anywhere: cancellation comes solely from the
+            // operator (entry.Cts) and dead pods from the heartbeat reaper.
+            return (null, null, args.ToArray());
+        }
+
+        var scanTimeout = TimeSpan.FromMinutes(minutes);
         return (scanTimeout, scanTimeout + CollectionHeadroom, args.ToArray());
     }
 
     /// <summary>
-    /// Maximum number of agent-side syft scans running simultaneously across the fleet.
+    /// DEFAULT fleet-wide number of agent-side syft scans running simultaneously.
+    /// The live gate is a <see cref="DynamicConcurrencyGate"/> resized at runtime
+    /// from <see cref="SecurityAuditSettings.SbomMaxConcurrentCollections"/>
+    /// (minimum 1); this constant is the initial/default capacity only.
     /// Decoupled from <see cref="HostSbomEndpoints.UploadThrottleConcurrency"/> because
     /// the two-phase collector buffers to a temp file before uploading; scans no longer
-    /// hold upload slots open, so 4 concurrent scans prevent a stalled host from
-    /// monopolizing half the queue while upload decompression stays capped at 2 to
+    /// hold upload slots open, so concurrent scans prevent a stalled host from
+    /// monopolizing the queue while upload decompression stays capped at 2 to
     /// protect the 1Gi API pod memory limit.
     /// </summary>
-    internal const int MaxConcurrentCollections = 4;
+    internal const int MaxConcurrentCollections = SecurityAuditSettings.DefaultSbomMaxConcurrentCollections;
 
     /// <summary>
     /// Sentinel in the agent's completion error that marks an operator-initiated
@@ -187,13 +274,14 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
     private readonly ConcurrentDictionary<Guid, ActiveCollection> _inFlight = new();
 
     /// <summary>
-    /// Bounds concurrent running collections to <see cref="MaxConcurrentCollections"/>;
-    /// excess dispatches wait here (bounded per-run by the configured scan timeout +
-    /// <see cref="CollectionHeadroom"/> once they start, so the queue always drains
-    /// deterministically). Queued waits are cancelable: canceling a queued host
-    /// unblocks its gate wait immediately.
+    /// Bounds concurrent running collections to the CONFIGURED fleet concurrency
+    /// (<see cref="SecurityAuditSettings.SbomMaxConcurrentCollections"/>, default
+    /// <see cref="MaxConcurrentCollections"/>); excess dispatches wait here. The
+    /// gate is resizable at runtime (SetLimit on every RunAsync start) so operator
+    /// tweaks apply without an API restart. Queued waits are cancelable: canceling
+    /// a queued host unblocks its gate wait immediately.
     /// </summary>
-    private readonly SemaphoreSlim _dispatchGate = new(MaxConcurrentCollections, MaxConcurrentCollections);
+    private readonly DynamicConcurrencyGate _dispatchGate = new(MaxConcurrentCollections);
 
     public SbomCollectionDispatcher(
         IServiceScopeFactory scopeFactory,
@@ -231,7 +319,7 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
     internal static bool IsCancelError(string? error) =>
         error?.Contains(CancelErrorMarker, StringComparison.OrdinalIgnoreCase) == true;
 
-    public bool TryDispatch(Guid hostId, string hostname, string trigger)
+    public bool TryDispatch(Guid hostId, string hostname, string trigger, SbomCollectOptions? options = null)
     {
         if (!_inFlight.TryAdd(hostId, new ActiveCollection()))
         {
@@ -239,19 +327,23 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
             return false;
         }
 
-        _ = Task.Run(() => RunAsync(hostId, hostname, trigger));
+        _ = Task.Run(() => RunAsync(hostId, hostname, trigger, options));
         return true;
     }
 
-    private async Task RunAsync(Guid hostId, string hostname, string trigger)
+    private async Task RunAsync(Guid hostId, string hostname, string trigger, SbomCollectOptions? options = null)
     {
         var entry = _inFlight.TryGetValue(hostId, out var existing) ? existing : new ActiveCollection();
         // Default budget until the configured timeout is loaded after gate
         // acquisition; only the timeout-catch path can observe this fallback
         // (the timeout CTS is created after the gate, so a cancel landing during
         // the gate wait always carries CancelRequested=1 and takes the other
-        // branch).
-        var dispatcherTimeout = BuildCommandBudget(SecurityAuditSettings.DefaultSbomScanTimeoutMinutes).DispatcherTimeout;
+        // branch). Nullable: null = no wall-clock deadline (unlimited timeout).
+        TimeSpan? dispatcherTimeout = BuildCommandBudget(SecurityAuditSettings.DefaultSbomScanTimeoutMinutes).DispatcherTimeout;
+
+        // Chunked-run id echoed to the agent (--run-id) and stamped on the host row
+        // so per-chunk uploads from different runs never interleave.
+        var runId = options?.RunId ?? Guid.NewGuid();
 
         // Liveness heartbeat: refresh LastSbomCollectAttemptAt while this entry is
         // in flight (queued at the gate OR running) so the age-based reaper never
@@ -266,10 +358,26 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
             // even while it waits for a concurrency slot. The heartbeat keeps this
             // stamp fresh from here until the collection converges.
             await UpdateStatusAsync(hostId, SbomCollectStatuses.Collecting, error: null);
+            await StampRunIdAsync(hostId, runId);
+
+            // Resize the fleet gate from the CURRENT configured concurrency before
+            // queueing, so operator tweaks (raise OR lower) apply without restart.
+            // A transient DB hiccup must never block dispatch: keep the previous limit.
+            try
+            {
+                using var limitScope = _scopeFactory.CreateScope();
+                var limitDb = limitScope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+                var limitSettings = await SecurityAuditService.LoadSettingsAsync(limitDb, CancellationToken.None);
+                _dispatchGate.SetLimit(limitSettings.SbomMaxConcurrentCollections);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Could not load fleet SBOM concurrency for {Hostname}; keeping gate limit {Limit}.", hostname, _dispatchGate.Limit);
+            }
 
             // Queued hosts unblock immediately when canceled (the gate wait is
             // bound to this collection's cancellation token).
-            await _dispatchGate.WaitAsync(entry.Cts.Token);
+            var gateSlot = await _dispatchGate.WaitAsync(entry.Cts.Token);
             try
             {
                 // Refresh the liveness stamp the moment the gate is acquired: the
@@ -304,16 +412,34 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
                     return;
                 }
 
-                // Read the timeout + exclude settings AFTER acquiring the gate so
-                // queued hosts pick up any tweak made while they were waiting. A
-                // transient DB hiccup must never block dispatch: fall back to the
+                // Read the timeout + exclude + chunking settings AFTER acquiring the
+                // gate so queued hosts pick up any tweak made while they were waiting.
+                // A transient DB hiccup must never block dispatch: fall back to the
                 // defaults (the agent keeps its compiled-in excludes).
-                var (configuredMinutes, extraExcludes) = await ReadCollectionExcludesAsync(hostId);
-                var budget = BuildCommandBudget(configuredMinutes, extraExcludes);
+                var collection = await ReadCollectionSettingsAsync(hostId);
+                var (configuredMinutes, extraExcludes, chunkConcurrency, splitUserDirs) = collection;
+
+                // Merge per-dispatch overrides with the persisted settings: an
+                // explicit option wins; otherwise the global setting applies.
+                var effectiveOptions = options is null
+                    ? null
+                    : options with
+                    {
+                        ChunkConcurrency = options.ChunkConcurrency ?? Math.Max(1, chunkConcurrency),
+                        SplitUserDirs = options.SplitUserDirs ?? splitUserDirs,
+                    };
+                var budget = BuildCommandBudget(configuredMinutes, extraExcludes, effectiveOptions, runId);
                 dispatcherTimeout = budget.DispatcherTimeout;
 
-                using var timeoutCts = new CancellationTokenSource(budget.DispatcherTimeout);
-                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, entry.Cts.Token);
+                // No-deadline CTS when the effective budget is unlimited (timeout 0):
+                // the command is then cancelled ONLY by the operator (entry.Cts),
+                // and dead pods are reaped via the PR #36 heartbeat staleness window.
+                using var timeoutCts = budget.DispatcherTimeout is { } deadline
+                    ? new CancellationTokenSource(deadline)
+                    : null;
+                using var linkedCts = timeoutCts is null
+                    ? CancellationTokenSource.CreateLinkedTokenSource(entry.Cts.Token)
+                    : CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, entry.Cts.Token);
                 var result = await _commandExecutor.ExecuteCommandAsync(
                     hostId, entry.JobId, "collect_sbom", budget.Args, linkedCts.Token);
 
@@ -344,7 +470,7 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
             }
             finally
             {
-                _dispatchGate.Release();
+                gateSlot.Dispose();
             }
         }
         catch (OperationCanceledException)
@@ -360,9 +486,11 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
             else
             {
                 _logger.LogWarning("SBOM collection for {Hostname} ({Trigger}) timed out after {Timeout}.",
-                    hostname, trigger, dispatcherTimeout);
+                    hostname, trigger, dispatcherTimeout?.TotalMinutes);
                 await UpdateStatusAsync(hostId, SbomCollectStatuses.Failed,
-                    $"SBOM collection timed out after {dispatcherTimeout.TotalMinutes:0} minutes.", skipIfCancelled: true);
+                    dispatcherTimeout is { } budget
+                        ? $"SBOM collection timed out after {budget.TotalMinutes:0} minutes."
+                        : "SBOM collection was cancelled without an operator cancel flag.", skipIfCancelled: true);
             }
         }
         catch (Exception ex)
@@ -658,18 +786,19 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
     }
 
     /// <summary>
-    /// Loads the configured SBOM scan timeout (minutes) AND the merged
-    /// operator-configured excludes — global
+    /// Loads the configured SBOM scan timeout (minutes, UNCAPPED: 0 = unlimited),
+    /// the fleet per-host chunk concurrency, the user-dir split toggle, AND the
+    /// merged operator-configured excludes — global
     /// <see cref="SecurityAuditSettings.SbomExtraExcludes"/> followed by the
     /// target host's per-host patterns — in one fresh DI scope. Both lists are
     /// defensively re-validated (hand-edited DB rows must never produce a
     /// command syft rejects), deduplicated order-preservingly, and capped at
     /// <see cref="SbomExcludePatternValidator.MaxMergedPatterns"/>. Falls back
-    /// to the default timeout with NO excludes on any read error so a transient
-    /// DB hiccup never blocks dispatch (the agent keeps its compiled-in
-    /// static + /proc/mounts excludes).
+    /// to the default timeout/concurrency with NO excludes on any read error so
+    /// a transient DB hiccup never blocks dispatch (the agent keeps its
+    /// compiled-in static + /proc/mounts excludes).
     /// </summary>
-    private async Task<(int ConfiguredMinutes, IReadOnlyList<string> ExtraExcludes)> ReadCollectionExcludesAsync(Guid hostId)
+    private async Task<(int ConfiguredMinutes, IReadOnlyList<string> ExtraExcludes, int ChunkConcurrency, bool SplitUserDirs)> ReadCollectionSettingsAsync(Guid hostId)
     {
         try
         {
@@ -693,14 +822,43 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
                 .Take(SbomExcludePatternValidator.MaxMergedPatterns)
                 .ToList();
 
-            return (settings.SbomScanTimeoutMinutes, merged);
+            return (
+                settings.SbomScanTimeoutMinutes,
+                merged,
+                Math.Max(1, settings.SbomPerHostChunkConcurrency),
+                settings.SbomSplitUserDirs);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex,
                 "Could not load SBOM timeout/exclude settings for host {HostId}; dispatching with defaults (agent compiled-in excludes only).",
                 hostId);
-            return (SecurityAuditSettings.DefaultSbomScanTimeoutMinutes, Array.Empty<string>());
+            return (SecurityAuditSettings.DefaultSbomScanTimeoutMinutes, Array.Empty<string>(), 1, false);
+        }
+    }
+
+    /// <summary>
+    /// Stamps <c>Host.Agent.LastSbomRunId</c> for a dispatched chunked collection
+    /// (single atomic UPDATE, portable across PostgreSQL and SQLite) so per-chunk
+    /// uploads can be correlated with the run the dispatcher requested. Only
+    /// touches rows still 'Collecting' — terminal rows are never restamped.
+    /// Diagnostics-only: failures are logged, never propagated.
+    /// </summary>
+    private async Task StampRunIdAsync(Guid hostId, Guid runId)
+    {
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            await db.Hosts
+                .Where(h => h.Id == hostId && h.Agent.LastSbomCollectStatus == SbomCollectStatuses.Collecting)
+                .ExecuteUpdateAsync(s => s.SetProperty(
+                    h => h.Agent.LastSbomRunId,
+                    runId));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not stamp SBOM run id {RunId} for host {HostId}.", runId, hostId);
         }
     }
 

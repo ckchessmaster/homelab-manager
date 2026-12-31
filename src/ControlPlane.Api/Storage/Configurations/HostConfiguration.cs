@@ -146,6 +146,66 @@ public class HostConfiguration : IEntityTypeConfiguration<HostEntity>
             a.Property(x => x.LastSbomDynamicExcludesJson)
                 .HasColumnName("agent_sbom_last_dynamic_excludes_json")
                 .HasMaxLength(4096);
+
+            // Per-host scoped auth token (Option A unified agent auth). The raw
+            // token is NEVER persisted — only its SHA-256 hash + display prefix.
+            a.Property(x => x.AgentTokenHash)
+                .HasColumnName("agent_token_hash")
+                .HasMaxLength(128);
+
+            a.Property(x => x.AgentTokenPrefix)
+                .HasColumnName("agent_token_prefix")
+                .HasMaxLength(16);
+
+            a.Property(x => x.AgentTokenIssuedAt)
+                .HasColumnName("agent_token_issued_at");
+
+            a.Property(x => x.AgentTokenRevokedAt)
+                .HasColumnName("agent_token_revoked_at");
+
+            a.Property(x => x.LastWsAuthMode)
+                .HasColumnName("agent_last_ws_auth_mode")
+                .HasMaxLength(32);
+
+            a.Property(x => x.LastHttpAuthMode)
+                .HasColumnName("agent_last_http_auth_mode")
+                .HasMaxLength(32);
+
+            a.Property(x => x.LastHttpUploadStatus)
+                .HasColumnName("agent_last_http_upload_status");
+
+            a.Property(x => x.LastHttpUploadAt)
+                .HasColumnName("agent_last_http_upload_at");
+
+            a.Property(x => x.LastHttpUploadError)
+                .HasColumnName("agent_last_http_upload_error")
+                .HasMaxLength(512);
+
+            a.Property(x => x.AuthMismatchDetected)
+                .HasColumnName("agent_auth_mismatch_detected")
+                .HasDefaultValue(false);
+
+            a.Property(x => x.DefenderTempExclusionStatus)
+                .HasColumnName("agent_defender_temp_exclusion_status")
+                .HasMaxLength(32);
+
+            a.Property(x => x.LastOsInventoryAt)
+                .HasColumnName("agent_last_os_inventory_at");
+
+            a.Property(x => x.LastOsInventorySource)
+                .HasColumnName("agent_last_os_inventory_source")
+                .HasMaxLength(64);
+
+            a.Property(x => x.LastOsInventoryCount)
+                .HasColumnName("agent_last_os_inventory_count")
+                .HasDefaultValue(0);
+
+            a.Property(x => x.LastSbomRunId)
+                .HasColumnName("agent_last_sbom_run_id");
+
+            a.Property(x => x.LastSbomOverallStatus)
+                .HasColumnName("agent_last_sbom_overall_status")
+                .HasMaxLength(32);
         });
 
         builder.Property(h => h.HardwareInventoryJson)

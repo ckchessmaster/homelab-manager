@@ -91,4 +91,99 @@ public class AgentState
     /// successful SBOM upload (JSON string array; null when none reported).
     /// </summary>
     public string? LastSbomDynamicExcludesJson { get; set; }
+
+    // ------------------------------------------------------------------
+    // Per-host scoped auth token (Option A unified agent auth)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Hex SHA-256 hash of the per-host scoped agent token ('cpat_...' prefix).
+    /// The RAW token is never stored, logged, or returned by any endpoint — only
+    /// shown once at issuance time. Null when no token has been issued.
+    /// </summary>
+    public string? AgentTokenHash { get; set; }
+
+    /// <summary>
+    /// Non-secret display prefix of the issued per-host token (e.g. 'cpat_9f2a')
+    /// so operators can correlate which token is active without exposing secrets.
+    /// </summary>
+    public string? AgentTokenPrefix { get; set; }
+
+    public DateTimeOffset? AgentTokenIssuedAt { get; set; }
+
+    /// <summary>
+    /// Set when the per-host token was revoked; revoked tokens never authenticate.
+    /// </summary>
+    public DateTimeOffset? AgentTokenRevokedAt { get; set; }
+
+    /// <summary>
+    /// Auth mode of the most recent WebSocket /agent-hub connection:
+    /// 'HostToken' | 'ApiKey' | 'HostGuidLegacy' | 'Bypass' (null when never connected).
+    /// </summary>
+    public string? LastWsAuthMode { get; set; }
+
+    /// <summary>
+    /// Auth mode of the most recent agent HTTP upload (/sbom, /sbom/chunks, /inventory):
+    /// 'HostToken' | 'ApiKey' | 'HostGuidLegacy' | 'Rejected' | 'Bypass'.
+    /// </summary>
+    public string? LastHttpAuthMode { get; set; }
+
+    /// <summary>
+    /// HTTP status of the most recent agent upload attempt (e.g. 200, 401, 413, 503).
+    /// </summary>
+    public int? LastHttpUploadStatus { get; set; }
+
+    public DateTimeOffset? LastHttpUploadAt { get; set; }
+
+    /// <summary>
+    /// Truncated (secret-free) diagnostic for the most recent rejected/failed upload.
+    /// </summary>
+    public string? LastHttpUploadError { get; set; }
+
+    /// <summary>
+    /// True when the WS session and HTTP upload credentials disagree (e.g. a legacy
+    /// GUID-only WebSocket connection while ApiKey is configured → HTTP 401 uploads).
+    /// Surfaces the WIN-TITA-SERVER failure mode in the UI and MCP health alerts.
+    /// </summary>
+    public bool AuthMismatchDetected { get; set; }
+
+    /// <summary>
+    /// Read-only telemetry of whether the dedicated agent temp dir is excluded from
+    /// Microsoft Defender scans: 'Present' | 'Absent' | 'Unknown' | 'NotApplicable'.
+    /// Defender real-time protection always stays ENABLED; this only observes the
+    /// opt-in temp-dir exclusion.
+    /// </summary>
+    public string? DefenderTempExclusionStatus { get; set; }
+
+    // ------------------------------------------------------------------
+    // Tier 1 fast OS inventory + Tier 2 chunked SBOM rollup
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Timestamp of the most recent Tier 1 fast native OS inventory upload
+    /// (null when never collected).
+    /// </summary>
+    public DateTimeOffset? LastOsInventoryAt { get; set; }
+
+    /// <summary>
+    /// Inventory sources reported on the last upload (e.g. 'registry+winget', 'dpkg', 'rpm', 'apk').
+    /// </summary>
+    public string? LastOsInventorySource { get; set; }
+
+    /// <summary>
+    /// Number of installed packages in the most recent Tier 1 inventory upload.
+    /// </summary>
+    public int LastOsInventoryCount { get; set; }
+
+    /// <summary>
+    /// Run id (GUID) of the most recent chunked SBOM collection, echoed by the agent
+    /// on every per-chunk upload so chunks from different runs never interleave.
+    /// </summary>
+    public Guid? LastSbomRunId { get; set; }
+
+    /// <summary>
+    /// Overall rollup of the most recent chunked SBOM run:
+    /// 'Collecting' | 'Completed' | 'Partial' | 'Failed' | 'Cancelled' (null when never run).
+    /// </summary>
+    public string? LastSbomOverallStatus { get; set; }
 }

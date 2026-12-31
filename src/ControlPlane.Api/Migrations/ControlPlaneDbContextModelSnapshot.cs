@@ -646,6 +646,66 @@ namespace ControlPlane.Api.Migrations
                     b.ToTable("hosts", "controlplane");
                 });
 
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.HostOsInventory", b =>
+                {
+                    b.Property<Guid>("HostId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("host_id");
+
+                    b.Property<DateTimeOffset>("CollectedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("collected_at");
+
+                    b.Property<string>("OsCodename")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("os_codename");
+
+                    b.Property<string>("OsDistro")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("os_distro");
+
+                    b.Property<string>("OsVersion")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("os_version");
+
+                    b.Property<int>("PackageCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("package_count");
+
+                    b.Property<byte[]>("PayloadGzip")
+                        .IsRequired()
+                        .HasColumnType("bytea")
+                        .HasColumnName("payload_gzip");
+
+                    b.Property<DateTimeOffset>("ReceivedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("received_at");
+
+                    b.Property<string>("Sha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("sha256");
+
+                    b.Property<string>("SourcesJson")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)")
+                        .HasColumnName("sources_json");
+
+                    b.Property<string>("WarningsJson")
+                        .HasColumnType("text")
+                        .HasColumnName("warnings_json");
+
+                    b.HasKey("HostId")
+                        .HasName("pk_host_os_inventory");
+
+                    b.ToTable("host_os_inventory", "controlplane");
+                });
+
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.HostSbom", b =>
                 {
                     b.Property<Guid>("HostId")
@@ -694,6 +754,119 @@ namespace ControlPlane.Api.Migrations
                         .HasName("pk_host_sboms");
 
                     b.ToTable("host_sboms", "controlplane");
+                });
+
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.HostSbomChunk", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<string>("ChunkId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("chunk_id");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("completed_at");
+
+                    b.Property<int>("ComponentCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("component_count");
+
+                    b.Property<long>("CompressedBytes")
+                        .HasColumnType("bigint")
+                        .HasColumnName("compressed_bytes");
+
+                    b.Property<byte[]>("ContentGzip")
+                        .HasColumnType("bytea")
+                        .HasColumnName("content_gzip");
+
+                    b.Property<string>("DefenderExclusionStatus")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("defender_exclusion_status");
+
+                    b.Property<long>("DurationMs")
+                        .HasColumnType("bigint")
+                        .HasColumnName("duration_ms");
+
+                    b.Property<string>("DynamicExcludesJson")
+                        .HasColumnType("text")
+                        .HasColumnName("dynamic_excludes_json");
+
+                    b.Property<string>("ErrorSummary")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)")
+                        .HasColumnName("error_summary");
+
+                    b.Property<Guid>("HostId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("host_id");
+
+                    b.Property<bool>("IsLatestForChunk")
+                        .HasColumnType("boolean")
+                        .HasColumnName("is_latest_for_chunk");
+
+                    b.Property<string>("RootPath")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)")
+                        .HasColumnName("root_path");
+
+                    b.Property<Guid>("RunId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("run_id");
+
+                    b.Property<string>("SampleWarningsJson")
+                        .HasColumnType("text")
+                        .HasColumnName("sample_warnings_json");
+
+                    b.Property<string>("Sha256")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("sha256");
+
+                    b.Property<int>("SkippedPathsCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("skipped_paths_count");
+
+                    b.Property<DateTimeOffset?>("StartedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("started_at");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("status");
+
+                    b.Property<string>("SyftVersion")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("syft_version");
+
+                    b.Property<long>("UncompressedBytes")
+                        .HasColumnType("bigint")
+                        .HasColumnName("uncompressed_bytes");
+
+                    b.Property<int>("WarningCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("warning_count");
+
+                    b.HasKey("Id")
+                        .HasName("pk_host_sbom_chunks");
+
+                    b.HasIndex("HostId", "ChunkId")
+                        .HasDatabaseName("ix_host_sbom_chunks_host_id_chunk_id");
+
+                    b.HasIndex("HostId", "RunId")
+                        .HasDatabaseName("ix_host_sbom_chunks_host_id_run_id");
+
+                    b.ToTable("host_sbom_chunks", "controlplane");
                 });
 
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.NetworkDriftFinding", b =>
@@ -1346,9 +1519,71 @@ namespace ControlPlane.Api.Migrations
                                 .HasColumnType("uuid")
                                 .HasColumnName("id");
 
+                            b1.Property<string>("AgentTokenHash")
+                                .HasMaxLength(128)
+                                .HasColumnType("character varying(128)")
+                                .HasColumnName("agent_token_hash");
+
+                            b1.Property<DateTimeOffset?>("AgentTokenIssuedAt")
+                                .HasColumnType("timestamp with time zone")
+                                .HasColumnName("agent_token_issued_at");
+
+                            b1.Property<string>("AgentTokenPrefix")
+                                .HasMaxLength(16)
+                                .HasColumnType("character varying(16)")
+                                .HasColumnName("agent_token_prefix");
+
+                            b1.Property<DateTimeOffset?>("AgentTokenRevokedAt")
+                                .HasColumnType("timestamp with time zone")
+                                .HasColumnName("agent_token_revoked_at");
+
+                            b1.Property<bool>("AuthMismatchDetected")
+                                .ValueGeneratedOnAdd()
+                                .HasColumnType("boolean")
+                                .HasDefaultValue(false)
+                                .HasColumnName("agent_auth_mismatch_detected");
+
+                            b1.Property<string>("DefenderTempExclusionStatus")
+                                .HasMaxLength(32)
+                                .HasColumnType("character varying(32)")
+                                .HasColumnName("agent_defender_temp_exclusion_status");
+
                             b1.Property<bool>("Installed")
                                 .HasColumnType("boolean")
                                 .HasColumnName("agent_installed");
+
+                            b1.Property<string>("LastHttpAuthMode")
+                                .HasMaxLength(32)
+                                .HasColumnType("character varying(32)")
+                                .HasColumnName("agent_last_http_auth_mode");
+
+                            b1.Property<DateTimeOffset?>("LastHttpUploadAt")
+                                .HasColumnType("timestamp with time zone")
+                                .HasColumnName("agent_last_http_upload_at");
+
+                            b1.Property<string>("LastHttpUploadError")
+                                .HasMaxLength(512)
+                                .HasColumnType("character varying(512)")
+                                .HasColumnName("agent_last_http_upload_error");
+
+                            b1.Property<int?>("LastHttpUploadStatus")
+                                .HasColumnType("integer")
+                                .HasColumnName("agent_last_http_upload_status");
+
+                            b1.Property<DateTimeOffset?>("LastOsInventoryAt")
+                                .HasColumnType("timestamp with time zone")
+                                .HasColumnName("agent_last_os_inventory_at");
+
+                            b1.Property<int>("LastOsInventoryCount")
+                                .ValueGeneratedOnAdd()
+                                .HasColumnType("integer")
+                                .HasDefaultValue(0)
+                                .HasColumnName("agent_last_os_inventory_count");
+
+                            b1.Property<string>("LastOsInventorySource")
+                                .HasMaxLength(64)
+                                .HasColumnType("character varying(64)")
+                                .HasColumnName("agent_last_os_inventory_source");
 
                             b1.Property<DateTimeOffset?>("LastSbomCollectAttemptAt")
                                 .HasColumnType("timestamp with time zone")
@@ -1369,6 +1604,15 @@ namespace ControlPlane.Api.Migrations
                                 .HasColumnType("character varying(4096)")
                                 .HasColumnName("agent_sbom_last_dynamic_excludes_json");
 
+                            b1.Property<string>("LastSbomOverallStatus")
+                                .HasMaxLength(32)
+                                .HasColumnType("character varying(32)")
+                                .HasColumnName("agent_last_sbom_overall_status");
+
+                            b1.Property<Guid?>("LastSbomRunId")
+                                .HasColumnType("uuid")
+                                .HasColumnName("agent_last_sbom_run_id");
+
                             b1.Property<DateTimeOffset?>("LastSbomUploadedAt")
                                 .HasColumnType("timestamp with time zone")
                                 .HasColumnName("agent_sbom_last_uploaded_at");
@@ -1380,6 +1624,11 @@ namespace ControlPlane.Api.Migrations
                             b1.Property<DateTimeOffset?>("LastSeenAt")
                                 .HasColumnType("timestamp with time zone")
                                 .HasColumnName("agent_last_seen_at");
+
+                            b1.Property<string>("LastWsAuthMode")
+                                .HasMaxLength(32)
+                                .HasColumnType("character varying(32)")
+                                .HasColumnName("agent_last_ws_auth_mode");
 
                             b1.Property<string>("OsCodename")
                                 .HasMaxLength(50)
@@ -1554,6 +1803,18 @@ namespace ControlPlane.Api.Migrations
                     b.Navigation("Proxmox");
                 });
 
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.HostOsInventory", b =>
+                {
+                    b.HasOne("ControlPlane.Api.Storage.Entities.Host", "Host")
+                        .WithOne()
+                        .HasForeignKey("ControlPlane.Api.Storage.Entities.HostOsInventory", "HostId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_host_os_inventory_hosts_host_id");
+
+                    b.Navigation("Host");
+                });
+
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.HostSbom", b =>
                 {
                     b.HasOne("ControlPlane.Api.Storage.Entities.Host", "Host")
@@ -1562,6 +1823,18 @@ namespace ControlPlane.Api.Migrations
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired()
                         .HasConstraintName("fk_host_sboms_hosts_host_id");
+
+                    b.Navigation("Host");
+                });
+
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.HostSbomChunk", b =>
+                {
+                    b.HasOne("ControlPlane.Api.Storage.Entities.Host", "Host")
+                        .WithMany()
+                        .HasForeignKey("HostId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_host_sbom_chunks_hosts_host_id");
 
                     b.Navigation("Host");
                 });

@@ -10,7 +10,20 @@ public enum McpWriteGate
 {
     None,
     Cloudflare,
-    Authentik
+    Authentik,
+
+    /// <summary>
+    /// Gated-write SBOM tools (trigger_host_sbom_collection). Default-deny via
+    /// ControlPlane:Mcp:AllowSbomWrites=false.
+    /// </summary>
+    Sbom,
+
+    /// <summary>
+    /// Gated-write host auth tools (rotate_host_auth_token). Default-deny via
+    /// ControlPlane:Mcp:AllowHostAuthWrites=false. MCP output NEVER contains the
+    /// raw token — only the prefix hint and remediation guidance.
+    /// </summary>
+    HostAuth
 }
 
 public record McpAuthorizationDecision(bool Allowed, string? Reason = null);
@@ -129,6 +142,18 @@ public class McpToolAuthorizationFilter
         {
             return new McpAuthorizationDecision(false,
                 "Authentik write MCP tools are disabled (set ControlPlane:Mcp:AllowAuthentikWrites=true to enable).");
+        }
+
+        if (writeGate == McpWriteGate.Sbom && !opts.AllowSbomWrites)
+        {
+            return new McpAuthorizationDecision(false,
+                "SBOM write MCP tools are disabled (set ControlPlane:Mcp:AllowSbomWrites=true to enable).");
+        }
+
+        if (writeGate == McpWriteGate.HostAuth && !opts.AllowHostAuthWrites)
+        {
+            return new McpAuthorizationDecision(false,
+                "Host auth write MCP tools are disabled (set ControlPlane:Mcp:AllowHostAuthWrites=true to enable).");
         }
 
         return new McpAuthorizationDecision(true);

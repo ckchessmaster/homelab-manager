@@ -116,6 +116,17 @@ The workspace is pre-configured via `.agents/mcp_config.json`:
 | `trigger_security_scan` | Security | Triggers an on-demand security audit scan across hosts, Kubernetes workloads/images, Helm releases, and OPNsense appliances (`scope`: `all`, `hosts`, `kubernetes`, `appliances`, `sbom`, `misconfigs`). |
 | `update_vulnerability_status` | Security | Updates a security finding's lifecycle status (`Ignored` with an optional recorded `reason`, `Resolved`, or `Open`) for triage and snoozing. |
 
+### Host SBOM Chunks, Auth Health & Fast OS Inventory (Chunked SBOM v1)
+Read tools require `Viewer` and the dedicated write gates default to **deny**: `trigger_host_sbom_collection` additionally requires `Operator` **and** `ControlPlane:Mcp:AllowSbomWrites=true`; `rotate_host_auth_token` additionally requires `Admin` **and** `ControlPlane:Mcp:AllowHostAuthWrites=true`. All write actions are audited with `InitiatedBy = "AI Agent via MCP"`.
+
+| Tool Name | Category | Description |
+| :--- | :--- | :--- |
+| `get_host_sbom_chunks` | Security (read) | Per-chunk telemetry for a host's chunked syft SBOM collection (`hostId`/`hostname`, optional `runId`, `includeWarnings`): overall rollup (`Completed`/`Partial`/`Failed`), and every chunk's root path, status, duration, compressed/uncompressed bytes, component count, skipped paths (reparse points/junctions/broken symlinks/OneDrive placeholders), bounded warning samples (e.g. `Access is denied`), and error summaries — no silent coverage drops. |
+| `get_host_auth_health` | Security (read) | WS vs. HTTP agent auth-mode telemetry (unified Option A auth): per-host `wsAuthMode`/`httpAuthMode` (`HostToken`, `ApiKey`, `HostGuidLegacy`, `Bypass`, `Rejected`), `authMismatchDetected` (legacy GUID WebSocket + HTTP 401 uploads), token prefix hint, last upload status/error, and remediation guidance. **Never** returns token hashes or raw tokens. Omit `hostId`/`hostname` for a fleet summary; `onlyMismatched` filters. |
+| `get_host_os_inventory` | Security (read) | Tier 1 fast native OS installed-software inventory (Windows Registry + winget, Linux `dpkg`/`rpm`/`apk`): `lastInventoryAt`, sources, package count, OS distro/version, staleness (>24h), warnings, and an optional filtered/paginated package list (`search`, `source`, `limit`, `includePackages`). |
+| `trigger_host_sbom_collection` | Security (gated write) | Dispatches an agent-side chunked SBOM collection for one host with optional `roots[]`, `chunkIds[]` (targeted retries), `perChunkTimeoutMinutes` (`0` = unlimited, uncapped), `chunkConcurrency`, `splitUserDirs`, and `includeTier1Inventory`. Requires a live agent WebSocket session. Audited as `AI Agent via MCP`; gated by `ControlPlane:Mcp:AllowSbomWrites` (default `false`). |
+| `rotate_host_auth_token` | Security (gated write, Admin) | Mints a fresh per-host scoped agent token (`cpat_...`). **The raw token is NEVER returned over MCP** — only the non-secret `tokenPrefix`, `issuedAt`, and remediation steps pointing at the authenticated Admin UI rotation modal or server-side SSH/WinRM re-adoption. Audited as `AI Agent via MCP`; gated by `ControlPlane:Mcp:AllowHostAuthWrites` (default `false`). |
+
 ### Identity & SSO (Authentik)
 Read/audit tools require `Viewer`; `authentik_sync_now` requires `Operator`. The two gated-write tools additionally require `Operator` **and** `ControlPlane:Mcp:AllowAuthentikWrites=true` (separate from `AllowCloudflareWrites`, default `false`). All write actions are audited with `InitiatedBy = "AI Agent via MCP"`.
 

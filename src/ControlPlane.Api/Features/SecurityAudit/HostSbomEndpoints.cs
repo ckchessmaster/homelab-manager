@@ -50,6 +50,12 @@ public static class HostSbomEndpoints
     private static readonly TimeSpan UploadThrottleWait = TimeSpan.FromSeconds(60);
 
     /// <summary>
+    /// camelCase (web) JSON options for the chunk-upload 'metadata' part: unknown
+    /// agent fields are ignored so older/newer agents stay wire-compatible.
+    /// </summary>
+    internal static readonly JsonSerializerOptions ChunkMetadataJsonOptions = new(JsonSerializerDefaults.Web);
+
+    /// <summary>
     /// Diagnostic returned when the uploaded payload lacks gzip framing. The agent
     /// sends Content-Type: application/gzip with gzip magic bytes (0x1f 0x8b); the
     /// message must not claim a Content-Encoding check (the endpoint validates magic
@@ -60,14 +66,13 @@ public static class HostSbomEndpoints
 
     public static IEndpointRouteBuilder MapHostSbomEndpoints(this IEndpointRouteBuilder app)
     {
-        // --- Agent SBOM upload (node-token authenticated, outside the JWT group) ---
+        // --- Agent SBOM upload (unified agent auth, outside the JWT group) ---
         app.MapPost("/api/v1/agents/{hostId:guid}/sbom", async (
             HttpContext http,
             Guid hostId,
             ControlPlaneDbContext db,
             IOptions<SecurityAuditOptions> options,
-            IOptionsMonitor<ApiKeyAuthenticationOptions> apiKeyOptions,
-            ILoggerFactory loggerFactory,
+            AgentAuthenticationService agentAuth,
             CancellationToken ct) =>
         {
             var host = await db.Hosts.FirstOrDefaultAsync(h => h.Id == hostId, ct);
@@ -76,20 +81,20 @@ public static class HostSbomEndpoints
                 return Results.NotFound(new { message = $"Host '{hostId}' not found." });
             }
 
-            if (!IsAgentAuthorized(http, host, apiKeyOptions))
+            // Unified agent auth (Option A): per-host scoped token OR shared ApiKey
+            // (constant-time); legacy host-GUID credentials accepted ONLY in keyless
+            // mode. Rejections persist the auth-mode telemetry (LastHttpAuthMode,
+            // LastHttpUploadStatus=401, AuthMismatchDetected) so the WIN-TITA-SERVER
+            // failure mode (WS accepts the GUID, HTTP 401s) is visible in the UI and
+            // MCP health alerts. Never log token/key VALUES.
+            var auth = await agentAuth.AuthenticateUploadAsync(db, http, host, ct);
+            if (!auth.Authorized)
             {
-                // Structured diagnostic for stale node tokens (the WIN-TITA-SERVER
-                // failure mode: a host adopted before ApiKey was configured dials the
-                // WebSocket hub with its host GUID, appears online, accepts collect_sbom
-                // commands, then fails here with 401). Never log token/key VALUES.
-                var logger = loggerFactory.CreateLogger("ControlPlane.Api.Features.SecurityAudit.HostSbomEndpoints");
-                logger.LogWarning(
-                    "Rejected SBOM upload for host {Hostname} ({HostId}) with HTTP 401: {Reason}. If this host was adopted before ApiKey was configured, re-adopt it or re-run the agent installer with the current API key.",
-                    host.Hostname, host.Id, GetAuthFailureReason(http, apiKeyOptions));
+                await PersistAuthDiagnosticAsync(db, ct);
                 return Results.Json(
                     new
                     {
-                        message = "Unauthorized: stale or invalid node token. Re-adopt this host or re-run the agent installer with the current API key."
+                        message = "Unauthorized: stale or invalid node token. Rotate the per-host token (Admin → host → Auth → Rotate Token) or re-adopt the host."
                     },
                     statusCode: StatusCodes.Status401Unauthorized);
             }
@@ -217,12 +222,357 @@ public static class HostSbomEndpoints
             }
         });
 
+        // --- Agent per-chunk SBOM upload (unified agent auth, UploadThrottle-guarded) ---
+        // Multipart/form-data: 'metadata' JSON part + optional gzipped 'sbom' part
+        // (required when status == Completed). Each chunk persists IMMEDIATELY as it
+        // finishes, so a crash/timeout in chunk N never discards chunks 1..N-1. When
+        // the agent marks the run finalized, the deterministic CycloneDX merger
+        // combines the latest successful chunk payloads into HostSbom.
+        app.MapPost("/api/v1/agents/{hostId:guid}/sbom/chunks", async (
+            HttpContext http,
+            Guid hostId,
+            ControlPlaneDbContext db,
+            IOptions<SecurityAuditOptions> options,
+            AgentAuthenticationService agentAuth,
+            CancellationToken ct) =>
+        {
+            var host = await db.Hosts.FirstOrDefaultAsync(h => h.Id == hostId, ct);
+            if (host is null)
+            {
+                return Results.NotFound(new { message = $"Host '{hostId}' not found." });
+            }
+
+            var auth = await agentAuth.AuthenticateUploadAsync(db, http, host, ct);
+            if (!auth.Authorized)
+            {
+                await PersistAuthDiagnosticAsync(db, ct);
+                return Results.Json(
+                    new { message = "Unauthorized: stale or invalid node token. Rotate the per-host token or re-adopt the host." },
+                    statusCode: StatusCodes.Status401Unauthorized);
+            }
+
+            if (!await UploadThrottle.WaitAsync(UploadThrottleWait, ct))
+            {
+                return Results.Json(
+                    new { message = "Too many concurrent SBOM chunk uploads in progress; retry shortly." },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+
+            try
+            {
+                var maxCompressed = Math.Max(1024, options.Value.MaxSbomUploadBytes);
+                var maxUncompressed = Math.Max(maxCompressed, options.Value.MaxSbomUncompressedBytes);
+
+                IFormCollection form;
+                try
+                {
+                    form = await http.Request.ReadFormAsync(ct);
+                }
+                catch (InvalidDataException)
+                {
+                    return Results.Json(
+                        new { message = $"SBOM chunk upload exceeds the server request-size limit." },
+                        statusCode: StatusCodes.Status413PayloadTooLarge);
+                }
+
+                var metadataJson = form["metadata"].ToString();
+                if (string.IsNullOrWhiteSpace(metadataJson) || metadataJson.Length > 64 * 1024)
+                {
+                    return Results.BadRequest(new { message = "Missing or oversized 'metadata' JSON part." });
+                }
+
+                SbomChunkUploadMetadata? metadata;
+                try
+                {
+                    metadata = JsonSerializer.Deserialize<SbomChunkUploadMetadata>(metadataJson, ChunkMetadataJsonOptions);
+                }
+                catch (JsonException)
+                {
+                    return Results.BadRequest(new { message = "'metadata' part is not valid JSON." });
+                }
+
+                if (metadata is null ||
+                    string.IsNullOrWhiteSpace(metadata.ChunkId) ||
+                    metadata.ChunkId.Length > 128 ||
+                    !SbomChunkStatuses.All.Contains(metadata.Status, StringComparer.Ordinal))
+                {
+                    return Results.BadRequest(new { message = "'metadata' part is missing required fields or carries an unknown status." });
+                }
+
+                var runId = metadata.RunId ?? host.Agent.LastSbomRunId ?? Guid.Empty;
+                if (runId == Guid.Empty)
+                {
+                    runId = Guid.NewGuid();
+                }
+
+                var now = DateTimeOffset.UtcNow;
+                var rootPath = (metadata.RootPath ?? string.Empty).Length > 512
+                    ? (metadata.RootPath ?? string.Empty)[..512]
+                    : metadata.RootPath ?? string.Empty;
+
+                // --- Optional gzipped CycloneDX payload (required when Completed) ---
+                byte[]? gzip = null;
+                int componentCount = 0;
+                long uncompressedBytes = 0;
+                var sbomPart = form.Files.FirstOrDefault(f => string.Equals(f.Name, "sbom", StringComparison.OrdinalIgnoreCase));
+                if (sbomPart is not null && sbomPart.Length > 0)
+                {
+                    if (sbomPart.Length > maxCompressed)
+                    {
+                        return Results.Json(
+                            new { message = $"SBOM chunk payload exceeds the {maxCompressed} byte compressed cap." },
+                            statusCode: StatusCodes.Status413PayloadTooLarge);
+                    }
+
+                    using var ms = new MemoryStream((int)sbomPart.Length);
+                    await sbomPart.CopyToAsync(ms, ct);
+                    gzip = ms.ToArray();
+
+                    if (gzip.Length < 2 || gzip[0] != 0x1f || gzip[1] != 0x8b)
+                    {
+                        return Results.BadRequest(new { message = NotGzipMessage });
+                    }
+
+                    try
+                    {
+                        (componentCount, uncompressedBytes) = DecompressValidateAndCount(gzip, maxUncompressed);
+                    }
+                    catch (InvalidDataException ex)
+                    {
+                        return Results.BadRequest(new { message = ex.Message });
+                    }
+                }
+                else if (string.Equals(metadata.Status, SbomChunkStatuses.Completed, StringComparison.Ordinal))
+                {
+                    return Results.BadRequest(new
+                    {
+                        message = "Chunk status 'Completed' requires the gzipped 'sbom' part."
+                    });
+                }
+
+                // --- Upsert the chunk row for (HostId, RunId, ChunkId) ---
+                var chunk = await db.HostSbomChunks.FirstOrDefaultAsync(
+                    c => c.HostId == hostId && c.RunId == runId && c.ChunkId == metadata.ChunkId, ct);
+                var isNewChunk = chunk is null;
+                chunk ??= new HostSbomChunk { HostId = hostId, RunId = runId, ChunkId = metadata.ChunkId };
+
+                chunk.RootPath = rootPath;
+                chunk.Status = metadata.Status;
+                chunk.StartedAt = metadata.StartedAt;
+                chunk.CompletedAt = metadata.CompletedAt;
+                chunk.DurationMs = Math.Max(0, metadata.DurationMs);
+                chunk.CompressedBytes = gzip?.Length ?? Math.Max(0, metadata.CompressedBytes);
+                chunk.UncompressedBytes = gzip is not null ? uncompressedBytes : Math.Max(0, metadata.UncompressedBytes);
+                chunk.ComponentCount = Math.Max(0, metadata.ComponentCount is > 0 ? metadata.ComponentCount.Value : componentCount);
+                chunk.SkippedPathsCount = Math.Max(0, metadata.SkippedPathsCount);
+                chunk.WarningCount = Math.Max(0, metadata.WarningCount);
+                chunk.SampleWarningsJson = SerializeSampleWarnings(metadata.SampleWarnings);
+                chunk.ErrorSummary = TruncateText(metadata.ErrorSummary, 512);
+                chunk.SyftVersion = TruncateText(metadata.SyftVersion, 64);
+                chunk.DynamicExcludesJson = NormalizeDynamicExcludes(metadata.DynamicExcludes);
+                chunk.DefenderExclusionStatus = NormalizeDefenderStatus(metadata.DefenderExclusionStatus);
+
+                if (gzip is not null)
+                {
+                    chunk.ContentGzip = gzip;
+                    chunk.Sha256 = Convert.ToHexString(SHA256.HashData(gzip)).ToLowerInvariant();
+                }
+
+                var markLatest = string.Equals(metadata.Status, SbomChunkStatuses.Completed, StringComparison.Ordinal) && gzip is not null;
+                if (markLatest)
+                {
+                    // Exactly one completed row per (HostId, ChunkId) participates in merges.
+                    var superseded = await db.HostSbomChunks
+                        .Where(c => c.HostId == hostId && c.ChunkId == metadata.ChunkId && c.Id != chunk.Id && c.IsLatestForChunk)
+                        .ToListAsync(ct);
+                    foreach (var old in superseded)
+                    {
+                        old.IsLatestForChunk = false;
+                    }
+
+                    chunk.IsLatestForChunk = true;
+                }
+
+                if (isNewChunk)
+                {
+                    db.HostSbomChunks.Add(chunk);
+                }
+
+                // --- Host-level telemetry (keeps the PR #36 reaper happy during
+                // long multi-chunk runs: every chunk upload refreshes the liveness stamp) ---
+                host.Agent.LastSbomCollectAttemptAt = now;
+                host.Agent.LastSbomRunId = runId;
+                host.Agent.LastHttpUploadStatus = 200;
+                host.Agent.LastHttpUploadAt = now;
+                host.Agent.LastHttpUploadError = null;
+                if (!string.IsNullOrWhiteSpace(chunk.DefenderExclusionStatus))
+                {
+                    host.Agent.DefenderTempExclusionStatus = chunk.DefenderExclusionStatus;
+                }
+
+                if (metadata.DynamicExcludes is { Count: > 0 } &&
+                    SbomExcludePatternValidator.SerializePatterns(
+                        SbomExcludePatternValidator.Validate(metadata.DynamicExcludes).Normalized) is { } serializedDynamic &&
+                    serializedDynamic.Length <= 4096)
+                {
+                    host.Agent.LastSbomDynamicExcludesJson = serializedDynamic;
+                }
+
+                await db.SaveChangesAsync(ct);
+
+                // --- Finalize: deterministic server-side merge into HostSbom ---
+                string? overallStatus = null;
+                var merged = false;
+                if (metadata.Finalize == true)
+                {
+                    var mergeOutcome = await MergeRunChunksAsync(host, db, runId, metadata.ExpectedChunks, options.Value, ct);
+                    overallStatus = mergeOutcome.OverallStatus;
+                    merged = mergeOutcome.Merged;
+
+                    host.Agent.LastSbomOverallStatus = overallStatus;
+                    host.Agent.LastSbomCollectStatus = overallStatus == SbomOverallStatuses.Failed
+                        ? SbomCollectStatuses.Failed
+                        : SbomCollectStatuses.Succeeded;
+                    host.Agent.LastSbomCollectError = overallStatus == SbomOverallStatuses.Failed
+                        ? TruncateText(mergeOutcome.ErrorSummary, 512)
+                        : null;
+                    if (overallStatus != SbomOverallStatuses.Failed)
+                    {
+                        host.Agent.LastSbomUploadedAt = now;
+                        if (mergeOutcome.SyftVersion is not null)
+                        {
+                            host.Agent.SyftVersion = mergeOutcome.SyftVersion;
+                        }
+                    }
+
+                    await db.SaveChangesAsync(ct);
+                }
+
+                return Results.Ok(new SbomChunkUploadAcceptedResponse(
+                    Received: true,
+                    ChunkId: metadata.ChunkId,
+                    RunId: runId,
+                    OverallStatus: overallStatus,
+                    Merged: merged,
+                    PackageCount: gzip is not null ? componentCount : null));
+            }
+            finally
+            {
+                UploadThrottle.Release();
+            }
+        });
+
         // --- Viewer: per-host SBOM status ---
         var viewerGroup = app.MapGroup("/api/v1/security")
             .RequireAuthorization(AuthConstants.RequireViewer);
 
         // --- Viewer: compiled-in default syft exclude lists ---
         viewerGroup.MapGet("/sboms/defaults", () => Results.Ok(SbomDefaultExcludes.ToDto()));
+
+        // --- Viewer: per-chunk telemetry for one host's latest (or requested) run ---
+        viewerGroup.MapGet("/sboms/{hostId:guid}/chunks", async (
+            Guid hostId,
+            Guid? runId,
+            ControlPlaneDbContext db,
+            CancellationToken ct) =>
+        {
+            var host = await db.Hosts
+                .AsNoTracking()
+                .Where(h => h.Id == hostId)
+                .Select(h => new { h.Id, h.Hostname, h.Agent.LastSbomRunId, h.Agent.LastSbomOverallStatus, h.Agent.DefenderTempExclusionStatus })
+                .FirstOrDefaultAsync(ct);
+
+            if (host is null)
+            {
+                return Results.NotFound(new { message = $"Host '{hostId}' not found." });
+            }
+
+            // Resolve the target run: explicit ?runId= wins, then the stamped
+            // LastSbomRunId, then the most recent run present in the chunk table.
+            Guid? targetRunId = runId;
+            if (targetRunId is null)
+            {
+                targetRunId = host.LastSbomRunId;
+            }
+
+            if (targetRunId is null)
+            {
+                targetRunId = await db.HostSbomChunks
+                    .AsNoTracking()
+                    .Where(c => c.HostId == hostId)
+                    .OrderByDescending(c => c.CompletedAt ?? c.StartedAt ?? DateTimeOffset.MinValue)
+                    .Select(c => (Guid?)c.RunId)
+                    .FirstOrDefaultAsync(ct);
+            }
+
+            var query = db.HostSbomChunks.AsNoTracking().Where(c => c.HostId == hostId);
+            if (targetRunId is not null)
+            {
+                var filteredRun = targetRunId.Value;
+                query = query.Where(c => c.RunId == filteredRun);
+            }
+
+            var chunks = await query
+                .OrderBy(c => c.ChunkId)
+                .Select(c => new
+                {
+                    c.Id,
+                    c.RunId,
+                    c.ChunkId,
+                    c.RootPath,
+                    c.Status,
+                    c.StartedAt,
+                    c.CompletedAt,
+                    c.DurationMs,
+                    c.CompressedBytes,
+                    c.UncompressedBytes,
+                    c.ComponentCount,
+                    c.SkippedPathsCount,
+                    c.WarningCount,
+                    c.SampleWarningsJson,
+                    c.ErrorSummary,
+                    c.SyftVersion,
+                    c.IsLatestForChunk,
+                    c.DefenderExclusionStatus
+                })
+                .ToListAsync(ct);
+
+            var completed = chunks.Count(c => string.Equals(c.Status, SbomChunkStatuses.Completed, StringComparison.Ordinal));
+            var failed = chunks.Count(c =>
+                string.Equals(c.Status, SbomChunkStatuses.Failed, StringComparison.Ordinal) ||
+                string.Equals(c.Status, SbomChunkStatuses.TimedOut, StringComparison.Ordinal));
+
+            var dtos = chunks.Select(c => new HostSbomChunkDto(
+                Id: c.Id,
+                ChunkId: c.ChunkId,
+                RootPath: c.RootPath,
+                Status: c.Status,
+                StartedAt: c.StartedAt,
+                CompletedAt: c.CompletedAt,
+                DurationMs: c.DurationMs,
+                CompressedBytes: c.CompressedBytes,
+                UncompressedBytes: c.UncompressedBytes,
+                ComponentCount: c.ComponentCount,
+                SkippedPathsCount: c.SkippedPathsCount,
+                WarningCount: c.WarningCount,
+                SampleWarnings: DeserializeSampleWarnings(c.SampleWarningsJson),
+                ErrorSummary: c.ErrorSummary,
+                SyftVersion: c.SyftVersion,
+                IsLatestForChunk: c.IsLatestForChunk,
+                DefenderExclusionStatus: c.DefenderExclusionStatus,
+                RunId: c.RunId)).ToList();
+
+            return Results.Ok(new HostSbomChunksDto(
+                HostId: host.Id,
+                Hostname: host.Hostname,
+                RunId: targetRunId,
+                OverallStatus: host.LastSbomOverallStatus ?? ComputeOverallStatus(completed, failed, chunks.Count),
+                ChunksCompleted: completed,
+                ChunksFailed: failed,
+                ChunksTotal: chunks.Count,
+                DefenderTempExclusionStatus: host.DefenderTempExclusionStatus,
+                Chunks: dtos));
+        });
 
         viewerGroup.MapGet("/sboms", async (ControlPlaneDbContext db, CancellationToken ct) =>
         {
@@ -242,7 +592,16 @@ public static class HostSbomEndpoints
                     h.Agent.LastSbomCollectStatus,
                     h.Agent.LastSbomCollectError,
                     h.Agent.SbomExcludePatternsJson,
-                    h.Agent.LastSbomDynamicExcludesJson
+                    h.Agent.LastSbomDynamicExcludesJson,
+                    h.Agent.LastSbomRunId,
+                    h.Agent.LastSbomOverallStatus,
+                    h.Agent.LastWsAuthMode,
+                    h.Agent.LastHttpAuthMode,
+                    h.Agent.AuthMismatchDetected,
+                    h.Agent.LastHttpUploadStatus,
+                    h.Agent.DefenderTempExclusionStatus,
+                    h.Agent.LastOsInventoryAt,
+                    h.Agent.LastOsInventoryCount
                 })
                 .ToListAsync(ct);
 
@@ -262,7 +621,29 @@ public static class HostSbomEndpoints
                 })
                 .ToListAsync(ct);
 
+            // Chunk rollups for each host's CURRENT run (metadata only — never
+            // select ContentGzip blobs into the list projection).
+            var chunkRollups = await db.HostSbomChunks
+                .AsNoTracking()
+                .Where(c => hostIds.Contains(c.HostId))
+                .Select(c => new
+                {
+                    c.HostId,
+                    c.RunId,
+                    c.Status,
+                    c.SkippedPathsCount,
+                    c.WarningCount
+                })
+                .ToListAsync(ct);
+
+            var inventories = await db.HostOsInventories
+                .AsNoTracking()
+                .Where(i => hostIds.Contains(i.HostId))
+                .Select(i => new { i.HostId, i.CollectedAt, i.PackageCount })
+                .ToListAsync(ct);
+
             var sbomByHost = sboms.ToDictionary(s => s.HostId);
+            var inventoryByHost = inventories.ToDictionary(i => i.HostId);
 
             var dtos = hosts
                 .Select(h =>
@@ -271,6 +652,16 @@ public static class HostSbomEndpoints
                     var defaultExcludes = SbomDefaultExcludes.ForOsFamily(h.OsFamily);
                     var dynamicExcludes = SbomExcludePatternValidator.DeserializePatterns(h.LastSbomDynamicExcludesJson);
                     var customExcludes = SbomExcludePatternValidator.DeserializePatterns(h.SbomExcludePatternsJson);
+
+                    var runChunks = chunkRollups
+                        .Where(c => c.HostId == h.Id && (h.LastSbomRunId == null || c.RunId == h.LastSbomRunId))
+                        .ToList();
+                    var chunksCompleted = runChunks.Count(c => string.Equals(c.Status, SbomChunkStatuses.Completed, StringComparison.Ordinal));
+                    var chunksFailed = runChunks.Count(c =>
+                        string.Equals(c.Status, SbomChunkStatuses.Failed, StringComparison.Ordinal) ||
+                        string.Equals(c.Status, SbomChunkStatuses.TimedOut, StringComparison.Ordinal));
+
+                    inventoryByHost.TryGetValue(h.Id, out var inventory);
 
                     return sbomByHost.TryGetValue(h.Id, out var sbom)
                         ? new HostSbomStatusDto(
@@ -293,7 +684,20 @@ public static class HostSbomEndpoints
                             OsFamily: h.OsFamily,
                             DefaultExcludePatterns: defaultExcludes,
                             DynamicExcludePatterns: dynamicExcludes,
-                            HasAuthError: hasAuthError)
+                            HasAuthError: hasAuthError,
+                            OverallStatus: h.LastSbomOverallStatus,
+                            ChunksCompleted: chunksCompleted,
+                            ChunksFailed: chunksFailed,
+                            ChunksTotal: runChunks.Count,
+                            SkippedPathsTotal: runChunks.Sum(c => c.SkippedPathsCount),
+                            WarningsTotal: runChunks.Sum(c => c.WarningCount),
+                            WsAuthMode: h.LastWsAuthMode,
+                            HttpAuthMode: h.LastHttpAuthMode,
+                            AuthMismatchDetected: h.AuthMismatchDetected,
+                            LastHttpUploadStatus: h.LastHttpUploadStatus,
+                            DefenderTempExclusionStatus: h.DefenderTempExclusionStatus,
+                            LastOsInventoryAt: inventory?.CollectedAt,
+                            OsInventoryPackageCount: inventory?.PackageCount ?? h.LastOsInventoryCount)
                         : new HostSbomStatusDto(
                             HostId: h.Id,
                             Hostname: h.Hostname,
@@ -314,7 +718,20 @@ public static class HostSbomEndpoints
                             OsFamily: h.OsFamily,
                             DefaultExcludePatterns: defaultExcludes,
                             DynamicExcludePatterns: dynamicExcludes,
-                            HasAuthError: hasAuthError);
+                            HasAuthError: hasAuthError,
+                            OverallStatus: h.LastSbomOverallStatus,
+                            ChunksCompleted: chunksCompleted,
+                            ChunksFailed: chunksFailed,
+                            ChunksTotal: runChunks.Count,
+                            SkippedPathsTotal: runChunks.Sum(c => c.SkippedPathsCount),
+                            WarningsTotal: runChunks.Sum(c => c.WarningCount),
+                            WsAuthMode: h.LastWsAuthMode,
+                            HttpAuthMode: h.LastHttpAuthMode,
+                            AuthMismatchDetected: h.AuthMismatchDetected,
+                            LastHttpUploadStatus: h.LastHttpUploadStatus,
+                            DefenderTempExclusionStatus: h.DefenderTempExclusionStatus,
+                            LastOsInventoryAt: inventory?.CollectedAt,
+                            OsInventoryPackageCount: inventory?.PackageCount ?? h.LastOsInventoryCount);
                 })
                 .ToList();
 
@@ -327,6 +744,7 @@ public static class HostSbomEndpoints
 
         operatorGroup.MapPost("/sboms/{hostId:guid}/collect", async (
             Guid hostId,
+            CollectSbomRequest? request,
             ControlPlaneDbContext db,
             AgentConnectionManager connectionManager,
             ISbomCollectionDispatcher sbomDispatcher,
@@ -348,12 +766,33 @@ public static class HostSbomEndpoints
                 return Results.Conflict(new { message = $"SBOM scanning is disabled for '{host.Hostname}'. Re-enable it in Host SBOMs settings first." });
             }
 
+            if (request?.PerChunkTimeoutMinutes is { } timeoutOverride && timeoutOverride < 0)
+            {
+                return Results.BadRequest(new { message = "perChunkTimeoutMinutes must be 0 (unlimited) or a positive integer." });
+            }
+
+            // Optional per-dispatch overrides: targeted chunk retries
+            // ({ chunkIds, roots }), timeout/concurrency tweaks, user-dir split,
+            // and the Tier 1 inventory toggle. Omitted body = legacy full collect.
+            SbomCollectOptions? collectOptions = request is null
+                ? null
+                : new SbomCollectOptions
+                {
+                    Roots = request.Roots,
+                    ChunkIds = request.ChunkIds,
+                    PerChunkTimeoutMinutes = request.PerChunkTimeoutMinutes,
+                    ChunkConcurrency = request.ChunkConcurrency is int cc && cc >= 1 ? cc : null,
+                    SplitUserDirs = request.SplitUserDirs,
+                    IncludeTier1Inventory = request.IncludeTier1Inventory,
+                };
+
             // Dispatch the agent-side syft collector via the shared dispatcher; it
             // records the attempt ('Collecting' -> 'Succeeded'/'Failed') so the Host
             // SBOMs panel surfaces progress and diagnostics instead of a silent
-            // fire-and-forget. The gzipped upload lands on POST /api/v1/agents/{hostId}/sbom
-            // and is scanned centrally on the next host scan (or a follow-up 'sbom' run).
-            var dispatched = sbomDispatcher.TryDispatch(host.Id, host.Hostname, "on_demand");
+            // fire-and-forget. Chunked uploads land on POST /api/v1/agents/{hostId}/sbom/chunks
+            // (legacy monolithic uploads still use POST /api/v1/agents/{hostId}/sbom)
+            // and are scanned centrally on the next host scan (or a follow-up 'sbom' run).
+            var dispatched = sbomDispatcher.TryDispatch(host.Id, host.Hostname, "on_demand", collectOptions);
             if (!dispatched)
             {
                 return Results.Accepted("/api/v1/security/sboms", new CollectSbomResponse(
@@ -812,4 +1251,283 @@ public static class HostSbomEndpoints
 
         return componentsCount;
     }
+
+    // ------------------------------------------------------------------
+    // Chunked SBOM ingestion helpers (POST /api/v1/agents/{hostId}/sbom/chunks)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Per-host merge serialization: CycloneDxMerger runs are sequential per
+    /// hostId (plan invariant) so two concurrent finalize uploads can never
+    /// interleave writes to HostSbom.ContentGzip. Bounded set of locks (one per
+    /// host that ever finalized a run); released semaphores are never removed to
+    /// avoid lock-identity races.
+    /// </summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, SemaphoreSlim> MergeLocks = new();
+
+    /// <summary>Persist the staged auth-mode telemetry after a rejected upload (best effort).</summary>
+    internal static async Task PersistAuthDiagnosticAsync(ControlPlaneDbContext db, CancellationToken ct)
+    {
+        try
+        {
+            await db.SaveChangesAsync(ct);
+        }
+        catch (Exception)
+        {
+            // Diagnostics-only: a failed diagnostic write must never mask the 401.
+        }
+    }
+
+    /// <summary>
+    /// Finalizes a chunked run: merges every latest successful chunk payload for
+    /// the host (across runs, so a chunk that failed in THIS run can still be
+    /// filled from an earlier successful one — no re-scan needed) into
+    /// HostSbom.ContentGzip, then computes the overall rollup.
+    /// </summary>
+    internal static async Task<ChunkMergeOutcome> MergeRunChunksAsync(
+        HostEntity host,
+        ControlPlaneDbContext db,
+        Guid runId,
+        int? expectedChunks,
+        SecurityAuditOptions options,
+        CancellationToken ct)
+    {
+        var mergeLock = MergeLocks.GetOrAdd(host.Id, _ => new SemaphoreSlim(1, 1));
+        await mergeLock.WaitAsync(ct);
+        try
+        {
+            // Current-run rollup (metadata only — no blobs).
+            var runRows = await db.HostSbomChunks
+                .AsNoTracking()
+                .Where(c => c.HostId == host.Id && c.RunId == runId)
+                .Select(c => new { c.ChunkId, c.Status, c.SyftVersion })
+                .ToListAsync(ct);
+
+            var completed = runRows.Count(r => string.Equals(r.Status, SbomChunkStatuses.Completed, StringComparison.Ordinal));
+            var failed = runRows.Count(r =>
+                string.Equals(r.Status, SbomChunkStatuses.Failed, StringComparison.Ordinal) ||
+                string.Equals(r.Status, SbomChunkStatuses.TimedOut, StringComparison.Ordinal));
+            var total = Math.Max(expectedChunks ?? 0, runRows.Count);
+            var overallStatus = ComputeOverallStatus(completed, failed, total);
+
+            var syftVersion = runRows.Select(r => r.SyftVersion).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+
+            // Latest successful payload per chunk (IsLatestForChunk marks exactly
+            // one completed row per (HostId, ChunkId)); sorted by ChunkId for a
+            // deterministic merge.
+            var latestPayloads = await db.HostSbomChunks
+                .AsNoTracking()
+                .Where(c => c.HostId == host.Id &&
+                            c.IsLatestForChunk &&
+                            c.Status == SbomChunkStatuses.Completed &&
+                            c.ContentGzip != null)
+                .OrderBy(c => c.ChunkId)
+                .Select(c => new { c.ChunkId, Content = c.ContentGzip!, c.SyftVersion })
+                .ToListAsync(ct);
+
+            var merged = false;
+            string? errorSummary = null;
+
+            if (latestPayloads.Count > 0 && overallStatus != SbomOverallStatuses.Failed)
+            {
+                try
+                {
+                    var maxMergedUncompressed = Math.Max(1024, options.MaxMergedSbomUncompressedBytes);
+                    var result = CycloneDxMerger.Merge(
+                        latestPayloads.Select(p => new CycloneDxMerger.MergeChunk(p.ChunkId, p.Content)).ToList(),
+                        new CycloneDxMerger.MergeOptions(
+                            MaxUncompressedBytes: maxMergedUncompressed,
+                            RunId: runId,
+                            ChunksCompleted: completed,
+                            ChunksTotal: total,
+                            OverallStatus: overallStatus,
+                            SyftVersion: syftVersion ?? latestPayloads.Select(p => p.SyftVersion).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)),
+                            Timestamp: DateTimeOffset.UtcNow));
+
+                    if (result.ContentGzip.Length > Math.Max(1024, options.MaxMergedSbomUploadBytes))
+                    {
+                        errorSummary = $"Merged SBOM ({result.ContentGzip.Length} bytes compressed) exceeds the {options.MaxMergedSbomUploadBytes} byte merged cap; stored SBOM left unchanged.";
+                    }
+                    else
+                    {
+                        var sbom = await db.HostSboms.FirstOrDefaultAsync(s => s.HostId == host.Id, ct);
+                        if (sbom is null)
+                        {
+                            sbom = new HostSbom { HostId = host.Id };
+                            db.HostSboms.Add(sbom);
+                        }
+
+                        sbom.Format = "cyclonedx-json";
+                        sbom.Generator = syftVersion;
+                        sbom.ContentGzip = result.ContentGzip;
+                        sbom.UncompressedBytes = result.UncompressedBytes;
+                        sbom.PackageCount = result.ComponentCount;
+                        sbom.Sha256 = Convert.ToHexString(SHA256.HashData(result.ContentGzip)).ToLowerInvariant();
+                        sbom.UploadedAt = DateTimeOffset.UtcNow;
+                        merged = true;
+                    }
+                }
+                catch (InvalidDataException ex)
+                {
+                    // A corrupt/oversized chunk payload never corrupts the stored
+                    // SBOM: the merge is skipped and the per-chunk rows stay for retry.
+                    errorSummary = TruncateText(ex.Message, 512);
+                }
+            }
+
+            return new ChunkMergeOutcome(overallStatus, merged, errorSummary, syftVersion);
+        }
+        finally
+        {
+            mergeLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Overall rollup: Failed when no chunk completed, Completed when every
+    /// expected chunk completed, Partial otherwise (>= 1 completed, >= 1 not).
+    /// Pure function exposed for unit tests.
+    /// </summary>
+    internal static string ComputeOverallStatus(int completed, int failed, int total)
+    {
+        if (completed <= 0)
+        {
+            return SbomOverallStatuses.Failed;
+        }
+
+        return total > 0 && completed >= total && failed == 0
+            ? SbomOverallStatuses.Completed
+            : SbomOverallStatuses.Partial;
+    }
+
+    internal static string? TruncateText(string? value, int maxLength) =>
+        string.IsNullOrEmpty(value) || value.Length <= maxLength ? value : value[..maxLength];
+
+    /// <summary>
+    /// Bounds the warning sample to 20 unique truncated strings (plan invariant:
+    /// 'Access is denied' / broken-symlink / OneDrive samples are persisted but
+    /// capped) and serializes to the bounded JSON column.
+    /// </summary>
+    internal static string? SerializeSampleWarnings(IReadOnlyList<string>? warnings)
+    {
+        if (warnings is null || warnings.Count == 0)
+        {
+            return null;
+        }
+
+        var bounded = warnings
+            .Where(w => !string.IsNullOrWhiteSpace(w))
+            .Select(w => w.Length <= 256 ? w : w[..256])
+            .Distinct(StringComparer.Ordinal)
+            .Take(20)
+            .ToList();
+
+        return bounded.Count == 0 ? null : JsonSerializer.Serialize(bounded);
+    }
+
+    internal static IReadOnlyList<string>? DeserializeSampleWarnings(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<List<string>>(json);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Re-validates agent-reported dynamic excludes through the shared validator
+    /// (hand-edited/buggy agents must never persist invalid patterns) and bounds
+    /// them to the 4096-char column.
+    /// </summary>
+    internal static string? NormalizeDynamicExcludes(IReadOnlyList<string>? dynamicExcludes)
+    {
+        if (dynamicExcludes is null || dynamicExcludes.Count == 0)
+        {
+            return null;
+        }
+
+        var (normalized, _) = SbomExcludePatternValidator.Validate(dynamicExcludes);
+        var serialized = SbomExcludePatternValidator.SerializePatterns(normalized);
+        if (serialized is null || serialized.Length <= 4096)
+        {
+            return serialized;
+        }
+
+        var trimmed = normalized.ToList();
+        while (trimmed.Count > 0)
+        {
+            trimmed.RemoveAt(trimmed.Count - 1);
+            serialized = SbomExcludePatternValidator.SerializePatterns(trimmed);
+            if (serialized is null || serialized.Length <= 4096)
+            {
+                break;
+            }
+        }
+
+        return serialized;
+    }
+
+    internal static string? NormalizeDefenderStatus(string? status) =>
+        status switch
+        {
+            "Present" or "Absent" or "Unknown" or "NotApplicable" => status,
+            _ => null,
+        };
 }
+
+/// <summary>
+/// Chunk lifecycle states reported by the agent on per-chunk uploads.
+/// </summary>
+public static class SbomChunkStatuses
+{
+    public const string Pending = "Pending";
+    public const string Running = "Running";
+    public const string Completed = "Completed";
+    public const string Partial = "Partial";
+    public const string TimedOut = "TimedOut";
+    public const string Failed = "Failed";
+    public const string Skipped = "Skipped";
+
+    public static readonly IReadOnlySet<string> All = new HashSet<string>(StringComparer.Ordinal)
+    {
+        Pending, Running, Completed, Partial, TimedOut, Failed, Skipped,
+    };
+}
+
+/// <summary>
+/// The 'metadata' multipart part of POST /api/v1/agents/{hostId}/sbom/chunks
+/// (camelCase JSON from the Go agent; unknown fields ignored).
+/// </summary>
+public sealed record SbomChunkUploadMetadata
+{
+    public Guid? RunId { get; init; }
+    public string? ChunkId { get; init; }
+    public string? RootPath { get; init; }
+    public string? Status { get; init; }
+    public DateTimeOffset? StartedAt { get; init; }
+    public DateTimeOffset? CompletedAt { get; init; }
+    public long DurationMs { get; init; }
+    public long CompressedBytes { get; init; }
+    public long UncompressedBytes { get; init; }
+    public int? ComponentCount { get; init; }
+    public int SkippedPathsCount { get; init; }
+    public int WarningCount { get; init; }
+    public List<string>? SampleWarnings { get; init; }
+    public string? ErrorSummary { get; init; }
+    public string? SyftVersion { get; init; }
+    public List<string>? DynamicExcludes { get; init; }
+    public string? DefenderExclusionStatus { get; init; }
+    public bool? Finalize { get; init; }
+    public int? ExpectedChunks { get; init; }
+}
+
+/// <summary>Outcome of a chunk-run finalize/merge pass.</summary>
+internal sealed record ChunkMergeOutcome(string OverallStatus, bool Merged, string? ErrorSummary, string? SyftVersion);

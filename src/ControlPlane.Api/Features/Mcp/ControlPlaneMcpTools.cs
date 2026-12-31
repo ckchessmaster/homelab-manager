@@ -59,6 +59,8 @@ public class ControlPlaneMcpTools
     private readonly IAuthentikReadClient? _authentikReadClient;
     private readonly Features.Security.ISecretEncryptionService? _secretEncryption;
     private readonly McpToolAuthorizationFilter? _mcpAuthFilter;
+    private readonly Features.SecurityAudit.ISbomCollectionDispatcher? _sbomDispatcher;
+    private readonly AgentTokenService? _agentTokenService;
 
     public ControlPlaneMcpTools(
         ControlPlaneDbContext db,
@@ -88,7 +90,9 @@ public class ControlPlaneMcpTools
         IAuthentikOnboardingService? authentikOnboardingService = null,
         IAuthentikReadClient? authentikReadClient = null,
         Features.Security.ISecretEncryptionService? secretEncryption = null,
-        McpToolAuthorizationFilter? mcpAuthFilter = null)
+        McpToolAuthorizationFilter? mcpAuthFilter = null,
+        Features.SecurityAudit.ISbomCollectionDispatcher? sbomDispatcher = null,
+        AgentTokenService? agentTokenService = null)
     {
         _db = db;
         _hostService = hostService;
@@ -118,6 +122,8 @@ public class ControlPlaneMcpTools
         _authentikReadClient = authentikReadClient;
         _secretEncryption = secretEncryption;
         _mcpAuthFilter = mcpAuthFilter;
+        _sbomDispatcher = sbomDispatcher;
+        _agentTokenService = agentTokenService;
     }
 
     /// <summary>
@@ -2533,6 +2539,403 @@ public class ControlPlaneMcpTools
                 errors = result.Errors,
                 redirectUris = result.RedirectUris
             };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Host SBOM chunks / auth health / Tier 1 OS inventory tools
+    // ------------------------------------------------------------------
+
+    private object? GuardHostSecurityTool(string toolName, string requiredRole, McpWriteGate writeGate)
+    {
+        if (_mcpAuthFilter == null)
+        {
+            return null;
+        }
+
+        var decision = _mcpAuthFilter.CheckToolAccess(toolName, requiredRole, writeGate);
+        return decision.Allowed
+            ? null
+            : new { error = "forbidden", tool = toolName, reason = decision.Reason };
+    }
+
+    private async Task<Storage.Entities.Host?> ResolveHostAsync(Guid? hostId, string? hostname, CancellationToken ct)
+    {
+        if (hostId is not null)
+        {
+            return await _db.Hosts.FirstOrDefaultAsync(h => h.Id == hostId.Value, ct);
+        }
+
+        if (!string.IsNullOrWhiteSpace(hostname))
+        {
+            var normalized = hostname.Trim().ToLowerInvariant();
+            return await _db.Hosts.FirstOrDefaultAsync(h => h.Hostname.ToLower() == normalized, ct);
+        }
+
+        return null;
+    }
+
+    [McpServerTool(Name = "get_host_sbom_chunks")]
+    [Description("Per-chunk telemetry for a host's chunked syft SBOM collection: overall rollup (Completed/Partial/Failed), run id, and every chunk's root path, status, duration, bytes, component count, skipped paths (reparse points/junctions/broken symlinks/OneDrive placeholders), warning samples (e.g. 'Access is denied'), and error summaries. Never a silent coverage drop.")]
+    public async Task<object> get_host_sbom_chunks(
+        [Description("Unique GUID of the host.")] Guid? hostId = null,
+        [Description("Hostname (alternative to hostId).")] string? hostname = null,
+        [Description("Optional run id; defaults to the host's most recent chunked run.")] Guid? runId = null,
+        [Description("Include bounded per-chunk warning samples (default true).")] bool includeWarnings = true,
+        CancellationToken ct = default)
+    {
+        if (GuardHostSecurityTool("get_host_sbom_chunks", AuthConstants.RoleViewer, McpWriteGate.None) is { } denied) return denied;
+
+        var host = await ResolveHostAsync(hostId, hostname, ct);
+        if (host is null)
+        {
+            return new { error = $"Host '{hostId?.ToString() ?? hostname}' not found." };
+        }
+
+        Guid? targetRunId = runId ?? host.Agent.LastSbomRunId;
+        if (targetRunId is null)
+        {
+            targetRunId = await _db.HostSbomChunks
+                .AsNoTracking()
+                .Where(c => c.HostId == host.Id)
+                .OrderByDescending(c => c.CompletedAt ?? c.StartedAt ?? DateTimeOffset.MinValue)
+                .Select(c => (Guid?)c.RunId)
+                .FirstOrDefaultAsync(ct);
+        }
+
+        var query = _db.HostSbomChunks.AsNoTracking().Where(c => c.HostId == host.Id);
+        if (targetRunId is not null)
+        {
+            var filtered = targetRunId.Value;
+            query = query.Where(c => c.RunId == filtered);
+        }
+
+        var chunks = await query
+            .OrderBy(c => c.ChunkId)
+            .Select(c => new
+            {
+                c.Id,
+                c.RunId,
+                c.ChunkId,
+                c.RootPath,
+                c.Status,
+                c.StartedAt,
+                c.CompletedAt,
+                c.DurationMs,
+                c.CompressedBytes,
+                c.UncompressedBytes,
+                c.ComponentCount,
+                c.SkippedPathsCount,
+                c.WarningCount,
+                c.SampleWarningsJson,
+                c.ErrorSummary,
+                c.SyftVersion,
+                c.DefenderExclusionStatus
+            })
+            .ToListAsync(ct);
+
+        var completed = chunks.Count(c => string.Equals(c.Status, Features.SecurityAudit.SbomChunkStatuses.Completed, StringComparison.Ordinal));
+        var failed = chunks.Count(c =>
+            string.Equals(c.Status, Features.SecurityAudit.SbomChunkStatuses.Failed, StringComparison.Ordinal) ||
+            string.Equals(c.Status, Features.SecurityAudit.SbomChunkStatuses.TimedOut, StringComparison.Ordinal));
+
+        return new
+        {
+            hostId = host.Id,
+            hostname = host.Hostname,
+            runId = targetRunId,
+            overallStatus = host.Agent.LastSbomOverallStatus ??
+                Features.SecurityAudit.HostSbomEndpoints.ComputeOverallStatus(completed, failed, chunks.Count),
+            chunksCompleted = completed,
+            chunksFailed = failed,
+            chunksTotal = chunks.Count,
+            defenderTempExclusionStatus = host.Agent.DefenderTempExclusionStatus,
+            chunks = chunks.Select(c => new
+            {
+                chunkId = c.ChunkId,
+                rootPath = c.RootPath,
+                status = c.Status,
+                startedAt = c.StartedAt,
+                completedAt = c.CompletedAt,
+                durationMs = c.DurationMs,
+                compressedBytes = c.CompressedBytes,
+                uncompressedBytes = c.UncompressedBytes,
+                componentCount = c.ComponentCount,
+                skippedPathsCount = c.SkippedPathsCount,
+                warningCount = c.WarningCount,
+                sampleWarnings = includeWarnings ? Features.SecurityAudit.HostSbomEndpoints.DeserializeSampleWarnings(c.SampleWarningsJson) : null,
+                errorSummary = c.ErrorSummary,
+                syftVersion = c.SyftVersion,
+                defenderExclusionStatus = c.DefenderExclusionStatus
+            }).ToList()
+        };
+    }
+
+    [McpServerTool(Name = "get_host_auth_health")]
+    [Description("WS vs. HTTP agent auth-mode telemetry (Option A unified auth): per-host wsAuthMode/httpAuthMode ('HostToken', 'ApiKey', 'HostGuidLegacy', 'Bypass', 'Rejected'), authMismatchDetected flag (legacy GUID WebSocket + HTTP 401 uploads — the WIN-TITA-SERVER failure mode), token prefix hint, last upload status/error, and remediation guidance. NEVER returns token hashes or raw tokens. Omit hostId/hostname for a fleet summary; set onlyMismatched to filter.")]
+    public async Task<object> get_host_auth_health(
+        [Description("Optional unique GUID of a single host.")] Guid? hostId = null,
+        [Description("Optional hostname (alternative to hostId).")] string? hostname = null,
+        [Description("Only return hosts whose WebSocket and HTTP credentials disagree (default false).")] bool onlyMismatched = false,
+        CancellationToken ct = default)
+    {
+        if (GuardHostSecurityTool("get_host_auth_health", AuthConstants.RoleViewer, McpWriteGate.None) is { } denied) return denied;
+
+        var query = _db.Hosts.AsNoTracking().Where(h => h.Agent.Installed);
+
+        if (hostId is not null)
+        {
+            var id = hostId.Value;
+            query = query.Where(h => h.Id == id);
+        }
+        else if (!string.IsNullOrWhiteSpace(hostname))
+        {
+            var normalized = hostname.Trim().ToLowerInvariant();
+            query = query.Where(h => h.Hostname.ToLower() == normalized);
+        }
+
+        if (onlyMismatched)
+        {
+            query = query.Where(h => h.Agent.AuthMismatchDetected);
+        }
+
+        var hosts = await query
+            .OrderBy(h => h.Hostname)
+            .Select(h => new
+            {
+                h.Id,
+                h.Hostname,
+                h.FriendlyName,
+                h.Agent.LastWsAuthMode,
+                h.Agent.LastHttpAuthMode,
+                h.Agent.AuthMismatchDetected,
+                h.Agent.AgentTokenPrefix,
+                h.Agent.AgentTokenIssuedAt,
+                h.Agent.AgentTokenRevokedAt,
+                h.Agent.LastHttpUploadStatus,
+                h.Agent.LastHttpUploadAt,
+                h.Agent.LastHttpUploadError,
+                h.Agent.DefenderTempExclusionStatus
+            })
+            .ToListAsync(ct);
+
+        return new
+        {
+            hosts = hosts.Select(h => new
+            {
+                hostId = h.Id,
+                hostname = h.Hostname,
+                friendlyName = h.FriendlyName,
+                wsAuthMode = h.LastWsAuthMode,
+                httpAuthMode = h.LastHttpAuthMode,
+                authMismatchDetected = h.AuthMismatchDetected,
+                tokenPrefix = h.AgentTokenPrefix,
+                tokenIssuedAt = h.AgentTokenIssuedAt,
+                tokenRevokedAt = h.AgentTokenRevokedAt,
+                lastHttpUploadStatus = h.LastHttpUploadStatus,
+                lastHttpUploadAt = h.LastHttpUploadAt,
+                lastHttpUploadError = h.LastHttpUploadError,
+                defenderTempExclusionStatus = h.DefenderTempExclusionStatus,
+                remediation = AgentAuthEndpoints.BuildRemediation(h.LastWsAuthMode, h.LastHttpUploadStatus, h.AuthMismatchDetected)
+            }).ToList()
+        };
+    }
+
+    [McpServerTool(Name = "get_host_os_inventory")]
+    [Description("Tier 1 fast native OS installed-software inventory for a host (Windows Registry + winget, Linux dpkg/rpm/apk) — decoupled from the deep syft SBOM scan. Returns lastInventoryAt, sources, packageCount, OS distro/version, staleness (>24h), and collection warnings; optionally a filtered/paginated package list.")]
+    public async Task<object> get_host_os_inventory(
+        [Description("Unique GUID of the host.")] Guid? hostId = null,
+        [Description("Hostname (alternative to hostId).")] string? hostname = null,
+        [Description("Optional case-insensitive package name filter.")] string? search = null,
+        [Description("Optional source filter ('registry', 'winget', 'dpkg', 'rpm', 'apk').")] string? source = null,
+        [Description("Maximum packages to return when includePackages=true (default 100, max 500).")] int limit = 100,
+        [Description("Include the filtered package list (default false).")] bool includePackages = false,
+        CancellationToken ct = default)
+    {
+        if (GuardHostSecurityTool("get_host_os_inventory", AuthConstants.RoleViewer, McpWriteGate.None) is { } denied) return denied;
+
+        var host = await ResolveHostAsync(hostId, hostname, ct);
+        if (host is null)
+        {
+            return new { error = $"Host '{hostId?.ToString() ?? hostname}' not found." };
+        }
+
+        var inventory = await _db.HostOsInventories.AsNoTracking().FirstOrDefaultAsync(i => i.HostId == host.Id, ct);
+        if (inventory is null)
+        {
+            return new
+            {
+                hostId = host.Id,
+                hostname = host.Hostname,
+                lastInventoryAt = (DateTimeOffset?)null,
+                sources = Array.Empty<string>(),
+                packageCount = 0,
+                isStale = true,
+                message = "No Tier 1 inventory collected yet; dispatch collect_inventory or enable it on the next SBOM run."
+            };
+        }
+
+        var sources = Features.SecurityAudit.HostInventoryEndpoints.DeserializeJsonList(inventory.SourcesJson);
+        var warnings = Features.SecurityAudit.HostInventoryEndpoints.DeserializeWarnings(inventory.WarningsJson);
+
+        List<object>? packages = null;
+        if (includePackages)
+        {
+            var effectiveLimit = Math.Clamp(limit, 1, 500);
+            var all = Features.SecurityAudit.HostInventoryEndpoints.DecompressInventoryPackages(
+                inventory.PayloadGzip, 50L * 1024 * 1024);
+
+            packages = all
+                .Where(p => string.IsNullOrWhiteSpace(search) || (p.Name?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false))
+                .Where(p => string.IsNullOrWhiteSpace(source) || string.Equals(p.Source, source, StringComparison.OrdinalIgnoreCase))
+                .Take(effectiveLimit)
+                .Select(p => new { name = p.Name, version = p.Version, publisher = p.Publisher, architecture = p.Architecture, source = p.Source, installDate = p.InstallDate })
+                .ToList<object>();
+        }
+
+        return new
+        {
+            hostId = host.Id,
+            hostname = host.Hostname,
+            lastInventoryAt = inventory.CollectedAt,
+            sources,
+            packageCount = inventory.PackageCount,
+            osDistro = inventory.OsDistro,
+            osVersion = inventory.OsVersion,
+            isStale = inventory.CollectedAt < DateTimeOffset.UtcNow - TimeSpan.FromHours(24),
+            warnings,
+            packages
+        };
+    }
+
+    [McpServerTool(Name = "trigger_host_sbom_collection")]
+    [Description("Dispatch an agent-side SBOM collection (chunked syft Tier 2) for one host, optionally targeting specific roots/chunk ids, per-chunk timeout (0 = unlimited, uncapped), chunk concurrency, Windows user-dir splitting, and the Tier 1 fast inventory. Requires the host agent to be online. Audited as 'AI Agent via MCP'. Gated by ControlPlane:Mcp:AllowSbomWrites (default deny).")]
+    public async Task<object> trigger_host_sbom_collection(
+        [Description("Unique GUID of the host.")] Guid? hostId = null,
+        [Description("Hostname (alternative to hostId).")] string? hostname = null,
+        [Description("Optional chunk roots to scan (e.g. 'C:\\Program Files', '/usr').")] IReadOnlyList<string>? roots = null,
+        [Description("Optional chunk ids to retry (e.g. 'win-c-program-files').")] IReadOnlyList<string>? chunkIds = null,
+        [Description("Per-chunk timeout in minutes: 0 = unlimited (no deadline), >= 1 uncapped.")] int? perChunkTimeoutMinutes = null,
+        [Description("Per-host chunk concurrency (min 1).")] int? chunkConcurrency = null,
+        [Description("Split C:\\Users\\* into per-user chunks for this run.")] bool? splitUserDirs = null,
+        [Description("Run the Tier 1 fast OS inventory first for this run.")] bool? includeTier1Inventory = null,
+        CancellationToken ct = default)
+    {
+        if (GuardHostSecurityTool("trigger_host_sbom_collection", AuthConstants.RoleOperator, McpWriteGate.Sbom) is { } denied) return denied;
+
+        if (_sbomDispatcher is null)
+        {
+            return new { error = "SBOM collection dispatcher is not available." };
+        }
+
+        if (perChunkTimeoutMinutes is < 0)
+        {
+            return new { error = "perChunkTimeoutMinutes must be 0 (unlimited) or a positive integer." };
+        }
+
+        var host = await ResolveHostAsync(hostId, hostname, ct);
+        if (host is null)
+        {
+            return new { error = $"Host '{hostId?.ToString() ?? hostname}' not found." };
+        }
+
+        if (!_connectionManager.IsOnline(host.Id))
+        {
+            return new { error = $"Host '{host.Hostname}' agent is offline; SBOM collection requires a live WebSocket session." };
+        }
+
+        if (!host.Agent.SbomScanEnabled)
+        {
+            return new { error = $"SBOM scanning is disabled for '{host.Hostname}'." };
+        }
+
+        var options = new Features.SecurityAudit.SbomCollectOptions
+        {
+            Roots = roots,
+            ChunkIds = chunkIds,
+            PerChunkTimeoutMinutes = perChunkTimeoutMinutes,
+            ChunkConcurrency = chunkConcurrency is int cc && cc >= 1 ? cc : null,
+            SplitUserDirs = splitUserDirs,
+            IncludeTier1Inventory = includeTier1Inventory,
+        };
+
+        var dispatched = _sbomDispatcher.TryDispatch(host.Id, host.Hostname, "mcp", options);
+        return new
+        {
+            success = dispatched,
+            initiatedBy = McpToolAuthorizationFilter.McpAuditActor,
+            hostId = host.Id,
+            hostname = host.Hostname,
+            dispatched,
+            message = dispatched
+                ? $"SBOM collection dispatched to '{host.Hostname}'; per-chunk telemetry lands in get_host_sbom_chunks."
+                : $"SBOM collection is already in progress for '{host.Hostname}'."
+        };
+    }
+
+    [McpServerTool(Name = "rotate_host_auth_token")]
+    [Description("Mints a fresh per-host scoped agent token ('cpat_...') for a host. SECURITY: the RAW token is NEVER returned through MCP — only the non-secret prefix hint, issuedAt, and remediation steps. Apply the new token via the authenticated Admin UI rotation modal (one-time copyable install command) or server-side SSH/WinRM re-adoption. Audited as 'AI Agent via MCP'. Gated by ControlPlane:Mcp:AllowHostAuthWrites (default deny).")]
+    public async Task<object> rotate_host_auth_token(
+        [Description("Unique GUID of the host.")] Guid? hostId = null,
+        [Description("Hostname (alternative to hostId).")] string? hostname = null,
+        [Description("Revoke the previously issued token (default true).")] bool revokeExisting = true,
+        [Description("Hint to re-adopt remotely; MCP cannot reach SSH/WinRM credentials — guidance is returned instead (default false).")] bool reAdoptViaRemote = false,
+        CancellationToken ct = default)
+    {
+        if (GuardHostSecurityTool("rotate_host_auth_token", AuthConstants.RoleAdmin, McpWriteGate.HostAuth) is { } denied) return denied;
+
+        if (_agentTokenService is null)
+        {
+            return new { error = "Agent token service is not available." };
+        }
+
+        var host = await ResolveHostAsync(hostId, hostname, ct);
+        if (host is null)
+        {
+            return new { error = $"Host '{hostId?.ToString() ?? hostname}' not found." };
+        }
+
+        try
+        {
+            var issued = await _agentTokenService.IssueHostTokenAsync(
+                host.Id, McpToolAuthorizationFilter.McpAuditActor, revokeExisting, ct);
+
+            var steps = new List<string>
+            {
+                "Per-host token minted (SHA-256 hash stored; raw token intentionally NOT returned via MCP).",
+                "Apply it via the authenticated Admin UI: host row → Auth → Rotate Token shows the one-time copyable Windows/Linux re-enroll command.",
+                "Or use POST /api/v1/hosts/{hostId}/auth-token/rotate (Admin) / re-adopt the host over SSH/WinRM to inject the token server-side.",
+            };
+
+            if (revokeExisting)
+            {
+                steps.Add("The previous per-host token (if any) was revoked; agents still presenting it will fail WS + HTTP auth until re-enrolled.");
+            }
+
+            if (reAdoptViaRemote)
+            {
+                steps.Add("Remote re-adoption was requested, but MCP holds no SSH/WinRM credentials — use the Admin UI 'Re-adopt Host Now' action (POST /api/v1/hosts/{hostId}/re-adopt) which injects a freshly minted token during adoption.");
+            }
+
+            return new
+            {
+                rotated = true,
+                initiatedBy = McpToolAuthorizationFilter.McpAuditActor,
+                hostId = host.Id,
+                hostname = host.Hostname,
+                tokenPrefix = issued.TokenPrefix,
+                issuedAt = issued.IssuedAt,
+                reAdoptionSucceeded = false,
+                steps
+            };
+        }
+        catch (KeyNotFoundException)
+        {
+            return new { error = $"Host '{hostId?.ToString() ?? hostname}' not found." };
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

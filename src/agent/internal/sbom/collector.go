@@ -49,13 +49,12 @@ import (
 // older dispatchers keep this compiled-in default.
 const DefaultTimeout = 15 * time.Minute
 
-// MinScanTimeout and MaxScanTimeout clamp the dispatcher-provided
-// '--timeout-seconds' value so a malformed setting can never yield a
-// near-zero (or unbounded) scan budget.
-const (
-	MinScanTimeout = 60 * time.Second
-	MaxScanTimeout = 120 * time.Minute
-)
+// MinScanTimeout is retained for backward compatibility with older callers;
+// the dispatcher-provided '--timeout-seconds' value is NO LONGER clamped
+// (chunked scans accept any positive budget, and 0 means "no deadline":
+// only parent cancellation bounds the scan). Negative values fall back to
+// DefaultTimeout.
+const MinScanTimeout = 60 * time.Second
 
 // DefaultUploadTimeout bounds a SINGLE upload attempt (phase 2). Each attempt is
 // individually bounded so a stalled connection cannot consume the whole budget;
@@ -127,6 +126,13 @@ type Collector struct {
 	// /proc/mounts excludes; invalid patterns are warned about and skipped
 	// without aborting the scan.
 	ExtraExcludes []string
+	// NoDeadline disables the scan deadline entirely: the syft subprocess is
+	// bounded ONLY by the parent context (operator cancellation / agent
+	// shutdown). Set when the dispatcher passes '--timeout-seconds 0'.
+	NoDeadline bool
+	// ChunkRun carries the chunked execution options (nil on the legacy
+	// monolithic path).
+	ChunkRun *ChunkRunOptions
 }
 
 // DefaultMaxDynamicExcludesHeaderBytes bounds the optional
@@ -297,9 +303,15 @@ func windowsScanSource() string {
 
 // ParseScanTimeoutArgs extracts the phase-1 scan timeout from the
 // 'collect_sbom' command args sent by the API dispatcher (either
-// ["--timeout-seconds", "900"] or ["--timeout-seconds=900"]). Unknown or
-// malformed args fall back to DefaultTimeout; parsed values are clamped into
-// [MinScanTimeout, MaxScanTimeout].
+// ["--timeout-seconds", "900"] or ["--timeout-seconds=900"]).
+//
+// Semantics (chunked SBOM v1):
+//   - 0        -> 0, meaning NO deadline: only parent cancellation bounds the
+//     scan (per-chunk budgets on the chunked path; whole-run on the legacy
+//     monolithic path).
+//   - positive -> accepted verbatim with NO upper cap (the old 120-minute
+//     MaxScanTimeout clamp is gone; long chunked runs are legitimate).
+//   - negative, malformed, or missing -> DefaultTimeout.
 func ParseScanTimeoutArgs(args []string) time.Duration {
 	for i, arg := range args {
 		var value string
@@ -319,21 +331,149 @@ func ParseScanTimeoutArgs(args []string) time.Duration {
 		if err != nil {
 			return DefaultTimeout
 		}
-		return clampScanTimeout(time.Duration(seconds) * time.Second)
+		if seconds < 0 {
+			return DefaultTimeout
+		}
+		return time.Duration(seconds) * time.Second
 	}
 	return DefaultTimeout
 }
 
-// clampScanTimeout bounds a parsed scan timeout into
-// [MinScanTimeout, MaxScanTimeout].
-func clampScanTimeout(d time.Duration) time.Duration {
-	if d < MinScanTimeout {
-		return MinScanTimeout
+// ChunkRunOptions carries the chunked SBOM execution parameters parsed from
+// the 'collect_sbom' command args (see ParseChunkRunArgs).
+type ChunkRunOptions struct {
+	// RunID is the API-dispatched run identifier (uuid) echoed back in every
+	// chunk metadata report ('--run-id').
+	RunID string
+	// ChunkConcurrency is the bounded worker pool size (default/min 1).
+	ChunkConcurrency int
+	// ChunkIDs restricts the plan to these chunk ids (repeatable
+	// '--chunk-id').
+	ChunkIDs []string
+	// Roots restricts the plan to these chunk roots (repeatable '--root').
+	Roots []string
+	// SplitUserDirs expands C:\Users into per-user sub-chunks.
+	SplitUserDirs bool
+	// IncludeTier1 also runs the Tier 1 fast OS inventory upload alongside
+	// the chunked SBOM run (best-effort; failures are frames, never fatal).
+	IncludeTier1 bool
+}
+
+// chunkArgFlags are the command args that switch 'collect_sbom' onto the
+// chunked execution path. When NONE of them is present (older servers
+// dispatching a plain collect_sbom), the monolithic scan path runs unchanged.
+var chunkArgFlags = []string{
+	"--run-id",
+	"--chunk-concurrency",
+	"--chunk-id",
+	"--root",
+	"--split-user-dirs",
+	"--include-tier1",
+}
+
+// HasChunkedSBOMArgs reports whether the dispatcher args request the chunked
+// SBOM execution path (any chunking arg present). Older dispatchers send none
+// of these and keep the monolithic path.
+func HasChunkedSBOMArgs(args []string) bool {
+	for _, arg := range args {
+		for _, flag := range chunkArgFlags {
+			if arg == flag || strings.HasPrefix(arg, flag+"=") {
+				return true
+			}
+		}
 	}
-	if d > MaxScanTimeout {
-		return MaxScanTimeout
+	return false
+}
+
+// ParseChunkRunArgs extracts the chunked SBOM execution options from the
+// 'collect_sbom' command args: '--run-id <uuid>' (or '='), repeatable
+// '--chunk-id <id>' / '--root <path>' (spaced or '=' forms),
+// '--chunk-concurrency <N>' (default 1, min 1), and the '--split-user-dirs'
+// / '--include-tier1' boolean flags (presence, or '=true'/'=false').
+func ParseChunkRunArgs(args []string) ChunkRunOptions {
+	opts := ChunkRunOptions{ChunkConcurrency: 1}
+
+	for i, arg := range args {
+		var value string
+		isBool := false
+		switch {
+		case arg == "--run-id":
+			if i+1 >= len(args) {
+				continue
+			}
+			value = args[i+1]
+		case strings.HasPrefix(arg, "--run-id="):
+			value = strings.TrimPrefix(arg, "--run-id=")
+		case arg == "--chunk-concurrency":
+			if i+1 >= len(args) {
+				continue
+			}
+			value = args[i+1]
+		case strings.HasPrefix(arg, "--chunk-concurrency="):
+			value = strings.TrimPrefix(arg, "--chunk-concurrency=")
+		case arg == "--chunk-id":
+			if i+1 >= len(args) {
+				continue
+			}
+			value = args[i+1]
+		case strings.HasPrefix(arg, "--chunk-id="):
+			value = strings.TrimPrefix(arg, "--chunk-id=")
+		case arg == "--root":
+			if i+1 >= len(args) {
+				continue
+			}
+			value = args[i+1]
+		case strings.HasPrefix(arg, "--root="):
+			value = strings.TrimPrefix(arg, "--root=")
+		case arg == "--split-user-dirs":
+			isBool = true
+			value = "true"
+		case strings.HasPrefix(arg, "--split-user-dirs="):
+			isBool = true
+			value = strings.TrimPrefix(arg, "--split-user-dirs=")
+		case arg == "--include-tier1":
+			isBool = true
+			value = "true"
+		case strings.HasPrefix(arg, "--include-tier1="):
+			isBool = true
+			value = strings.TrimPrefix(arg, "--include-tier1=")
+		default:
+			continue
+		}
+
+		switch {
+		case arg == "--run-id" || strings.HasPrefix(arg, "--run-id="):
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				opts.RunID = trimmed
+			}
+		case arg == "--chunk-concurrency" || strings.HasPrefix(arg, "--chunk-concurrency="):
+			if n, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && n > opts.ChunkConcurrency {
+				opts.ChunkConcurrency = n
+			}
+		case arg == "--chunk-id" || strings.HasPrefix(arg, "--chunk-id="):
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				opts.ChunkIDs = append(opts.ChunkIDs, trimmed)
+			}
+		case arg == "--root" || strings.HasPrefix(arg, "--root="):
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				opts.Roots = append(opts.Roots, trimmed)
+			}
+		case isBool:
+			parsed := strings.EqualFold(strings.TrimSpace(value), "true") ||
+				strings.EqualFold(strings.TrimSpace(value), "1") ||
+				strings.EqualFold(strings.TrimSpace(value), "yes")
+			if arg == "--split-user-dirs" || strings.HasPrefix(arg, "--split-user-dirs=") {
+				opts.SplitUserDirs = parsed
+			} else {
+				opts.IncludeTier1 = parsed
+			}
+		}
 	}
-	return d
+
+	if opts.ChunkConcurrency < 1 {
+		opts.ChunkConcurrency = 1
+	}
+	return opts
 }
 
 // ParseExcludeArgs extracts the operator-configured syft --exclude patterns
@@ -836,9 +976,9 @@ var errCompressedSizeLimitExceeded = errors.New("compressed SBOM payload exceeds
 
 // limitedWriter fails writes that would push the total past limit bytes.
 type limitedWriter struct {
-	w     io.Writer
-	left  int64
-	err   error
+	w    io.Writer
+	left int64
+	err  error
 }
 
 func (lw *limitedWriter) Write(p []byte) (int, error) {
@@ -867,8 +1007,12 @@ func (c *Collector) scanToTempFile(
 	maxCompressed int64,
 	onFrame func(streamType, line string),
 ) (tmpPath string, rawBytes, compressedBytes int64, stderrText string, err error) {
-	scanCtx, cancel := context.WithTimeout(ctx, c.timeout())
-	defer cancel()
+	scanCtx := ctx
+	var cancel context.CancelFunc
+	if !c.NoDeadline {
+		scanCtx, cancel = context.WithTimeout(ctx, c.timeout())
+		defer cancel()
+	}
 
 	tmpFile, err := os.CreateTemp("", "controlplane-sbom-*.cdx.json.gz")
 	if err != nil {
@@ -1001,7 +1145,11 @@ func (c *Collector) scanToTempFile(
 		// stderr (the last lines syft emitted before the deadline — far more
 		// diagnostic than the leading WARN line).
 		elapsed := time.Since(scanStarted).Round(time.Second)
-		msg := fmt.Sprintf("syft scan timed out after %s (elapsed %s)", c.timeout(), elapsed)
+		budget := c.timeout()
+		if c.NoDeadline {
+			budget = 0
+		}
+		msg := fmt.Sprintf("syft scan timed out after %s (elapsed %s)", budget, elapsed)
 		if stderrText != "" {
 			msg += ": " + tailForError(stderrText, 512)
 		}

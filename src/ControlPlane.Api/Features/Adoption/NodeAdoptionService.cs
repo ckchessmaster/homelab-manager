@@ -15,6 +15,7 @@ public class NodeAdoptionService
     private readonly IOptionsMonitor<ApiKeyAuthenticationOptions> _apiKeyOptions;
     private readonly IConfiguration _configuration;
     private readonly ILogger<NodeAdoptionService> _logger;
+    private readonly AgentTokenService? _agentTokenService;
 
     public NodeAdoptionService(
         ISshBootstrapper bootstrapper,
@@ -22,7 +23,8 @@ public class NodeAdoptionService
         IServiceScopeFactory scopeFactory,
         IOptionsMonitor<ApiKeyAuthenticationOptions> apiKeyOptions,
         IConfiguration configuration,
-        ILogger<NodeAdoptionService> logger)
+        ILogger<NodeAdoptionService> logger,
+        AgentTokenService? agentTokenService = null)
     {
         _bootstrapper = bootstrapper;
         _connectionManager = connectionManager;
@@ -30,6 +32,7 @@ public class NodeAdoptionService
         _apiKeyOptions = apiKeyOptions;
         _configuration = configuration;
         _logger = logger;
+        _agentTokenService = agentTokenService;
     }
 
     public async Task<NodeAdoptionResponse> AdoptNodeAsync(
@@ -86,6 +89,28 @@ public class NodeAdoptionService
         }
 
         var hostId = host.Id;
+
+        // Option A unified auth: newly adopted / re-adopted hosts receive a
+        // freshly minted per-host scoped token ('cpat_...') instead of embedding
+        // the shared master ApiKey into every node's service command line. Falls
+        // back to the legacy ApiKey ?? hostId credential when issuance fails.
+        var nodeToken = _apiKeyOptions.CurrentValue.ApiKey ?? hostId.ToString();
+        if (_agentTokenService is not null)
+        {
+            try
+            {
+                var issued = await _agentTokenService.IssueHostTokenAsync(
+                    hostId, $"adoption:{request.TargetHost}", ct: cancellationToken);
+                nodeToken = issued.Token;
+                Emit("TOKEN_ISSUED", "Issued per-host scoped agent token", AdoptionStepStatus.Completed,
+                    $"Token prefix {issued.TokenPrefix} embedded in the service definition.");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "Per-host token issuance failed for host {HostId}; falling back to the legacy node credential.", hostId);
+            }
+        }
 
         // Step 1: Probe Architecture
         Emit("SSH_CONNECTING", "Connecting via SSH & probing architecture", AdoptionStepStatus.Running);
@@ -158,7 +183,8 @@ public class NodeAdoptionService
             try
             {
                 var hubUrl = ResolveHubUrl(request.HubUrl, request.TargetHost);
-                var token = _apiKeyOptions.CurrentValue.ApiKey ?? hostId.ToString();
+                // Per-host scoped token when issuance succeeded (see TOKEN_ISSUED above).
+                var token = nodeToken;
                 var insecureFlag = request.Insecure ? " --insecure" : "";
                 var binPath = $"\"\\\"C:\\Program Files\\ControlPlaneAgent\\controlplane-agent.exe\\\" --hub-url \\\"{hubUrl}\\\"{insecureFlag} --token \\\"{token}\\\" --node-id \\\"{hostId}\\\"\"";
 
@@ -208,7 +234,8 @@ public class NodeAdoptionService
             try
             {
                 var hubUrl = ResolveHubUrl(request.HubUrl, request.TargetHost);
-                var token = _apiKeyOptions.CurrentValue.ApiKey ?? hostId.ToString();
+                // Per-host scoped token when issuance succeeded (see TOKEN_ISSUED above).
+                var token = nodeToken;
                 var insecureFlag = request.Insecure ? " --insecure" : "";
 
                 var serviceUnitContent = $"""

@@ -673,10 +673,29 @@ public class SecurityAuditService : ISecurityAuditService
         if (request.AutoResurfaceSuppressedOnKev.HasValue) settings.AutoResurfaceSuppressedOnKev = request.AutoResurfaceSuppressedOnKev.Value;
         if (request.SbomScanTimeoutMinutes.HasValue)
         {
-            settings.SbomScanTimeoutMinutes = Math.Clamp(
-                request.SbomScanTimeoutMinutes.Value,
-                SecurityAuditSettings.MinSbomScanTimeoutMinutes,
-                SecurityAuditSettings.MaxSbomScanTimeoutMinutes);
+            // UNCAPPED timeout: 0 = unlimited (no wall-clock deadline; the
+            // dispatcher heartbeat + StaleRunTimeoutMinutes reaper remain the
+            // dead-pod detector), any integer >= 1 accepted with NO upper bound,
+            // negative rejected with HTTP 400.
+            if (request.SbomScanTimeoutMinutes.Value < 0)
+            {
+                throw new ArgumentException(
+                    "sbomScanTimeoutMinutes must be 0 (unlimited) or a positive integer (minutes); no upper cap.");
+            }
+
+            settings.SbomScanTimeoutMinutes = request.SbomScanTimeoutMinutes.Value;
+        }
+        if (request.SbomMaxConcurrentCollections.HasValue)
+        {
+            settings.SbomMaxConcurrentCollections = Math.Max(1, request.SbomMaxConcurrentCollections.Value);
+        }
+        if (request.SbomPerHostChunkConcurrency.HasValue)
+        {
+            settings.SbomPerHostChunkConcurrency = Math.Max(1, request.SbomPerHostChunkConcurrency.Value);
+        }
+        if (request.SbomSplitUserDirs.HasValue)
+        {
+            settings.SbomSplitUserDirs = request.SbomSplitUserDirs.Value;
         }
         if (request.SbomExtraExcludes is not null)
         {
@@ -736,14 +755,16 @@ public class SecurityAuditService : ISecurityAuditService
         EnableNvdEnrichment: settings.EnableNvdEnrichment,
         EnableMsrcEnrichment: settings.EnableMsrcEnrichment,
         AutoResurfaceSuppressedOnKev: settings.AutoResurfaceSuppressedOnKev,
-        // Clamp so legacy/hand-edited JSON with 0 or out-of-range values always
-        // normalizes cleanly in the UI and dispatcher.
-        SbomScanTimeoutMinutes: Math.Clamp(
-            settings.SbomScanTimeoutMinutes,
-            SecurityAuditSettings.MinSbomScanTimeoutMinutes,
-            SecurityAuditSettings.MaxSbomScanTimeoutMinutes),
+        // UNCAPPED: 0 = unlimited, >= 1 accepted as-is. Legacy/hand-edited JSON
+        // with negative values normalizes to the default (0 is now VALID).
+        SbomScanTimeoutMinutes: settings.SbomScanTimeoutMinutes < 0
+            ? SecurityAuditSettings.DefaultSbomScanTimeoutMinutes
+            : settings.SbomScanTimeoutMinutes,
         // Legacy JSON rows predate the field: normalize null to an empty list.
-        SbomExtraExcludes: settings.SbomExtraExcludes ?? new List<string>());
+        SbomExtraExcludes: settings.SbomExtraExcludes ?? new List<string>(),
+        SbomMaxConcurrentCollections: Math.Max(1, settings.SbomMaxConcurrentCollections),
+        SbomPerHostChunkConcurrency: Math.Max(1, settings.SbomPerHostChunkConcurrency),
+        SbomSplitUserDirs: settings.SbomSplitUserDirs);
 
     internal static async Task<SecurityAuditSettings> LoadSettingsAsync(ControlPlaneDbContext db, CancellationToken ct)
     {
@@ -932,10 +953,11 @@ public class SecurityAuditService : ISecurityAuditService
     /// <remarks>
     /// Strictly AGE-based (never a blind startup sweep): a newly started replica
     /// must not kill ad-hoc jobs or collections actively hosted on its healthy
-    /// sibling. The cutoff is max(StaleRunTimeoutMinutes, configured SBOM scan
-    /// timeout + dispatcher headroom) so a legitimately long-running collection
-    /// (e.g. SbomScanTimeoutMinutes=60 + 4m headroom = 64m) is never reaped
-    /// prematurely. Pure LINQ — portable across PostgreSQL and SQLite.
+    /// sibling. The cutoff is max(5, StaleRunTimeoutMinutes) — anchored ONLY to
+    /// the heartbeat-staleness window, because the scan timeout is now uncapped
+    /// (0 = unlimited): a legitimate 3-hour uncapped scan stays alive via the
+    /// dispatcher's 60s heartbeat, while a crashed pod's orphan is reaped within
+    /// StaleRunTimeoutMinutes. Pure LINQ — portable across PostgreSQL and SQLite.
     ///
     /// Liveness semantics: SbomCollectionDispatcher HEARTBEATS
     /// LastSbomCollectAttemptAt every 60s (and on dispatch-gate acquisition) for
@@ -952,13 +974,19 @@ public class SecurityAuditService : ISecurityAuditService
         DateTimeOffset now,
         CancellationToken ct = default)
     {
-        var settings = await LoadSettingsAsync(db, ct);
-        var sbomBudgetMinutes = Math.Clamp(
-                settings.SbomScanTimeoutMinutes,
-                SecurityAuditSettings.MinSbomScanTimeoutMinutes,
-                SecurityAuditSettings.MaxSbomScanTimeoutMinutes)
-            + (int)SbomCollectionDispatcher.CollectionHeadroom.TotalMinutes;
-        var staleMinutes = Math.Max(Math.Max(1, _options.StaleRunTimeoutMinutes), sbomBudgetMinutes);
+        // (Settings are no longer loaded here: the cutoff no longer depends on
+        // the SBOM scan timeout, which is uncapped.)
+        // Reaper cutoff anchored to the heartbeat-staleness window ONLY
+        // (PR #36 liveness semantics): live collections refresh
+        // LastSbomCollectAttemptAt every 60s via SbomCollectionDispatcher's
+        // heartbeat REGARDLESS of the configured scan duration, so an uncapped
+        // (0 = unlimited) or arbitrarily long collection never gets reaped while
+        // its dispatcher task is alive, and a crashed pod's orphan is still reaped
+        // within StaleRunTimeoutMinutes (floor 5m, well above the 60s heartbeat).
+        // The old "SbomScanTimeoutMinutes + headroom" stretch is deliberately GONE:
+        // the timeout is now uncapped, so stretching the cutoff by it could overflow
+        // TimeSpan and would disable orphan detection for unlimited scans.
+        var staleMinutes = Math.Max(5, _options.StaleRunTimeoutMinutes);
         var cutoff = now - TimeSpan.FromMinutes(staleMinutes);
 
         // 1) Orphaned ad-hoc command jobs (StepLogStreamConsumer's PipelineIds).

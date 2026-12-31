@@ -6,10 +6,10 @@ import (
 
 func TestParseDnfCheckUpdate(t *testing.T) {
 	tests := []struct {
-		name             string
-		fixture          string
-		wantUpgradable   int
-		wantVersions     map[string]string
+		name           string
+		fixture        string
+		wantUpgradable int
+		wantVersions   map[string]string
 	}{
 		{
 			name: "fedora updates",
