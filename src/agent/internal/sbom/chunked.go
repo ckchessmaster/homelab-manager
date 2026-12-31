@@ -265,7 +265,7 @@ func (c *Collector) CollectChunked(ctx context.Context, onFrame func(streamType,
 	// trigger the server-side merge/rollup. Sent synchronously (with bounded
 	// retries) BEFORE the summary frame so the command does not return before
 	// the server has converged the run.
-	c.uploadFinalizeReport(ctx, opts, len(plan), runErrorSummary(summary), onFrame)
+	finalize := c.uploadFinalizeReport(ctx, opts, len(plan), runErrorSummary(summary), onFrame)
 
 	overallLine := fmt.Sprintf("[SBOM] Chunked SBOM run %s: %s (%d/%d chunks succeeded, %d skipped paths, %d warnings)",
 		summary.RunID, summary.Overall, summary.SucceededChunks, summary.TotalChunks,
@@ -274,6 +274,32 @@ func (c *Collector) CollectChunked(ctx context.Context, onFrame func(streamType,
 		onFrame("stderr", overallLine)
 	} else {
 		onFrame("stdout", overallLine)
+	}
+
+	// Convergence contract (review fix): a chunked run must NOT report success
+	// when the server-side rollup failed or the finalize report could not be
+	// delivered — otherwise SbomCollectionDispatcher.RunAsync would overwrite
+	// the server's persisted Failed status (and its diagnostic error) back to
+	// Succeeded, masking the failure. Cancellation is NOT an error (the run was
+	// cancelled deliberately; the dispatcher/reaper converge it, and the
+	// operator's cancel sentinel wins over any run-failure framing).
+	if ctx.Err() != nil {
+		return summary, nil
+	}
+
+	if finalize.Err != nil {
+		return summary, fmt.Errorf("chunked SBOM run %s finalize report undelivered: %w", opts.RunID, finalize.Err)
+	}
+
+	if finalize.Sent && finalize.OverallStatus == ChunkStatusFailed {
+		return summary, fmt.Errorf("chunked SBOM run %s finalized as %s on the server (chunk rollup %s)",
+			opts.RunID, ChunkStatusFailed, summary.Overall)
+	}
+
+	if summary.Overall == ChunkStatusFailed && !finalize.Sent {
+		// Report skipped (cancelled) or undelivered while every chunk failed:
+		// surface the run failure even without a server verdict.
+		return summary, fmt.Errorf("chunked SBOM run %s failed: %s", opts.RunID, runErrorSummary(summary))
 	}
 
 	return summary, nil
@@ -780,18 +806,35 @@ func (c *Collector) uploadChunkResult(
 // Retries use the same bounded pattern as chunk uploads, with the backoff
 // paced off a detached parent (context.WithoutCancel) so a cancelled
 // per-attempt context can never disable the backoff.
+// finalizeReportResult is the outcome of one finalize-only report delivery.
+type finalizeReportResult struct {
+	// Sent is true when the report reached the server (HTTP 2xx).
+	Sent bool
+	// OverallStatus is the server's run rollup from the response body
+	// ('Completed' | 'Partial' | 'Failed'); empty when the body could not be
+	// parsed or the report was never delivered.
+	OverallStatus string
+	// Merged is true when the server actually stored the merged SBOM.
+	Merged bool
+	// Err is non-nil when delivery failed (transport error, non-2xx after
+	// retries, or encode/build failure). A nil Err with Sent=true means the
+	// server accepted and processed the report.
+	Err error
+}
+
 func (c *Collector) uploadFinalizeReport(
 	ctx context.Context,
 	opts *ChunkRunOptions,
 	expectedChunks int,
 	errorSummary string,
 	onFrame func(streamType, line string),
-) {
+) finalizeReportResult {
 	// Cancellation gate: on operator cancel the dispatcher/reaper converges
-	// the run; sending a finalize report would race that convergence.
+	// the run; sending a finalize report would race that convergence. NOT an
+	// error — the run was cancelled deliberately.
 	if ctx.Err() != nil {
 		onFrame("stdout", "[SBOM] Run cancelled; finalize report skipped (dispatcher/reaper will converge the run)")
-		return
+		return finalizeReportResult{}
 	}
 
 	endpoint := fmt.Sprintf("%s/api/v1/agents/%s/sbom/chunks",
@@ -805,13 +848,15 @@ func (c *Collector) uploadFinalizeReport(
 		ErrorSummary:   errorSummary,
 	})
 	if err != nil {
-		onFrame("stderr", fmt.Sprintf("[SBOM] finalize report: failed to encode metadata: %v", err))
-		return
+		msg := fmt.Sprintf("finalize report: failed to encode metadata: %v", err)
+		onFrame("stderr", "[SBOM] "+msg)
+		return finalizeReportResult{Err: errors.New(msg)}
 	}
 	body, contentType, err := buildMultipartFromJSON(metadataJSON, nil)
 	if err != nil {
-		onFrame("stderr", fmt.Sprintf("[SBOM] finalize report: failed to build upload: %v", err))
-		return
+		msg := fmt.Sprintf("finalize report: failed to build upload: %v", err)
+		onFrame("stderr", "[SBOM] "+msg)
+		return finalizeReportResult{Err: errors.New(msg)}
 	}
 
 	client := c.httpClient()
@@ -827,8 +872,9 @@ func (c *Collector) uploadFinalizeReport(
 		req, reqErr := http.NewRequestWithContext(attemptCtx, http.MethodPost, endpoint, strings.NewReader(body))
 		if reqErr != nil {
 			cancelAttempt()
-			onFrame("stderr", fmt.Sprintf("[SBOM] finalize report: failed to build upload request: %v", reqErr))
-			return
+			msg := fmt.Sprintf("finalize report: failed to build upload request: %v", reqErr)
+			onFrame("stderr", "[SBOM] "+msg)
+			return finalizeReportResult{Err: errors.New(msg)}
 		}
 		req.ContentLength = int64(len(body))
 		req.GetBody = func() (io.ReadCloser, error) {
@@ -844,8 +890,9 @@ func (c *Collector) uploadFinalizeReport(
 				c.waitBeforeRetryDetached(retryCtx, attempt, maxAttempts, err.Error(), onFrame)
 				continue
 			}
-			onFrame("stderr", fmt.Sprintf("[SBOM] finalize report failed after %d attempts: %v", maxAttempts, err))
-			return
+			msg := fmt.Sprintf("finalize report failed after %d attempts: %v", maxAttempts, err)
+			onFrame("stderr", "[SBOM] "+msg)
+			return finalizeReportResult{Err: errors.New(msg)}
 		}
 
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -854,21 +901,73 @@ func (c *Collector) uploadFinalizeReport(
 		cancelAttempt()
 
 		if status == http.StatusOK || status == http.StatusAccepted || status == http.StatusCreated {
-			onFrame("stdout", "[SBOM] Finalize report uploaded; server merge triggered")
-			return
+			// Parse the server's rollup from the response body so the command
+			// result reflects the SERVER's verdict, not just delivery success.
+			result := parseFinalizeReportResponse(respBody)
+			result.Sent = true
+			onFrame("stdout", fmt.Sprintf(
+				"[SBOM] Finalize report uploaded; server merge triggered (overall=%s merged=%s)",
+				orUnknown(result.OverallStatus), boolWord(result.Merged)))
+			return result
 		}
 
 		lastErr := fmt.Errorf("API returned HTTP %d: %s", status, strings.TrimSpace(string(respBody)))
 		if !isRetryableStatus(status) {
-			onFrame("stderr", fmt.Sprintf("[SBOM] finalize report rejected: %v", lastErr))
-			return
+			msg := fmt.Sprintf("finalize report rejected: %v", lastErr)
+			onFrame("stderr", "[SBOM] "+msg)
+			return finalizeReportResult{Err: errors.New(msg)}
 		}
 		if attempt < maxAttempts {
 			c.waitBeforeRetryDetached(retryCtx, attempt, maxAttempts, lastErr.Error(), onFrame)
 			continue
 		}
-		onFrame("stderr", fmt.Sprintf("[SBOM] finalize report failed after %d attempts: %v", maxAttempts, lastErr))
+		msg := fmt.Sprintf("finalize report failed after %d attempts: %v", maxAttempts, lastErr)
+		onFrame("stderr", "[SBOM] "+msg)
+		return finalizeReportResult{Err: errors.New(msg)}
 	}
+
+	// Unreachable (the loop always returns), but keep the compiler happy.
+	return finalizeReportResult{Err: errors.New("finalize report delivery failed")}
+}
+
+// finalizeReportResponse mirrors SbomChunkUploadAcceptedResponse (the fields
+// this runner cares about). Unknown/extra fields are ignored.
+type finalizeReportResponse struct {
+	OverallStatus string `json:"overallStatus"`
+	Merged        bool   `json:"merged"`
+}
+
+// parseFinalizeReportResponse extracts the server's rollup verdict from the
+// finalize-only report's response body. A malformed/empty body yields empty
+// fields (delivery still counts as Sent) — the server's persisted status is
+// authoritative either way.
+func parseFinalizeReportResponse(body []byte) finalizeReportResult {
+	if len(body) == 0 {
+		return finalizeReportResult{}
+	}
+
+	var parsed finalizeReportResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return finalizeReportResult{}
+	}
+
+	return finalizeReportResult{OverallStatus: parsed.OverallStatus, Merged: parsed.Merged}
+}
+
+func orUnknown(status string) string {
+	if status == "" {
+		return "unknown"
+	}
+
+	return status
+}
+
+func boolWord(b bool) string {
+	if b {
+		return "true"
+	}
+
+	return "false"
 }
 
 // runErrorSummary builds the bounded errorSummary for the finalize-only

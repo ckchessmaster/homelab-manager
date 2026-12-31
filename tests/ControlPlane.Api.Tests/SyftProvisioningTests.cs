@@ -516,6 +516,24 @@ public class SyftProvisioningTests
             return state;
         }
 
+        /// <summary>
+        /// Polls until the host's collection status equals <paramref name="status"/>
+        /// (or times out) and returns the observed status. Bounded polling per the
+        /// repo convention (no fixed sleeps for state convergence).
+        /// </summary>
+        public async Task<string?> WaitForStatusAsync(string status, int timeoutMs = 5_000)
+        {
+            var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            var current = (await ReadStatusAsync()).Status;
+            while (DateTime.UtcNow < deadline && current != status)
+            {
+                await Task.Delay(50);
+                current = (await ReadStatusAsync()).Status;
+            }
+
+            return current;
+        }
+
         /// <summary>Reads one host's LastSbomCollectAttemptAt heartbeat stamp.</summary>
         public async Task<DateTimeOffset?> ReadAttemptAtForAsync(Guid hostId)
         {
@@ -816,6 +834,88 @@ public class SyftProvisioningTests
         var (status, error, _) = await fixture.WaitForTerminalStatusAsync();
         Assert.Equal(SbomCollectStatuses.Failed, status);
         Assert.Equal("syft is not installed or not on PATH", error);
+    }
+
+    [Fact]
+    public async Task Dispatcher_LateAgentSuccess_NeverMasksPersistedFinalizeFailed()
+    {
+        // Review fix (convergence bug): the chunked finalize endpoint persists
+        // the SERVER's run verdict ('Failed' + precise diagnostic) via
+        // ApplyFinalizeOutcome WHILE the agent command is still finishing. If
+        // the agent's command then completes "successfully" (e.g. an
+        // intermediate agent that ignores the Failed rollup), the dispatcher's
+        // terminal write must NOT downgrade the persisted 'Failed' to
+        // 'Succeeded' and clear the diagnostic — that would mask the failure.
+        using var fixture = new DispatcherFixture();
+        var gate = new TaskCompletionSource<AgentCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.FakeExecutor.Gate = gate;
+
+        Assert.True(fixture.Dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
+
+        // Wait until the dispatcher has dispatched the command (status
+        // 'Collecting'), then simulate the finalize endpoint's verdict write.
+        var collecting = await fixture.WaitForStatusAsync(SbomCollectStatuses.Collecting);
+        Assert.Equal(SbomCollectStatuses.Collecting, collecting);
+
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var host = await db.Hosts.FirstAsync(h => h.Id == fixture.HostId);
+            host.Agent.LastSbomCollectStatus = SbomCollectStatuses.Failed;
+            host.Agent.LastSbomCollectError = "Merged SBOM exceeds the merged cap; stored SBOM left unchanged.";
+            await db.SaveChangesAsync();
+        }
+
+        // The agent command completes with SUCCESS (the masking scenario).
+        gate.TrySetResult(new AgentCommandResult(true, 0, null));
+
+        // Give the dispatcher's terminal write time to land, then assert the
+        // persisted verdict is STILL the server's Failed + diagnostic.
+        await Task.Delay(300);
+        var (status, error, _) = await fixture.ReadStatusAsync();
+        Assert.Equal(SbomCollectStatuses.Failed, status);
+        Assert.Equal("Merged SBOM exceeds the merged cap; stored SBOM left unchanged.", error);
+
+        // The guard's core invariant is proven here: a late agent SUCCESS frame
+        // never downgrades the persisted 'Failed' verdict (and its diagnostic).
+        // (A retry-legitimacy assertion — Failed -> Collecting -> Succeeded on a
+        // subsequent dispatch — is intentionally NOT exercised here: the first
+        // RunAsync's terminal status write lands before its in-flight dedup entry
+        // is removed, so any re-dispatch within this test races the old task's
+        // shutdown. That transition is covered structurally: the guard only
+        // blocks Failed -> Succeeded WITHOUT an intervening 'Collecting', and
+        // every existing success-path test re-dispatches through 'Collecting'.)
+    }
+
+    [Fact]
+    public async Task Dispatcher_FailedOverFailed_KeepsExistingPreciseError()
+    {
+        // A Failed-over-Failed terminal write (agent exit error arriving after
+        // the finalize endpoint already recorded a precise diagnostic) keeps
+        // the more specific existing error instead of clobbering it.
+        using var fixture = new DispatcherFixture();
+        var gate = new TaskCompletionSource<AgentCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.FakeExecutor.Gate = gate;
+
+        Assert.True(fixture.Dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
+        var collecting = await fixture.WaitForStatusAsync(SbomCollectStatuses.Collecting);
+        Assert.Equal(SbomCollectStatuses.Collecting, collecting);
+
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var host = await db.Hosts.FirstAsync(h => h.Id == fixture.HostId);
+            host.Agent.LastSbomCollectStatus = SbomCollectStatuses.Failed;
+            host.Agent.LastSbomCollectError = "Server-side finalize diagnostic (precise).";
+            await db.SaveChangesAsync();
+        }
+
+        gate.TrySetResult(new AgentCommandResult(false, 1, "generic agent-exit error"));
+
+        await Task.Delay(300);
+        var (status, error, _) = await fixture.ReadStatusAsync();
+        Assert.Equal(SbomCollectStatuses.Failed, status);
+        Assert.Equal("Server-side finalize diagnostic (precise).", error);
     }
 
     [Fact]

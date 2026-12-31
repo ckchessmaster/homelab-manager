@@ -1319,7 +1319,7 @@ func TestUploadFinalizeReportRetriesTransientFailures(t *testing.T) {
 	}
 
 	start := time.Now()
-	c.uploadFinalizeReport(
+	result := c.uploadFinalizeReport(
 		context.Background(),
 		&ChunkRunOptions{RunID: "run-retry"},
 		4,
@@ -1327,6 +1327,15 @@ func TestUploadFinalizeReportRetriesTransientFailures(t *testing.T) {
 		func(string, string) {},
 	)
 	elapsed := time.Since(start)
+
+	// The successful (3rd) attempt must report delivery + the parsed server
+	// rollup so CollectChunked can honour the server's verdict.
+	if result.Err != nil {
+		t.Errorf("finalize report returned error despite eventual success: %v", result.Err)
+	}
+	if !result.Sent {
+		t.Error("finalize report result.Sent must be true after a 2xx response")
+	}
 
 	mu.Lock()
 	got := attempts
@@ -1393,6 +1402,97 @@ func TestUploadFinalizeReportRetriesTransientFailures(t *testing.T) {
 	}
 	if rid, _ := metadata["runId"].(string); rid != "run-retry" {
 		t.Errorf("unexpected runId %q", rid)
+	}
+}
+
+// TestCollectChunkedFinalizeFailurePropagatesError verifies the convergence
+// contract (review fix): when the finalize-only report cannot be delivered,
+// CollectChunked returns a non-nil error so runChunkedSBOM emits a failure
+// frame and SbomCollectionDispatcher does NOT overwrite the run as Succeeded.
+func TestCollectChunkedFinalizeFailurePropagatesError(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("chunk roots are Linux paths in this test")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+
+	origBackoffs := retryBackoffs
+	retryBackoffs = []time.Duration{20 * time.Millisecond, 20 * time.Millisecond}
+	t.Cleanup(func() { retryBackoffs = origBackoffs })
+
+	syftPath := fakeSyftChunkScript(t, "")
+
+	// The server always rejects the finalize report with a retryable 503, so
+	// delivery fails after all attempts. Chunk metadata uploads still succeed.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/sbom/chunks") {
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "\"finalize\":true") {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	c := chunkTestCollector(t, server.URL, syftPath, "/etc")
+	summary, err := c.CollectChunked(context.Background(), func(string, string) {})
+	if err == nil {
+		t.Fatal("CollectChunked returned nil error despite undeliverable finalize report")
+	}
+	if summary == nil {
+		t.Fatal("expected a run summary alongside the error")
+	}
+	if summary.Overall != ChunkStatusCompleted {
+		t.Errorf("expected chunk rollup Completed (chunks scanned fine), got %s", summary.Overall)
+	}
+	if !strings.Contains(err.Error(), "finalize report undelivered") {
+		t.Errorf("expected a finalize-delivery error, got: %v", err)
+	}
+}
+
+// TestCollectChunkedServerFailedRollupPropagatesError verifies that a server
+// rollup verdict of 'Failed' (parsed from the finalize response body) makes
+// CollectChunked return an error even when the report itself was delivered —
+// the agent must not report success over the server's Failed verdict.
+func TestCollectChunkedServerFailedRollupPropagatesError(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("chunk roots are Linux paths in this test")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+
+	syftPath := fakeSyftChunkScript(t, "")
+
+	// A dedicated server that answers the finalize report with an
+	// overallStatus=Failed rollup verdict (the chunk scans themselves succeed;
+	// the SERVER's verdict is what must propagate).
+	failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/sbom/chunks") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "\"finalize\":true") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"received":true,"chunkId":"","runId":"run-test","overallStatus":"Failed","merged":false,"packageCount":null}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer failServer.Close()
+
+	c := chunkTestCollector(t, failServer.URL, syftPath, "/etc")
+
+	_, err := c.CollectChunked(context.Background(), func(string, string) {})
+	if err == nil {
+		t.Fatal("CollectChunked returned nil error despite server Failed rollup")
+	}
+	if !strings.Contains(err.Error(), "finalized as Failed") {
+		t.Errorf("expected a server-Failed-rollup error, got: %v", err)
 	}
 }
 

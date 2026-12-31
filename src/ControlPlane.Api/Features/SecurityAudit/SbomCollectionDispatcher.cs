@@ -749,10 +749,31 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
                 return;
             }
 
+            // Convergence guard (review fix): the chunked finalize endpoint
+            // (ApplyFinalizeOutcome) persists the SERVER's run verdict —
+            // 'Failed' plus a precise diagnostic — while the agent command is
+            // still finishing. The dispatcher's terminal write must NEVER
+            // downgrade that persisted 'Failed' to 'Succeeded' (which would
+            // also clear the diagnostic), and a Failed-over-Failed write keeps
+            // the more specific existing error instead of clobbering it with
+            // the generic agent-exit message. A legitimate retry re-dispatches
+            // through 'Collecting' first, so Failed -> Succeeded without an
+            // intervening Collecting is ONLY the masking bug.
+            var previousStatus = host.Agent.LastSbomCollectStatus;
+            if (status == SbomCollectStatuses.Succeeded && previousStatus == SbomCollectStatuses.Failed)
+            {
+                _logger.LogInformation(
+                    "Keeping persisted 'Failed' SBOM status for host {HostId}: a finalize/report path already converged the run with a diagnostic; the agent's late success frame must not mask it.",
+                    hostId);
+                return;
+            }
+
             host.Agent.LastSbomCollectAttemptAt = DateTimeOffset.UtcNow;
             host.Agent.LastSbomCollectStatus = status;
             host.Agent.LastSbomCollectError = status == SbomCollectStatuses.Failed
-                ? Truncate(error)
+                ? (previousStatus == SbomCollectStatuses.Failed && !string.IsNullOrEmpty(host.Agent.LastSbomCollectError)
+                    ? host.Agent.LastSbomCollectError
+                    : Truncate(error))
                 : null;
 
             await db.SaveChangesAsync();
