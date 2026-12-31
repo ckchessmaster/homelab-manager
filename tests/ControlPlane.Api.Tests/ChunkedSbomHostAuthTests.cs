@@ -597,31 +597,169 @@ public class ChunkedSbomHostAuthTests : IDisposable
     }
 
     [Fact]
-    public async Task ChunkUpload_MergeFailure_SurfacesFailedWithPreservedError()
+    public void ApplyFinalizeOutcome_MergeFailure_SurfacesFailedWithPreservedError()
     {
         // Review #18: a finalize merge failure must NOT be masked as 'Succeeded'
-        // with the error cleared. Simulate the outcome mapping directly.
-        var failedMergeOutcome = new ChunkMergeOutcome(
+        // with the error cleared — ApplyFinalizeOutcome is the single mapping
+        // used by both finalize triggers (chunk-finalize and finalize-only).
+        var host = new HostEntity { Hostname = "merge-failure-host" };
+        var failedOutcome = new HostSbomEndpoints.ChunkRunFinalizeOutcome(
             OverallStatus: SbomOverallStatuses.Completed,
             Merged: false,
             ErrorSummary: "Merged SBOM (60000000 bytes compressed) exceeds the 50 MiB merged cap; stored SBOM left unchanged.",
             SyftVersion: "1.58.0");
 
-        var mergeFailed = !string.IsNullOrWhiteSpace(failedMergeOutcome.ErrorSummary);
-        var status = failedMergeOutcome.OverallStatus == SbomOverallStatuses.Failed || mergeFailed
-            ? SbomCollectStatuses.Failed
-            : SbomCollectStatuses.Succeeded;
+        HostSbomEndpoints.ApplyFinalizeOutcome(host, failedOutcome, DateTimeOffset.UtcNow);
 
-        Assert.Equal(SbomCollectStatuses.Failed, status);
-        Assert.True(mergeFailed);
-        Assert.Contains("merged cap", failedMergeOutcome.ErrorSummary!, StringComparison.Ordinal);
+        Assert.Equal(SbomCollectStatuses.Failed, host.Agent.LastSbomCollectStatus);
+        Assert.Contains("merged cap", host.Agent.LastSbomCollectError!, StringComparison.Ordinal);
+        Assert.Equal(SbomOverallStatuses.Completed, host.Agent.LastSbomOverallStatus);
+        // merged=false => LastSbomUploadedAt is NOT stamped (no SBOM was stored).
+        Assert.Null(host.Agent.LastSbomUploadedAt);
+        // The syft version stays useful for diagnostics even when the merge failed.
+        Assert.Equal("1.58.0", host.Agent.SyftVersion);
 
-        // A successful merge maps to Succeeded with no error.
-        var okOutcome = new ChunkMergeOutcome(SbomOverallStatuses.Completed, true, null, "1.58.0");
-        Assert.Equal(SbomCollectStatuses.Succeeded,
-            okOutcome.OverallStatus == SbomOverallStatuses.Failed || !string.IsNullOrWhiteSpace(okOutcome.ErrorSummary)
-                ? SbomCollectStatuses.Failed
-                : SbomCollectStatuses.Succeeded);
+        // A successful merge maps to Succeeded with no error and stamps the upload.
+        var okHost = new HostEntity { Hostname = "merge-ok-host" };
+        var okOutcome = new HostSbomEndpoints.ChunkRunFinalizeOutcome(SbomOverallStatuses.Completed, true, null, "1.58.0");
+        var stamp = DateTimeOffset.UtcNow;
+        HostSbomEndpoints.ApplyFinalizeOutcome(okHost, okOutcome, stamp);
+        Assert.Equal(SbomCollectStatuses.Succeeded, okHost.Agent.LastSbomCollectStatus);
+        Assert.Null(okHost.Agent.LastSbomCollectError);
+        Assert.Equal(stamp, okHost.Agent.LastSbomUploadedAt);
+    }
+
+    [Theory]
+    [InlineData(null, 0, true)]
+    [InlineData(null, 5, true)]
+    [InlineData(0, 0, true)]
+    [InlineData(3, 3, true)]
+    [InlineData(3, 5, true)]
+    [InlineData(3, 2, false)] // premature finalize under chunk concurrency > 1
+    [InlineData(3, 0, false)]
+    public void ShouldMergeOnChunkFinalize_DefersUntilAllExpectedChunksReported(int? expectedChunks, int rowCountForRun, bool expectedMerge)
+    {
+        // Review #1: a finalize=true on a CHUNK upload may only merge when the
+        // run has reported every expected chunk (or declared none). The current
+        // agents' merge trigger is the post-drain finalize-only report.
+        Assert.Equal(expectedMerge, HostSbomEndpoints.ShouldMergeOnChunkFinalize(expectedChunks, rowCountForRun));
+    }
+
+    [Fact]
+    public async Task FinalizeChunkRun_MergesLatestChunkPayloadsAndRollsUpCompleted()
+    {
+        var host = await SeedHostAsync("finalize-merge-host");
+        var runId = Guid.NewGuid();
+
+        using (var seedDb = CreateDb())
+        {
+            seedDb.HostSbomChunks.Add(new HostSbomChunk
+            {
+                HostId = host.Id, RunId = runId, ChunkId = "chunk-a", RootPath = "/a",
+                Status = SbomChunkStatuses.Completed, ContentGzip = Gzip(ChunkADocument),
+                IsLatestForChunk = true, ComponentCount = 2, SyftVersion = "1.58.0",
+            });
+            seedDb.HostSbomChunks.Add(new HostSbomChunk
+            {
+                HostId = host.Id, RunId = runId, ChunkId = "chunk-b", RootPath = "/b",
+                Status = SbomChunkStatuses.Completed, ContentGzip = Gzip(ChunkBDocument),
+                IsLatestForChunk = true, ComponentCount = 2, SyftVersion = "1.58.0",
+            });
+            await seedDb.SaveChangesAsync();
+        }
+
+        using var db = CreateDb();
+        var tracked = await db.Hosts.FirstAsync(h => h.Id == host.Id);
+
+        var outcome = await HostSbomEndpoints.FinalizeChunkRunAsync(
+            tracked, db, runId, expectedChunks: 2, agentErrorSummary: null, new SecurityAuditOptions(), CancellationToken.None);
+        HostSbomEndpoints.ApplyFinalizeOutcome(tracked, outcome, DateTimeOffset.UtcNow);
+        await db.SaveChangesAsync();
+
+        Assert.Equal(SbomOverallStatuses.Completed, outcome.OverallStatus);
+        Assert.True(outcome.Merged);
+        Assert.Null(outcome.ErrorSummary);
+
+        var sbom = await db.HostSboms.AsNoTracking().FirstOrDefaultAsync(s => s.HostId == host.Id);
+        Assert.NotNull(sbom);
+        Assert.Equal(3, sbom.PackageCount); // 3 unique components deduped across the two chunks
+        Assert.Equal(SbomCollectStatuses.Succeeded, tracked.Agent.LastSbomCollectStatus);
+        Assert.Equal(SbomOverallStatuses.Completed, tracked.Agent.LastSbomOverallStatus);
+    }
+
+    [Fact]
+    public async Task FinalizeChunkRun_ZeroRows_FallsBackToAgentErrorSummary()
+    {
+        // A finalize-only report for a run whose chunk uploads were ALL lost
+        // (zero persisted rows) must surface Failed with the agent's summary —
+        // never a silent Succeeded.
+        var host = await SeedHostAsync("finalize-lost-host");
+        var runId = Guid.NewGuid();
+
+        using var db = CreateDb();
+        var tracked = await db.Hosts.FirstAsync(h => h.Id == host.Id);
+
+        var outcome = await HostSbomEndpoints.FinalizeChunkRunAsync(
+            tracked, db, runId, expectedChunks: 3, agentErrorSummary: "3/3 chunk uploads failed (network)", new SecurityAuditOptions(), CancellationToken.None);
+        HostSbomEndpoints.ApplyFinalizeOutcome(tracked, outcome, DateTimeOffset.UtcNow);
+        await db.SaveChangesAsync();
+
+        Assert.Equal(SbomOverallStatuses.Failed, outcome.OverallStatus);
+        Assert.False(outcome.Merged);
+        Assert.Equal("3/3 chunk uploads failed (network)", outcome.ErrorSummary);
+        Assert.Equal(SbomCollectStatuses.Failed, tracked.Agent.LastSbomCollectStatus);
+        Assert.Contains("3/3 chunk uploads failed", tracked.Agent.LastSbomCollectError!, StringComparison.Ordinal);
+        Assert.Null(tracked.Agent.LastSbomUploadedAt);
+    }
+
+    [Fact]
+    public async Task PersistChunkUpload_ConcurrentSameChunk_ExactlyOneRowAndOneLatest()
+    {
+        // Review #2: the lookup, supersede sweep, IsLatestForChunk mark, and
+        // SaveChangesAsync run under ONE per-host lock. Eight concurrent uploads
+        // for the same (HostId, RunId, ChunkId) must produce exactly one chunk
+        // row with exactly one IsLatestForChunk = true — never duplicate rows or
+        // duplicate latest marks.
+        var host = await SeedHostAsync("chunk-race-host");
+        var runId = Guid.NewGuid();
+        var gzip = Gzip(ChunkADocument);
+
+        var tasks = Enumerable.Range(0, 8).Select(async _ =>
+        {
+            using var scope = _provider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var tracked = await db.Hosts.FirstAsync(h => h.Id == host.Id);
+            var metadata = new SbomChunkUploadMetadata
+            {
+                RunId = runId,
+                ChunkId = "linux-usr",
+                RootPath = "/usr",
+                Status = SbomChunkStatuses.Completed,
+                StartedAt = DateTimeOffset.UtcNow,
+                CompletedAt = DateTimeOffset.UtcNow,
+                DurationMs = 1000,
+                SyftVersion = "1.58.0",
+            };
+
+            await HostSbomEndpoints.PersistChunkUploadLockedAsync(
+                db, tracked, runId, metadata, "/usr", gzip, componentCount: 2, uncompressedBytes: 512,
+                DateTimeOffset.UtcNow, CancellationToken.None);
+        }).ToList();
+
+        await Task.WhenAll(tasks);
+
+        using var verify = CreateDb();
+        var rows = await verify.HostSbomChunks
+            .AsNoTracking()
+            .Where(c => c.HostId == host.Id && c.RunId == runId && c.ChunkId == "linux-usr")
+            .ToListAsync();
+
+        Assert.Single(rows); // no duplicate chunk rows
+        Assert.True(rows[0].IsLatestForChunk);
+        var latestCount = await verify.HostSbomChunks
+            .AsNoTracking()
+            .CountAsync(c => c.HostId == host.Id && c.ChunkId == "linux-usr" && c.IsLatestForChunk);
+        Assert.Equal(1, latestCount);
     }
 
     [Fact]

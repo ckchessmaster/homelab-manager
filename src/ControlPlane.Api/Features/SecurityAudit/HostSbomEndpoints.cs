@@ -319,10 +319,16 @@ public static class HostSbomEndpoints
                     return Results.BadRequest(new { message = "'metadata' part is not valid JSON." });
                 }
 
+                // Finalize-only reports (the chunked runner's post-drain run-complete
+                // signal) carry NO chunkId and NO status — they are a pure
+                // merge/rollup trigger for the run. Chunk uploads require both.
+                var isFinalizeOnly = metadata is not null &&
+                                     metadata.Finalize == true &&
+                                     string.IsNullOrWhiteSpace(metadata.ChunkId);
+
                 if (metadata is null ||
-                    string.IsNullOrWhiteSpace(metadata.ChunkId) ||
-                    metadata.ChunkId.Length > 128 ||
-                    !SbomChunkStatuses.All.Contains(metadata.Status, StringComparer.Ordinal))
+                    (!isFinalizeOnly && (string.IsNullOrWhiteSpace(metadata.ChunkId) || metadata.ChunkId.Length > 128)) ||
+                    (!isFinalizeOnly && (metadata.Status is null || !SbomChunkStatuses.All.Contains(metadata.Status, StringComparer.Ordinal))))
                 {
                     return Results.BadRequest(new { message = "'metadata' part is missing required fields or carries an unknown status." });
                 }
@@ -378,134 +384,76 @@ public static class HostSbomEndpoints
                     });
                 }
 
-                // --- Upsert the chunk row for (HostId, RunId, ChunkId) ---
-                var chunk = await db.HostSbomChunks.FirstOrDefaultAsync(
-                    c => c.HostId == hostId && c.RunId == runId && c.ChunkId == metadata.ChunkId, ct);
-                var isNewChunk = chunk is null;
-                chunk ??= new HostSbomChunk { HostId = hostId, RunId = runId, ChunkId = metadata.ChunkId };
-
-                chunk.RootPath = rootPath;
-                chunk.Status = metadata.Status;
-                chunk.StartedAt = metadata.StartedAt;
-                chunk.CompletedAt = metadata.CompletedAt;
-                chunk.DurationMs = Math.Max(0, metadata.DurationMs);
-                chunk.CompressedBytes = gzip?.Length ?? Math.Max(0, metadata.CompressedBytes);
-                chunk.UncompressedBytes = gzip is not null ? uncompressedBytes : Math.Max(0, metadata.UncompressedBytes);
-                chunk.ComponentCount = Math.Max(0, metadata.ComponentCount is > 0 ? metadata.ComponentCount.Value : componentCount);
-                chunk.SkippedPathsCount = Math.Max(0, metadata.SkippedPathsCount);
-                chunk.WarningCount = Math.Max(0, metadata.WarningCount);
-                chunk.SampleWarningsJson = SerializeSampleWarnings(metadata.SampleWarnings);
-                chunk.ErrorSummary = TruncateText(metadata.ErrorSummary, 512);
-                chunk.SyftVersion = TruncateText(metadata.SyftVersion, 64);
-                chunk.DynamicExcludesJson = NormalizeDynamicExcludes(metadata.DynamicExcludes);
-                chunk.DefenderExclusionStatus = NormalizeDefenderStatus(metadata.DefenderExclusionStatus);
-
-                if (gzip is not null)
+                if (isFinalizeOnly)
                 {
-                    chunk.ContentGzip = gzip;
-                    chunk.Sha256 = Convert.ToHexString(SHA256.HashData(gzip)).ToLowerInvariant();
+                    // --- Finalize-only report (post-drain run-complete signal) ---
+                    // No chunk row to upsert: refresh the liveness telemetry (keeps
+                    // the PR #36 reaper happy), then deterministically merge the
+                    // run's latest successful chunk payloads and roll up the
+                    // overall status. The chunked agent sends this EXACTLY ONCE per
+                    // run, after every chunk upload has been attempted — so the
+                    // merge can never run before all chunk payloads are persisted
+                    // (the premature-finalize review issue). Duplicate reports
+                    // (retry after a lost response) re-merge idempotently.
+                    host.Agent.LastSbomCollectAttemptAt = now;
+                    host.Agent.LastSbomRunId = runId;
+                    host.Agent.LastHttpUploadStatus = 200;
+                    host.Agent.LastHttpUploadAt = now;
+                    host.Agent.LastHttpUploadError = null;
+                    await db.SaveChangesAsync(ct);
+
+                    var finalizeOutcome = await FinalizeChunkRunAsync(
+                        host, db, runId, metadata.ExpectedChunks, metadata.ErrorSummary, options.Value, ct);
+                    ApplyFinalizeOutcome(host, finalizeOutcome, now);
+                    await db.SaveChangesAsync(ct);
+
+                    return Results.Ok(new SbomChunkUploadAcceptedResponse(
+                        Received: true,
+                        ChunkId: string.Empty,
+                        RunId: runId,
+                        OverallStatus: finalizeOutcome.OverallStatus,
+                        Merged: finalizeOutcome.Merged,
+                        PackageCount: null));
                 }
 
-                var markLatest = string.Equals(metadata.Status, SbomChunkStatuses.Completed, StringComparison.Ordinal) && gzip is not null;
-                if (markLatest)
-                {
-                    // Exactly one completed row per (HostId, ChunkId) participates in
-                    // merges. The supersede sweep runs UNDER the per-host merge lock
-                    // (the same lock MergeRunChunksAsync holds) so two concurrent
-                    // chunk finalizes for the same chunk can never interleave and
-                    // leave duplicate IsLatestForChunk rows. The lock is released
-                    // before the finalize/merge pass below (which re-acquires it),
-                    // so there is no self-deadlock.
-                    var markLock = MergeLocks.GetOrAdd(hostId, _ => new SemaphoreSlim(1, 1));
-                    await markLock.WaitAsync(ct);
-                    try
-                    {
-                        var superseded = await db.HostSbomChunks
-                            .Where(c => c.HostId == hostId && c.ChunkId == metadata.ChunkId && c.Id != chunk.Id && c.IsLatestForChunk)
-                            .ToListAsync(ct);
-                        foreach (var old in superseded)
-                        {
-                            old.IsLatestForChunk = false;
-                        }
+                // --- Chunk upload: persist under the per-host lock ---
+                // The row lookup, supersede sweep, IsLatestForChunk mark, host
+                // telemetry staging, AND SaveChangesAsync all run under the same
+                // per-host lock (review #2): releasing it before the save let two
+                // concurrent uploads for one (HostId, ChunkId) read the same old
+                // latest row and persist duplicate IsLatestForChunk = true rows.
+                // The finalize/merge pass below re-acquires the lock AFTER this
+                // release (sequential, never nested — no self-deadlock).
+                await PersistChunkUploadLockedAsync(db, host, runId, metadata, rootPath, gzip, componentCount, uncompressedBytes, now, ct);
 
-                        chunk.IsLatestForChunk = true;
-                    }
-                    finally
-                    {
-                        markLock.Release();
-                    }
-                }
-
-                if (isNewChunk)
-                {
-                    db.HostSbomChunks.Add(chunk);
-                }
-
-                // --- Host-level telemetry (keeps the PR #36 reaper happy during
-                // long multi-chunk runs: every chunk upload refreshes the liveness stamp) ---
-                host.Agent.LastSbomCollectAttemptAt = now;
-                host.Agent.LastSbomRunId = runId;
-                host.Agent.LastHttpUploadStatus = 200;
-                host.Agent.LastHttpUploadAt = now;
-                host.Agent.LastHttpUploadError = null;
-                if (!string.IsNullOrWhiteSpace(chunk.DefenderExclusionStatus))
-                {
-                    host.Agent.DefenderTempExclusionStatus = chunk.DefenderExclusionStatus;
-                }
-
-                if (metadata.DynamicExcludes is { Count: > 0 } &&
-                    SbomExcludePatternValidator.SerializePatterns(
-                        SbomExcludePatternValidator.Validate(metadata.DynamicExcludes).Normalized) is { } serializedDynamic &&
-                    serializedDynamic.Length <= 4096)
-                {
-                    host.Agent.LastSbomDynamicExcludesJson = serializedDynamic;
-                }
-
-                await db.SaveChangesAsync(ct);
-
-                // --- Finalize: deterministic server-side merge into HostSbom ---
+                // --- Finalize trigger (legacy/intermediate-agent safety net) ---
+                // Current agents never tag chunk uploads with finalize=true; the
+                // post-drain finalize-only report above is the merge trigger. If a
+                // finalize=true DOES arrive on a chunk upload, merge only when the
+                // run has reported every expected chunk (or none were declared) —
+                // an early finalize under chunk concurrency > 1 must never merge
+                // before the slow chunks' payloads land (review #1).
                 string? overallStatus = null;
                 var merged = false;
                 if (metadata.Finalize == true)
                 {
-                    var mergeOutcome = await MergeRunChunksAsync(host, db, runId, metadata.ExpectedChunks, options.Value, ct);
-                    overallStatus = mergeOutcome.OverallStatus;
-                    merged = mergeOutcome.Merged;
+                    var rowCountForRun = await db.HostSbomChunks
+                        .AsNoTracking()
+                        .CountAsync(c => c.HostId == hostId && c.RunId == runId, ct);
 
-                    host.Agent.LastSbomOverallStatus = overallStatus;
-
-                    // A finalize MERGE failure (merged payload over the cap, corrupt
-                    // chunk JSON, ...) must surface as a FAILED collection with the
-                    // error preserved — never silently as 'Succeeded' with the error
-                    // cleared, which would hide an SBOM that was never stored.
-                    var mergeFailed = !string.IsNullOrWhiteSpace(mergeOutcome.ErrorSummary);
-                    host.Agent.LastSbomCollectStatus = overallStatus == SbomOverallStatuses.Failed || mergeFailed
-                        ? SbomCollectStatuses.Failed
-                        : SbomCollectStatuses.Succeeded;
-                    host.Agent.LastSbomCollectError = overallStatus == SbomOverallStatuses.Failed || mergeFailed
-                        ? TruncateText(mergeOutcome.ErrorSummary ?? $"SBOM collection rollup marked '{overallStatus}'.", 512)
-                        : null;
-
-                    // LastSbomUploadedAt tracks the STORED SBOM: stamp it only when
-                    // the merge actually replaced HostSbom.ContentGzip. The syft
-                    // version is agent-reported per chunk and stays useful for
-                    // diagnostics even when the merge itself failed.
-                    if (merged)
+                    if (ShouldMergeOnChunkFinalize(metadata.ExpectedChunks, rowCountForRun))
                     {
-                        host.Agent.LastSbomUploadedAt = now;
+                        var finalizeOutcome = await FinalizeChunkRunAsync(host, db, runId, metadata.ExpectedChunks, null, options.Value, ct);
+                        ApplyFinalizeOutcome(host, finalizeOutcome, now);
+                        overallStatus = finalizeOutcome.OverallStatus;
+                        merged = finalizeOutcome.Merged;
+                        await db.SaveChangesAsync(ct);
                     }
-
-                    if (mergeOutcome.SyftVersion is not null)
-                    {
-                        host.Agent.SyftVersion = mergeOutcome.SyftVersion;
-                    }
-
-                    await db.SaveChangesAsync(ct);
                 }
 
                 return Results.Ok(new SbomChunkUploadAcceptedResponse(
                     Received: true,
-                    ChunkId: metadata.ChunkId,
+                    ChunkId: metadata.ChunkId!,
                     RunId: runId,
                     OverallStatus: overallStatus,
                     Merged: merged,
@@ -1339,6 +1287,190 @@ public static class HostSbomEndpoints
     /// filled from an earlier successful one — no re-scan needed) into
     /// HostSbom.ContentGzip, then computes the overall rollup.
     /// </summary>
+    /// <summary>
+    /// Persists one chunk-upload's database work — row lookup, field staging, the
+    /// IsLatestForChunk supersede sweep, host telemetry staging, and
+    /// SaveChangesAsync — ENTIRELY under the per-host lock (review #2). Releasing
+    /// the lock before the save allowed two concurrent uploads for one
+    /// (HostId, ChunkId) to read the same old latest row and persist duplicate
+    /// IsLatestForChunk = true rows. The finalize/merge pass re-acquires the same
+    /// lock AFTER this method returns (sequential, never nested).
+    /// </summary>
+    internal static async Task PersistChunkUploadLockedAsync(
+        ControlPlaneDbContext db,
+        HostEntity host,
+        Guid runId,
+        SbomChunkUploadMetadata metadata,
+        string rootPath,
+        byte[]? gzip,
+        int componentCount,
+        long uncompressedBytes,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        var hostId = host.Id;
+        var chunkId = metadata.ChunkId!;
+
+        var persistLock = MergeLocks.GetOrAdd(hostId, _ => new SemaphoreSlim(1, 1));
+        await persistLock.WaitAsync(ct);
+        try
+        {
+            // --- Upsert the chunk row for (HostId, RunId, ChunkId) ---
+            var chunk = await db.HostSbomChunks.FirstOrDefaultAsync(
+                c => c.HostId == hostId && c.RunId == runId && c.ChunkId == chunkId, ct);
+            var isNewChunk = chunk is null;
+            chunk ??= new HostSbomChunk { HostId = hostId, RunId = runId, ChunkId = chunkId };
+
+            chunk.RootPath = rootPath;
+            chunk.Status = metadata.Status!;
+            chunk.StartedAt = metadata.StartedAt;
+            chunk.CompletedAt = metadata.CompletedAt;
+            chunk.DurationMs = Math.Max(0, metadata.DurationMs);
+            chunk.CompressedBytes = gzip?.Length ?? Math.Max(0, metadata.CompressedBytes);
+            chunk.UncompressedBytes = gzip is not null ? uncompressedBytes : Math.Max(0, metadata.UncompressedBytes);
+            chunk.ComponentCount = Math.Max(0, metadata.ComponentCount is > 0 ? metadata.ComponentCount.Value : componentCount);
+            chunk.SkippedPathsCount = Math.Max(0, metadata.SkippedPathsCount);
+            chunk.WarningCount = Math.Max(0, metadata.WarningCount);
+            chunk.SampleWarningsJson = SerializeSampleWarnings(metadata.SampleWarnings);
+            chunk.ErrorSummary = TruncateText(metadata.ErrorSummary, 512);
+            chunk.SyftVersion = TruncateText(metadata.SyftVersion, 64);
+            chunk.DynamicExcludesJson = NormalizeDynamicExcludes(metadata.DynamicExcludes);
+            chunk.DefenderExclusionStatus = NormalizeDefenderStatus(metadata.DefenderExclusionStatus);
+
+            if (gzip is not null)
+            {
+                chunk.ContentGzip = gzip;
+                chunk.Sha256 = Convert.ToHexString(SHA256.HashData(gzip)).ToLowerInvariant();
+            }
+
+            var markLatest = string.Equals(metadata.Status, SbomChunkStatuses.Completed, StringComparison.Ordinal) && gzip is not null;
+            if (markLatest)
+            {
+                // Exactly one completed row per (HostId, ChunkId) participates in
+                // merges. The sweep runs INSIDE this lock AND the save below is
+                // inside the same lock, so the mark is atomic with respect to
+                // every other writer for this host.
+                var superseded = await db.HostSbomChunks
+                    .Where(c => c.HostId == hostId && c.ChunkId == chunkId && c.Id != chunk.Id && c.IsLatestForChunk)
+                    .ToListAsync(ct);
+                foreach (var old in superseded)
+                {
+                    old.IsLatestForChunk = false;
+                }
+
+                chunk.IsLatestForChunk = true;
+            }
+
+            if (isNewChunk)
+            {
+                db.HostSbomChunks.Add(chunk);
+            }
+
+            // --- Host-level telemetry (keeps the PR #36 reaper happy during
+            // long multi-chunk runs: every chunk upload refreshes the liveness stamp) ---
+            host.Agent.LastSbomCollectAttemptAt = now;
+            host.Agent.LastSbomRunId = runId;
+            host.Agent.LastHttpUploadStatus = 200;
+            host.Agent.LastHttpUploadAt = now;
+            host.Agent.LastHttpUploadError = null;
+            if (!string.IsNullOrWhiteSpace(chunk.DefenderExclusionStatus))
+            {
+                host.Agent.DefenderTempExclusionStatus = chunk.DefenderExclusionStatus;
+            }
+
+            if (metadata.DynamicExcludes is { Count: > 0 } &&
+                SbomExcludePatternValidator.SerializePatterns(
+                    SbomExcludePatternValidator.Validate(metadata.DynamicExcludes).Normalized) is { } serializedDynamic &&
+                serializedDynamic.Length <= 4096)
+            {
+                host.Agent.LastSbomDynamicExcludesJson = serializedDynamic;
+            }
+
+            await db.SaveChangesAsync(ct);
+        }
+        finally
+        {
+            persistLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Deferred-finalize safety net (review #1): a finalize=true arriving on a
+    /// CHUNK upload may only merge when the run has reported every expected chunk
+    /// (or declared none). Under per-host chunk concurrency > 1 the last-planned
+    /// chunk can finish before earlier slow chunks, so an unconditional merge on
+    /// the chunk's finalize flag would persist a premature Partial rollup and
+    /// leave the slow chunks' payloads unmerged. Current agents never tag chunk
+    /// uploads — the post-drain finalize-only report is the merge trigger.
+    /// </summary>
+    internal static bool ShouldMergeOnChunkFinalize(int? expectedChunks, int rowCountForRun) =>
+        expectedChunks is null or <= 0 || rowCountForRun >= expectedChunks.Value;
+
+    /// <summary>Outcome of a run-finalize pass (merge + rollup + error mapping).</summary>
+    internal sealed record ChunkRunFinalizeOutcome(
+        string OverallStatus,
+        bool Merged,
+        string? ErrorSummary,
+        string? SyftVersion);
+
+    /// <summary>
+    /// Finalizes one chunked run: merges the latest successful chunk payloads into
+    /// HostSbom and maps the rollup + errors. <paramref name="agentErrorSummary"/>
+    /// is the finalize-only report's optional agent-side summary — used when the
+    /// merge produced no error of its own (e.g. every chunk upload was lost and
+    /// zero payloads exist).
+    /// </summary>
+    internal static async Task<ChunkRunFinalizeOutcome> FinalizeChunkRunAsync(
+        HostEntity host,
+        ControlPlaneDbContext db,
+        Guid runId,
+        int? expectedChunks,
+        string? agentErrorSummary,
+        SecurityAuditOptions options,
+        CancellationToken ct)
+    {
+        var mergeOutcome = await MergeRunChunksAsync(host, db, runId, expectedChunks, options, ct);
+
+        var error = mergeOutcome.ErrorSummary;
+        if (!mergeOutcome.Merged && string.IsNullOrWhiteSpace(error) && !string.IsNullOrWhiteSpace(agentErrorSummary))
+        {
+            error = agentErrorSummary;
+        }
+
+        return new ChunkRunFinalizeOutcome(mergeOutcome.OverallStatus, mergeOutcome.Merged, error, mergeOutcome.SyftVersion);
+    }
+
+    /// <summary>
+    /// Maps a finalize outcome onto Host.Agent status fields. A finalize MERGE
+    /// failure (merged payload over the cap, corrupt chunk JSON, lost uploads)
+    /// surfaces as a FAILED collection with the error preserved — never silently
+    /// as 'Succeeded' with the error cleared. LastSbomUploadedAt tracks the
+    /// STORED SBOM: stamped only when the merge actually replaced
+    /// HostSbom.ContentGzip.
+    /// </summary>
+    internal static void ApplyFinalizeOutcome(HostEntity host, ChunkRunFinalizeOutcome outcome, DateTimeOffset now)
+    {
+        host.Agent.LastSbomOverallStatus = outcome.OverallStatus;
+
+        var finalizeFailed = outcome.OverallStatus == SbomOverallStatuses.Failed || !string.IsNullOrWhiteSpace(outcome.ErrorSummary);
+        host.Agent.LastSbomCollectStatus = finalizeFailed
+            ? SbomCollectStatuses.Failed
+            : SbomCollectStatuses.Succeeded;
+        host.Agent.LastSbomCollectError = finalizeFailed
+            ? TruncateText(outcome.ErrorSummary ?? $"SBOM collection rollup marked '{outcome.OverallStatus}'.", 512)
+            : null;
+
+        if (outcome.Merged)
+        {
+            host.Agent.LastSbomUploadedAt = now;
+        }
+
+        if (outcome.SyftVersion is not null)
+        {
+            host.Agent.SyftVersion = outcome.SyftVersion;
+        }
+    }
+
     internal static async Task<ChunkMergeOutcome> MergeRunChunksAsync(
         HostEntity host,
         ControlPlaneDbContext db,
@@ -1591,6 +1723,14 @@ public static class SbomChunkStatuses
 /// <summary>
 /// The 'metadata' multipart part of POST /api/v1/agents/{hostId}/sbom/chunks
 /// (camelCase JSON from the Go agent; unknown fields ignored).
+///
+/// Two shapes:
+///  - CHUNK UPLOAD: ChunkId + Status required (plus the optional gzipped 'sbom'
+///    part when Status == Completed). finalize is always false on chunk uploads
+///    from current agents.
+///  - FINALIZE-ONLY REPORT (post-drain run-complete signal): ChunkId and Status
+///    absent/empty with finalize=true — a pure merge/rollup trigger carrying
+///    runId, expectedChunks, and an optional agent-side errorSummary.
 /// </summary>
 public sealed record SbomChunkUploadMetadata
 {
