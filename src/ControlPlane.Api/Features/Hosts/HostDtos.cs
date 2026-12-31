@@ -32,7 +32,7 @@ public record WindowsLicenseSummaryDto(
     int DaysRemaining,
     int HoursRemaining,
     string? ExpirationDate,
-    int RearmsRemaining,
+    int? RearmsRemaining,
     string? PartialProductKey,
     bool IsExpiringSoon,
     bool IsCritical,

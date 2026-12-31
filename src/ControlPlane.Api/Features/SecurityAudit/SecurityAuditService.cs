@@ -865,11 +865,18 @@ public class SecurityAuditService : ISecurityAuditService
             || (lease.HolderIdentifier.StartsWith($"{Environment.MachineName}:", StringComparison.Ordinal)
                 && !string.Equals(lease.HolderIdentifier, HolderIdentifier, StringComparison.Ordinal)));
 
+        // Lease-expiry recovery works on EVERY tick (not just startup): a pod that was
+        // evicted or SIGKILLed stops heartbeating, so its lease expires within
+        // ScanLeaseTtlMinutes and any 'Running' row it left behind is reclaimed then.
+        // Safe across replicas because a healthy sibling's active scan renews its lease
+        // every ScanLeaseHeartbeatSeconds, so a live lease is never mistaken for dead.
+        var leaseExpired = lease is null || lease.ExpiresAt <= now;
+
         var reaped = 0;
         foreach (var run in runningRuns)
         {
             var isStale = run.StartedAt <= staleCutoff;
-            if (!isStale && !canRecoverOrphans)
+            if (!isStale && !canRecoverOrphans && !leaseExpired)
             {
                 continue;
             }
@@ -879,7 +886,9 @@ public class SecurityAuditService : ISecurityAuditService
             run.DurationSeconds = Math.Max(0, (now - run.StartedAt).TotalSeconds);
             run.Error = isStale
                 ? $"Scan timed out after {_options.StaleRunTimeoutMinutes} minutes without completing."
-                : "Scan interrupted by process restart.";
+                : leaseExpired
+                    ? "Scan lease expired (pod evicted or stopped heartbeating)."
+                    : "Scan interrupted by process restart.";
             reaped++;
         }
 
@@ -892,8 +901,8 @@ public class SecurityAuditService : ISecurityAuditService
 
             await db.SaveChangesAsync(ct);
             _logger.LogWarning(
-                "Reaped {Count} stale/orphaned 'Running' security scan run(s) (previous holder: {Holder}, recoverOrphanedOnStartup: {RecoverOrphans}).",
-                reaped, lease?.HolderIdentifier ?? "none", canRecoverOrphans);
+                "Reaped {Count} stale/orphaned 'Running' security scan run(s) (previous holder: {Holder}, leaseExpired: {LeaseExpired}, recoverOrphanedOnStartup: {RecoverOrphans}).",
+                reaped, lease?.HolderIdentifier ?? "none", leaseExpired, canRecoverOrphans);
         }
 
         return reaped;
@@ -1021,18 +1030,206 @@ public class SecurityAuditService : ISecurityAuditService
 
     private async Task UpsertScanLeaseAsync(ControlPlaneDbContext db, DateTimeOffset now, CancellationToken ct)
     {
+        // Short, heartbeat-renewed TTL (NOT StaleRunTimeoutMinutes): an evicted pod
+        // stops renewing and the lease expires within ScanLeaseTtlMinutes, so the
+        // orphaned 'Running' run is reaped quickly instead of blocking new scans for
+        // the full wall-clock ceiling.
+        // Best effort: the `alreadyRunning` guard in StartScanAsync is the primary
+        // duplicate-run gate; this only records contention for diagnostics.
+        if (!await TryAcquireOrRenewScanLeaseAsync(db, HolderIdentifier, now, GetScanLeaseTtl(), ct))
+        {
+            _logger.LogDebug("Security scan lease is held by another replica; starting anyway.");
+        }
+    }
+
+    /// <summary>
+    /// Effective lease lifetime, clamped so a misconfigured (or zero) value can never
+    /// produce a lease shorter than the heartbeat interval or an instantly-expiring lock.
+    /// </summary>
+    internal TimeSpan GetScanLeaseTtl() => GetScanLeaseTtl(_options);
+
+    /// <summary>
+    /// Static form of <see cref="GetScanLeaseTtl"/> so the scheduled-scan worker and
+    /// the scan service always agree on the same lease lifetime.
+    /// </summary>
+    internal static TimeSpan GetScanLeaseTtl(SecurityAuditOptions options) =>
+        TimeSpan.FromMinutes(Math.Max(2, options.ScanLeaseTtlMinutes));
+
+    /// <summary>
+    /// Effective heartbeat interval, clamped to at least 15s and to less than half the
+    /// lease TTL so a single missed renewal cannot expire the lock.
+    /// </summary>
+    internal TimeSpan GetScanLeaseHeartbeatInterval()
+    {
+        var ttl = GetScanLeaseTtl();
+        var maxSeconds = Math.Max(1, (int)(ttl.TotalSeconds / 2) - 1);
+        var seconds = Math.Clamp(_options.ScanLeaseHeartbeatSeconds, 15, maxSeconds);
+        return TimeSpan.FromSeconds(seconds);
+    }
+
+    /// <summary>
+    /// Claims the <see cref="ScanLockLeaseKey"/> lease when it is free/expired, or
+    /// renews it when it is already held by <paramref name="holderIdentifier"/>.
+    /// Returns false when another holder owns a live lease.
+    /// </summary>
+    /// <remarks>
+    /// Dual-topology safe (architectural invariant 1): PostgreSQL takes a single
+    /// atomic conditional UPDATE so two replicas can never both observe an expired
+    /// row and acquire simultaneously. SQLite cannot translate a
+    /// <see cref="DateTimeOffset"/> column-vs-parameter comparison inside a LINQ
+    /// WHERE clause, so the expiry test is evaluated in memory instead.
+    /// </remarks>
+    internal static async Task<bool> TryAcquireOrRenewScanLeaseAsync(
+        ControlPlaneDbContext db,
+        string holderIdentifier,
+        DateTimeOffset now,
+        TimeSpan ttl,
+        CancellationToken ct)
+    {
+        var expiresAt = now.Add(ttl);
+
+        if (db.Database.IsNpgsql())
+        {
+            var updated = await db.ClusterLeases
+                .Where(l => l.LeaseKey == ScanLockLeaseKey &&
+                            (l.ExpiresAt <= now || l.HolderIdentifier == holderIdentifier))
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(l => l.HolderIdentifier, holderIdentifier)
+                    .SetProperty(l => l.AcquiredAt, now)
+                    .SetProperty(l => l.ExpiresAt, expiresAt), ct);
+
+            if (updated > 0)
+            {
+                return true;
+            }
+
+            var exists = await db.ClusterLeases
+                .AsNoTracking()
+                .AnyAsync(l => l.LeaseKey == ScanLockLeaseKey, ct);
+            if (exists)
+            {
+                return false;
+            }
+
+            // First ever tick: insert the row. A concurrent inserter wins the unique
+            // constraint and surfaces as DbUpdateException below.
+            db.ClusterLeases.Add(new ClusterLease
+            {
+                LeaseKey = ScanLockLeaseKey,
+                HolderIdentifier = holderIdentifier,
+                AcquiredAt = now,
+                ExpiresAt = expiresAt
+            });
+        }
+        else
+        {
+            // SQLite / standby runner: compare expiry in memory (see remarks above).
+            var lease = await db.ClusterLeases
+                .FirstOrDefaultAsync(l => l.LeaseKey == ScanLockLeaseKey, ct);
+
+            if (lease is not null && lease.ExpiresAt > now &&
+                !string.Equals(lease.HolderIdentifier, holderIdentifier, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (lease is null)
+            {
+                lease = new ClusterLease { LeaseKey = ScanLockLeaseKey };
+                db.ClusterLeases.Add(lease);
+            }
+
+            lease.HolderIdentifier = holderIdentifier;
+            lease.AcquiredAt = now;
+            lease.ExpiresAt = expiresAt;
+        }
+
+        try
+        {
+            await db.SaveChangesAsync(ct);
+            return true;
+        }
+        catch (DbUpdateException)
+        {
+            // Lost the insert race against a concurrent replica.
+            db.ChangeTracker.Clear();
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Extends a lease this holder already owns. Returns false when the lease is
+    /// gone or has been taken over by another holder (in which case the scan keeps
+    /// running but a later reaper pass may reclaim its row).
+    /// </summary>
+    internal static async Task<bool> RenewScanLeaseAsync(
+        ControlPlaneDbContext db,
+        string holderIdentifier,
+        DateTimeOffset now,
+        TimeSpan ttl,
+        CancellationToken ct)
+    {
+        if (db.Database.IsNpgsql())
+        {
+            var updated = await db.ClusterLeases
+                .Where(l => l.LeaseKey == ScanLockLeaseKey && l.HolderIdentifier == holderIdentifier)
+                .ExecuteUpdateAsync(s => s.SetProperty(l => l.ExpiresAt, now.Add(ttl)), ct);
+
+            return updated > 0;
+        }
+
         var lease = await db.ClusterLeases
             .FirstOrDefaultAsync(l => l.LeaseKey == ScanLockLeaseKey, ct);
 
-        if (lease is null)
+        if (lease is null || !string.Equals(lease.HolderIdentifier, holderIdentifier, StringComparison.Ordinal))
         {
-            lease = new ClusterLease { LeaseKey = ScanLockLeaseKey };
-            db.ClusterLeases.Add(lease);
+            return false;
         }
 
-        lease.HolderIdentifier = HolderIdentifier;
-        lease.AcquiredAt = now;
-        lease.ExpiresAt = now.AddMinutes(Math.Max(1, _options.StaleRunTimeoutMinutes));
+        lease.ExpiresAt = now.Add(ttl);
+        await db.SaveChangesAsync(ct);
+        return true;
+    }
+
+    /// <summary>
+    /// Renews the scan lease every <see cref="GetScanLeaseHeartbeatInterval"/> for as
+    /// long as the scan runs. Each tick uses a FRESH DI scope/DbContext (the scan's own
+    /// context is busy for most of the run and is not thread-safe). Transient database
+    /// failures are logged and retried on the next tick — a blip must never cancel or
+    /// fail the scan itself.
+    /// </summary>
+    private async Task RenewScanLeaseHeartbeatAsync(CancellationToken ct)
+    {
+        var interval = GetScanLeaseHeartbeatInterval();
+        var ttl = GetScanLeaseTtl();
+
+        using var timer = new PeriodicTimer(interval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                try
+                {
+                    using var scope = _scopeFactory.CreateScope();
+                    var hbDb = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+                    await RenewScanLeaseAsync(hbDb, HolderIdentifier, DateTimeOffset.UtcNow, ttl, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex,
+                        "Security scan lease renewal failed; retrying in {Interval}s (the scan continues).",
+                        interval.TotalSeconds);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal shutdown of the heartbeat.
+        }
     }
 
     private async Task ReleaseScanLeaseAsync(ControlPlaneDbContext db)
@@ -1076,6 +1273,14 @@ public class SecurityAuditService : ISecurityAuditService
         var settings = await LoadSettingsAsync(db, ct);
         var started = DateTime.UtcNow;
         var diagnostics = new List<string>();
+
+        // Keep the scan lease alive for as long as this run is active. Without this a
+        // scan running past ScanLeaseTtlMinutes would look orphaned to a sibling
+        // replica's reaper pass; conversely, a pod evicted mid-scan stops renewing and
+        // the lease expires within the TTL so the orphan is reaped in <= TTL instead of
+        // waiting out StaleRunTimeoutMinutes.
+        using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var heartbeat = Task.Run(() => RenewScanLeaseHeartbeatAsync(heartbeatCts.Token));
 
         var rawFindings = new List<RawSecurityFinding>();
         var scannedByType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
@@ -1332,6 +1537,22 @@ public class SecurityAuditService : ISecurityAuditService
         }
         finally
         {
+            // Stop the heartbeat BEFORE releasing the lease: a late tick could
+            // otherwise resurrect a lease we just dropped.
+            heartbeatCts.Cancel();
+            try
+            {
+                await heartbeat;
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected on cancellation.
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Security scan lease heartbeat faulted during shutdown.");
+            }
+
             await ReleaseScanLeaseAsync(db);
 
             // Best-effort trivy scan-cache reclaim after every trivy-touching run:
@@ -1347,6 +1568,18 @@ public class SecurityAuditService : ISecurityAuditService
             {
                 await TrivyProcessHelper.CleanScanCacheAsync(
                     _options.TrivyPath, _options.TrivyCacheDir, _logger, CancellationToken.None);
+            }
+
+            // Reclaim this run's scan-scoped trivy scratch directory. Per-invocation
+            // scopes already delete themselves on subprocess exit; this catches any
+            // directory a timed-out/cancelled run left behind. Best effort only.
+            try
+            {
+                TrivyProcessHelper.CleanupRunWorkDir(runId, _logger);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Best-effort trivy scratch cleanup for scan {RunId} failed.", runId);
             }
         }
     }

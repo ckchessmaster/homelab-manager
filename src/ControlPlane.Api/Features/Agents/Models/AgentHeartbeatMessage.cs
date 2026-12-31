@@ -28,7 +28,12 @@ public class AgentWindowsLicenseSummary
     public int DaysRemaining { get; set; }
     public int HoursRemaining { get; set; }
     public string? ExpirationDate { get; set; }
-    public int RearmsRemaining { get; set; }
+    /// <summary>
+    /// Null when Windows CIM did not report a rearm count (property null or the
+    /// SoftwareLicensingService query failed). Distinct from a verified 0, which
+    /// means the evaluation rearm budget is exhausted.
+    /// </summary>
+    public int? RearmsRemaining { get; set; }
     public string? PartialProductKey { get; set; }
     public bool IsExpiringSoon { get; set; }
     public bool IsCritical { get; set; }

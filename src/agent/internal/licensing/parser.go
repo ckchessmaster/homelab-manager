@@ -15,6 +15,7 @@ type licenseJsonRaw struct {
 	GracePeriodMinutes interface{} `json:"GracePeriodMinutes"`
 	PartialProductKey  string      `json:"PartialProductKey"`
 	RearmsRemaining    interface{} `json:"RearmsRemaining"`
+	RearmsError        string      `json:"RearmsError,omitempty"`
 	Error              string      `json:"Error,omitempty"`
 }
 
@@ -44,7 +45,7 @@ func parseWindowsLicenseJson(raw []byte, now time.Time) (*WindowsLicenseSummary,
 
 	statusInt := parseInt(data.LicenseStatus)
 	graceMinutes := parseInt64(data.GracePeriodMinutes)
-	rearms := int(parseInt(data.RearmsRemaining))
+	rearms := parseOptionalInt(data.RearmsRemaining)
 
 	statusName := mapLicenseStatus(statusInt)
 	isEval := strings.Contains(strings.ToLower(data.Name), "eval") ||
@@ -60,13 +61,31 @@ func parseWindowsLicenseJson(raw []byte, now time.Time) (*WindowsLicenseSummary,
 		expirationStr = now.Add(time.Duration(graceMinutes) * time.Minute).Format(time.RFC3339)
 	}
 
-	// Warning when <= 14 days; Critical when <= 3 days or rearms == 0
-	isExpiringSoon := graceMinutes > 0 && days <= 14
-	isCritical := (graceMinutes > 0 && days <= 3) || rearms == 0
+	// nil (CIM reported nothing) is NOT the same as a verified 0: only a known 0
+	// means the evaluation rearm budget is exhausted.
+	rearmsKnown := rearms != nil
+	rearmsZero := rearmsKnown && *rearms == 0
+
+	// Evaluation-only thresholds. A permanently licensed host with 0 rearms is
+	// healthy, and an eval host far from expiry with 0 rearms is only a warning
+	// signal — neither is critical on its own.
+	isExpiringSoon := isEval && graceMinutes > 0 && days <= 14
+	isCritical := isEval && graceMinutes > 0 && (days <= 3 || (rearmsZero && days <= 14))
 
 	edition := strings.TrimSpace(data.Name)
 	if edition == "" {
 		edition = "Windows Server"
+	}
+
+	summaryError := strings.TrimSpace(data.Error)
+	if summaryError == "" && rearms == nil {
+		// Expiration data is still valid; only the rearm lookup failed. Preserve
+		// the collected license facts and surface the gap instead.
+		if msg := strings.TrimSpace(data.RearmsError); msg != "" {
+			summaryError = msg
+		} else {
+			summaryError = "Rearm count unavailable from CIM"
+		}
 	}
 
 	return &WindowsLicenseSummary{
@@ -83,6 +102,7 @@ func parseWindowsLicenseJson(raw []byte, now time.Time) (*WindowsLicenseSummary,
 		IsExpiringSoon:     isExpiringSoon,
 		IsCritical:         isCritical,
 		CollectedAt:        now.Format(time.RFC3339),
+		Error:              summaryError,
 	}, nil
 }
 
@@ -125,4 +145,36 @@ func parseInt(v interface{}) int64 {
 
 func parseInt64(v interface{}) int64 {
 	return parseInt(v)
+}
+
+// parseOptionalInt distinguishes an absent/unparseable value (nil, i.e. "unknown")
+// from a real 0. parseInt would collapse both to 0, which the backend treats as a
+// verified-exhausted rearm budget and hard-blocks a legitimate rearm attempt.
+func parseOptionalInt(v interface{}) *int {
+	var parsed int64
+	switch val := v.(type) {
+	case float64:
+		parsed = int64(val)
+	case int:
+		parsed = int64(val)
+	case int64:
+		parsed = val
+	case string:
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
+			return nil
+		}
+		i, err := strconv.ParseInt(trimmed, 10, 64)
+		if err != nil {
+			return nil
+		}
+		parsed = i
+	case nil:
+		return nil
+	default:
+		return nil
+	}
+
+	result := int(parsed)
+	return &result
 }

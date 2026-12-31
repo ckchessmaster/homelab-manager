@@ -78,8 +78,9 @@ public record RecordJobCompletionInput(Guid JobId, string Status, string? Failur
 
 // Windows License Rearm Models
 public record WindowsLicensePreflightInput(Guid JobId, Guid HostId, string Hostname);
-public record WindowsLicensePreflightResult(bool Success, int RearmsRemaining, string Edition, string Message);
+// RearmsRemaining is null when the rearm count could not be verified from Windows CIM.
+public record WindowsLicensePreflightResult(bool Success, int? RearmsRemaining, string Edition, string Message);
 public record WindowsLicenseRearmExecutionInput(Guid JobId, Guid HostId, string Hostname);
 public record WindowsLicenseRearmExecutionResult(bool Success, string Message);
 public record WindowsLicenseRefreshInput(Guid JobId, Guid HostId, string Hostname);
-public record WindowsLicenseRefreshResult(bool Success, int RearmsRemaining, int DaysRemaining, string Message);
+public record WindowsLicenseRefreshResult(bool Success, int? RearmsRemaining, int DaysRemaining, string Message);

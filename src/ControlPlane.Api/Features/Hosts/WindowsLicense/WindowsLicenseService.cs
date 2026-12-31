@@ -180,10 +180,21 @@ public class WindowsLicenseService : IWindowsLicenseService
                 var lic = JsonSerializer.Deserialize<WindowsLicenseSummaryDto>(
                     host.WindowsLicenseJson,
                     CaseInsensitiveJsonOptions);
-                if (lic != null && lic.RearmsRemaining <= 0)
+                // Only a VERIFIED 0 hard-blocks the rearm. A null count means CIM did
+                // not report one (property null / query failure) — the operator may
+                // still attempt a rearm, and Windows will reject it if the limit is
+                // genuinely reached.
+                if (lic != null && lic.RearmsRemaining.HasValue && lic.RearmsRemaining.Value <= 0)
                 {
                     return new RearmWindowsLicenseResponse(false, Guid.Empty, null, "Failed",
                         $"Host '{host.Hostname}' has 0 rearms remaining. System cannot be rearmed.");
+                }
+
+                if (lic != null && !lic.RearmsRemaining.HasValue)
+                {
+                    _logger.LogWarning(
+                        "Rearm requested for {Hostname} ({HostId}) but the remaining rearm count is unknown (CIM reported no value); allowing the attempt.",
+                        host.Hostname, host.Id);
                 }
             }
             catch { }

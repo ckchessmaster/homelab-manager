@@ -87,6 +87,52 @@ describe('RearmLicenseModal', () => {
     expect(screen.getByRole('button', { name: /Rearm License/i })).toBeDisabled()
   })
 
+  // An unverified (null) rearm count must NOT be treated as exhausted: the
+  // operator can still attempt a rearm and Windows rejects it if the limit is
+  // genuinely reached.
+  it('keeps the rearm button enabled and warns when the rearms count is unknown', async () => {
+    const unknownHost: Host = {
+      ...mockHost,
+      windowsLicense: {
+        ...mockHost.windowsLicense!,
+        rearmsRemaining: null,
+        error: 'SoftwareLicensingService query failed: Access is denied.',
+      },
+    }
+
+    const rearmSpy = vi.spyOn(hostsApi, 'rearmWindowsLicense').mockResolvedValue({
+      success: true,
+      message: 'Windows license rearm Temporal workflow started successfully.',
+      jobId: '22222222-3333-4444-5555-666666666666',
+      rearmsRemaining: null,
+      daysRemaining: 180,
+    })
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RearmLicenseModal host={unknownHost} open={true} onClose={vi.fn()} />
+      </QueryClientProvider>
+    )
+
+    expect(screen.getByText(/Rearm Count Unverified/i)).toBeInTheDocument()
+    expect(screen.getByText(/Access is denied/i)).toBeInTheDocument()
+    expect(screen.queryByText(/Evaluation Rearm Limit Reached/i)).not.toBeInTheDocument()
+
+    const rearmsCard = screen.getByText('Unknown')
+    expect(rearmsCard).toBeInTheDocument()
+
+    const button = screen.getByRole('button', { name: /Rearm License/i })
+    expect(button).not.toBeDisabled()
+
+    // Auto-reboot option stays available for an allowed attempt.
+    expect(screen.getByText(/Reboot host automatically after rearm/i)).toBeInTheDocument()
+
+    fireEvent.click(button)
+    await waitFor(() => {
+      expect(rearmSpy).toHaveBeenCalledWith(mockHost.id, true)
+    })
+  })
+
   it('submits rearm request with auto-reboot enabled', async () => {
     const rearmSpy = vi.spyOn(hostsApi, 'rearmWindowsLicense').mockResolvedValue({
       success: true,

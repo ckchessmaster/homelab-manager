@@ -185,6 +185,284 @@ public class SbomScanReliabilityTests
         Assert.False(File.Exists(outFile));
     }
 
+    // -----------------------------------------------------------------
+    // Scan-scoped trivy scratch directories (TMPDIR)
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void ScopeProcessTempDir_CreatesIsolatedDirUnderRunWorkRoot_AndDeletesOnDispose()
+    {
+        var runId = Guid.NewGuid();
+        var psi = new System.Diagnostics.ProcessStartInfo { FileName = "trivy" };
+
+        string createdPath;
+        using (var scope = TrivyProcessHelper.ScopeProcessTempDir(psi, runId))
+        {
+            createdPath = psi.Environment["TMPDIR"]!;
+            Assert.False(string.IsNullOrWhiteSpace(createdPath));
+            Assert.True(Directory.Exists(createdPath));
+            Assert.StartsWith(TrivyProcessHelper.GetRunWorkDir(runId), createdPath, StringComparison.Ordinal);
+            // TEMP/TMP are set alongside TMPDIR for cross-platform consistency.
+            Assert.Equal(createdPath, psi.Environment["TEMP"]);
+            Assert.Equal(createdPath, psi.Environment["TMP"]);
+        }
+
+        Assert.False(Directory.Exists(createdPath));
+    }
+
+    [Fact]
+    public void ScopeProcessTempDir_ProducesADistinctDirPerInvocation()
+    {
+        var runId = Guid.NewGuid();
+        var first = new System.Diagnostics.ProcessStartInfo { FileName = "trivy" };
+        var second = new System.Diagnostics.ProcessStartInfo { FileName = "trivy" };
+
+        using (TrivyProcessHelper.ScopeProcessTempDir(first, runId))
+        using (TrivyProcessHelper.ScopeProcessTempDir(second, runId))
+        {
+            Assert.NotEqual(first.Environment["TMPDIR"], second.Environment["TMPDIR"]);
+            Assert.True(Directory.Exists(first.Environment["TMPDIR"]));
+            Assert.True(Directory.Exists(second.Environment["TMPDIR"]));
+        }
+    }
+
+    [Fact]
+    public void SweepStaleWorkDirs_RemovesLeftoversButKeepsLiveScratchDirs()
+    {
+        var root = TrivyProcessHelper.TrivyWorkRootPath;
+        Directory.CreateDirectory(root);
+
+        // Leftover from a previous container: no `finally` block ever ran, so it
+        // must be reclaimed regardless of how recently it was created.
+        var orphan = Path.Combine(root, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(orphan, "nested"));
+        File.WriteAllText(Path.Combine(orphan, "nested", "layer.tar"), "x");
+
+        // A run this process already started: its scratch dir is live and must survive.
+        var liveRunId = Guid.NewGuid();
+        var psi = new System.Diagnostics.ProcessStartInfo { FileName = "trivy" };
+        var liveScope = TrivyProcessHelper.ScopeProcessTempDir(psi, liveRunId);
+        var liveInvocationDir = psi.Environment["TMPDIR"]!;
+        var liveRunDir = Path.GetDirectoryName(liveInvocationDir)!;
+
+        try
+        {
+            var removed = TrivyProcessHelper.SweepStaleWorkDirs();
+
+            Assert.True(removed >= 1);
+            Assert.False(Directory.Exists(orphan));
+            Assert.True(Directory.Exists(liveRunDir));
+            Assert.True(Directory.Exists(liveInvocationDir));
+        }
+        finally
+        {
+            liveScope.Dispose();
+            TrivyProcessHelper.TryDeleteDirectory(orphan);
+            TrivyProcessHelper.TryDeleteDirectory(liveRunDir);
+        }
+
+        // Disposing the scope unregisters it, so a later sweep can reclaim it too.
+        TrivyProcessHelper.SweepStaleWorkDirs();
+        Assert.False(Directory.Exists(liveRunDir));
+    }
+
+    [Fact]
+    public void CleanupRunWorkDir_RemovesTheWholeRunDirectory()
+    {
+        var runId = Guid.NewGuid();
+        var runDir = TrivyProcessHelper.GetRunWorkDir(runId);
+        Directory.CreateDirectory(Path.Combine(runDir, Guid.NewGuid().ToString("N")));
+
+        TrivyProcessHelper.CleanupRunWorkDir(runId);
+
+        Assert.False(Directory.Exists(runDir));
+    }
+
+    [Fact]
+    public void TryDeleteDirectory_IsBestEffortAndNeverThrows()
+    {
+        // Missing path, empty path, and a file-as-directory path must all be no-ops
+        // (never throw, and never delete something that is not a directory).
+        TrivyProcessHelper.TryDeleteDirectory(Path.Combine(Path.GetTempPath(), "does-not-exist-" + Guid.NewGuid().ToString("N")));
+        TrivyProcessHelper.TryDeleteDirectory(string.Empty);
+
+        var filePath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        File.WriteAllText(filePath, "x");
+        try
+        {
+            TrivyProcessHelper.TryDeleteDirectory(filePath);
+            Assert.True(File.Exists(filePath)); // a stray file is left alone
+        }
+        finally
+        {
+            if (File.Exists(filePath)) File.Delete(filePath);
+        }
+
+        // A real directory (including nested scratch content) is removed recursively.
+        var dirPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(dirPath, "nested"));
+        File.WriteAllText(Path.Combine(dirPath, "nested", "layer.tar"), "x");
+
+        TrivyProcessHelper.TryDeleteDirectory(dirPath);
+        Assert.False(Directory.Exists(dirPath));
+    }
+
+    // -----------------------------------------------------------------
+    // SECURITY_AUDIT_SCAN_LOCK lease: short-TTL dead-pod recovery
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public async Task ReapStaleRunningScansAsync_WithoutStartupRecovery_DoesNotReapALiveLeaseHeldByAnotherPod()
+    {
+        var (db, service) = await CreateLeaseHarnessAsync();
+
+        var now = DateTimeOffset.UtcNow;
+        var run = new SecurityScanRun
+        {
+            Id = Guid.NewGuid(),
+            StartedAt = now.AddMinutes(-3), // NOT stale by time (cutoff is 30m)
+            Status = "Running",
+            TriggeredBy = "Scheduled",
+            Scope = "all",
+        };
+        db.SecurityScanRuns.Add(run);
+        // A healthy sibling replica is actively scanning and heartbeating.
+        db.ClusterLeases.Add(new ClusterLease
+        {
+            LeaseKey = SecurityAuditService.ScanLockLeaseKey,
+            HolderIdentifier = "other-pod-7f9c:31:abc123def456",
+            AcquiredAt = now.AddMinutes(-1),
+            ExpiresAt = now.AddMinutes(4), // fresh 5m lease
+        });
+        await db.SaveChangesAsync();
+
+        var reaped = await service.ReapStaleRunningScansAsync(db, now, recoverOrphanedOnStartup: false);
+
+        Assert.Equal(0, reaped);
+        var updated = await db.SecurityScanRuns.AsNoTracking().FirstAsync(r => r.Id == run.Id);
+        Assert.Equal("Running", updated.Status);
+    }
+
+    [Fact]
+    public async Task ReapStaleRunningScansAsync_WithoutStartupRecovery_ReapsRunWhoseLeaseExpired()
+    {
+        var (db, service) = await CreateLeaseHarnessAsync();
+
+        var now = DateTimeOffset.UtcNow;
+        var run = new SecurityScanRun
+        {
+            Id = Guid.NewGuid(),
+            StartedAt = now.AddMinutes(-3), // NOT stale by the 30m wall-clock ceiling
+            Status = "Running",
+            TriggeredBy = "Scheduled",
+            Scope = "all",
+        };
+        db.SecurityScanRuns.Add(run);
+        // The pod that owned this scan was evicted: heartbeating stopped, lease lapsed.
+        db.ClusterLeases.Add(new ClusterLease
+        {
+            LeaseKey = SecurityAuditService.ScanLockLeaseKey,
+            HolderIdentifier = "evicted-pod-2ab4:31:deadbeefcafe",
+            AcquiredAt = now.AddMinutes(-10),
+            ExpiresAt = now.AddMinutes(-5),
+        });
+        await db.SaveChangesAsync();
+
+        var reaped = await service.ReapStaleRunningScansAsync(db, now, recoverOrphanedOnStartup: false);
+
+        Assert.Equal(1, reaped);
+        var updated = await db.SecurityScanRuns.AsNoTracking().FirstAsync(r => r.Id == run.Id);
+        Assert.Equal("Failed", updated.Status);
+        Assert.Equal("Scan lease expired (pod evicted or stopped heartbeating).", updated.Error);
+        // The dead holder's lease row is dropped so the next tick can claim it.
+        Assert.Empty(await db.ClusterLeases.ToListAsync());
+    }
+
+    [Fact]
+    public async Task TryAcquireOrRenewScanLeaseAsync_OnSqlite_ClaimsExpiredLeaseAndRefusesALiveOne()
+    {
+        var (db, _) = await CreateLeaseHarnessAsync();
+        var now = DateTimeOffset.UtcNow;
+        var ttl = TimeSpan.FromMinutes(5);
+
+        // No row yet: first claim inserts.
+        Assert.True(await SecurityAuditService.TryAcquireOrRenewScanLeaseAsync(db, "pod-a:1:aaa", now, ttl, default));
+        var lease = await db.ClusterLeases.AsNoTracking().SingleAsync();
+        Assert.Equal("pod-a:1:aaa", lease.HolderIdentifier);
+        Assert.Equal(now.Add(ttl), lease.ExpiresAt);
+
+        // A different holder cannot take a live lease.
+        Assert.False(await SecurityAuditService.TryAcquireOrRenewScanLeaseAsync(db, "pod-b:1:bbb", now.AddSeconds(1), ttl, default));
+
+        // The same holder renews instead of failing.
+        Assert.True(await SecurityAuditService.TryAcquireOrRenewScanLeaseAsync(db, "pod-a:1:aaa", now.AddSeconds(2), ttl, default));
+        Assert.Equal(now.AddSeconds(2).Add(ttl), (await db.ClusterLeases.AsNoTracking().SingleAsync()).ExpiresAt);
+
+        // Once expired, any holder may claim it.
+        var later = now.AddMinutes(10);
+        Assert.True(await SecurityAuditService.TryAcquireOrRenewScanLeaseAsync(db, "pod-b:1:bbb", later, ttl, default));
+        Assert.Equal("pod-b:1:bbb", (await db.ClusterLeases.AsNoTracking().SingleAsync()).HolderIdentifier);
+    }
+
+    [Fact]
+    public async Task RenewScanLeaseAsync_OnlyExtendsTheOwningHolder()
+    {
+        var (db, _) = await CreateLeaseHarnessAsync();
+        var now = DateTimeOffset.UtcNow;
+        var ttl = TimeSpan.FromMinutes(5);
+
+        await SecurityAuditService.TryAcquireOrRenewScanLeaseAsync(db, "pod-a:1:aaa", now, ttl, default);
+
+        Assert.False(await SecurityAuditService.RenewScanLeaseAsync(db, "pod-b:1:bbb", now.AddSeconds(30), ttl, default));
+        Assert.Equal(now.Add(ttl), (await db.ClusterLeases.AsNoTracking().SingleAsync()).ExpiresAt);
+
+        Assert.True(await SecurityAuditService.RenewScanLeaseAsync(db, "pod-a:1:aaa", now.AddSeconds(30), ttl, default));
+        Assert.Equal(now.AddSeconds(30).Add(ttl), (await db.ClusterLeases.AsNoTracking().SingleAsync()).ExpiresAt);
+    }
+
+    [Fact]
+    public async Task ScanLeaseOptions_AreClampedToSafeFloors()
+    {
+        // A zero/negative TTL must not produce an instantly-expiring lock.
+        var (_, zero) = await CreateLeaseHarnessAsync(
+            new SecurityAuditOptions { ScanLeaseTtlMinutes = 0, ScanLeaseHeartbeatSeconds = 0 });
+        Assert.Equal(TimeSpan.FromMinutes(2), zero.GetScanLeaseTtl());
+        // Heartbeat is clamped to >= 15s and < half the 2m TTL.
+        Assert.True(zero.GetScanLeaseHeartbeatInterval() < zero.GetScanLeaseTtl() / 2);
+        Assert.True(zero.GetScanLeaseHeartbeatInterval() >= TimeSpan.FromSeconds(15));
+
+        // Defaults: 5m TTL renewed every 60s.
+        var (_, defaults) = await CreateLeaseHarnessAsync();
+        Assert.Equal(TimeSpan.FromMinutes(5), defaults.GetScanLeaseTtl());
+        Assert.Equal(TimeSpan.FromSeconds(60), defaults.GetScanLeaseHeartbeatInterval());
+    }
+
+    /// <summary>
+    /// Builds an isolated in-memory SQLite topology (standby-runner mode) plus the
+    /// service under test wired to that same provider, so lease/reaper tests never
+    /// touch the Testcontainers PostgreSQL fixture.
+    /// </summary>
+    private static async Task<(ControlPlaneDbContext Db, SecurityAuditService Service)> CreateLeaseHarnessAsync(
+        SecurityAuditOptions? options = null)
+    {
+        var services = new ServiceCollection();
+        var conn = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await conn.OpenAsync();
+        services.AddDbContext<ControlPlaneDbContext>(o => o.UseSqlite(conn));
+        var provider = services.BuildServiceProvider();
+
+        var scope = provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+        await db.Database.EnsureCreatedAsync();
+
+        var service = new SecurityAuditService(
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<SecurityAuditService>.Instance,
+            Options.Create(options ?? new SecurityAuditOptions { StaleRunTimeoutMinutes = 30 }));
+
+        return (db, service);
+    }
+
     private sealed class SmallChunkStream(byte[] data, int maxChunk) : Stream
     {
         private int _pos;

@@ -235,28 +235,41 @@ export function WindowsLicenseBadge({
 }) {
   if (!license || !license.isEvaluation) return null
 
-  const isCritical = license.isCritical || license.daysRemaining <= 3 || license.rearmsRemaining <= 0
-  const isWarning = license.isExpiringSoon || license.daysRemaining <= 14
+  // Mirror the agent's evaluation-only thresholds: a verified 0 rearms is only
+  // critical near expiry (the grace period would run out with no budget to reset
+  // it). An eval host far from expiry with 0 rearms is neutral, and an unknown
+  // (null) count is never treated as exhausted.
+  const rearmsKnown = typeof license.rearmsRemaining === 'number'
+  const rearmsZero = rearmsKnown && license.rearmsRemaining === 0
+  const hasGrace = license.gracePeriodMinutes > 0
+
+  const isCritical =
+    license.isCritical ||
+    (hasGrace && (license.daysRemaining <= 3 || (rearmsZero && license.daysRemaining <= 14)))
+  const isWarning = license.isExpiringSoon || (hasGrace && license.daysRemaining <= 14)
 
   let badgeVariant = 'border-zinc-700/60 text-zinc-300 bg-zinc-800/40'
   let icon = <Clock className="h-3 w-3 text-zinc-400 shrink-0" />
-  let label = `${license.daysRemaining}d eval (${license.rearmsRemaining} rearms left)`
+  const rearmsLabel = rearmsKnown ? `${license.rearmsRemaining} rearms left` : 'rearms unknown'
+  let label = `${license.daysRemaining}d eval (${rearmsLabel})`
 
   if (isCritical) {
     badgeVariant = 'border-rose-600/60 text-rose-300 bg-rose-950/80 shadow-xs shadow-rose-900/40 font-semibold'
     icon = <AlertCircle className="h-3 w-3 text-rose-400 shrink-0" />
-    if (license.rearmsRemaining <= 0) {
+    if (rearmsZero && license.daysRemaining <= 0) {
       label = 'License Expired (0 rearms left)'
+    } else if (rearmsZero && license.daysRemaining <= 14) {
+      label = `License Expiring (${license.daysRemaining}d, 0 rearms left)`
     } else {
-      label = `License Expiring (${license.daysRemaining}d, ${license.rearmsRemaining} rearms)`
+      label = `License Expiring (${license.daysRemaining}d, ${rearmsLabel})`
     }
   } else if (isWarning) {
     badgeVariant = 'border-amber-600/50 text-amber-300 bg-amber-950/60 font-medium'
     icon = <AlertTriangle className="h-3 w-3 text-amber-400 shrink-0" />
-    label = `License Expiring (${license.daysRemaining}d, ${license.rearmsRemaining} rearms)`
+    label = `License Expiring (${license.daysRemaining}d, ${rearmsLabel})`
   }
 
-  const tooltip = `Windows Server Evaluation: ${license.daysRemaining} days remaining (${license.gracePeriodMinutes} mins). Rearms left: ${license.rearmsRemaining}.${license.expirationDate ? ` Expires: ${new Date(license.expirationDate).toLocaleString()}` : ''}`
+  const tooltip = `Windows Server Evaluation: ${license.daysRemaining} days remaining (${license.gracePeriodMinutes} mins). Rearms left: ${rearmsKnown ? license.rearmsRemaining : 'unknown'}.${license.expirationDate ? ` Expires: ${new Date(license.expirationDate).toLocaleString()}` : ''}${license.error ? ` Warning: ${license.error}` : ''}`
 
   return (
     <span

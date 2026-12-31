@@ -171,7 +171,7 @@ spec:
       volumes:
         - name: tmp
           emptyDir:
-            sizeLimit: 512Mi
+            sizeLimit: {{ if and .Values.api.tmp .Values.api.tmp.sizeLimit }}{{ .Values.api.tmp.sizeLimit }}{{ else }}4Gi{{ end }}
         - name: agent-dist
           {{- if and .Values.api.agentDist .Values.api.agentDist.existingClaim }}
           persistentVolumeClaim:
@@ -187,7 +187,7 @@ spec:
             claimName: {{ .Values.securityAudit.trivyCache.existingClaim }}
           {{- else }}
           emptyDir:
-            sizeLimit: {{ .Values.securityAudit.trivyCache.sizeLimit | default "6Gi" }}
+            sizeLimit: {{ .Values.securityAudit.trivyCache.sizeLimit | default "8Gi" }}
           {{- end }}
         {{- end }}
         {{- if and .Values.securityAudit .Values.securityAudit.syftCache .Values.securityAudit.syftCache.enabled }}
