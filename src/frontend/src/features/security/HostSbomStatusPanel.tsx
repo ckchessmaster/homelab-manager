@@ -23,6 +23,7 @@ import {
   useCancelAllHostSboms,
   useCancelHostSbom,
   useCollectAllHostSboms,
+  useCollectHostOsInventory,
   useCollectHostSbom,
   useHostSboms,
   useSbomDefaultExcludes,
@@ -31,34 +32,42 @@ import {
 } from './useSecurityAudit'
 import { parseExcludeLines, validateExcludePatternsClient } from '../../api/security'
 import type { HostSbomStatusDto } from '../../api/security'
-import { ChevronDown, ChevronRight, FileArchive, ListFilter, Play, RefreshCw, Radar, Square, XCircle } from 'lucide-react'
+import { formatBytes, formatRelativeTime } from './sbomFormat'
+import { HostSbomChunksSheet } from './HostSbomChunksSheet'
+import { HostOsInventoryDrawer } from './HostOsInventoryDrawer'
+import { HostAuthRotationDialog } from './HostAuthRotationDialog'
+import {
+  Boxes,
+  ChevronDown,
+  ChevronRight,
+  Database,
+  FileArchive,
+  KeyRound,
+  ListFilter,
+  Play,
+  RefreshCw,
+  Radar,
+  Square,
+  XCircle,
+} from 'lucide-react'
 
 export interface HostSbomStatusPanelProps {
   /** Called after a successful collect dispatch so the parent can surface a toast. */
   onCollectDispatched?: (hostname: string) => void
 }
 
-function formatBytes(bytes: number): string {
-  if (!bytes) return '—'
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-}
+/**
+ * Tier 1 inventory is considered stale when no upload has been received in
+ * the last 7 days (the API's /inventory endpoint computes the authoritative
+ * isStale; this client-side proxy keeps the panel summary consistent without
+ * an extra per-host request).
+ */
+const TIER1_STALE_MS = 7 * 24 * 60 * 60 * 1000
 
-function formatRelativeTime(iso?: string | null): string {
-  if (!iso) return 'Never'
-  try {
-    const diffMs = Date.now() - new Date(iso).getTime()
-    const minutes = Math.round(diffMs / 60000)
-    if (minutes < 1) return 'Just now'
-    if (minutes < 60) return `${minutes}m ago`
-    const hours = Math.round(minutes / 60)
-    if (hours < 24) return `${hours}h ago`
-    const days = Math.round(hours / 24)
-    return `${days}d ago`
-  } catch {
-    return 'Unknown'
-  }
+function isTier1Stale(host: HostSbomStatusDto): boolean {
+  if (!host.lastOsInventoryAt) return true
+  const age = Date.now() - new Date(host.lastOsInventoryAt).getTime()
+  return !Number.isFinite(age) || age > TIER1_STALE_MS
 }
 
 /**
@@ -67,7 +76,7 @@ function formatRelativeTime(iso?: string | null): string {
  * instead of the previous binary None/Collected pill.
  */
 function SbomStatusBadge({ host, mobile = false }: { host: HostSbomStatusDto; mobile?: boolean }) {
-  if (host.lastCollectStatus === 'Collecting') {
+  if (host.lastCollectStatus === 'Collecting' || host.overallStatus === 'Collecting') {
     return (
       <Badge
         variant="info"
@@ -119,6 +128,88 @@ function SbomStatusBadge({ host, mobile = false }: { host: HostSbomStatusDto; mo
     <Badge variant="default" className="text-[10px] px-1.5 py-0 shrink-0">
       {mobile ? 'No SBOM' : 'None'}
     </Badge>
+  )
+}
+
+/**
+ * Amber 'Partial' badge for chunked collections where some chunks completed
+ * and others failed/timed out (overallStatus === 'Partial'). Rendered NEXT TO
+ * the primary collection-status badge, with the chunk rollup as tooltip.
+ */
+function SbomPartialBadge({ host }: { host: HostSbomStatusDto }) {
+  if (host.overallStatus !== 'Partial') return null
+
+  const rollup =
+    host.chunksTotal !== undefined && host.chunksTotal > 0
+      ? `${host.chunksCompleted ?? 0}/${host.chunksTotal} chunks completed` +
+        (host.chunksFailed ? `, ${host.chunksFailed} failed` : '')
+      : 'Some chunks completed, others did not'
+
+  return (
+    <Badge
+      variant="warning"
+      className="text-[10px] px-1.5 py-0 shrink-0"
+      title={`Partial SBOM collection: ${rollup}`}
+      data-testid={`sbom-status-partial-${host.hostId}`}
+    >
+      Partial
+    </Badge>
+  )
+}
+
+/**
+ * Amber 'Auth Mismatch (401)' badge shown when the agent's WebSocket and HTTP
+ * channels disagree on identity (uploads rejected with 401). Paired with an
+ * Admin-only "Rotate Token" action in the row/card actions.
+ */
+function AuthMismatchBadge({ host }: { host: HostSbomStatusDto }) {
+  if (!host.authMismatchDetected) return null
+
+  return (
+    <Badge
+      variant="warning"
+      className="text-[10px] px-1.5 py-0 shrink-0"
+      title={
+        `Auth mismatch: WS=${host.wsAuthMode ?? 'unknown'} vs HTTP=${host.httpAuthMode ?? 'unknown'}` +
+        (host.lastHttpUploadStatus !== null && host.lastHttpUploadStatus !== undefined
+          ? ` (last upload HTTP ${host.lastHttpUploadStatus})`
+          : '') +
+        ' — rotate the agent token or re-adopt the host.'
+      }
+      data-testid={`sbom-auth-mismatch-${host.hostId}`}
+    >
+      Auth Mismatch (401)
+    </Badge>
+  )
+}
+
+/**
+ * Tier 1 OS inventory summary rendered SEPARATELY from the Tier 2 SBOM
+ * status: last inventory upload time, package count, and a stale indicator
+ * (no upload in 7+ days). Actions (View Inventory / Refresh Inventory) live
+ * in the row/card action clusters.
+ */
+function Tier1InventorySummary({ host }: { host: HostSbomStatusDto }) {
+  const stale = isTier1Stale(host)
+  const packageCount = host.osInventoryPackageCount ?? 0
+
+  return (
+    <div className="flex flex-col items-start gap-1" data-testid={`tier1-inventory-${host.hostId}`}>
+      <span className="text-xs font-mono text-zinc-300" title={`${packageCount} packages from the last Tier 1 OS inventory`}>
+        {packageCount} pkgs
+      </span>
+      <span
+        className={`text-[10px] whitespace-nowrap ${stale ? 'text-amber-300/90' : 'text-zinc-500'}`}
+        title={
+          stale
+            ? 'Stale: no OS inventory upload received in the last 7 days — refresh the inventory.'
+            : 'Last Tier 1 OS inventory upload'
+        }
+      >
+        {stale ? 'Stale · ' : ''}
+        {formatRelativeTime(host.lastOsInventoryAt)}
+      </span>
+    </div>
   )
 }
 
@@ -411,11 +502,16 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
   const collectAllMutation = useCollectAllHostSboms()
   const cancelMutation = useCancelHostSbom()
   const cancelAllMutation = useCancelAllHostSboms()
+  const refreshInventoryMutation = useCollectHostOsInventory()
   const isMobile = useIsMobile()
   const [collectNotice, setCollectNotice] = useState<string | null>(null)
   const noticeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   // Host whose per-host SBOM exclude editor dialog is open (Admin only).
   const [excludeDialogHost, setExcludeDialogHost] = useState<HostSbomStatusDto | null>(null)
+  // Hosts whose chunk sheet / inventory drawer / auth rotation dialog is open.
+  const [chunksHost, setChunksHost] = useState<HostSbomStatusDto | null>(null)
+  const [inventoryHost, setInventoryHost] = useState<HostSbomStatusDto | null>(null)
+  const [authDialogHost, setAuthDialogHost] = useState<HostSbomStatusDto | null>(null)
 
   // Clear any pending auto-dismiss timer on unmount and supersede it when a new
   // notice arrives, so stale timers can't dismiss (or resurrect) a newer notice.
@@ -468,6 +564,23 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
       },
       onError: (err) => {
         setCollectNotice(err instanceof Error ? err.message : 'Failed to dispatch SBOM collection.')
+      },
+    })
+  }
+
+  const handleRefreshInventory = (host: HostSbomStatusDto) => {
+    setCollectNotice(null)
+    refreshInventoryMutation.mutate(host.hostId, {
+      onSuccess: (result) => {
+        showNotice(
+          result.message || `OS inventory refresh dispatched to ${host.hostname}.`,
+          6000
+        )
+      },
+      onError: (err) => {
+        setCollectNotice(
+          err instanceof Error ? err.message : 'Failed to dispatch OS inventory refresh.'
+        )
       },
     })
   }
@@ -582,9 +695,11 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                 <span className="text-xs font-semibold text-zinc-100 truncate">
                   {host.friendlyName || host.hostname}
                 </span>
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
                   <SbomExcludesBadge host={host} />
                   <SbomStatusBadge host={host} mobile />
+                  <SbomPartialBadge host={host} />
+                  <AuthMismatchBadge host={host} />
                 </div>
               </div>
               {host.lastCollectStatus === 'Failed' && host.lastCollectError && (
@@ -609,7 +724,40 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                 <span>size: {formatBytes(host.compressedBytes)}</span>
                 <span>scanned: {formatRelativeTime(host.lastScannedAt)}</span>
               </div>
-              <div className="flex items-center justify-between gap-2 pt-1">
+              {/* Tier 1 OS inventory summary (separate from Tier 2 SBOM status) */}
+              <div className="flex items-center justify-between gap-2 p-2 rounded-lg bg-zinc-950/50 border border-zinc-800/60">
+                <Tier1InventorySummary host={host} />
+                <div className="flex items-center gap-2 shrink-0">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="min-h-[44px] gap-1.5"
+                    onClick={() => setInventoryHost(host)}
+                    title={`View Tier 1 OS inventory for ${host.hostname}`}
+                    data-testid={`view-inventory-${host.hostId}`}
+                  >
+                    <Database className="h-3 w-3" />
+                    Inventory
+                  </Button>
+                  <RoleGate requiredRole="Operator" mode="hide">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="min-h-[44px] gap-1.5"
+                      disabled={refreshInventoryMutation.isPending}
+                      onClick={() => handleRefreshInventory(host)}
+                      title={`Dispatch a Tier 1 OS inventory collection on ${host.hostname}`}
+                      data-testid={`refresh-inventory-${host.hostId}`}
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${refreshInventoryMutation.isPending ? 'animate-spin' : ''}`}
+                      />
+                      Refresh
+                    </Button>
+                  </RoleGate>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                 <RoleGate requiredRole="Admin" mode="hide">
                   <div className="flex items-center gap-2">
                     <SbomToggle host={host} />
@@ -626,6 +774,36 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                     </Button>
                   </div>
                 </RoleGate>
+                {/* Admin-only auth/token action: ALWAYS reachable (proactive
+                    rotate/revoke/re-adopt), not gated behind an existing auth
+                    mismatch. Amber styling + title only when a mismatch IS
+                    detected (review fix: healthy hosts were unreachable). */}
+                <RoleGate requiredRole="Admin" mode="hide">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className={`min-h-[44px] gap-1.5 ${host.authMismatchDetected ? 'border-amber-700/60 text-amber-300 hover:bg-amber-950/40' : ''}`}
+                    onClick={() => setAuthDialogHost(host)}
+                    title={host.authMismatchDetected
+                      ? `Rotate the agent token for ${host.hostname} (auth mismatch detected)`
+                      : `Manage the agent auth token for ${host.hostname} (rotate, revoke, or re-adopt)`}
+                    data-testid={`rotate-token-${host.hostId}`}
+                  >
+                    <KeyRound className="h-3 w-3" />
+                    {host.authMismatchDetected ? 'Rotate Token' : 'Auth'}
+                  </Button>
+                </RoleGate>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="min-h-[44px] gap-1.5"
+                  onClick={() => setChunksHost(host)}
+                  title={`View SBOM collection chunks for ${host.hostname}`}
+                  data-testid={`sbom-chunks-${host.hostId}`}
+                >
+                  <Boxes className="h-3 w-3" />
+                  Chunks
+                </Button>
                 <RoleGate requiredRole="Operator" mode="hide">
                   {host.lastCollectStatus === 'Collecting' ? (
                     <Button
@@ -666,6 +844,9 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
               <TableRow>
                 <TableHead>Host</TableHead>
                 <TableHead className="w-28">SBOM</TableHead>
+                <TableHead className="w-32" title="Tier 1 OS package inventory (last upload, count, staleness)">
+                  Inventory
+                </TableHead>
                 <TableHead className="w-24">Packages</TableHead>
                 <TableHead className="w-28">syft</TableHead>
                 <TableHead className="w-24">Size</TableHead>
@@ -712,8 +893,13 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                   <TableCell>
                     <div className="flex flex-col items-start gap-1">
                       <SbomStatusBadge host={host} />
+                      <SbomPartialBadge host={host} />
+                      <AuthMismatchBadge host={host} />
                       <SbomExcludesBadge host={host} />
                     </div>
+                  </TableCell>
+                  <TableCell>
+                    <Tier1InventorySummary host={host} />
                   </TableCell>
                   <TableCell className="text-xs font-mono text-zinc-300">
                     {host.hasSbom ? host.packageCount : '—'}
@@ -735,6 +921,64 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                   </TableCell>
                   <TableCell className="text-right">
                     <div className="flex items-center justify-end gap-2">
+                      <Button
+                        variant="outline"
+                        size="icon"
+                        className="h-8 w-8"
+                        onClick={() => setChunksHost(host)}
+                        title={`View SBOM collection chunks for ${host.hostname}`}
+                        aria-label={`View SBOM collection chunks for ${host.hostname}`}
+                        data-testid={`sbom-chunks-${host.hostId}`}
+                      >
+                        <Boxes className="h-3.5 w-3.5" />
+                      </Button>
+                      <RoleGate requiredRole="Operator" mode="hide">
+                        <Button
+                          variant="outline"
+                          size="icon"
+                          className="h-8 w-8"
+                          disabled={refreshInventoryMutation.isPending}
+                          onClick={() => handleRefreshInventory(host)}
+                          title={`Dispatch a Tier 1 OS inventory collection on ${host.hostname}`}
+                          aria-label={`Refresh OS inventory for ${host.hostname}`}
+                          data-testid={`refresh-inventory-${host.hostId}`}
+                        >
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 ${refreshInventoryMutation.isPending ? 'animate-spin' : ''}`}
+                          />
+                        </Button>
+                      </RoleGate>
+                      <Button
+                        variant="outline"
+                        size="icon"
+                        className="h-8 w-8"
+                        onClick={() => setInventoryHost(host)}
+                        title={`View Tier 1 OS inventory for ${host.hostname}`}
+                        aria-label={`View Tier 1 OS inventory for ${host.hostname}`}
+                        data-testid={`view-inventory-${host.hostId}`}
+                      >
+                        <Database className="h-3.5 w-3.5" />
+                      </Button>
+                      {/* Admin-only auth/token action: ALWAYS reachable
+                          (proactive rotate/revoke/re-adopt), not gated behind
+                          an existing auth mismatch (review fix). */}
+                      <RoleGate requiredRole="Admin" mode="hide">
+                        <Button
+                          variant="outline"
+                          size="icon"
+                          className={`h-8 w-8 ${host.authMismatchDetected ? 'border-amber-700/60 text-amber-300 hover:bg-amber-950/40' : ''}`}
+                          onClick={() => setAuthDialogHost(host)}
+                          title={host.authMismatchDetected
+                            ? `Rotate the agent token for ${host.hostname} (auth mismatch detected)`
+                            : `Manage the agent auth token for ${host.hostname} (rotate, revoke, or re-adopt)`}
+                          aria-label={host.authMismatchDetected
+                            ? `Rotate agent token for ${host.hostname} (auth mismatch)`
+                            : `Manage agent auth token for ${host.hostname}`}
+                          data-testid={`rotate-token-${host.hostId}`}
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                        </Button>
+                      </RoleGate>
                       <RoleGate requiredRole="Admin" mode="hide">
                         <Button
                           variant="outline"
@@ -802,6 +1046,18 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
           onClose={() => setExcludeDialogHost(null)}
           onNotice={(message) => showNotice(message, 6000)}
         />
+      )}
+
+      {chunksHost && (
+        <HostSbomChunksSheet host={chunksHost} onClose={() => setChunksHost(null)} />
+      )}
+
+      {inventoryHost && (
+        <HostOsInventoryDrawer host={inventoryHost} onClose={() => setInventoryHost(null)} />
+      )}
+
+      {authDialogHost && (
+        <HostAuthRotationDialog host={authDialogHost} onClose={() => setAuthDialogHost(null)} />
       )}
     </div>
   )

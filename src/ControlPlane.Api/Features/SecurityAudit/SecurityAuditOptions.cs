@@ -111,6 +111,35 @@ public class SecurityAuditOptions
     public long MaxSbomUncompressedBytes { get; set; } = 150L * 1024 * 1024;
 
     /// <summary>
+    /// Maximum compressed Tier 1 OS inventory upload size accepted from agents (bytes).
+    /// </summary>
+    public int MaxOsInventoryUploadBytes { get; set; } = 10 * 1024 * 1024;
+
+    /// <summary>
+    /// Maximum inflated (decompressed) Tier 1 OS inventory size (bytes); gzip-bomb guard.
+    /// </summary>
+    public long MaxOsInventoryUncompressedBytes { get; set; } = 50L * 1024 * 1024;
+
+    /// <summary>
+    /// Maximum compressed size of the MERGED multi-chunk CycloneDX payload written to
+    /// HostSbom.ContentGzip. Larger than the single-upload cap because merged
+    /// multi-drive/multi-root outputs concatenate every chunk's components.
+    /// </summary>
+    public int MaxMergedSbomUploadBytes { get; set; } = 50 * 1024 * 1024;
+
+    /// <summary>
+    /// Maximum inflated size of the merged CycloneDX document during the server-side
+    /// merge pass (gzip-bomb + memory bound across chunk payloads).
+    /// </summary>
+    public long MaxMergedSbomUncompressedBytes { get; set; } = 250L * 1024 * 1024;
+
+    /// <summary>
+    /// Agent-side Tier 1 inventory cadence (hours). Advisory default surfaced to
+    /// operators; the agent enforces its own --inventory-interval flag.
+    /// </summary>
+    public int OsInventoryIntervalHours { get; set; } = 6;
+
+    /// <summary>
     /// Enable the in-app `trivy k8s` misconfiguration scan for configured clusters.
     /// </summary>
     public bool TrivyK8sEnabled { get; set; } = true;

@@ -128,8 +128,18 @@ export interface SecurityAuditSettingsDto {
   enableNvdEnrichment?: boolean
   enableMsrcEnrichment?: boolean
   autoResurfaceSuppressedOnKev?: boolean
-  /** Per-host syft SBOM scan limit in minutes (1–120). Optional for backward compatibility with older API responses. */
+  /**
+   * Per-host syft SBOM scan limit in minutes. 0 means unlimited (the run is
+   * then bounded only by the heartbeat reaper); any other value must be an
+   * integer >= 1. Optional for backward compatibility with older API responses.
+   */
   sbomScanTimeoutMinutes?: number
+  /** Maximum number of concurrent fleet-wide SBOM collections (>= 1, default 4). */
+  sbomMaxConcurrentCollections?: number
+  /** Concurrent syft chunks per host during a chunked collection (>= 1, default 1). */
+  sbomPerHostChunkConcurrency?: number
+  /** Split Windows user profile directories (C:\Users\*) into separate chunks. */
+  sbomSplitUserDirs?: boolean
   /**
    * Operator-configured syft --exclude patterns applied to EVERY host on the
    * next SBOM collection (merged with the agent's built-in OS/mount excludes
@@ -245,6 +255,95 @@ export interface HostSbomStatusDto {
   dynamicExcludePatterns?: string[]
   /** True when the last collection failed with an HTTP 401 stale-token error. */
   hasAuthError?: boolean
+  /** Rollup state of the most recent chunked collection run. */
+  overallStatus?: SbomOverallStatus | null
+  /** Chunks completed in the most recent run. */
+  chunksCompleted?: number
+  /** Chunks failed in the most recent run. */
+  chunksFailed?: number
+  /** Total chunks in the most recent run. */
+  chunksTotal?: number
+  /** Scan-root paths skipped (permission/empty) across the fleet's last runs. */
+  skippedPathsTotal?: number
+  /** Non-fatal syft warnings surfaced across the last runs. */
+  warningsTotal?: number
+  /** Auth mode the agent's WebSocket connection authenticated with. */
+  wsAuthMode?: string | null
+  /** Auth mode the agent's HTTP upload channel authenticated with ('Rejected' on 401). */
+  httpAuthMode?: string | null
+  /** True when the WS and HTTP channels disagree on the agent's identity. */
+  authMismatchDetected?: boolean
+  /** HTTP status of the agent's last SBOM upload attempt (401 => stale token). */
+  lastHttpUploadStatus?: number | null
+  /** Windows Defender temporary-directory exclusion state for the syft temp dir. */
+  defenderTempExclusionStatus?: DefenderTempExclusionStatus | null
+  /** Timestamp of the most recent Tier 1 OS package inventory upload. */
+  lastOsInventoryAt?: string | null
+  /** Package count from the most recent Tier 1 OS inventory. */
+  osInventoryPackageCount?: number
+}
+
+// ---------------------------------------------------------------------------
+// Chunked SBOM collection
+// ---------------------------------------------------------------------------
+
+export type SbomOverallStatus = 'Collecting' | 'Completed' | 'Partial' | 'Failed' | 'Cancelled'
+
+export type SbomChunkStatus =
+  | 'Pending'
+  | 'Running'
+  | 'Completed'
+  | 'Partial'
+  | 'TimedOut'
+  | 'Failed'
+  | 'Skipped'
+
+export type DefenderTempExclusionStatus = 'Present' | 'Absent' | 'Unknown' | 'NotApplicable'
+
+export interface HostSbomChunkDto {
+  chunkId: string
+  rootPath: string
+  status: SbomChunkStatus
+  startedAt: string | null
+  completedAt: string | null
+  durationMs: number | null
+  compressedBytes: number
+  uncompressedBytes: number
+  componentCount: number
+  skippedPathsCount: number
+  warningCount: number
+  /** Sample warning lines — NULL when the chunk has no warnings (SampleWarningsJson null/empty). */
+  sampleWarnings: string[] | null
+  errorSummary: string | null
+  syftVersion: string | null
+}
+
+export interface HostSbomChunksResponse {
+  hostId: string
+  hostname: string
+  runId: string | null
+  overallStatus: SbomOverallStatus | null
+  chunksCompleted: number
+  chunksFailed: number
+  chunksTotal: number
+  defenderTempExclusionStatus: DefenderTempExclusionStatus | null
+  chunks: HostSbomChunkDto[]
+}
+
+/** Optional body for POST /api/v1/security/sboms/{hostId}/collect. */
+export interface CollectSbomRequest {
+  /** Scan roots to (re)collect; omitted = the host's default roots. */
+  roots?: string[]
+  /** Specific chunks to retry; omitted = all chunks. */
+  chunkIds?: string[]
+  /** Per-chunk syft timeout in minutes; 0 = unlimited. */
+  perChunkTimeoutMinutes?: number
+  /** Concurrent chunks for this collection. */
+  chunkConcurrency?: number
+  /** Split Windows user profile dirs (C:\Users\*) into separate chunks. */
+  splitUserDirs?: boolean
+  /** Also dispatch the lightweight Tier 1 package inventory collection. */
+  includeTier1Inventory?: boolean
 }
 
 export interface SbomDefaultExcludesDto {
@@ -418,9 +517,120 @@ export async function fetchSbomDefaultExcludes(): Promise<SbomDefaultExcludesDto
   return apiClient<SbomDefaultExcludesDto>('/api/v1/security/sboms/defaults')
 }
 
-export async function collectHostSbom(hostId: string): Promise<CollectSbomResponse> {
+/**
+ * Dispatches an SBOM collection for one host. `request` is an OPTIONAL body:
+ * pass `{ chunkIds, roots }` to retry specific chunks, or omit it entirely for
+ * a default full collection (the body is only serialized when provided).
+ */
+export async function collectHostSbom(
+  hostId: string,
+  request?: CollectSbomRequest
+): Promise<CollectSbomResponse> {
   return apiClient<CollectSbomResponse>(
     `/api/v1/security/sboms/${encodeURIComponent(hostId)}/collect`,
+    {
+      method: 'POST',
+      body: request !== undefined ? JSON.stringify(request) : undefined,
+    }
+  )
+}
+
+/** Chunk-level rollup + per-chunk detail for the most recent (or a specific) run. */
+export async function fetchHostSbomChunks(
+  hostId: string,
+  runId?: string
+): Promise<HostSbomChunksResponse> {
+  const query = runId ? `?runId=${encodeURIComponent(runId)}` : ''
+  return apiClient<HostSbomChunksResponse>(
+    `/api/v1/security/sboms/${encodeURIComponent(hostId)}/chunks${query}`
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1 OS package inventory (lightweight, agent-native)
+// ---------------------------------------------------------------------------
+
+export interface OsInventoryHostSummaryDto {
+  hostId: string
+  hostname: string
+  friendlyName: string | null
+  lastInventoryAt: string | null
+  sources: string[]
+  packageCount: number
+  osDistro: string | null
+  osVersion: string | null
+  isStale: boolean
+  warningCount: number
+}
+
+export interface OsInventoryListResponse {
+  hosts: OsInventoryHostSummaryDto[]
+}
+
+export interface OsInventoryPackageDto {
+  name: string
+  version: string | null
+  publisher: string | null
+  architecture: string | null
+  source: string
+  installDate: string | null
+}
+
+export interface HostOsInventoryResponse {
+  hostId: string
+  hostname: string
+  lastInventoryAt: string | null
+  sources: string[]
+  packageCount: number
+  osDistro: string | null
+  osVersion: string | null
+  isStale: boolean
+  warnings: string[]
+  items: OsInventoryPackageDto[]
+  totalCount: number
+  page: number
+  pageSize: number
+}
+
+export interface HostOsInventoryQuery {
+  includePackages?: boolean
+  search?: string
+  source?: string
+  page?: number
+  pageSize?: number
+}
+
+export interface CollectOsInventoryResponse {
+  dispatched: boolean
+  message: string
+}
+
+export async function fetchOsInventory(): Promise<OsInventoryListResponse> {
+  return apiClient<OsInventoryListResponse>('/api/v1/security/inventory')
+}
+
+export async function fetchHostOsInventory(
+  hostId: string,
+  params?: HostOsInventoryQuery
+): Promise<HostOsInventoryResponse> {
+  const query = new URLSearchParams()
+  if (params?.includePackages !== undefined) {
+    query.set('includePackages', String(params.includePackages))
+  }
+  if (params?.search) query.set('search', params.search)
+  if (params?.source) query.set('source', params.source)
+  if (params?.page !== undefined) query.set('page', String(params.page))
+  if (params?.pageSize !== undefined) query.set('pageSize', String(params.pageSize))
+  const queryString = query.toString()
+  return apiClient<HostOsInventoryResponse>(
+    `/api/v1/security/inventory/${encodeURIComponent(hostId)}${queryString ? `?${queryString}` : ''}`
+  )
+}
+
+/** Dispatches a Tier 1 OS inventory collection for one host (Operator). */
+export async function collectHostOsInventory(hostId: string): Promise<CollectOsInventoryResponse> {
+  return apiClient<CollectOsInventoryResponse>(
+    `/api/v1/security/inventory/${encodeURIComponent(hostId)}/collect`,
     { method: 'POST' }
   )
 }

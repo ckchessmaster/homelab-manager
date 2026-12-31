@@ -109,6 +109,10 @@ public class SbomCancelEndpointTests : IAsyncLifetime
         builder.Services.AddSingleton<AgentConnectionManager>(sp =>
             new AgentConnectionManager(sp.GetRequiredService<ILogger<AgentConnectionManager>>()));
         builder.Services.AddSingleton<ISbomCollectionDispatcher, SbomCollectionDispatcher>();
+        // Unified agent auth (Option A): endpoint dependency of the SBOM upload
+        // routes; default-constructed (no ApiKey configured) keeps the keyless
+        // host-GUID path working for this fixture.
+        builder.Services.AddSingleton<AgentAuthenticationService>();
 
         builder.Services.AddAuthentication("Test")
             .AddScheme<AuthenticationSchemeOptions, AdminAuthHandler>("Test", _ => { });

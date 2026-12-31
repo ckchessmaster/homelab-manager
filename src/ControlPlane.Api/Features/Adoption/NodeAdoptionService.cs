@@ -15,6 +15,7 @@ public class NodeAdoptionService
     private readonly IOptionsMonitor<ApiKeyAuthenticationOptions> _apiKeyOptions;
     private readonly IConfiguration _configuration;
     private readonly ILogger<NodeAdoptionService> _logger;
+    private readonly AgentTokenService? _agentTokenService;
 
     public NodeAdoptionService(
         ISshBootstrapper bootstrapper,
@@ -22,7 +23,8 @@ public class NodeAdoptionService
         IServiceScopeFactory scopeFactory,
         IOptionsMonitor<ApiKeyAuthenticationOptions> apiKeyOptions,
         IConfiguration configuration,
-        ILogger<NodeAdoptionService> logger)
+        ILogger<NodeAdoptionService> logger,
+        AgentTokenService? agentTokenService = null)
     {
         _bootstrapper = bootstrapper;
         _connectionManager = connectionManager;
@@ -30,13 +32,20 @@ public class NodeAdoptionService
         _apiKeyOptions = apiKeyOptions;
         _configuration = configuration;
         _logger = logger;
+        _agentTokenService = agentTokenService;
     }
 
     public async Task<NodeAdoptionResponse> AdoptNodeAsync(
         AdoptNodeRequest request,
         Action<AdoptionStepEvent>? onStep = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? initiatedBy = null)
     {
+        // Audit actor for the per-host token issuance (re-adopt endpoint passes
+        // the authenticated Admin identity; direct adoption defaults below).
+        var tokenActor = string.IsNullOrWhiteSpace(initiatedBy)
+            ? $"adoption:{request.TargetHost}"
+            : initiatedBy;
         var steps = new List<AdoptionStepEvent>();
 
         void Emit(string key, string title, AdoptionStepStatus status, string? message = null)
@@ -158,7 +167,11 @@ public class NodeAdoptionService
             try
             {
                 var hubUrl = ResolveHubUrl(request.HubUrl, request.TargetHost);
-                var token = _apiKeyOptions.CurrentValue.ApiKey ?? hostId.ToString();
+                // Mint the per-host scoped token NOW (after probe + binary deploy
+                // succeeded): a failed re-adoption earlier in this flow can no
+                // longer destroy a healthy host's working token. Falls back to
+                // the legacy ApiKey ?? hostId credential on issuance failure.
+                var token = await IssueScopedTokenAsync(host, request, steps, cancellationToken, tokenActor);
                 var insecureFlag = request.Insecure ? " --insecure" : "";
                 var binPath = $"\"\\\"C:\\Program Files\\ControlPlaneAgent\\controlplane-agent.exe\\\" --hub-url \\\"{hubUrl}\\\"{insecureFlag} --token \\\"{token}\\\" --node-id \\\"{hostId}\\\"\"";
 
@@ -208,7 +221,11 @@ public class NodeAdoptionService
             try
             {
                 var hubUrl = ResolveHubUrl(request.HubUrl, request.TargetHost);
-                var token = _apiKeyOptions.CurrentValue.ApiKey ?? hostId.ToString();
+                // Mint the per-host scoped token NOW (after probe + binary deploy
+                // succeeded): a failed re-adoption earlier in this flow can no
+                // longer destroy a healthy host's working token. Falls back to
+                // the legacy ApiKey ?? hostId credential on issuance failure.
+                var token = await IssueScopedTokenAsync(host, request, steps, cancellationToken, tokenActor);
                 var insecureFlag = request.Insecure ? " --insecure" : "";
 
                 var serviceUnitContent = $"""
@@ -273,6 +290,11 @@ public class NodeAdoptionService
         }
         else
         {
+            // NOTE (token issuance): the per-host scoped token was already minted
+            // and embedded during Step 3/4 above (before the service started), so
+            // a handshake timeout here leaves the node holding a valid token —
+            // the service definition on disk is authoritative and a restart
+            // re-dials with it. Nothing to roll back on this path.
             var hubUrl = ResolveHubUrl(request.HubUrl, request.TargetHost);
             string? agentLogs = null;
             try
@@ -306,6 +328,56 @@ public class NodeAdoptionService
             Emit("HANDSHAKE_VERIFIED", "Handshake timeout", AdoptionStepStatus.Failed, msg);
             return new NodeAdoptionResponse(hostId, false, msg, steps);
         }
+    }
+
+    /// <summary>
+    /// Mints the per-host scoped token ('cpat_...') for a host that has ALREADY
+    /// passed the SSH/WinRM probe and binary-deployment steps, and emits the
+    /// TOKEN_ISSUED adoption step. Called immediately before the service
+    /// definition is written, so a failed re-adoption (probe/upload/start
+    /// failures) never destroys a healthy host's existing working token.
+    /// Falls back to the legacy ApiKey ?? hostId credential on issuance failure.
+    /// </summary>
+    private async Task<string> IssueScopedTokenAsync(
+        HostEntity host,
+        AdoptNodeRequest request,
+        List<AdoptionStepEvent> steps,
+        CancellationToken cancellationToken,
+        string tokenActor)
+    {
+        var fallback = _apiKeyOptions.CurrentValue.ApiKey ?? host.Id.ToString();
+        if (_agentTokenService is null)
+        {
+            return fallback;
+        }
+
+        try
+        {
+            var issued = await _agentTokenService.IssueHostTokenAsync(
+                host.Id, tokenActor, ct: cancellationToken);
+            EmitStep(steps, "TOKEN_ISSUED", "Issued per-host scoped agent token", AdoptionStepStatus.Completed,
+                $"Token prefix {issued.TokenPrefix} embedded in the service definition.");
+            return issued.Token;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "Per-host token issuance failed for host {HostId}; falling back to the legacy node credential.", host.Id);
+            return fallback;
+        }
+    }
+
+    private static void EmitStep(
+        List<AdoptionStepEvent> steps,
+        string key,
+        string title,
+        AdoptionStepStatus status,
+        string? message = null)
+    {
+        // Mirrors the local Emit() closure (adopted-host path): replace any prior
+        // step with the same key so the UI shows the latest state per step.
+        steps.RemoveAll(s => s.StepKey == key);
+        steps.Add(new AdoptionStepEvent(key, title, status, message, DateTimeOffset.UtcNow));
     }
 
     private string ResolveHubUrl(string? requestedHubUrl, string? targetHost = null)

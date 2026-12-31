@@ -184,8 +184,9 @@ func TestSelectSourceWindowsSystemDrive(t *testing.T) {
 }
 
 // TestParseScanTimeoutArgs covers the dispatcher-provided '--timeout-seconds'
-// arg parsing: both spaced and '=' forms, clamping into [MinScanTimeout,
-// MaxScanTimeout], and fallback to DefaultTimeout on malformed input.
+// arg parsing: both spaced and '=' forms, NO upper clamp (chunked scans
+// accept any positive budget), 0 meaning 'no deadline', and fallback to
+// DefaultTimeout on negative/malformed input.
 func TestParseScanTimeoutArgs(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -196,11 +197,17 @@ func TestParseScanTimeoutArgs(t *testing.T) {
 		{"unrelated args fall back to default", []string{"--foo", "bar"}, DefaultTimeout},
 		{"spaced form", []string{"--timeout-seconds", "1800"}, 30 * time.Minute},
 		{"equals form", []string{"--timeout-seconds=900"}, 15 * time.Minute},
-		{"below min clamps", []string{"--timeout-seconds", "10"}, MinScanTimeout},
-		{"above max clamps", []string{"--timeout-seconds", "99999"}, MaxScanTimeout},
+		// Chunked SBOM v1: positive values are accepted verbatim (no 120m cap),
+		// 0 means 'no deadline' (parent cancellation only), negatives fall back.
+		{"zero means no deadline", []string{"--timeout-seconds", "0"}, 0},
+		{"zero equals form means no deadline", []string{"--timeout-seconds=0"}, 0},
+		{"above old 120m max preserved without clamping", []string{"--timeout-seconds", "99999"}, 99999 * time.Second},
+		{"above 120h preserved without clamping", []string{"--timeout-seconds", "500000"}, 500000 * time.Second},
+		{"small positive value preserved", []string{"--timeout-seconds", "10"}, 10 * time.Second},
+		{"negative falls back to default", []string{"--timeout-seconds", "-5"}, DefaultTimeout},
 		{"invalid value falls back to default", []string{"--timeout-seconds", "abc"}, DefaultTimeout},
 		{"missing value falls back to default", []string{"--timeout-seconds"}, DefaultTimeout},
-		{"non-numeric clamped input falls back to default", []string{"--timeout-seconds=12x"}, DefaultTimeout},
+		{"non-numeric input falls back to default", []string{"--timeout-seconds=12x"}, DefaultTimeout},
 		{"ignores unrelated args around the flag", []string{"--verbose", "--timeout-seconds", "600", "--quiet"}, 10 * time.Minute},
 	}
 
@@ -934,11 +941,11 @@ func TestCollectAndUploadRetriesTransientHTTPStatus(t *testing.T) {
 	defer server.Close()
 
 	c := &Collector{
-		APIBaseURL:  server.URL,
-		NodeID:      "host-guid-retry",
-		Token:       "node-token",
-		SyftPath:    syftPath,
-		Timeout:     30 * time.Second,
+		APIBaseURL:    server.URL,
+		NodeID:        "host-guid-retry",
+		Token:         "node-token",
+		SyftPath:      syftPath,
+		Timeout:       30 * time.Second,
 		UploadTimeout: 10 * time.Second,
 	}
 
@@ -1031,11 +1038,11 @@ func TestCollectAndUploadScanTimeoutSkipsUpload(t *testing.T) {
 	before := sbomTempFileSnapshot(t)
 
 	c := &Collector{
-		APIBaseURL:  server.URL,
-		NodeID:      "host-guid-timeout",
-		Token:       "node-token",
-		SyftPath:    syftPath,
-		Timeout:     500 * time.Millisecond,
+		APIBaseURL:    server.URL,
+		NodeID:        "host-guid-timeout",
+		Token:         "node-token",
+		SyftPath:      syftPath,
+		Timeout:       500 * time.Millisecond,
 		UploadTimeout: 5 * time.Second,
 	}
 
@@ -1102,11 +1109,11 @@ func TestCollectAndUploadCompressedCapSkipsUpload(t *testing.T) {
 	before := sbomTempFileSnapshot(t)
 
 	c := &Collector{
-		APIBaseURL:        server.URL,
-		NodeID:            "host-guid-cap",
-		Token:             "node-token",
-		SyftPath:          syftPath,
-		Timeout:           30 * time.Second,
+		APIBaseURL:         server.URL,
+		NodeID:             "host-guid-cap",
+		Token:              "node-token",
+		SyftPath:           syftPath,
+		Timeout:            30 * time.Second,
 		MaxCompressedBytes: 1024,
 	}
 

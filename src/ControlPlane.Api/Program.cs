@@ -359,6 +359,8 @@ app.MapDiscoveryEndpoints();
 app.MapSecurityEndpoints();
 app.MapSecurityAuditEndpoints();
 app.MapHostSbomEndpoints();
+app.MapHostInventoryEndpoints();
+app.MapAgentAuthEndpoints();
 app.MapOrchestrationSettingsEndpoints();
 app.MapApiTokenEndpoints();
 app.MapPushNotificationEndpoints();

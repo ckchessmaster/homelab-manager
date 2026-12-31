@@ -1,4 +1,5 @@
 import { apiClient } from './client'
+import type { HostAuthHealthDto } from './agents'
 
 export interface ProxmoxTarget {
   node: string
@@ -634,6 +635,109 @@ export async function rearmWindowsLicense(hostId: string, rebootAfter = false): 
   return apiClient<RearmWindowsLicenseResponse>(`/api/v1/hosts/${hostId}/windows-license/rearm`, {
     method: 'POST',
     body: JSON.stringify({ rebootAfter }),
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Host auth health + token lifecycle (Viewer reads; Admin mutations)
+// ---------------------------------------------------------------------------
+
+/** Single-host auth health: the fleet DTO plus a remediation hint. */
+export interface HostAuthHealthDetailDto extends HostAuthHealthDto {
+  /** Server-suggested remediation when a mismatch/stale token is detected. */
+  remediation: string | null
+}
+
+export async function fetchHostAuthHealth(hostId: string): Promise<HostAuthHealthDetailDto> {
+  return apiClient<HostAuthHealthDetailDto>(`/api/v1/hosts/${hostId}/auth-health`)
+}
+
+export interface RotateHostAuthTokenRequest {
+  /** Revoke the previously issued token immediately after rotation. */
+  revokeExisting?: boolean
+}
+
+export interface RotateHostAuthTokenResponse {
+  /** ONE-TIME secret — displayed once at rotation time, never retrievable later. */
+  token: string
+  tokenPrefix: string
+  issuedAt: string
+  /** Ready-to-run Windows installer/service command embedding the new token. */
+  windowsCommand: string
+  /** Ready-to-run Linux installer/service command embedding the new token. */
+  linuxCommand: string
+}
+
+/** Rotates the host token (Admin). Response is served with Cache-Control: no-store. */
+export async function rotateHostAuthToken(
+  hostId: string,
+  revokeExisting = false
+): Promise<RotateHostAuthTokenResponse> {
+  return apiClient<RotateHostAuthTokenResponse>(
+    `/api/v1/hosts/${hostId}/auth-token/rotate`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ revokeExisting } satisfies RotateHostAuthTokenRequest),
+    }
+  )
+}
+
+export interface RevokeHostAuthTokenResponse {
+  revoked: boolean
+  message: string
+}
+
+/** Revokes the host's current token (Admin); the agent must re-adopt afterwards. */
+export async function revokeHostAuthToken(hostId: string): Promise<RevokeHostAuthTokenResponse> {
+  return apiClient<RevokeHostAuthTokenResponse>(
+    `/api/v1/hosts/${hostId}/auth-token/revoke`,
+    { method: 'POST' }
+  )
+}
+
+export interface ReAdoptHostResponse {
+  hostId: string
+  reAdopted: boolean
+  /** Human-readable, ordered remediation steps executed server-side. */
+  steps: string[]
+  message: string
+}
+
+/**
+ * Body for POST /api/v1/hosts/{hostId}/re-adopt — mirrors the backend
+ * `AdoptNodeRequest` record. The endpoint requires a reachable `targetHost`
+ * plus SSH/WinRM credentials (password and/or private key); the server
+ * injects a freshly minted per-host token during the adoption run.
+ */
+export interface ReAdoptHostRequest {
+  hostId?: string
+  hostname?: string | null
+  /** REQUIRED — IP or hostname reachable over SSH/WinRM. */
+  targetHost: string
+  /** SSH/WinRM port (defaults to 22 server-side). */
+  port?: number
+  /** SSH username (defaults to "root" server-side). */
+  username?: string
+  password?: string | null
+  privateKey?: string | null
+  /** Agent hub WebSocket URL (e.g. wss://controlplane.example.com/agent-hub). */
+  hubUrl?: string | null
+  /** Allow self-signed TLS certificates (defaults to false server-side). */
+  insecure?: boolean
+}
+
+/**
+ * Re-runs host adoption over SSH/WinRM to repair a stale/revoked agent
+ * identity (Admin). The full AdoptNodeRequest-shaped body is REQUIRED —
+ * the backend rejects a bodyless call with 400.
+ */
+export async function reAdoptHost(
+  hostId: string,
+  request: ReAdoptHostRequest
+): Promise<ReAdoptHostResponse> {
+  return apiClient<ReAdoptHostResponse>(`/api/v1/hosts/${hostId}/re-adopt`, {
+    method: 'POST',
+    body: JSON.stringify({ ...request, hostId: request.hostId ?? hostId }),
   })
 }
 

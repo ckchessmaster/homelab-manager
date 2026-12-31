@@ -32,6 +32,17 @@ namespace ControlPlane.Api.Tests;
 /// </summary>
 public class SbomExcludePatternsTests : IAsyncLifetime
 {
+    /// <summary>
+    /// Stub dispatcher for fixtures that map the SBOM endpoints but never
+    /// dispatch (this suite covers excludes/settings/upload projections).
+    /// </summary>
+    private sealed class NoOpSbomDispatcher : ISbomCollectionDispatcher
+    {
+        public bool TryDispatch(Guid hostId, string hostname, string trigger, SbomCollectOptions? options = null) => true;
+        public Task<bool> CancelAsync(Guid hostId, CancellationToken ct = default) => Task.FromResult(false);
+        public Task<int> CancelAllAsync(CancellationToken ct = default) => Task.FromResult(0);
+    }
+
     private sealed class AdminAuthHandler : AuthenticationHandler<AuthenticationSchemeOptions>
     {
         public AdminAuthHandler(
@@ -150,6 +161,12 @@ public class SbomExcludePatternsTests : IAsyncLifetime
         builder.Services.AddScoped<ISecurityAuditService, SecurityAuditService>();
         builder.Services.AddSingleton<AgentConnectionManager>(sp =>
             new AgentConnectionManager(sp.GetRequiredService<ILogger<AgentConnectionManager>>()));
+        // Unified agent auth (Option A) + the SBOM dispatcher are now endpoint
+        // dependencies of MapHostSbomEndpoints; this fixture exercises the
+        // keyless-mode upload path (Bearer {hostId}) and never dispatches, so a
+        // default-constructed auth service and an always-true stub suffice.
+        builder.Services.AddSingleton<AgentAuthenticationService>();
+        builder.Services.AddSingleton<ISbomCollectionDispatcher, NoOpSbomDispatcher>();
 
         builder.Services.AddAuthentication("Test")
             .AddScheme<AuthenticationSchemeOptions, AdminAuthHandler>("Test", _ => { });

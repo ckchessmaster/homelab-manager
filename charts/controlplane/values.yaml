@@ -309,9 +309,13 @@ mcp:
   # Model Context Protocol (MCP) Streamable HTTP Server for AI pair programmers
   # Disabled by default for production security
   enabled: false
-  # Separate gated-write flags (both default to false for least-privilege safety)
+  # Separate gated-write flags (all default to false for least-privilege safety)
   allowCloudflareWrites: false
   allowAuthentikWrites: false
+  # Chunked SBOM v1: trigger_host_sbom_collection (Operator) and
+  # rotate_host_auth_token (Admin) MCP tools. rotate never returns raw tokens.
+  allowSbomWrites: false
+  allowHostAuthWrites: false
   # Optional explicit allowlist / denylist of MCP tool names
   allowedTools: []
   deniedTools: []

@@ -516,6 +516,24 @@ public class SyftProvisioningTests
             return state;
         }
 
+        /// <summary>
+        /// Polls until the host's collection status equals <paramref name="status"/>
+        /// (or times out) and returns the observed status. Bounded polling per the
+        /// repo convention (no fixed sleeps for state convergence).
+        /// </summary>
+        public async Task<string?> WaitForStatusAsync(string status, int timeoutMs = 5_000)
+        {
+            var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            var current = (await ReadStatusAsync()).Status;
+            while (DateTime.UtcNow < deadline && current != status)
+            {
+                await Task.Delay(50);
+                current = (await ReadStatusAsync()).Status;
+            }
+
+            return current;
+        }
+
         /// <summary>Reads one host's LastSbomCollectAttemptAt heartbeat stamp.</summary>
         public async Task<DateTimeOffset?> ReadAttemptAtForAsync(Guid hostId)
         {
@@ -585,7 +603,7 @@ public class SyftProvisioningTests
     // ------------------------------------------------------------------
 
     [Fact]
-    public void BuildCommandBudget_ClampsConfiguredMinutesAndDerivesAgentArgs()
+    public void BuildCommandBudget_UncappedTimeoutSemantics()
     {
         var (scan, dispatcher, args) = SbomCollectionDispatcher.BuildCommandBudget(
             SecurityAuditSettings.DefaultSbomScanTimeoutMinutes);
@@ -593,20 +611,85 @@ public class SyftProvisioningTests
         Assert.Equal(TimeSpan.FromMinutes(19), dispatcher); // +4m download/upload headroom
         Assert.Equal(new[] { "--timeout-seconds", "900" }, args);
 
-        // Out-of-range values clamp to [1, 120] minutes.
-        var (minScan, minDispatcher, minArgs) = SbomCollectionDispatcher.BuildCommandBudget(0);
-        Assert.Equal(TimeSpan.FromMinutes(1), minScan);
-        Assert.Equal(TimeSpan.FromMinutes(5), minDispatcher);
-        Assert.Equal(new[] { "--timeout-seconds", "60" }, minArgs);
+        // 0 = UNLIMITED: no wall-clock deadline anywhere (null budgets) and the
+        // agent receives --timeout-seconds 0. The PR #36 liveness heartbeat +
+        // StaleRunTimeoutMinutes reaper remain the dead-pod detector.
+        var (unlimitedScan, unlimitedDispatcher, unlimitedArgs) = SbomCollectionDispatcher.BuildCommandBudget(0);
+        Assert.Null(unlimitedScan);
+        Assert.Null(unlimitedDispatcher);
+        Assert.Equal(new[] { "--timeout-seconds", "0" }, unlimitedArgs);
 
+        // Large values are NOT clamped anymore (the old 120-minute cap is gone).
         var (maxScan, maxDispatcher, maxArgs) = SbomCollectionDispatcher.BuildCommandBudget(500);
-        Assert.Equal(TimeSpan.FromMinutes(120), maxScan);
-        Assert.Equal(TimeSpan.FromMinutes(124), maxDispatcher);
-        Assert.Equal(new[] { "--timeout-seconds", "7200" }, maxArgs);
+        Assert.Equal(TimeSpan.FromMinutes(500), maxScan);
+        Assert.Equal(TimeSpan.FromMinutes(504), maxDispatcher);
+        Assert.Equal(new[] { "--timeout-seconds", "30000" }, maxArgs);
 
+        // Negative values fall back to the default (15m) — invalid input never
+        // produces a negative deadline.
         var (negScan, _, negArgs) = SbomCollectionDispatcher.BuildCommandBudget(-5);
-        Assert.Equal(TimeSpan.FromMinutes(1), negScan);
-        Assert.Equal(new[] { "--timeout-seconds", "60" }, negArgs);
+        Assert.Equal(TimeSpan.FromMinutes(15), negScan);
+        Assert.Equal(new[] { "--timeout-seconds", "900" }, negArgs);
+
+        // Review #23: extreme values clamp at the TimeSpan-conversion ceiling so
+        // TimeSpan.FromMinutes can never overflow/throw; the agent-side arg keeps
+        // the RAW configured value (the agent applies its own deadline math).
+        var (clampedScan, clampedDispatcher, clampedArgs) = SbomCollectionDispatcher.BuildCommandBudget(int.MaxValue);
+        Assert.Equal(TimeSpan.FromMinutes(SbomCollectionDispatcher.MaxSafeScanTimeoutMinutes), clampedScan);
+        Assert.Equal(
+            TimeSpan.FromMinutes(SbomCollectionDispatcher.MaxSafeScanTimeoutMinutes) + SbomCollectionDispatcher.CollectionHeadroom,
+            clampedDispatcher);
+        Assert.Equal("--timeout-seconds", clampedArgs[0]);
+        Assert.Equal(((long)int.MaxValue * 60).ToString(System.Globalization.CultureInfo.InvariantCulture), clampedArgs[1]);
+    }
+
+    [Fact]
+    public void BuildCommandBudget_ChunkedOptionsAndRunIdArgs()
+    {
+        var runId = Guid.NewGuid();
+        var options = new SbomCollectOptions
+        {
+            Roots = new[] { "C:\\Program Files", "/usr" },
+            ChunkIds = new[] { "win-c-program-files" },
+            ChunkConcurrency = 2,
+            SplitUserDirs = true,
+            IncludeTier1Inventory = true,
+        };
+
+        var (_, _, args) = SbomCollectionDispatcher.BuildCommandBudget(15, null, options, runId);
+
+        // Timeout first (backward-compatible wire), then excludes (none), then
+        // run id, chunk concurrency, roots, chunk ids, and the bool flags.
+        Assert.Equal("--timeout-seconds", args[0]);
+        Assert.Equal("900", args[1]);
+        Assert.Contains("--run-id", args);
+        Assert.Equal(runId.ToString("D"), args[Array.IndexOf(args, "--run-id") + 1]);
+        Assert.Contains("--chunk-concurrency", args);
+        Assert.Equal("2", args[Array.IndexOf(args, "--chunk-concurrency") + 1]);
+        Assert.Equal(2, args.Count(a => a == "--root"));
+        Assert.Equal("C:\\Program Files", args[Array.IndexOf(args, "--root") + 1]);
+        Assert.Equal(1, args.Count(a => a == "--chunk-id"));
+        Assert.Contains("--split-user-dirs", args);
+        Assert.Contains("--include-tier1", args);
+
+        // Per-dispatch per-chunk timeout override: 0 => unlimited budgets even
+        // when the global setting is positive.
+        var (overrideScan, overrideDispatcher, overrideArgs) = SbomCollectionDispatcher.BuildCommandBudget(
+            15, null, new SbomCollectOptions { PerChunkTimeoutMinutes = 0 });
+        Assert.Null(overrideScan);
+        Assert.Null(overrideDispatcher);
+        Assert.Equal("0", overrideArgs[1]);
+
+        // A positive override replaces the global budget for the agent arg.
+        var (_, _, overrideArgs2) = SbomCollectionDispatcher.BuildCommandBudget(
+            15, null, new SbomCollectOptions { PerChunkTimeoutMinutes = 45 });
+        Assert.Equal("2700", overrideArgs2[1]);
+
+        // Blank roots/chunk-ids are skipped; concurrency < 1 is ignored.
+        var (_, _, filteredArgs) = SbomCollectionDispatcher.BuildCommandBudget(
+            15, null, new SbomCollectOptions { Roots = new[] { "  ", "/opt" }, ChunkConcurrency = 0 });
+        Assert.Equal(1, filteredArgs.Count(a => a == "--root"));
+        Assert.DoesNotContain("--chunk-concurrency", filteredArgs);
     }
 
     [Fact]
@@ -621,7 +704,20 @@ public class SyftProvisioningTests
         Assert.Equal(SbomCollectStatuses.Succeeded, status);
 
         var call = Assert.Single(fixture.FakeExecutor.Calls, c => c.Command == "collect_sbom");
-        Assert.Equal(new[] { "--timeout-seconds", "900" }, call.Args);
+        // Legacy wire shape preserved: timeout first, then the dispatcher-stamped
+        // chunked-run id (--run-id) so per-chunk uploads correlate with the run,
+        // then the GLOBAL chunking settings (review #24: SbomPerHostChunkConcurrency
+        // and SbomSplitUserDirs are forwarded even for body-less dispatches;
+        // defaults here are concurrency 1, split off). Older agents ignore the
+        // extra args (backward-compatible wire).
+        Assert.Equal("--timeout-seconds", call.Args[0]);
+        Assert.Equal("900", call.Args[1]);
+        Assert.Equal("--run-id", call.Args[2]);
+        Assert.True(Guid.TryParse(call.Args[3], out _));
+        Assert.Equal("--chunk-concurrency", call.Args[4]);
+        Assert.Equal("1", call.Args[5]);
+        Assert.DoesNotContain("--split-user-dirs", call.Args);
+        Assert.Equal(6, call.Args.Length);
     }
 
     [Fact]
@@ -646,7 +742,10 @@ public class SyftProvisioningTests
         Assert.Equal(SbomCollectStatuses.Succeeded, status);
 
         var call = Assert.Single(fixture.FakeExecutor.Calls, c => c.Command == "collect_sbom");
-        Assert.Equal(new[] { "--timeout-seconds", "1800" }, call.Args);
+        Assert.Equal("--timeout-seconds", call.Args[0]);
+        Assert.Equal("1800", call.Args[1]);
+        Assert.Contains("--run-id", call.Args);
+        Assert.Contains("--chunk-concurrency", call.Args);
     }
 
     // ------------------------------------------------------------------
@@ -705,15 +804,23 @@ public class SyftProvisioningTests
 
         var call = Assert.Single(fixture.FakeExecutor.Calls, c => c.Command == "collect_sbom");
         // Global excludes first, then host-only; the duplicate is dropped once.
+        // The dispatcher-appended '--run-id <guid>' pair trails the excludes,
+        // followed by the global chunking settings (review #24).
+        Assert.Equal("--timeout-seconds", call.Args[0]);
+        Assert.Equal("1200", call.Args[1]);
         Assert.Equal(
             new[]
             {
-                "--timeout-seconds", "1200",
                 "--exclude", "./data/custom/**",
                 "--exclude", "./shared/**",
                 "--exclude", "./host-only/**",
             },
-            call.Args);
+            call.Args.Skip(2).Take(6).ToArray());
+        Assert.Equal("--run-id", call.Args[8]);
+        Assert.True(Guid.TryParse(call.Args[9], out _));
+        Assert.Equal("--chunk-concurrency", call.Args[10]);
+        Assert.Equal("1", call.Args[11]);
+        Assert.Equal(12, call.Args.Length);
     }
 
     [Fact]
@@ -727,6 +834,124 @@ public class SyftProvisioningTests
         var (status, error, _) = await fixture.WaitForTerminalStatusAsync();
         Assert.Equal(SbomCollectStatuses.Failed, status);
         Assert.Equal("syft is not installed or not on PATH", error);
+    }
+
+    [Fact]
+    public async Task Dispatcher_LateAgentSuccess_NeverMasksPersistedFinalizeFailed()
+    {
+        // Review fix (convergence bug): the chunked finalize endpoint persists
+        // the SERVER's run verdict ('Failed' + precise diagnostic) via
+        // ApplyFinalizeOutcome WHILE the agent command is still finishing. If
+        // the agent's command then completes "successfully" (e.g. an
+        // intermediate agent that ignores the Failed rollup), the dispatcher's
+        // terminal write must NOT downgrade the persisted 'Failed' to
+        // 'Succeeded' and clear the diagnostic — that would mask the failure.
+        using var fixture = new DispatcherFixture();
+        var gate = new TaskCompletionSource<AgentCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.FakeExecutor.Gate = gate;
+
+        Assert.True(fixture.Dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
+
+        // Wait until the dispatcher has dispatched the command (status
+        // 'Collecting'), then simulate the finalize endpoint's verdict write.
+        var collecting = await fixture.WaitForStatusAsync(SbomCollectStatuses.Collecting);
+        Assert.Equal(SbomCollectStatuses.Collecting, collecting);
+
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var host = await db.Hosts.FirstAsync(h => h.Id == fixture.HostId);
+            host.Agent.LastSbomCollectStatus = SbomCollectStatuses.Failed;
+            host.Agent.LastSbomCollectError = "Merged SBOM exceeds the merged cap; stored SBOM left unchanged.";
+            await db.SaveChangesAsync();
+        }
+
+        // The agent command completes with SUCCESS (the masking scenario).
+        gate.TrySetResult(new AgentCommandResult(true, 0, null));
+
+        // Give the dispatcher's terminal write time to land, then assert the
+        // persisted verdict is STILL the server's Failed + diagnostic.
+        await Task.Delay(300);
+        var (status, error, _) = await fixture.ReadStatusAsync();
+        Assert.Equal(SbomCollectStatuses.Failed, status);
+        Assert.Equal("Merged SBOM exceeds the merged cap; stored SBOM left unchanged.", error);
+
+        // The guard's core invariant is proven here: a late agent SUCCESS frame
+        // never downgrades the persisted 'Failed' verdict (and its diagnostic).
+        // (A retry-legitimacy assertion — Failed -> Collecting -> Succeeded on a
+        // subsequent dispatch — is intentionally NOT exercised here: the first
+        // RunAsync's terminal status write lands before its in-flight dedup entry
+        // is removed, so any re-dispatch within this test races the old task's
+        // shutdown. That transition is covered structurally: the guard only
+        // blocks Failed -> Succeeded WITHOUT an intervening 'Collecting', and
+        // every existing success-path test re-dispatches through 'Collecting'.)
+    }
+
+    [Fact]
+    public async Task Dispatcher_PeerCancelled_LateAgentSuccess_NeverOverwritesCancelled()
+    {
+        // Cross-replica cancel race (review fix): a peer replica persists
+        // 'Cancelled' (via CancelAsync -> agent message bus) while THIS replica
+        // is still running the command. When the agent's late frame reports
+        // success, the terminal write must NOT overwrite the persisted
+        // 'Cancelled' verdict — the success path now passes skipIfCancelled.
+        // Deterministic: the Cancelled write lands while the executor gate is
+        // still closed, so the terminal write is guaranteed to observe it.
+        using var fixture = new DispatcherFixture();
+        var gate = new TaskCompletionSource<AgentCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.FakeExecutor.Gate = gate;
+
+        Assert.True(fixture.Dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
+        var collecting = await fixture.WaitForStatusAsync(SbomCollectStatuses.Collecting);
+        Assert.Equal(SbomCollectStatuses.Collecting, collecting);
+
+        // Simulate the peer replica's cancel persisting mid-run.
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var host = await db.Hosts.FirstAsync(h => h.Id == fixture.HostId);
+            host.Agent.LastSbomCollectStatus = SbomCollectStatuses.Cancelled;
+            host.Agent.LastSbomCollectError = null;
+            await db.SaveChangesAsync();
+        }
+
+        // The agent's late frame reports SUCCESS — must not overwrite Cancelled.
+        gate.TrySetResult(new AgentCommandResult(true, 0, null));
+
+        await Task.Delay(300);
+        var (status, _, _) = await fixture.ReadStatusAsync();
+        Assert.Equal(SbomCollectStatuses.Cancelled, status);
+    }
+
+    [Fact]
+    public async Task Dispatcher_FailedOverFailed_KeepsExistingPreciseError()
+    {
+        // A Failed-over-Failed terminal write (agent exit error arriving after
+        // the finalize endpoint already recorded a precise diagnostic) keeps
+        // the more specific existing error instead of clobbering it.
+        using var fixture = new DispatcherFixture();
+        var gate = new TaskCompletionSource<AgentCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.FakeExecutor.Gate = gate;
+
+        Assert.True(fixture.Dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
+        var collecting = await fixture.WaitForStatusAsync(SbomCollectStatuses.Collecting);
+        Assert.Equal(SbomCollectStatuses.Collecting, collecting);
+
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var host = await db.Hosts.FirstAsync(h => h.Id == fixture.HostId);
+            host.Agent.LastSbomCollectStatus = SbomCollectStatuses.Failed;
+            host.Agent.LastSbomCollectError = "Server-side finalize diagnostic (precise).";
+            await db.SaveChangesAsync();
+        }
+
+        gate.TrySetResult(new AgentCommandResult(false, 1, "generic agent-exit error"));
+
+        await Task.Delay(300);
+        var (status, error, _) = await fixture.ReadStatusAsync();
+        Assert.Equal(SbomCollectStatuses.Failed, status);
+        Assert.Equal("Server-side finalize diagnostic (precise).", error);
     }
 
     [Fact]
@@ -961,6 +1186,38 @@ public class SyftProvisioningTests
             HeartbeatInterval = interval ?? TimeSpan.FromMilliseconds(25)
         };
 
+    /// <summary>
+    /// Polls (bounded window) until the host's LastSbomCollectAttemptAt stamp
+    /// advances beyond <paramref name="baseline"/>; returns the first advanced
+    /// stamp observed, or null when it never advanced within the timeout.
+    ///
+    /// Bounded polling instead of a fixed sleep: under full-suite CI load the
+    /// thread pool and SQLite fsync latency can starve the fixture's 25ms
+    /// heartbeat ticks for hundreds of milliseconds, which made fixed-window
+    /// assertions flaky — while a host whose heartbeat NEVER advances still
+    /// fails, preserving the PR #36 regression assertion.
+    /// </summary>
+    private static async Task<DateTimeOffset?> WaitForStampAdvanceAsync(
+        DispatcherFixture fixture,
+        Guid hostId,
+        DateTimeOffset baseline,
+        int timeoutMs = 5_000)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTime.UtcNow < deadline)
+        {
+            var stamp = await fixture.ReadAttemptAtForAsync(hostId);
+            if (stamp is not null && stamp > baseline)
+            {
+                return stamp;
+            }
+
+            await Task.Delay(50);
+        }
+
+        return null;
+    }
+
     [Fact]
     public async Task Dispatcher_RunningHost_HeartbeatsAttemptAt_WhileCommandRuns()
     {
@@ -985,11 +1242,11 @@ public class SyftProvisioningTests
         Assert.NotNull(first);
         Assert.Equal(SbomCollectStatuses.Collecting, await fixture.ReadStatusForAsync(fixture.HostId));
 
-        // Several heartbeat ticks elapse while the command is still gated.
-        await Task.Delay(400);
-        var second = await fixture.ReadAttemptAtForAsync(fixture.HostId);
-        Assert.NotNull(second);
-        Assert.True(second > first,
+        // Heartbeat ticks keep advancing the stamp while the command is still
+        // gated (bounded polling — see WaitForStampAdvanceAsync).
+        var advanced = await WaitForStampAdvanceAsync(fixture, fixture.HostId, first.Value);
+        Assert.NotNull(advanced);
+        Assert.True(advanced > first,
             "Expected the heartbeat to advance LastSbomCollectAttemptAt while the command runs.");
         Assert.Equal(SbomCollectStatuses.Collecting, await fixture.ReadStatusForAsync(fixture.HostId));
 
@@ -1035,9 +1292,11 @@ public class SyftProvisioningTests
         var queued = fixture.HostIds.Where(id => !started.Contains(id)).ToList();
         Assert.Equal(fixture.HostIds.Count - SbomCollectionDispatcher.MaxConcurrentCollections, queued.Count);
 
-        // Record the queued hosts' stamps, let several heartbeat ticks elapse,
-        // and confirm every queued host's stamp ADVANCED while it stays 'Collecting'
-        // — i.e. the reaper's age check can never catch it.
+        // Record the queued hosts' stamps, then (bounded) confirm every queued
+        // host's stamp ADVANCES while it stays 'Collecting' — i.e. the reaper's
+        // age check can never catch it. Bounded polling instead of a fixed sleep:
+        // under full-suite CI load the 25ms ticks can be starved for hundreds of
+        // ms, but a host whose heartbeat NEVER advances still fails.
         var before = new Dictionary<Guid, DateTimeOffset>();
         foreach (var id in queued)
         {
@@ -1046,14 +1305,29 @@ public class SyftProvisioningTests
             before[id] = stamp!.Value;
         }
 
-        await Task.Delay(400);
+        var advanced = new Dictionary<Guid, DateTimeOffset>();
+        var heartbeatDeadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < heartbeatDeadline && advanced.Count < queued.Count)
+        {
+            foreach (var id in queued.Where(id => !advanced.ContainsKey(id)).ToList())
+            {
+                var stamp = await fixture.ReadAttemptAtForAsync(id);
+                if (stamp is not null && stamp > before[id])
+                {
+                    advanced[id] = stamp.Value;
+                }
+            }
+
+            if (advanced.Count < queued.Count)
+            {
+                await Task.Delay(50);
+            }
+        }
 
         foreach (var id in queued)
         {
-            var after = await fixture.ReadAttemptAtForAsync(id);
-            Assert.NotNull(after);
-            Assert.True(after > before[id],
-                $"Queued host {id} heartbeat did not advance LastSbomCollectAttemptAt.");
+            Assert.True(advanced.ContainsKey(id),
+                $"Queued host {id} heartbeat did not advance LastSbomCollectAttemptAt within 5s.");
         }
 
         statuses = await fixture.ReadAllStatusesAsync();

@@ -20,6 +20,7 @@ public class AgentHubMiddleware
     private readonly ILogger<AgentHubMiddleware> _logger;
     private readonly IStepLogConsumer? _logConsumer;
     private readonly IAgentCommandExecutor? _commandExecutor;
+    private readonly AgentAuthenticationService? _authService;
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -31,7 +32,8 @@ public class AgentHubMiddleware
         IOptionsMonitor<ApiKeyAuthenticationOptions> apiKeyOptions,
         ILogger<AgentHubMiddleware> logger,
         IStepLogConsumer? logConsumer = null,
-        IAgentCommandExecutor? commandExecutor = null)
+        IAgentCommandExecutor? commandExecutor = null,
+        AgentAuthenticationService? authService = null)
     {
         _next = next;
         _connectionManager = connectionManager;
@@ -41,6 +43,7 @@ public class AgentHubMiddleware
         _logger = logger;
         _logConsumer = logConsumer;
         _commandExecutor = commandExecutor;
+        _authService = authService;
     }
 
     public async Task InvokeAsync(HttpContext context)
@@ -59,7 +62,7 @@ public class AgentHubMiddleware
         }
 
         var token = ExtractToken(context);
-        var host = await AuthenticateAgentAsync(context, token);
+        var (host, wsAuthMode) = await AuthenticateAgentAsync(context, token);
         if (host == null)
         {
             _logger.LogWarning("Agent connection rejected: Node identifier '{NodeId}' or token did not match any registered host.", GetNodeId(context));
@@ -166,12 +169,35 @@ public class AgentHubMiddleware
                (!string.IsNullOrEmpty(expectedApiKey) && token == expectedApiKey);
     }
 
-    private async Task<Storage.Entities.Host?> AuthenticateAgentAsync(HttpContext context, string? token)
+    private async Task<(Storage.Entities.Host? Host, string? AuthMode)> AuthenticateAgentAsync(HttpContext context, string? token)
     {
         var nodeId = GetNodeId(context);
 
         using var scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+
+        // 0. Per-host scoped token ('cpat_...'): the Option A unified credential,
+        //    valid on BOTH the WebSocket hub and the HTTP upload endpoints. Looked
+        //    up by SHA-256 hash (the raw token is never stored) and verified with a
+        //    constant-time compare; revoked tokens never authenticate.
+        if (!string.IsNullOrWhiteSpace(token) &&
+            token.StartsWith(AgentAuthenticationService.HostTokenPrefix, StringComparison.Ordinal))
+        {
+            var tokenHash = AgentAuthenticationService.HashToken(token);
+            // Match EITHER the active hash or the retained previous hash (the
+            // revokeExisting=false transition window); MatchesHostToken then
+            // re-verifies with a constant-time compare and honors revocation.
+            var tokenHost = await db.Hosts.FirstOrDefaultAsync(
+                h => (h.Agent.AgentTokenHash == tokenHash || h.Agent.AgentTokenPreviousHash == tokenHash)
+                     && h.Agent.AgentTokenRevokedAt == null);
+            if (tokenHost != null && AgentAuthenticationService.MatchesHostToken(tokenHost, token))
+            {
+                await RecordWebSocketAuthModeAsync(db, tokenHost, AgentAuthModes.HostToken, mismatch: false);
+                return (tokenHost, AgentAuthModes.HostToken);
+            }
+        }
+
+        Storage.Entities.Host? matched = null;
 
         // 1. Check if token matches a Host ID directly
         if (Guid.TryParse(token, out var parsedHostId))
@@ -179,12 +205,12 @@ public class AgentHubMiddleware
             var matchedHost = await db.Hosts.FirstOrDefaultAsync(h => h.Id == parsedHostId);
             if (matchedHost != null)
             {
-                return matchedHost;
+                matched = matchedHost;
             }
         }
 
         // 2. Check if nodeId matches a Host ID
-        if (Guid.TryParse(nodeId, out var parsedNodeHostId))
+        if (matched == null && Guid.TryParse(nodeId, out var parsedNodeHostId))
         {
             var matchedHost = await db.Hosts.FirstOrDefaultAsync(h => h.Id == parsedNodeHostId);
             if (matchedHost != null)
@@ -193,25 +219,26 @@ public class AgentHubMiddleware
                 var expectedApiKey = _apiKeyOptions.CurrentValue.ApiKey;
                 if (_apiKeyOptions.CurrentValue.BypassAuth || string.IsNullOrEmpty(expectedApiKey) || token == expectedApiKey || token == parsedNodeHostId.ToString())
                 {
-                    return matchedHost;
+                    matched = matchedHost;
                 }
             }
         }
 
         // 3. Check if X-ControlPlane-Hostname matches Hostname
-        if (context.Request.Headers.TryGetValue("X-ControlPlane-Hostname", out var headerHostname) &&
+        if (matched == null &&
+            context.Request.Headers.TryGetValue("X-ControlPlane-Hostname", out var headerHostname) &&
             !string.IsNullOrWhiteSpace(headerHostname))
         {
             var hName = headerHostname.ToString().Trim().ToLowerInvariant();
             var matchedHost = await db.Hosts.FirstOrDefaultAsync(h => h.Hostname.ToLower() == hName);
             if (matchedHost != null && IsValidToken(token))
             {
-                return matchedHost;
+                matched = matchedHost;
             }
         }
 
         // 4. Check if nodeId matches Hostname
-        if (!string.IsNullOrEmpty(nodeId))
+        if (matched == null && !string.IsNullOrEmpty(nodeId))
         {
             var matchedHost = await db.Hosts.FirstOrDefaultAsync(h => h.Hostname.ToLower() == nodeId.ToLower());
             if (matchedHost != null)
@@ -219,13 +246,13 @@ public class AgentHubMiddleware
                 var expectedApiKey = _apiKeyOptions.CurrentValue.ApiKey;
                 if (_apiKeyOptions.CurrentValue.BypassAuth || string.IsNullOrEmpty(expectedApiKey) || token == expectedApiKey)
                 {
-                    return matchedHost;
+                    matched = matchedHost;
                 }
             }
         }
 
-        // 4. Check if nodeId matches Host IP address
-        if (!string.IsNullOrEmpty(nodeId))
+        // 4b. Check if nodeId matches Host IP address
+        if (matched == null && !string.IsNullOrEmpty(nodeId))
         {
             var matchedHost = await db.Hosts.FirstOrDefaultAsync(h => h.IpAddress.ToLower() == nodeId.ToLower());
             if (matchedHost != null)
@@ -233,24 +260,102 @@ public class AgentHubMiddleware
                 var expectedApiKey = _apiKeyOptions.CurrentValue.ApiKey;
                 if (_apiKeyOptions.CurrentValue.BypassAuth || string.IsNullOrEmpty(expectedApiKey) || token == expectedApiKey)
                 {
-                    return matchedHost;
+                    matched = matchedHost;
                 }
             }
         }
 
         // 5. In dev bypass mode with an API key match, map by query hostId
-        var configuredKey = _apiKeyOptions.CurrentValue.ApiKey;
-        if (_apiKeyOptions.CurrentValue.BypassAuth || (!string.IsNullOrEmpty(configuredKey) && token == configuredKey))
+        if (matched == null)
         {
-            if (context.Request.Query.TryGetValue("hostId", out var qHostId) && Guid.TryParse(qHostId, out var targetId))
+            var configuredKey = _apiKeyOptions.CurrentValue.ApiKey;
+            if (_apiKeyOptions.CurrentValue.BypassAuth || (!string.IsNullOrEmpty(configuredKey) && token == configuredKey))
             {
-                var targetHost = await db.Hosts.FirstOrDefaultAsync(h => h.Id == targetId);
-                if (targetHost != null) return targetHost;
+                if (context.Request.Query.TryGetValue("hostId", out var qHostId) && Guid.TryParse(qHostId, out var targetId))
+                {
+                    var targetHost = await db.Hosts.FirstOrDefaultAsync(h => h.Id == targetId);
+                    if (targetHost != null) matched = targetHost;
+                }
             }
         }
 
-        _logger.LogWarning("Agent connection rejected: Node identifier '{NodeId}' or token did not match any registered host.", nodeId);
-        return null;
+        if (matched == null)
+        {
+            _logger.LogWarning("Agent connection rejected: Node identifier '{NodeId}' or token did not match any registered host.", nodeId);
+            return (null, null);
+        }
+
+        // Option A graceful mode: classify HOW this host authenticated and persist
+        // the telemetry. Legacy GUID-only WebSocket sessions (branch 1/2/4/4b with
+        // the host GUID or bare node-id) stay accepted so unmigrated agents like
+        // WIN-TITA-SERVER remain visible, but are flagged HostGuidLegacy — and mark
+        // an auth mismatch whenever a master ApiKey or per-host token IS configured,
+        // because their HTTP uploads will 401 until the token is rotated/re-adopted.
+        var mode = _authService?.ClassifyWebSocketAuthMode(matched, token)
+                   ?? ClassifyLegacy(matched, token);
+
+        // Keyless revocation lockout invariant (review fix): a host whose
+        // per-host token was REVOKED must not ride the legacy GUID fallback —
+        // HTTP uploads already 401 it (AuthenticateUploadAsync's keyless branch
+        // requires AgentTokenRevokedAt is null), so accepting the WS session and
+        // CLEARING AuthMismatchDetected would hide a real lockout. Reject revoked
+        // hosts on the legacy path entirely (branch 0 already rejected revoked
+        // cpat_ token STRINGS via its revokedAt==null query).
+        if (mode == AgentAuthModes.HostGuidLegacy && matched.Agent.AgentTokenRevokedAt is not null)
+        {
+            _logger.LogWarning(
+                "Agent WebSocket connection rejected for host {Hostname} ({HostId}): per-host token revoked; legacy GUID fallback is disabled while a revocation stamp is set.",
+                matched.Hostname, matched.Id);
+            return (null, null);
+        }
+
+        var apiKeyConfigured = !string.IsNullOrWhiteSpace(_apiKeyOptions.CurrentValue.ApiKey);
+        await RecordWebSocketAuthModeAsync(
+            db, matched, mode,
+            mismatch: apiKeyConfigured && mode == AgentAuthModes.HostGuidLegacy);
+
+        return (matched, mode);
+    }
+
+    /// <summary>
+    /// Fallback classifier when AgentAuthenticationService is not registered
+    /// (legacy construction paths / tests): preserves the pre-Option-A semantics.
+    /// </summary>
+    private string ClassifyLegacy(Storage.Entities.Host host, string? token)
+    {
+        if (_apiKeyOptions.CurrentValue.BypassAuth)
+        {
+            return AgentAuthModes.Bypass;
+        }
+
+        if (!string.IsNullOrWhiteSpace(token) &&
+            !string.IsNullOrWhiteSpace(_apiKeyOptions.CurrentValue.ApiKey) &&
+            token == _apiKeyOptions.CurrentValue.ApiKey)
+        {
+            return AgentAuthModes.ApiKey;
+        }
+
+        return AgentAuthModes.HostGuidLegacy;
+    }
+
+    private async Task RecordWebSocketAuthModeAsync(
+        ControlPlaneDbContext db,
+        Storage.Entities.Host host,
+        string mode,
+        bool mismatch)
+    {
+        try
+        {
+            host.Agent.LastWsAuthMode = mode;
+            host.Agent.AuthMismatchDetected = mismatch;
+            await db.SaveChangesAsync();
+        }
+        catch (Exception ex)
+        {
+            // Diagnostics-only: a failed telemetry write must never reject a
+            // legitimate agent connection.
+            _logger.LogDebug(ex, "Could not persist WS auth mode '{Mode}' for host {HostId}.", mode, host.Id);
+        }
     }
 
     private static string? GetNodeId(HttpContext context)
