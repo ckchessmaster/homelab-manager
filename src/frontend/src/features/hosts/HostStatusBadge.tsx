@@ -242,11 +242,17 @@ export function WindowsLicenseBadge({
   const rearmsKnown = typeof license.rearmsRemaining === 'number'
   const rearmsZero = rearmsKnown && license.rearmsRemaining === 0
   const hasGrace = license.gracePeriodMinutes > 0
+  // gracePeriodMinutes == 0 means the grace period has fully run out, so the
+  // evaluation license is EXPIRED. It must alert even when hasGrace is false —
+  // gating purely on hasGrace renders an expired eval host as neutral.
+  const isExpired = license.daysRemaining <= 0
 
   const isCritical =
     license.isCritical ||
+    isExpired ||
     (hasGrace && (license.daysRemaining <= 3 || (rearmsZero && license.daysRemaining <= 14)))
-  const isWarning = license.isExpiringSoon || (hasGrace && license.daysRemaining <= 14)
+  const isWarning =
+    license.isExpiringSoon || isExpired || (hasGrace && license.daysRemaining <= 14)
 
   let badgeVariant = 'border-zinc-700/60 text-zinc-300 bg-zinc-800/40'
   let icon = <Clock className="h-3 w-3 text-zinc-400 shrink-0" />
@@ -256,8 +262,9 @@ export function WindowsLicenseBadge({
   if (isCritical) {
     badgeVariant = 'border-rose-600/60 text-rose-300 bg-rose-950/80 shadow-xs shadow-rose-900/40 font-semibold'
     icon = <AlertCircle className="h-3 w-3 text-rose-400 shrink-0" />
-    if (rearmsZero && license.daysRemaining <= 0) {
-      label = 'License Expired (0 rearms left)'
+    if (license.daysRemaining <= 0) {
+      // Out of grace: say "Expired" whatever the rearm budget shows.
+      label = rearmsZero ? 'License Expired (0 rearms left)' : 'License Expired'
     } else if (rearmsZero && license.daysRemaining <= 14) {
       label = `License Expiring (${license.daysRemaining}d, 0 rearms left)`
     } else {

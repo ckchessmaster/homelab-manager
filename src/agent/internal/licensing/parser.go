@@ -69,8 +69,14 @@ func parseWindowsLicenseJson(raw []byte, now time.Time) (*WindowsLicenseSummary,
 	// Evaluation-only thresholds. A permanently licensed host with 0 rearms is
 	// healthy, and an eval host far from expiry with 0 rearms is only a warning
 	// signal — neither is critical on its own.
-	isExpiringSoon := isEval && graceMinutes > 0 && days <= 14
-	isCritical := isEval && graceMinutes > 0 && (days <= 3 || (rearmsZero && days <= 14))
+	//
+	// graceMinutes == 0 means the grace period has fully run out (days == 0), so
+	// an eval license in that state is EXPIRED. The thresholds must NOT be gated
+	// on graceMinutes > 0: doing so renders a genuinely expired evaluation
+	// license as neutral instead of critical/expired.
+	isExpired := isEval && days <= 0
+	isExpiringSoon := isEval && (isExpired || (graceMinutes > 0 && days <= 14))
+	isCritical := isEval && (isExpired || days <= 3 || (rearmsZero && days <= 14))
 
 	edition := strings.TrimSpace(data.Name)
 	if edition == "" {

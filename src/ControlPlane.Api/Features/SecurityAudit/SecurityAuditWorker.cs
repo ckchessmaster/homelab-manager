@@ -153,7 +153,20 @@ public class SecurityAuditWorker
             return;
         }
 
+        var started = await auditService.StartScanAsync(scope: "all", triggeredBy: "Scheduled", ct: ct);
+        if (started is null)
+        {
+            // Another replica won the race between our lease claim and StartScanAsync's
+            // alreadyRunning check. Hand the lease straight back: a short-TTL lock we
+            // never renew would lapse over the OTHER replica's healthy in-flight scan,
+            // whose heartbeat cannot renew a lease held by a different holder — and the
+            // every-tick reaper would then mark that scan Failed as 'Scan lease expired'.
+            await SecurityAuditService.ReleaseScanLeaseAsync(
+                db, SecurityAuditService.HolderIdentifier, ct, _logger);
+            _logger.LogDebug("Scheduled security audit skipped: a scan is already running.");
+            return;
+        }
+
         _logger.LogInformation("Scheduled security audit triggered (interval: {Interval}h).", settings.IntervalHours);
-        await auditService.StartScanAsync(scope: "all", triggeredBy: "Scheduled", ct: ct);
     }
 }

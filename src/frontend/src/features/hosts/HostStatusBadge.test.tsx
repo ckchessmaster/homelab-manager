@@ -182,4 +182,46 @@ describe('HostStatusBadge Primitives', () => {
     )
     expect(screen.queryByText(/rearm/i)).not.toBeInTheDocument()
   })
+
+  // An evaluation license whose grace period has fully run out (gracePeriodMinutes 0,
+  // daysRemaining 0) is EXPIRED. Gating the alert purely on gracePeriodMinutes > 0 used
+  // to render a dead eval license as a neutral badge.
+  it('renders a critical badge for an expired evaluation license with zero grace minutes', () => {
+    render(
+      <WindowsLicenseBadge
+        license={{
+          ...evalBase,
+          gracePeriodMinutes: 0,
+          daysRemaining: 0,
+          hoursRemaining: 0,
+          expirationDate: null,
+          rearmsRemaining: 3,
+          isExpiringSoon: false,
+          isCritical: false,
+        }}
+      />
+    )
+    expect(screen.getByText(/License Expired/i)).toBeInTheDocument()
+  })
+
+  // The same zero-grace shape on a permanent license stays neutral.
+  it('stays neutral for a non-evaluation host with zero grace minutes', () => {
+    render(
+      <WindowsLicenseBadge
+        license={{
+          ...evalBase,
+          isEvaluation: false,
+          licenseStatus: 'Licensed',
+          gracePeriodMinutes: 0,
+          daysRemaining: 0,
+          hoursRemaining: 0,
+          expirationDate: null,
+          rearmsRemaining: 0,
+          isExpiringSoon: false,
+          isCritical: false,
+        }}
+      />
+    )
+    expect(screen.queryByText(/License Expired/i)).not.toBeInTheDocument()
+  })
 })

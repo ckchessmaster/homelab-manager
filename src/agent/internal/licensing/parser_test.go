@@ -231,3 +231,61 @@ func TestParseWindowsLicenseJson_PermanentZeroRearmsNotCritical(t *testing.T) {
 		t.Errorf("expected a verified 0 rearms, got %v", res.RearmsRemaining)
 	}
 }
+
+// An evaluation license whose grace period has fully run out (GracePeriodMinutes 0,
+// therefore 0 days left) is EXPIRED and must alert. Gating the thresholds on
+// graceMinutes > 0 used to silence exactly this case and render a dead eval license
+// as a neutral badge.
+func TestParseWindowsLicenseJson_ExpiredEvaluationNotSilencedByZeroGrace(t *testing.T) {
+	raw := `{
+		"Name": "Windows(R), ServerStandardEval edition",
+		"Description": "Windows Operating System, TIMEBASED_EVAL channel",
+		"LicenseStatus": 2,
+		"GracePeriodMinutes": 0,
+		"PartialProductKey": "ABCDE",
+		"RearmsRemaining": 3
+	}`
+
+	now := time.Date(2026, 10, 12, 12, 0, 0, 0, time.UTC)
+	res, err := parseWindowsLicenseJson([]byte(raw), now)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if res.DaysRemaining != 0 {
+		t.Errorf("expected 0 days remaining, got %d", res.DaysRemaining)
+	}
+	if !res.IsEvaluation {
+		t.Errorf("expected IsEvaluation=true, got false")
+	}
+	if !res.IsCritical {
+		t.Errorf("expected IsCritical=true for an expired evaluation license, got false")
+	}
+	if !res.IsExpiringSoon {
+		t.Errorf("expected IsExpiringSoon=true for an expired evaluation license, got false")
+	}
+}
+
+// The same zero-grace shape on a PERMANENTLY licensed host stays quiet: the rearm
+// budget and eval grace only apply to evaluation licenses.
+func TestParseWindowsLicenseJson_PermanentZeroGraceStaysNeutral(t *testing.T) {
+	raw := `{
+		"Name": "Windows(R), ServerStandard edition",
+		"Description": "Windows Operating System, RETAIL channel",
+		"LicenseStatus": 1,
+		"GracePeriodMinutes": 0,
+		"PartialProductKey": "FINAL",
+		"RearmsRemaining": 0
+	}`
+
+	now := time.Date(2026, 10, 12, 12, 0, 0, 0, time.UTC)
+	res, err := parseWindowsLicenseJson([]byte(raw), now)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if res.IsExpiringSoon || res.IsCritical {
+		t.Errorf("expected a permanent host with 0 grace to stay neutral, got isExpiringSoon=%v, isCritical=%v",
+			res.IsExpiringSoon, res.IsCritical)
+	}
+}

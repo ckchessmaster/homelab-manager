@@ -796,7 +796,7 @@ public class SecurityAuditService : ISecurityAuditService
         };
 
         db.SecurityScanRuns.Add(run);
-        await UpsertScanLeaseAsync(db, now, ct);
+        await UpsertScanLeaseAsync(now, ct);
         await db.SaveChangesAsync(ct);
 
         _logger.LogInformation("Security audit scan {RunId} started (scope={Scope}, trigger={Trigger}).",
@@ -1039,7 +1039,7 @@ public class SecurityAuditService : ISecurityAuditService
         return (staleJobs.Count, stuckHosts.Count);
     }
 
-    private async Task UpsertScanLeaseAsync(ControlPlaneDbContext db, DateTimeOffset now, CancellationToken ct)
+    private async Task UpsertScanLeaseAsync(DateTimeOffset now, CancellationToken ct)
     {
         // Short, heartbeat-renewed TTL (NOT StaleRunTimeoutMinutes): an evicted pod
         // stops renewing and the lease expires within ScanLeaseTtlMinutes, so the
@@ -1047,7 +1047,17 @@ public class SecurityAuditService : ISecurityAuditService
         // the full wall-clock ceiling.
         // Best effort: the `alreadyRunning` guard in StartScanAsync is the primary
         // duplicate-run gate; this only records contention for diagnostics.
-        if (!await TryAcquireOrRenewScanLeaseAsync(db, HolderIdentifier, now, GetScanLeaseTtl(), ct))
+        //
+        // Deliberately runs in its OWN scope/DbContext. TryAcquireOrRenewScanLeaseAsync
+        // saves through the context it is given (and detaches the staged lease row on a
+        // lost insert race), so handing it the CALLER's context would put StartScanAsync's
+        // unsaved SecurityScanRun in the same SaveChanges/transaction — a lost lease race
+        // would roll the run back or detach it, and the returned response would carry a
+        // run id that was never persisted.
+        using var scope = _scopeFactory.CreateScope();
+        var leaseDb = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+
+        if (!await TryAcquireOrRenewScanLeaseAsync(leaseDb, HolderIdentifier, now, GetScanLeaseTtl(), ct))
         {
             _logger.LogDebug("Security scan lease is held by another replica; starting anyway.");
         }
@@ -1098,6 +1108,9 @@ public class SecurityAuditService : ISecurityAuditService
         CancellationToken ct)
     {
         var expiresAt = now.Add(ttl);
+        // The lease row this call stages, so the failure path below can detach
+        // exactly that entry instead of wiping the caller's whole change tracker.
+        ClusterLease? stagedLease = null;
 
         if (db.Database.IsNpgsql())
         {
@@ -1124,13 +1137,14 @@ public class SecurityAuditService : ISecurityAuditService
 
             // First ever tick: insert the row. A concurrent inserter wins the unique
             // constraint and surfaces as DbUpdateException below.
-            db.ClusterLeases.Add(new ClusterLease
+            stagedLease = new ClusterLease
             {
                 LeaseKey = ScanLockLeaseKey,
                 HolderIdentifier = holderIdentifier,
                 AcquiredAt = now,
                 ExpiresAt = expiresAt
-            });
+            };
+            db.ClusterLeases.Add(stagedLease);
         }
         else
         {
@@ -1153,6 +1167,7 @@ public class SecurityAuditService : ISecurityAuditService
             lease.HolderIdentifier = holderIdentifier;
             lease.AcquiredAt = now;
             lease.ExpiresAt = expiresAt;
+            stagedLease = lease;
         }
 
         try
@@ -1162,8 +1177,17 @@ public class SecurityAuditService : ISecurityAuditService
         }
         catch (DbUpdateException)
         {
-            // Lost the insert race against a concurrent replica.
-            db.ChangeTracker.Clear();
+            // Lost the insert race against a concurrent replica. Detach ONLY the lease
+            // row staged above — never ChangeTracker.Clear(): callers may hand this
+            // helper a context they also have pending work on (StartScanAsync shares
+            // one with its new SecurityScanRun), and Clear() would silently drop that
+            // run, turning a successful start into an unpersisted row whose id then
+            // aborts inside RunScanCoreAsync.
+            if (stagedLease is not null)
+            {
+                db.Entry(stagedLease).State = EntityState.Detached;
+            }
+
             return false;
         }
     }
@@ -1247,18 +1271,47 @@ public class SecurityAuditService : ISecurityAuditService
     {
         try
         {
-            var lease = await db.ClusterLeases
-                .FirstOrDefaultAsync(l => l.LeaseKey == ScanLockLeaseKey, CancellationToken.None);
-
-            if (lease is not null && string.Equals(lease.HolderIdentifier, HolderIdentifier, StringComparison.Ordinal))
-            {
-                db.ClusterLeases.Remove(lease);
-                await db.SaveChangesAsync(CancellationToken.None);
-            }
+            await ReleaseScanLeaseAsync(db, HolderIdentifier, CancellationToken.None, _logger);
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Best-effort release of security scan lease failed.");
+        }
+    }
+
+    /// <summary>
+    /// Drops the <see cref="ScanLockLeaseKey"/> lease, but only while it is still held by
+    /// <paramref name="holderIdentifier"/>. Best effort; never throws.
+    /// </summary>
+    /// <remarks>
+    /// The scheduled-scan worker needs this: it claims the lease BEFORE deciding whether to
+    /// start, and must hand it back when <c>StartScanAsync</c> reports that another replica
+    /// is already scanning. Leaving it claimed strands a short-TTL lock over a HEALTHY
+    /// in-flight scan owned by someone else — that scan's heartbeat cannot renew a lease held
+    /// by a different holder, so the every-tick reaper would later mark it Failed as
+    /// 'Scan lease expired' once the TTL lapses.
+    /// </remarks>
+    internal static async Task ReleaseScanLeaseAsync(
+        ControlPlaneDbContext db,
+        string holderIdentifier,
+        CancellationToken ct,
+        ILogger? logger = null)
+    {
+        try
+        {
+            var lease = await db.ClusterLeases
+                .FirstOrDefaultAsync(l => l.LeaseKey == ScanLockLeaseKey, ct);
+
+            if (lease is not null && string.Equals(lease.HolderIdentifier, holderIdentifier, StringComparison.Ordinal))
+            {
+                db.ClusterLeases.Remove(lease);
+                await db.SaveChangesAsync(ct);
+            }
+        }
+        catch (Exception ex)
+        {
+            // Best effort only: the lease TTL bounds how long a stranded lock matters.
+            logger?.LogDebug(ex, "Best-effort release of security scan lease failed.");
         }
     }
 

@@ -467,6 +467,79 @@ public class SbomScanReliabilityTests
         Assert.Contains("restart", updated.Error, StringComparison.OrdinalIgnoreCase);
     }
 
+    // CI review fix (PR #41): a failed lease write must NOT wipe the CALLER's change
+    // tracker. StartScanAsync shares its DbContext with a freshly added SecurityScanRun,
+    // so ChangeTracker.Clear() would silently detach that run — the response would then
+    // carry a run id that was never persisted and abort inside RunScanCoreAsync.
+    [Fact]
+    public async Task TryAcquireOrRenewScanLeaseAsync_FailedLeaseWrite_KeepsCallerPendingEntitiesTracked()
+    {
+        var (db, _) = await CreateLeaseHarnessAsync();
+        var now = DateTimeOffset.UtcNow;
+
+        // The caller's unsaved work, staged exactly the way StartScanAsync stages it.
+        var run = new SecurityScanRun
+        {
+            StartedAt = now,
+            Status = "Running",
+            TriggeredBy = "Manual",
+            Scope = "all",
+        };
+        db.SecurityScanRuns.Add(run);
+
+        // Fail only the lease WRITE, the way a lost insert race against another replica
+        // does. Reads must keep working so acquisition still reaches SaveChangesAsync,
+        // hence an always-failing CHECK constraint rather than a dropped table.
+        await db.Database.ExecuteSqlRawAsync("""
+            DROP TABLE cluster_leases;
+            CREATE TABLE cluster_leases (
+                LeaseKey TEXT NOT NULL CONSTRAINT PK_cluster_leases PRIMARY KEY,
+                HolderIdentifier TEXT NOT NULL,
+                AcquiredAt TEXT NOT NULL,
+                ExpiresAt TEXT NOT NULL,
+                CONSTRAINT ck_lease_write_blocked CHECK (0)
+            );
+            """);
+
+        var acquired = await SecurityAuditService.TryAcquireOrRenewScanLeaseAsync(
+            db, "this-replica", now, TimeSpan.FromMinutes(5), default);
+
+        Assert.False(acquired);
+
+        // The caller's run must still be tracked rather than silently detached...
+        Assert.Equal(EntityState.Added, db.Entry(run).State);
+
+        // ...and the caller's own subsequent save must still land in the database.
+        await db.SaveChangesAsync();
+        Assert.Equal(1, await db.SecurityScanRuns.CountAsync());
+    }
+
+    // CI review fix (PR #41): the scheduled worker claims the scan lease before it knows
+    // whether it will start, and must hand the lease back when another replica is already
+    // scanning. Handing it back is only safe if release is holder-guarded — an unguarded
+    // release would let one replica drop a healthy scan's live lock.
+    [Fact]
+    public async Task ReleaseScanLeaseAsync_OnlyDropsALeaseOwnedByTheGivenHolder()
+    {
+        var (db, _) = await CreateLeaseHarnessAsync();
+        var now = DateTimeOffset.UtcNow;
+        var ttl = TimeSpan.FromMinutes(5);
+
+        // No lease row: a no-op that never throws.
+        await SecurityAuditService.ReleaseScanLeaseAsync(db, "pod-a", default);
+        Assert.Empty(await db.ClusterLeases.ToListAsync());
+
+        await SecurityAuditService.TryAcquireOrRenewScanLeaseAsync(db, "pod-a", now, ttl, default);
+
+        // A different holder must NOT be able to drop our lease.
+        await SecurityAuditService.ReleaseScanLeaseAsync(db, "pod-b", default);
+        Assert.Single(await db.ClusterLeases.ToListAsync());
+
+        // The owner can.
+        await SecurityAuditService.ReleaseScanLeaseAsync(db, "pod-a", default);
+        Assert.Empty(await db.ClusterLeases.ToListAsync());
+    }
+
     [Fact]
     public async Task TryAcquireOrRenewScanLeaseAsync_OnSqlite_ClaimsExpiredLeaseAndRefusesALiveOne()
     {
