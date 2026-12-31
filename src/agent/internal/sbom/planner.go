@@ -229,10 +229,10 @@ func planWindowsSystemDriveChunks(root string, entries []DirEntry, opts PlanOpti
 		if _, excluded := windowsTopLevelExcludes[entry.Name]; excluded {
 			continue
 		}
-		fullPath := root + entry.Name
+		fullPath := windowsJoinPath(root, entry.Name)
 
 		if entry.Name == "Users" && opts.SplitUserDirs {
-			chunks = append(chunks, planWindowsUserChunks(root+entry.Name, drive, listDir)...)
+			chunks = append(chunks, planWindowsUserChunks(windowsJoinPath(root, entry.Name), drive, listDir)...)
 			continue
 		}
 
@@ -274,7 +274,7 @@ func planWindowsUserChunks(usersRoot, drive string, listDir func(string) ([]DirE
 		}
 		chunks = append(chunks, Chunk{
 			ID:   "win-" + drive + "-users-" + chunkSlug(entry.Name),
-			Root: usersRoot + entry.Name,
+			Root: windowsJoinPath(usersRoot, entry.Name),
 		})
 	}
 
@@ -300,7 +300,7 @@ func planWindowsAdditionalDriveChunks(letter, root string, entries []DirEntry) [
 		}
 		chunks = append(chunks, Chunk{
 			ID:   "win-" + drive + "-" + chunkSlug(entry.Name),
-			Root: root + entry.Name,
+			Root: windowsJoinPath(root, entry.Name),
 		})
 	}
 	return chunks
@@ -410,6 +410,21 @@ func NormalizeChunkRoot(root, goos string) string {
 		return ""
 	}
 	return normalized
+}
+
+// windowsJoinPath joins a Windows directory path and a child name with
+// exactly one backslash separator ('C:\Users' + 'alice' -> 'C:\Users\alice').
+// Plain concatenation would produce 'C:\Usersalice'; filepath.Join cannot be
+// used because the planner also builds Windows paths on non-Windows hosts
+// (unit tests), where it would mangle the backslash spelling.
+func windowsJoinPath(dir, name string) string {
+	if dir == "" {
+		return name
+	}
+	if strings.HasSuffix(dir, `\`) || strings.HasSuffix(dir, "/") {
+		return dir + name
+	}
+	return dir + `\` + name
 }
 
 // chunkSlug converts a directory name into a stable, URL-safe chunk id

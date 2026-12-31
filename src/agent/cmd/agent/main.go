@@ -453,6 +453,23 @@ func runAgentLoop(
 		}
 	}()
 
+	// Tier 1 fast OS inventory: collected at startup and every
+	// cfg.InventoryInterval (default 6h, --inventory-interval). Best-effort:
+	// failures are logged, never fatal to the agent loop.
+	go func() {
+		collectInventory(ctx, cfg)
+		invTicker := time.NewTicker(cfg.InventoryInterval)
+		defer invTicker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-invTicker.C:
+				collectInventory(ctx, cfg)
+			}
+		}
+	}()
+
 	// Periodic detached job cleanup every 6 hours
 	go func() {
 		cleanupTicker := time.NewTicker(6 * time.Hour)
@@ -740,18 +757,16 @@ func runAgentSession(
 							defer cancel()
 							defer sbomCancels.unregister(envelope.JobID)
 							log.Printf("[Agent] Handling collect_sbom for Job %s", envelope.JobID)
-							sbomWrite := func(v interface{}) error {
-								if sessionWriter != nil {
-									persist := false
-									if fe, ok := v.(FrameEnvelope); ok && fe.Frame.StreamType == "system" {
-										persist = true
-									}
-									return sessionWriter.WriteJSON(v, persist)
-								}
-								return writeJSON(v)
-							}
+							sbomWrite := newSessionFrameWriter(sessionWriter, writeJSON)
 							runSBOMCollection(runCtx, cfg, envelope.JobID, envelope.Args, sbomWrite)
 						}(cmd, sbomCtx, sbomCancel)
+					} else if cmd.Command == "collect_inventory" {
+						go func(envelope CommandEnvelope) {
+							log.Printf("[Agent] Handling collect_inventory for Job %s", envelope.JobID)
+							invCtx, invCancel := context.WithTimeout(ctx, inventoryCollectionTimeout)
+							defer invCancel()
+							runInventoryCollection(invCtx, cfg, envelope.JobID, newSessionFrameWriter(sessionWriter, writeJSON))
+						}(cmd)
 					} else {
 						go func(envelope CommandEnvelope) {
 							log.Printf("[Agent] Executing command for Job %s: %s %v", envelope.JobID, envelope.Command, envelope.Args)
@@ -846,20 +861,13 @@ func resolveAPIBaseURL(cfg *config.Config) string {
 	return sbom.DeriveAPIBaseURL(cfg.HubURL)
 }
 
-// runSBOMCollection executes the scoped syft SBOM collector for the
-// "collect_sbom" command and streams progress/completion frames back to the
-// backend using the same frame protocol as procRunner (the server completes
-// the command on a system frame containing "completed successfully" or
-// "Process error").
-func runSBOMCollection(
-	ctx context.Context,
-	cfg *config.Config,
-	jobID string,
-	args []string,
-	writeJSON func(interface{}) error,
-) {
+// newFrameEmitter returns a monotonic-sequence frame emitter for one job:
+// every call writes a FRAME envelope through writeJSON with the next sequence
+// id (the backend frames job logs by (job_id, sequence_id, stream_type,
+// log_line, timestamp)). Pure wiring — unit-testable without a WebSocket.
+func newFrameEmitter(cfg *config.Config, jobID string, writeJSON func(interface{}) error) func(streamType, line string) {
 	var seq int64
-	emit := func(streamType, line string) {
+	return func(streamType, line string) {
 		seq++
 		_ = writeJSON(FrameEnvelope{
 			Type:   "FRAME",
@@ -873,11 +881,80 @@ func runSBOMCollection(
 			},
 		})
 	}
+}
+
+// newSessionFrameWriter returns a writeJSON-compatible writer that routes
+// messages through the reconnect-safe session writer (terminal system frames
+// are buffered while disconnected and flushed on the next session) and falls
+// back to the direct session writer when no session writer is bound.
+func newSessionFrameWriter(sessionWriter *activeSessionWriter, writeJSON func(interface{}) error) func(interface{}) error {
+	return func(v interface{}) error {
+		if sessionWriter != nil {
+			persist := false
+			if fe, ok := v.(FrameEnvelope); ok && fe.Frame.StreamType == "system" {
+				persist = true
+			}
+			return sessionWriter.WriteJSON(v, persist)
+		}
+		return writeJSON(v)
+	}
+}
+
+// buildSBOMCollector builds the SBOM collector for one collect_sbom dispatch.
+// Pure and unit-testable without a WebSocket session: it wires the
+// dispatcher scan timeout ('--timeout-seconds'; 0 = NO deadline — only parent
+// cancellation bounds the scan, per the unlimited-run contract the API
+// dispatcher uses when it drops its own wall-clock budget), the operator
+// excludes, and — when ANY chunking arg is present (HasChunkedSBOMArgs) —
+// the chunked execution options (run id, chunk concurrency, roots/chunk-id
+// filters, split-user-dirs, include-tier1). The returned bool reports whether
+// the chunked runner (not the legacy monolithic scan) must execute.
+func buildSBOMCollector(cfg *config.Config, args []string) (*sbom.Collector, sbom.ChunkRunOptions, bool) {
+	scanTimeout := sbom.ParseScanTimeoutArgs(args)
+
+	collector := &sbom.Collector{
+		APIBaseURL:    resolveAPIBaseURL(cfg),
+		NodeID:        cfg.NodeID,
+		Token:         cfg.Token,
+		Insecure:      cfg.Insecure,
+		Timeout:       scanTimeout,
+		ExtraExcludes: sbom.ParseExcludeArgs(args),
+		// '--timeout-seconds 0' means unlimited: apply NO wall-clock timeout
+		// (cancellation-only contexts) — every chunk of the chunked runner, and
+		// the legacy whole-run scan alike, is bounded only by parent
+		// cancellation.
+		NoDeadline: scanTimeout == 0,
+	}
+
+	if !sbom.HasChunkedSBOMArgs(args) {
+		return collector, sbom.ChunkRunOptions{}, false
+	}
+
+	opts := sbom.ParseChunkRunArgs(args)
+	collector.ChunkRun = &opts
+	return collector, opts, true
+}
+
+// runSBOMCollection executes the scoped syft SBOM collector for the
+// "collect_sbom" command and streams progress/completion frames back to the
+// backend using the same frame protocol as procRunner (the server completes
+// the command on a system frame containing "completed successfully" or
+// "Process error"). When the dispatcher passes any chunking arg, the chunked
+// runner (CollectChunked) executes instead of the legacy monolithic scan.
+func runSBOMCollection(
+	ctx context.Context,
+	cfg *config.Config,
+	jobID string,
+	args []string,
+	writeJSON func(interface{}) error,
+) {
+	emit := newFrameEmitter(cfg, jobID, writeJSON)
 
 	// The API dispatcher passes the global SBOM scan timeout as
-	// '--timeout-seconds <N>' and operator-configured extra excludes as
-	// repeatable '--exclude <pattern>' args; older dispatchers send neither and
-	// the collector keeps its compiled-in defaults (backward compatible wire).
+	// '--timeout-seconds <N>' (0 = unlimited) and operator-configured extra
+	// excludes as repeatable '--exclude <pattern>' args; older dispatchers send
+	// neither and the collector keeps its compiled-in defaults (backward
+	// compatible wire).
 	scanTimeout := sbom.ParseScanTimeoutArgs(args)
 	if scanTimeout != sbom.DefaultTimeout {
 		emit("stdout", fmt.Sprintf("[SBOM] Scan timeout: %s", scanTimeout))
@@ -888,13 +965,11 @@ func runSBOMCollection(
 		emit("stdout", fmt.Sprintf("[SBOM] Extra excludes: %d pattern(s)", len(extraExcludes)))
 	}
 
-	collector := &sbom.Collector{
-		APIBaseURL:    resolveAPIBaseURL(cfg),
-		NodeID:        cfg.NodeID,
-		Token:         cfg.Token,
-		Insecure:      cfg.Insecure,
-		Timeout:       scanTimeout,
-		ExtraExcludes: extraExcludes,
+	collector, chunkOpts, chunked := buildSBOMCollector(cfg, args)
+
+	if chunked {
+		runChunkedSBOM(ctx, collector, chunkOpts, emit)
+		return
 	}
 
 	result, err := collector.CollectAndUpload(ctx, emit)
@@ -912,6 +987,79 @@ func runSBOMCollection(
 
 	emit("system", fmt.Sprintf("Process completed successfully with code 0 (syft %s, %d components, %d bytes compressed)",
 		result.SyftVersion, result.PackageCount, result.CompressedBytes))
+}
+
+// runChunkedSBOM runs the chunked SBOM execution path (the dispatcher passed
+// chunking args) and frames the terminal system message the backend uses to
+// complete the job. Individual chunk failures never fail the run: they are
+// reported through the per-chunk metadata uploads and the summary frame.
+func runChunkedSBOM(
+	ctx context.Context,
+	collector *sbom.Collector,
+	opts sbom.ChunkRunOptions,
+	emit func(streamType, line string),
+) {
+	emit("stdout", fmt.Sprintf("[SBOM] Chunked execution: run-id=%s concurrency=%d roots=%d chunk-ids=%d split-user-dirs=%t include-tier1=%t",
+		opts.RunID, opts.ChunkConcurrency, len(opts.Roots), len(opts.ChunkIDs), opts.SplitUserDirs, opts.IncludeTier1))
+
+	summary, err := collector.CollectChunked(ctx, emit)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			// Operator cancellation: emit the cancel sentinel (see runSBOMCollection).
+			emit("system", "Process error: SBOM collection cancelled by operator")
+			return
+		}
+		emit("system", fmt.Sprintf("Process error: chunked SBOM collection failed: %v", err))
+		return
+	}
+
+	emit("system", fmt.Sprintf("Process completed successfully with code 0 (chunked SBOM run %s: %s, %d/%d chunks succeeded, %d timed out, %d skipped, %d skipped paths, %d warnings)",
+		summary.RunID, summary.Overall, summary.SucceededChunks, summary.TotalChunks,
+		summary.TimedOutChunks, summary.SkippedChunks, summary.SkippedPathsCount, summary.WarningCount))
+}
+
+// inventoryCollectionTimeout bounds one Tier 1 OS inventory collection
+// (on-demand command or startup/cadence run). Tier 1 is seconds, not minutes;
+// the bound only guards a hung package-manager database query.
+const inventoryCollectionTimeout = 5 * time.Minute
+
+// runInventoryCollection executes the on-demand Tier 1 OS inventory collection
+// for the 'collect_inventory' command: it gathers the snapshot with the host's
+// native package managers and uploads the gzipped JSON to
+// POST {apiBase}/api/v1/agents/{nodeId}/inventory (Bearer node token, bounded
+// retries — the same auth/retry pattern as the SBOM upload), then frames the
+// terminal system message the backend uses to complete the job (same frame
+// protocol as collect_sbom).
+func runInventoryCollection(
+	ctx context.Context,
+	cfg *config.Config,
+	jobID string,
+	writeJSON func(interface{}) error,
+) {
+	emit := newFrameEmitter(cfg, jobID, writeJSON)
+
+	if err := sbom.RunTier1Inventory(ctx, resolveAPIBaseURL(cfg), cfg.NodeID, cfg.Token, cfg.Insecure, emit); err != nil {
+		if errors.Is(err, context.Canceled) {
+			emit("system", "Process error: OS inventory collection cancelled")
+			return
+		}
+		emit("system", fmt.Sprintf("Process error: OS inventory collection failed: %v", err))
+		return
+	}
+	emit("system", "Process completed successfully with code 0 (Tier 1 OS inventory uploaded)")
+}
+
+// collectInventory runs the Tier 1 OS inventory collection for the startup +
+// cadence path: there is no job session to frame, so progress/completion is
+// logged; failures never crash the agent loop.
+func collectInventory(ctx context.Context, cfg *config.Config) {
+	runCtx, cancel := context.WithTimeout(ctx, inventoryCollectionTimeout)
+	defer cancel()
+
+	if err := sbom.RunTier1Inventory(runCtx, resolveAPIBaseURL(cfg), cfg.NodeID, cfg.Token, cfg.Insecure,
+		func(streamType, line string) { log.Printf("[Agent] %s", line) }); err != nil {
+		log.Printf("[Agent] Tier 1 OS inventory collection failed: %v", err)
+	}
 }
 
 func sendHeartbeat(

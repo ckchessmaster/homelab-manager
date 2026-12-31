@@ -16,11 +16,19 @@ type Config struct {
 	Token             string
 	NodeID            string
 	HeartbeatInterval time.Duration
+	// InventoryInterval is the Tier 1 fast OS inventory cadence: the inventory
+	// is collected at startup and every interval (default 6h) and uploaded to
+	// POST {apiBase}/api/v1/agents/{nodeId}/inventory.
+	InventoryInterval time.Duration
 	TestMetrics       bool
 	ShowVersion       bool
 	Version           string
 	Insecure          bool
 }
+
+// DefaultInventoryIntervalHours is the compiled-in Tier 1 inventory cadence
+// (hours) used when --inventory-interval is unset or non-positive.
+const DefaultInventoryIntervalHours = 6
 
 func (c *Config) GetHubURLs() []string {
 	urls := []string{}
@@ -39,6 +47,7 @@ func LoadConfig(version string) (*Config, error) {
 	}
 
 	var intervalSec int
+	var inventoryIntervalHours int
 
 	flag.StringVar(&cfg.HubURL, "hub-url", getEnv("CONTROLPLANE_HUB_URL", "ws://localhost:5000/agent-hub"), "WebSocket URL of the ControlPlane hub")
 	flag.StringVar(&cfg.StandbyHubURL, "standby-hub-url", getEnv("CONTROLPLANE_STANDBY_HUB_URL", ""), "Fallback WebSocket URL of the Standby runner")
@@ -46,6 +55,7 @@ func LoadConfig(version string) (*Config, error) {
 	flag.StringVar(&cfg.Token, "token", getEnv("CONTROLPLANE_TOKEN", ""), "Authentication node token")
 	flag.StringVar(&cfg.NodeID, "node-id", getEnv("CONTROLPLANE_NODE_ID", ""), "Persistent Node ID (UUID)")
 	flag.IntVar(&intervalSec, "heartbeat-interval", 10, "Heartbeat interval in seconds")
+	flag.IntVar(&inventoryIntervalHours, "inventory-interval", DefaultInventoryIntervalHours, "Tier 1 OS inventory collection interval in hours (collected at startup and every interval; non-positive falls back to the 6h default)")
 	flag.BoolVar(&cfg.TestMetrics, "test-metrics", false, "Test mode: gather and output metrics to stdout, then exit")
 	flag.BoolVar(&cfg.ShowVersion, "version", false, "Print the agent version and exit")
 	flag.BoolVar(&cfg.Insecure, "insecure", getEnvBool("CONTROLPLANE_INSECURE", false), "Allow insecure/self-signed TLS certificates for hub connection")
@@ -53,6 +63,11 @@ func LoadConfig(version string) (*Config, error) {
 	flag.Parse()
 
 	cfg.HeartbeatInterval = time.Duration(intervalSec) * time.Second
+
+	if inventoryIntervalHours <= 0 {
+		inventoryIntervalHours = DefaultInventoryIntervalHours
+	}
+	cfg.InventoryInterval = time.Duration(inventoryIntervalHours) * time.Hour
 
 	// Ensure HubURL has scheme
 	if !cfg.ShowVersion && !cfg.TestMetrics && cfg.HubURL == "" {

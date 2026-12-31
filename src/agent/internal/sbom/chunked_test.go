@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -139,6 +141,7 @@ func TestBuildChunkMultipartBodyContract(t *testing.T) {
 
 	reader := multipart.NewReader(strings.NewReader(body), params["boundary"])
 	parts := map[string][]byte{}
+	partFilenames := map[string]string{}
 	for {
 		part, err := reader.NextPart()
 		if err == io.EOF {
@@ -149,11 +152,18 @@ func TestBuildChunkMultipartBodyContract(t *testing.T) {
 		}
 		data, _ := io.ReadAll(part)
 		parts[part.FormName()] = data
+		partFilenames[part.FormName()] = part.FileName()
 	}
 
 	metadataJSON, ok := parts["metadata"]
 	if !ok {
 		t.Fatalf("missing 'metadata' part; got parts: %v", keysOf(parts))
+	}
+	// Wire contract: 'metadata' is a plain form FIELD — its Content-Disposition
+	// must NOT carry a filename (a filename lands the part in ASP.NET Core's
+	// form.Files while the backend reads form["metadata"] -> HTTP 400).
+	if fn := partFilenames["metadata"]; fn != "" {
+		t.Errorf("metadata part must be a form field without a filename, got filename %q", fn)
 	}
 	var decoded chunkMetadata
 	if err := json.Unmarshal(metadataJSON, &decoded); err != nil {
@@ -167,6 +177,11 @@ func TestBuildChunkMultipartBodyContract(t *testing.T) {
 	}
 	if string(parts["sbom"]) != "gzipped-bytes" {
 		t.Errorf("unexpected sbom part: %q", string(parts["sbom"]))
+	}
+	// The optional 'sbom' part stays a FILE part (the backend reads
+	// form.Files["sbom"]).
+	if fn := partFilenames["sbom"]; fn == "" {
+		t.Error("sbom part must be a file part with a filename")
 	}
 
 	// Metadata-only (no sbom bytes): the sbom part must be absent.
@@ -329,15 +344,9 @@ func TestCollectChunkedPartialFailureContinues(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		metadataFile, header, err := r.FormFile("metadata")
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		defer metadataFile.Close()
-		_ = header
+		// The metadata part is a plain form FIELD (wire contract).
 		var metadata chunkMetadata
-		if err := json.NewDecoder(metadataFile).Decode(&metadata); err != nil {
+		if err := json.Unmarshal([]byte(r.PostFormValue("metadata")), &metadata); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -437,14 +446,9 @@ func TestCollectChunkedUploadsTimeoutChunkMetadataOnly(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		metadataFile, _, err := r.FormFile("metadata")
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		defer metadataFile.Close()
+		// The metadata part is a plain form FIELD (wire contract).
 		var metadata chunkMetadata
-		if err := json.NewDecoder(metadataFile).Decode(&metadata); err != nil {
+		if err := json.Unmarshal([]byte(r.PostFormValue("metadata")), &metadata); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -550,14 +554,9 @@ func TestCollectChunkedCancelSkipsChunks(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		metadataFile, _, err := r.FormFile("metadata")
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		defer metadataFile.Close()
+		// The metadata part is a plain form FIELD (wire contract).
 		var metadata chunkMetadata
-		if err := json.NewDecoder(metadataFile).Decode(&metadata); err != nil {
+		if err := json.Unmarshal([]byte(r.PostFormValue("metadata")), &metadata); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -672,5 +671,417 @@ func TestMergeWarningSamples(t *testing.T) {
 	}
 	if merged[0] > merged[1] {
 		t.Errorf("expected sorted samples, got %v", merged)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Metadata wire contract (runId omitempty)
+// ---------------------------------------------------------------------------
+
+// TestChunkMetadataRunIDOmitempty verifies the runId wire contract: the zero
+// run id MUST be omitted from the metadata JSON (the backend binds Guid? —
+// the literal "" fails System.Text.Json deserialization and 400s the whole
+// chunk upload), while a populated value round-trips unchanged.
+func TestChunkMetadataRunIDOmitempty(t *testing.T) {
+	// Zero run id: the field must be absent from the wire JSON.
+	zero := chunkMetadata{
+		ChunkID:     "win-c-users",
+		Status:      ChunkStatusCompleted,
+		StartedAt:   "2026-12-31T12:00:00Z",
+		CompletedAt: "2026-12-31T12:05:00Z",
+	}
+	raw, err := json.Marshal(zero)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	if strings.Contains(string(raw), "runId") {
+		t.Errorf("zero runId must be omitted from the metadata JSON, got: %s", raw)
+	}
+	// Numeric/string zero fields still serialize as JSON-valid zeros (the
+	// backend binds long/int/string? and accepts 0/"" cleanly).
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if decoded["durationMs"] != float64(0) {
+		t.Errorf("expected explicit durationMs 0, got %v", decoded["durationMs"])
+	}
+
+	// Populated run id: present and round-trips.
+	populated := zero
+	populated.RunID = "3f1e2d4c-5b6a-7988-abcdef012345"
+	raw, err = json.Marshal(populated)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	decoded = nil
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if decoded["runId"] != populated.RunID {
+		t.Errorf("expected runId %q in JSON, got %v", populated.RunID, decoded["runId"])
+	}
+	var roundTrip chunkMetadata
+	if err := json.Unmarshal(raw, &roundTrip); err != nil {
+		t.Fatalf("round-trip unmarshal failed: %v", err)
+	}
+	if roundTrip.RunID != populated.RunID {
+		t.Errorf("round-trip runId mismatch: %q", roundTrip.RunID)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic finalize (issue: premature Partial merge)
+// ---------------------------------------------------------------------------
+
+// fakeSyftStaggeredScript writes a fake syft that staggers every scan by
+// 200ms, emits a minimal CycloneDX document, and records a per-root scan
+// completion marker ('DONE <root>') in $SBOM_CHUNK_SCAN_DONE after producing
+// its output — letting tests prove an upload never precedes its chunk's scan
+// completion.
+func fakeSyftStaggeredScript(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake syft script requires a POSIX shell")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+
+	script := "#!/bin/sh\n" +
+		"case \"$1\" in\n" +
+		"  version) echo 'syft 9.9.9' ;;\n" +
+		"  scan) root=${2#dir:}\n" +
+		"        sleep 0.2\n" +
+		"        printf '{\"bomFormat\":\"CycloneDX\",\"components\":[{\"name\":\"pkg\",\"version\":\"1.0\"}]}'\n" +
+		"        printf 'DONE %s\\n' \"$root\" >> \"$SBOM_CHUNK_SCAN_DONE\" ;;\n" +
+		"  *) echo \"unexpected args: $@\" >&2; exit 2 ;;\n" +
+		"esac\n"
+
+	path := filepath.Join(t.TempDir(), "fake-syft-staggered")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("failed to write fake syft: %v", err)
+	}
+	return path
+}
+
+// TestCollectChunkedFinalizeOnLastPlannedChunk verifies the finalize
+// contract with concurrency > 1: exactly ONE upload carries finalize=true,
+// it is the LAST chunk in deterministic plan order, and that upload never
+// precedes its own chunk's scan completion.
+func TestCollectChunkedFinalizeOnLastPlannedChunk(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("chunk roots are Linux paths in this test")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+
+	scanDone := filepath.Join(t.TempDir(), "scan-done.log")
+	t.Setenv("SBOM_CHUNK_SCAN_DONE", scanDone)
+	syftPath := fakeSyftStaggeredScript(t)
+
+	// Deterministic multi-chunk plan: every existing top-level candidate root
+	// (at least 3 are required to exercise concurrency > 1).
+	var roots []string
+	for _, candidate := range []string{"/etc", "/usr", "/var", "/opt", "/srv", "/home", "/root", "/boot"} {
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			roots = append(roots, candidate)
+		}
+	}
+	if len(roots) < 3 {
+		t.Skipf("need at least 3 existing chunk roots, have %d", len(roots))
+	}
+	if len(roots) > 5 {
+		roots = roots[:5]
+	}
+
+	// Expected deterministic plan order: PlanChunks sorts by chunk id
+	// ('linux-<slug>'); the finalize chunk is the last one in that order.
+	ids := make([]string, 0, len(roots))
+	for _, root := range roots {
+		ids = append(ids, "linux-"+chunkSlug(strings.TrimPrefix(root, "/")))
+	}
+	sort.Strings(ids)
+	wantFinalChunkID := ids[len(ids)-1]
+	wantFinalRoot := ""
+	for _, root := range roots {
+		if "linux-"+chunkSlug(strings.TrimPrefix(root, "/")) == wantFinalChunkID {
+			wantFinalRoot = root
+		}
+	}
+
+	var mu sync.Mutex
+	var uploads []chunkMetadata
+	var finalizeScanDoneSeen bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/sbom/chunks") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var metadata chunkMetadata
+		if err := json.Unmarshal([]byte(r.PostFormValue("metadata")), &metadata); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		uploads = append(uploads, metadata)
+		if metadata.Finalize {
+			// The finalize upload must NOT precede its own chunk's scan
+			// completion: the fake syft records a DONE marker for the scanned
+			// root after producing its output.
+			data, _ := os.ReadFile(scanDone)
+			finalizeScanDoneSeen = strings.Contains(string(data), "DONE "+metadata.RootPath+"\n")
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	c := chunkTestCollector(t, server.URL, syftPath, roots...)
+	c.ChunkRun.ChunkConcurrency = 2
+
+	if _, err := c.CollectChunked(context.Background(), func(string, string) {}); err != nil {
+		t.Fatalf("CollectChunked failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	finalizeCount := 0
+	var finalizeUpload *chunkMetadata
+	for i := range uploads {
+		if uploads[i].Finalize {
+			finalizeCount++
+			finalizeUpload = &uploads[i]
+		}
+	}
+	if finalizeCount != 1 {
+		t.Fatalf("expected exactly 1 finalize upload, got %d (of %d uploads)", finalizeCount, len(uploads))
+	}
+	if finalizeUpload.ChunkID != wantFinalChunkID {
+		t.Errorf("finalize chunk = %q, want the last planned chunk %q", finalizeUpload.ChunkID, wantFinalChunkID)
+	}
+	if finalizeUpload.ExpectedChunks != len(roots) {
+		t.Errorf("expected expectedChunks %d, got %d", len(roots), finalizeUpload.ExpectedChunks)
+	}
+	if wantFinalRoot == "" {
+		t.Fatalf("internal: could not resolve the finalize chunk root for %q", wantFinalChunkID)
+	}
+	if !finalizeScanDoneSeen {
+		t.Error("finalize upload preceded the finalize chunk's scan completion")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Retry backoff (issue: retries never waited)
+// ---------------------------------------------------------------------------
+
+// TestChunkUploadRetryBackoffElapsesAfterCancelledAttempt verifies the retry
+// backoff actually elapses when the run context was already cancelled (the
+// old code slept the backoff on the already-cancelled per-attempt context,
+// so every retry fired instantly): the metadata upload still reaches the
+// backend detached, and the two backoffs between the failed attempts elapse.
+func TestChunkUploadRetryBackoffElapsesAfterCancelledAttempt(t *testing.T) {
+	// Shrink the package-level backoffs for a fast test; restore afterwards.
+	origBackoffs := retryBackoffs
+	retryBackoffs = []time.Duration{80 * time.Millisecond, 80 * time.Millisecond}
+	t.Cleanup(func() { retryBackoffs = origBackoffs })
+
+	var mu sync.Mutex
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/sbom/chunks") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		mu.Lock()
+		attempts++
+		n := attempts
+		mu.Unlock()
+		if n < 3 {
+			// Transient: a retryable status forces backoff + retry.
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	c := &Collector{
+		APIBaseURL:        server.URL,
+		NodeID:            "node-backoff",
+		Token:             "tok",
+		MaxUploadAttempts: 3,
+		UploadTimeout:     5 * time.Second,
+	}
+
+	// The run context is ALREADY cancelled (operator cancel mid-run): the
+	// chunk metadata upload must still succeed, and the backoffs between the
+	// two failed attempts must elapse (>= 2 x 80ms).
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	c.uploadChunkResult(
+		ctx,
+		&ChunkRunOptions{RunID: "run-backoff"},
+		Chunk{ID: "linux-etc", Root: "/etc"},
+		false, 1, "9.9.9", DefenderStatusNotApplicable,
+		time.Now().UTC(), time.Now().UTC(), "",
+		chunkReport{Status: ChunkStatusCompleted},
+		func(string, string) {},
+	)
+	elapsed := time.Since(start)
+
+	mu.Lock()
+	got := attempts
+	mu.Unlock()
+	if got != 3 {
+		t.Errorf("expected 3 upload attempts (2 x 503 + 1 x 200), got %d", got)
+	}
+	if elapsed < 150*time.Millisecond {
+		t.Errorf("retry backoff did not elapse: total elapsed %v (< 2 backoffs of 80ms each)", elapsed)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Timeout process-group kill (issue: grandchild pipe wait blocks past timeout)
+// ---------------------------------------------------------------------------
+
+// procAlive reports whether pid is a live (non-zombie, non-dead) process via
+// /proc. A missing /proc entry, or a zombie/dead state, counts as gone.
+func procAlive(pid int) (bool, error) {
+	if pid <= 0 {
+		return false, fmt.Errorf("invalid pid %d", pid)
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	// /proc/<pid>/stat fields: pid (comm) state ... — comm may contain
+	// spaces and parens, so parse the state after the LAST ')'.
+	s := string(data)
+	idx := strings.LastIndex(s, ")")
+	if idx < 0 || idx+2 >= len(s) {
+		return false, fmt.Errorf("malformed /proc stat for pid %d", pid)
+	}
+	state := s[idx+2 : idx+3]
+	return state != "Z" && state != "X", nil
+}
+
+// TestCollectChunkedTimeoutKillsProcessGroup verifies the chunked runner's
+// timeout path end to end: a hung syft wrapped by nice/ionice that forks a
+// long-running child is killed as a WHOLE PROCESS GROUP, the runner returns
+// within timeout+slack (the pipe readers never block the timeout path), and
+// no straggler process survives the scan.
+func TestCollectChunkedTimeoutKillsProcessGroup(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process-group kill and /proc checks are Linux-specific")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	// Fake syft: the scan branch FORKS a 30s child (the grandchild that
+	// outlives a naive direct-child kill) and records the child's pid.
+	script := "#!/bin/sh\n" +
+		"case \"$1\" in\n" +
+		"  version) echo 'syft 9.9.9' ;;\n" +
+		"  scan) sleep 30 & echo $! > \"" + pidFile + "\"; wait ;;\n" +
+		"esac\n"
+	syftPath := filepath.Join(t.TempDir(), "fake-syft-hang")
+	if err := os.WriteFile(syftPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("failed to write fake syft: %v", err)
+	}
+
+	var mu sync.Mutex
+	var uploads []chunkMetadata
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/sbom/chunks") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var metadata chunkMetadata
+		if err := json.Unmarshal([]byte(r.PostFormValue("metadata")), &metadata); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		uploads = append(uploads, metadata)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	c := chunkTestCollector(t, server.URL, syftPath)
+	c.Timeout = 500 * time.Millisecond
+	c.ChunkRun.Roots = []string{"/etc"}
+	c.ChunkRun.ChunkConcurrency = 1
+
+	start := time.Now()
+	summary, err := c.CollectChunked(context.Background(), func(string, string) {})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("CollectChunked failed: %v", err)
+	}
+
+	// The runner must return within timeout + slack — NOT after the 30s sleep.
+	if elapsed > 10*time.Second {
+		t.Errorf("timeout path blocked past the scan timeout: elapsed %v (fake syft hung for 30s)", elapsed)
+	}
+	if summary.TimedOutChunks != 1 {
+		t.Errorf("expected 1 timed-out chunk, got %+v", summary)
+	}
+	mu.Lock()
+	if len(uploads) != 1 || uploads[0].Status != ChunkStatusTimedOut {
+		t.Errorf("expected a TimedOut metadata-only upload, got %+v", uploads)
+	}
+	mu.Unlock()
+
+	// Wait for the fake syft to record its forked child's pid.
+	var childPID int
+	pidDeadline := time.Now().Add(5 * time.Second)
+	for {
+		data, readErr := os.ReadFile(pidFile)
+		if readErr == nil {
+			if _, scanErr := fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &childPID); scanErr != nil || childPID <= 0 {
+				t.Fatalf("could not parse child pid from %q", string(data))
+			}
+			break
+		}
+		if time.Now().After(pidDeadline) {
+			t.Fatal("fake syft never recorded its child pid")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// The forked grandchild must be gone (killed as part of the process
+	// group): poll /proc for up to 3s; a reaped pid or a zombie counts as gone.
+	gone := false
+	for pollDeadline := time.Now().Add(3 * time.Second); time.Now().Before(pollDeadline); time.Sleep(50 * time.Millisecond) {
+		alive, checkErr := procAlive(childPID)
+		if checkErr != nil {
+			t.Fatalf("checking pid %d: %v", childPID, checkErr)
+		}
+		if !alive {
+			gone = true
+			break
+		}
+	}
+	if !gone {
+		t.Errorf("grandchild pid %d survived the scan timeout (process group not killed)", childPID)
 	}
 }

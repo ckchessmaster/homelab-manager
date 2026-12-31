@@ -25,7 +25,7 @@ func (a *ApkInspector) Inspect(ctx context.Context) (*PackageSummary, error) {
 	defer cancel()
 
 	// `apk version -l '<'` lists installed packages with a newer candidate
-	// available, one 'name-old<{<candidate' line per package.
+	// available, one 'name-installed < name-candidate' line per package.
 	cmd := exec.CommandContext(ctx, "apk", "version", "-l", "<")
 	out, err := cmd.Output()
 	if err != nil {
@@ -42,10 +42,12 @@ func (a *ApkInspector) Inspect(ctx context.Context) (*PackageSummary, error) {
 // parseApkVersionList is a pure parser for `apk version -l '<'` output. Each
 // line looks like:
 //
-//	openssl-3.1.4-r5<{3.1.4-r6
-//	python3-3.12.3-r1<{3.12.4-r0
+//	openssl-3.1.4-r5 < openssl-3.1.4-r6
+//	musl-1.2.4_r2 < musl-1.2.5_r0
 //
-// i.e. '<installed>-<{<candidate'. Lines without the '<{' marker are ignored.
+// i.e. '<name>-<installed-version> < <name>-<candidate-version>' — both sides
+// are full apk package atoms separated by ' < '. Lines without the '<'
+// separator are ignored.
 func parseApkVersionList(output string) *PackageSummary {
 	summary := &PackageSummary{
 		PackageManager: "apk",
@@ -76,23 +78,37 @@ func parseApkVersionList(output string) *PackageSummary {
 }
 
 // parseApkVersionLine splits one `apk version -l '<'` line into its
-// name/installed/candidate parts. The '<{' separator splits installed from
-// candidate; the installed package token is '<name>-<version>' where the
-// version is the trailing dash-digit segment (shared with the apk inventory
-// parser).
+// name/installed/candidate parts. Real Alpine output separates the two full
+// package atoms with ' < ':
+//
+//	openssl-3.1.4-r5 < openssl-3.1.4-r6
+//
+// The line is split at the FIRST '<' (versions never contain one) and both
+// whitespace-padded sides trimmed, so the canonical ' < ' separator and minor
+// spacing variants all parse. Each 'name-version' atom is split with
+// splitApkNameVersion (the last dash whose remainder starts with a digit —
+// names may contain dashes), so the returned installed/candidate strings are
+// VERSIONS WITHOUT the package name (the wire contract for
+// SecurityPackageRef.InstalledVersion/CandidateVersion). Lines whose atoms do
+// not carry a parseable version are rejected.
 func parseApkVersionLine(line string) (name, installed, candidate string, ok bool) {
-	parts := strings.SplitN(line, "<{", 2)
-	if len(parts) != 2 {
+	separator := strings.IndexByte(line, '<')
+	if separator < 0 {
 		return "", "", "", false
 	}
-	installedToken := strings.TrimSuffix(strings.TrimSpace(parts[0]), "<")
-	candidate = strings.TrimSpace(parts[1])
-	if installedToken == "" || candidate == "" {
+	installedToken := strings.TrimSpace(line[:separator])
+	candidateToken := strings.TrimSpace(line[separator+1:])
+	if installedToken == "" || candidateToken == "" {
 		return "", "", "", false
 	}
-	name, _ = splitApkNameVersion(installedToken)
-	if name == "" {
+
+	name, installedVer := splitApkNameVersion(installedToken)
+	if name == "" || installedVer == "" {
 		return "", "", "", false
 	}
-	return name, installedToken, candidate, true
+	candidateName, candidateVer := splitApkNameVersion(candidateToken)
+	if candidateName == "" || candidateVer == "" {
+		return "", "", "", false
+	}
+	return name, installedVer, candidateVer, true
 }

@@ -202,3 +202,104 @@ func TestChunkRelativeMSYSNormalization(t *testing.T) {
 		t.Error("expected the MSYS path to fall under the C:\\ chunk root after normalization")
 	}
 }
+
+// TestPreflightWalkErrorSkipDir verifies the WalkDir errored-entry
+// classification the Windows pre-flight walker relies on: only an errored
+// DIRECTORY may SkipDir; an errored FILE / reparse point must let the walk
+// continue (SkipDir from a non-directory aborts the entire parent directory).
+func TestPreflightWalkErrorSkipDir(t *testing.T) {
+	if !preflightWalkErrorSkipDir(true) {
+		t.Error("an errored directory must SkipDir (do not descend)")
+	}
+	if preflightWalkErrorSkipDir(false) {
+		t.Error("an errored file/reparse point must NOT SkipDir (record the skip and continue)")
+	}
+}
+
+// TestChunkRelativeFromNormalized verifies the pure chunk-root-relative trim:
+// the prefix match is CASE-INSENSITIVE (Windows) but the trim happens by
+// matched length on the ORIGINAL string, so the relative path preserves the
+// walked path's casing instead of coming back mangled (or as a full path).
+func TestChunkRelativeFromNormalized(t *testing.T) {
+	tests := []struct {
+		name    string
+		root    string
+		path    string
+		wantRel string
+		wantOK  bool
+	}{
+		{
+			name:    "case-insensitive prefix trim preserves original casing",
+			root:    "C:/Program Files",
+			path:    "c:/program files/app/file.txt",
+			wantRel: "app/file.txt",
+			wantOK:  true,
+		},
+		{
+			name:    "exact casing still works",
+			root:    "C:/Program Files",
+			path:    "C:/Program Files (x86)/app/file.txt",
+			wantRel: "",
+			wantOK:  false, // 'C:/Program Files (x86)' is NOT under 'C:/Program Files'
+		},
+		{
+			name:    "mixed casing under root",
+			root:    "C:/Program Files",
+			path:    "C:/PROGRAM FILES/Sub/DEEP/file.exe",
+			wantRel: "Sub/DEEP/file.exe",
+			wantOK:  true,
+		},
+		{
+			name:    "drive root chunk",
+			root:    "C:/",
+			path:    "c:/users/alice",
+			wantRel: "users/alice",
+			wantOK:  true,
+		},
+		{
+			name:    "path equals root",
+			root:    "C:/Users",
+			path:    "c:/users",
+			wantRel: "",
+			wantOK:  false,
+		},
+		{
+			name:    "path outside root",
+			root:    "C:/Users",
+			path:    "D:/Other/file.txt",
+			wantRel: "",
+			wantOK:  false,
+		},
+		{
+			name:    "sibling prefix is not a match",
+			root:    "C:/Users",
+			path:    "C:/UsersOther/file.txt",
+			wantRel: "",
+			wantOK:  false,
+		},
+		{
+			name:    "empty root never matches",
+			root:    "",
+			path:    "C:/Users/alice",
+			wantRel: "",
+			wantOK:  false,
+		},
+		{
+			name:    "MSYS-normalized path under drive-root chunk",
+			root:    NormalizeWindowsPath(`C:\`),
+			path:    NormalizeWindowsPath(`/c/System.sav`),
+			wantRel: "System.sav",
+			wantOK:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rel, ok := chunkRelativeFromNormalized(tt.root, tt.path)
+			if ok != tt.wantOK || rel != tt.wantRel {
+				t.Errorf("chunkRelativeFromNormalized(%q, %q) = (%q, %v), want (%q, %v)",
+					tt.root, tt.path, rel, ok, tt.wantRel, tt.wantOK)
+			}
+		})
+	}
+}

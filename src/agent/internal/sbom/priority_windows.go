@@ -21,3 +21,14 @@ func buildSyftCommand(ctx context.Context, syftPath string, args []string) *exec
 	}
 	return cmd
 }
+
+// killProcessTree terminates the syft subprocess. Windows has no POSIX
+// process groups here (syft is exec'd directly, never wrapped in a shell),
+// so killing the direct process is the complete kill; it is safe to call
+// after the process already exited and before Start (no-op).
+func killProcessTree(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	return cmd.Process.Kill()
+}

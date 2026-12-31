@@ -165,3 +165,50 @@ func truncateSample(s string) string {
 	}
 	return s[:maxPreflightSampleLen]
 }
+
+// preflightWalkErrorSkipDir classifies the filepath.WalkDir callback's return
+// value for an ERRORED entry (pure and cross-platform; unit-tested on every
+// OS). Only an errored DIRECTORY may return fs.SkipDir (semantically correct:
+// do not descend into a directory whose contents could not be read). An
+// errored FILE / reparse point must NOT SkipDir: filepath.WalkDir would treat
+// SkipDir from a non-directory as an error and abort the ENTIRE parent
+// directory's remaining entries. The errored entry is still recorded as a
+// pre-flight exclude + warning sample (the caller appends a StatErr entry)
+// and the walk continues.
+func preflightWalkErrorSkipDir(entryIsDir bool) bool {
+	return entryIsDir
+}
+
+// chunkRelativeFromNormalized converts an absolute, normalized path into a
+// slash-separated path relative to a normalized chunk root (pure and
+// cross-platform; unit-tested on every OS). Matching is CASE-INSENSITIVE
+// (Windows paths), but the trim happens BY MATCHED LENGTH on the original
+// string so the returned relative path preserves the walked path's original
+// casing — a case-sensitive TrimPrefix after a case-insensitive match would
+// mangle 'c:\program files\app' under root 'C:\Program Files' into a
+// full-path pseudo-relative string.
+//
+// Both inputs are expected normalized (forward slashes, cleaned). The chunk
+// root itself yields ("", false); a path outside the root yields ("", false).
+func chunkRelativeFromNormalized(rootNorm, pathNorm string) (string, bool) {
+	rootNorm = strings.TrimRight(rootNorm, "/")
+	pathNorm = strings.TrimRight(pathNorm, "/")
+	if rootNorm == "" {
+		return "", false
+	}
+	if strings.EqualFold(pathNorm, rootNorm) {
+		return "", false
+	}
+	if len(pathNorm) <= len(rootNorm) || !strings.EqualFold(pathNorm[:len(rootNorm)], rootNorm) {
+		return "", false
+	}
+	// The path must sit DIRECTLY under the root: the character following the
+	// prefix must be the separator. A sibling directory that merely shares the
+	// prefix ('C:/Program Files (x86)' under root 'C:/Program Files') is not
+	// under it.
+	if pathNorm[len(rootNorm)] != '/' {
+		return "", false
+	}
+	rel := pathNorm[len(rootNorm)+1:]
+	return rel, rel != ""
+}

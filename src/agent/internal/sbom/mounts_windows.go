@@ -4,12 +4,12 @@ package sbom
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"golang.org/x/sys/windows"
 )
@@ -31,8 +31,20 @@ const (
 	openExisting             = 3
 	fileShareRead            = 0x00000001
 	fileShareWrite           = 0x00000002
-	reparseDataBufferMinSize = 16
-	reparseTagOffset         = 0
+
+	// maxReparseDataBufferSize is MAXIMUM_REPARSE_DATA_BUFFER_SIZE (ntifs.h):
+	// the largest REPARSE_DATA_BUFFER a reparse point can produce. Smaller
+	// buffers make DeviceIoControl fail with ERROR_INSUFFICIENT_BUFFER for
+	// mount points and Cloud Files placeholders (long substitute names),
+	// which breaks cloud-placeholder tag detection.
+	maxReparseDataBufferSize = 16384
+
+	// reparseDataBufferHeaderSize is the fixed REPARSE_DATA_BUFFER header:
+	// ReparseTag (UINT32) + ReparseDataLength (UINT32). The tag read by
+	// readReparseTag is the header's first little-endian UINT32; everything
+	// after it is the provider-specific payload (PrintName/PathBuffer/...).
+	reparseDataBufferHeaderSize = 8
+	reparseTagOffset            = 0
 )
 
 // preflightScanChunkRoot walks chunkRoot (bounded by maxPreflightEntries) and
@@ -50,15 +62,22 @@ func preflightScanChunkRoot(ctx context.Context, chunkRoot string, onFrame func(
 
 	walkErr := filepath.WalkDir(chunkRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			// Unreadable directory: record it and keep walking siblings
-			// (permission denials must never abort the chunk).
+			// Unreadable entry: record it as a pre-flight exclude + warning
+			// sample and KEEP WALKING (permission denials must never abort the
+			// chunk). SkipDir is returned ONLY for an errored directory
+			// (semantically correct: do not descend); returning it for a
+			// non-directory (reparse point / unreadable FILE) would abort the
+			// entire parent directory's remaining entries.
 			if rel, relOK := chunkRelative(chunkRoot, path); relOK {
 				entries = append(entries, preflightEntry{RelPath: rel, StatErr: true})
 			}
 			if d == nil {
 				return nil
 			}
-			return fs.SkipDir
+			if preflightWalkErrorSkipDir(d.IsDir()) {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -132,20 +151,11 @@ func preflightScanChunkRoot(ctx context.Context, chunkRoot string, onFrame func(
 // chunkRelative converts an absolute walked path to a slash-separated path
 // relative to the chunk root. MSYS/Git-Bash style paths ('/c/System.sav') are
 // canonicalized via NormalizeWindowsPath first so chunk-root matching works
-// regardless of how the root was spelled.
+// regardless of how the root was spelled. The case-insensitive prefix trim
+// lives in the pure, cross-platform chunkRelativeFromNormalized so the
+// original casing of the walked path is preserved (see its doc comment).
 func chunkRelative(chunkRoot, path string) (string, bool) {
-	rootNorm := strings.TrimRight(NormalizeWindowsPath(chunkRoot), "/")
-	pathNorm := strings.TrimRight(NormalizeWindowsPath(path), "/")
-	if rootNorm == "" {
-		return "", false
-	}
-	if !strings.EqualFold(pathNorm, rootNorm) &&
-		!strings.HasPrefix(strings.ToLower(pathNorm), strings.ToLower(rootNorm)+"/") {
-		return "", false
-	}
-	rel := strings.TrimPrefix(pathNorm, rootNorm)
-	rel = strings.TrimPrefix(rel, "/")
-	return rel, rel != ""
+	return chunkRelativeFromNormalized(NormalizeWindowsPath(chunkRoot), NormalizeWindowsPath(path))
 }
 
 // readReparseTag opens path with FILE_FLAG_OPEN_REPARSE_POINT and reads the
@@ -171,7 +181,12 @@ func readReparseTag(path string) (uint32, error) {
 	}
 	defer func() { _ = windows.CloseHandle(handle) }()
 
-	var buffer [reparseDataBufferMinSize + 16]byte
+	// Properly sized buffer: MAXIMUM_REPARSE_DATA_BUFFER_SIZE (16384). A small
+	// buffer (the old 32 bytes) truncated the REPARSE_DATA_BUFFER and failed
+	// the CTL for any reparse point whose payload exceeds it (mount points,
+	// Cloud Files placeholders with long substitute names), silently breaking
+	// cloud-placeholder detection.
+	var buffer [maxReparseDataBufferSize]byte
 	var returned uint32
 	err = windows.DeviceIoControl(
 		handle,
@@ -186,12 +201,11 @@ func readReparseTag(path string) (uint32, error) {
 	if err != nil {
 		return 0, err
 	}
-	if returned < 4 {
+	if returned < reparseDataBufferHeaderSize {
 		return 0, errors.New("reparse data buffer too short")
 	}
-	tag := uint32(buffer[reparseTagOffset]) |
-		uint32(buffer[reparseTagOffset+1])<<8 |
-		uint32(buffer[reparseTagOffset+2])<<16 |
-		uint32(buffer[reparseTagOffset+3])<<24
+	// REPARSE_DATA_BUFFER layout: the first UINT32 (little-endian) is
+	// ReparseTag; the remaining bytes are the provider-specific payload.
+	tag := binary.LittleEndian.Uint32(buffer[reparseTagOffset : reparseTagOffset+4])
 	return tag, nil
 }

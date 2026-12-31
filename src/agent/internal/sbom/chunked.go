@@ -56,6 +56,20 @@ const maxChunkErrorSummaryLen = 512
 // huge document in RAM.
 const maxComponentParseBytes int64 = 256 * 1024 * 1024
 
+// pipeReaderDrainGrace bounds how long the scan timeout path waits for the
+// stdout/stderr pipe readers to reach EOF after the scan context fires. The
+// process-group kill (cmd.Cancel) makes stragglers EOF within milliseconds;
+// the grace only matters for a child that escaped the process group (setsid)
+// and would otherwise block the timeout path indefinitely.
+const pipeReaderDrainGrace = 2 * time.Second
+
+// pipeScanResults carries the joined outcome of the syft stdout/stderr pipe
+// readers for one chunk scan.
+type pipeScanResults struct {
+	streamErr  error
+	stderrText string
+}
+
 // ChunkRunSummary is the outcome of one chunked SBOM run.
 type ChunkRunSummary struct {
 	RunID             string
@@ -72,8 +86,22 @@ type ChunkRunSummary struct {
 }
 
 // chunkMetadata is the multipart 'metadata' part payload (exact wire contract).
+//
+// Field audit (backend binds SbomChunkUploadMetadata with System.Text.Json):
+//   - RunID is a Guid? on the backend: the zero value MUST be omitted, because
+//     the literal "" fails Guid? deserialization (HTTP 400). Hence omitempty.
+//   - StartedAt/CompletedAt are DateTimeOffset? and are GUARANTEED non-empty
+//     (every upload path formats time.Now().UTC() with RFC3339), so "" can
+//     never reach the wire.
+//   - Numeric fields (DurationMs, CompressedBytes, UncompressedBytes,
+//     ComponentCount, SkippedPathsCount, WarningCount, ExpectedChunks)
+//     serialize zero as 0, which deserializes cleanly into long/int.
+//   - String fields serialize "" for the zero value, valid for string?.
+//   - SampleWarnings/DynamicExcludes are normalized to [] (never nil) by
+//     uploadChunkResult, so they serialize as [] rather than null.
+//   - Finalize serializes false for the zero value, valid for bool?.
 type chunkMetadata struct {
-	RunID                   string   `json:"runId"`
+	RunID                   string   `json:"runId,omitempty"`
 	ChunkID                 string   `json:"chunkId"`
 	RootPath                string   `json:"rootPath"`
 	Status                  string   `json:"status"`
@@ -164,16 +192,28 @@ func (c *Collector) CollectChunked(ctx context.Context, onFrame func(streamType,
 		concurrency = len(plan)
 	}
 
-	chunkQueue := make(chan Chunk, len(plan))
-	for _, chunk := range plan {
-		chunkQueue <- chunk
+	// queuedChunk pairs a planned chunk with its DETERMINISTIC finalize flag:
+	// exactly the LAST chunk in plan order finalizes the run server-side. The
+	// flag is assigned at queue-fill time (never claimed dynamically by a
+	// worker mid-run), so no mid-run chunk can ever carry finalize=true and
+	// trigger a premature Partial merge while siblings are still scanning.
+	// runChunk uploads a chunk only AFTER its own scan attempt completes —
+	// including failed/timed-out chunks, which upload metadata-only WITH
+	// finalize=true so the server merges what succeeded (Overall: Partial).
+	type queuedChunk struct {
+		chunk   Chunk
+		isFinal bool
+	}
+
+	chunkQueue := make(chan queuedChunk, len(plan))
+	for i, chunk := range plan {
+		chunkQueue <- queuedChunk{chunk: chunk, isFinal: i == len(plan)-1}
 	}
 	close(chunkQueue)
 
 	var (
-		mu         sync.Mutex
-		reports    []chunkReport
-		uploadDone int
+		mu      sync.Mutex
+		reports []chunkReport
 	)
 
 	var workers sync.WaitGroup
@@ -181,17 +221,8 @@ func (c *Collector) CollectChunked(ctx context.Context, onFrame func(streamType,
 	for i := 0; i < concurrency; i++ {
 		go func() {
 			defer workers.Done()
-			for chunk := range chunkQueue {
-				// Claim a slot BEFORE scanning so exactly one worker is the
-				// finalizer even when chunks finish simultaneously: the worker
-				// that claims the last slot (uploadDone reaching len(plan))
-				// carries finalize=true on its chunk report.
-				mu.Lock()
-				uploadDone++
-				isFinal := uploadDone == len(plan)
-				mu.Unlock()
-
-				report := c.runChunk(ctx, syftPath, syftVersion, scratchDir, opts, chunk, isFinal, len(plan), defenderStatus, onFrame)
+			for queued := range chunkQueue {
+				report := c.runChunk(ctx, syftPath, syftVersion, scratchDir, opts, queued.chunk, queued.isFinal, len(plan), defenderStatus, onFrame)
 
 				mu.Lock()
 				reports = append(reports, report)
@@ -430,6 +461,13 @@ func (c *Collector) scanChunkToTempFile(
 
 	cmd := buildSyftCommand(ctx, syftPath, args)
 	cmd.WaitDelay = 10 * time.Second
+	// On timeout/cancellation kill the ENTIRE syft process group (on Unix
+	// buildSyftCommand puts syft in its own process group), not just the direct
+	// nice/ionice child: a wrapped or forked syft must never outlive the scan
+	// budget holding the stdout/stderr pipes open. CommandContext invokes
+	// Cancel exactly once when the context fires; WaitDelay stays as the
+	// backstop for a child that ignores the kill.
+	cmd.Cancel = func() error { return killProcessTree(cmd) }
 	cmd.Dir = scratchSub
 	cmd.Env = append(os.Environ(),
 		"SYFT_CHECK_FOR_APP_UPDATE=false",
@@ -468,11 +506,9 @@ func (c *Collector) scanChunkToTempFile(
 	go func() {
 		_, copyErr := io.Copy(gz, io.TeeReader(stdout, rawCounter))
 		if copyErr != nil {
-			// Kill syft when the cap tripped (or the stream broke) instead of
-			// letting it scan into a failed writer.
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
+			// Kill the whole syft process group when the cap tripped (or the
+			// stream broke) instead of letting it scan into a failed writer.
+			_ = killProcessTree(cmd)
 			streamDone <- copyErr
 			return
 		}
@@ -483,13 +519,46 @@ func (c *Collector) scanChunkToTempFile(
 		streamDone <- nil
 	}()
 
-	streamErr := <-streamDone
-	stderrText = <-stderrDone
+	// Join the pipe readers, BOUNDED by the scan context. When the context
+	// fires, the Cancel hook above kills the whole process group, so every
+	// pipe writer dies and the readers reach EOF within milliseconds. A child
+	// that escaped the process group (setsid) could still hold the pipes open;
+	// the bounded grace below abandons the readers instead of blocking the
+	// timeout path past the scan budget — a hung syft wrapped by nice/ionice
+	// must never wedge the chunk runner (the old unbounded join before
+	// cmd.Wait() also defeated WaitDelay, whose pipe-closing backstop only
+	// applies to exec's OWN copying goroutines, never StdoutPipe readers).
+	pipeResults := make(chan pipeScanResults, 1)
+	go func() {
+		sErr := <-streamDone
+		sText := <-stderrDone
+		pipeResults <- pipeScanResults{streamErr: sErr, stderrText: sText}
+	}()
+
+	var streamErr error
+	select {
+	case res := <-pipeResults:
+		streamErr = res.streamErr
+		stderrText = res.stderrText
+	case <-ctx.Done():
+		// Grace: the group kill makes stragglers EOF promptly; keep the stderr
+		// tail for timeout diagnostics, then abandon the readers (their
+		// goroutines exit on their own once Wait closes the pipes).
+		select {
+		case res := <-pipeResults:
+			streamErr = res.streamErr
+			stderrText = res.stderrText
+		case <-time.After(pipeReaderDrainGrace):
+		}
+	}
+
 	waitErr := cmd.Wait()
 	closeErr := tmpFile.Close()
 
-	rawBytes = rawCounter.count
-	compressedBytes = compressedCounter.count
+	// Atomic reads: on the abandoned-reader path a stream goroutine may still
+	// be counting into these writers.
+	rawBytes = atomicCount(rawCounter)
+	compressedBytes = atomicCount(compressedCounter)
 
 	// Error precedence: parent cancellation first (the cancel sentinel path),
 	// then cap breach, then the real scan outcome.
@@ -590,12 +659,18 @@ func (c *Collector) uploadChunkResult(
 	client := c.httpClient()
 	maxAttempts := c.maxUploadAttempts()
 
+	// Chunk metadata MUST reach the backend even when the run was cancelled
+	// mid-flight (the backend converges the run from the chunk reports), so
+	// both the per-attempt contexts AND the retry backoff pace off a detached
+	// parent (WithoutCancel). The old code slept the backoff on the already-
+	// cancelled per-attempt context, so retries never waited; WithoutCancel's
+	// Done() is nil, so the backoff always elapses while run-level
+	// cancellation can never shorten it.
+	retryCtx := context.WithoutCancel(ctx)
+	cancelNoted := false
+
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		// Chunk metadata MUST reach the backend even when the run was
-		// cancelled mid-flight (the backend converges the run from the chunk
-		// reports), so the upload uses a detached context bounded only by the
-		// per-attempt timeout — never the (possibly cancelled) run context.
-		attemptCtx, cancelAttempt := context.WithTimeout(context.WithoutCancel(ctx), c.uploadTimeout())
+		attemptCtx, cancelAttempt := context.WithTimeout(retryCtx, c.uploadTimeout())
 		req, reqErr := http.NewRequestWithContext(attemptCtx, http.MethodPost, endpoint, strings.NewReader(body))
 		if reqErr != nil {
 			cancelAttempt()
@@ -613,7 +688,8 @@ func (c *Collector) uploadChunkResult(
 		if err != nil {
 			cancelAttempt()
 			if attempt < maxAttempts {
-				c.waitBeforeRetryDetached(attemptCtx, attempt, maxAttempts, err.Error(), onFrame)
+				noteRunCancellationOnce(ctx, chunk.ID, &cancelNoted, onFrame)
+				c.waitBeforeRetryDetached(retryCtx, attempt, maxAttempts, err.Error(), onFrame)
 				continue
 			}
 			onFrame("stderr", fmt.Sprintf("[SBOM] [chunk %s] chunk upload failed after %d attempts: %v", chunk.ID, maxAttempts, err))
@@ -636,11 +712,24 @@ func (c *Collector) uploadChunkResult(
 			return
 		}
 		if attempt < maxAttempts {
-			c.waitBeforeRetryDetached(attemptCtx, attempt, maxAttempts, lastErr.Error(), onFrame)
+			noteRunCancellationOnce(ctx, chunk.ID, &cancelNoted, onFrame)
+			c.waitBeforeRetryDetached(retryCtx, attempt, maxAttempts, lastErr.Error(), onFrame)
 			continue
 		}
 		onFrame("stderr", fmt.Sprintf("[SBOM] [chunk %s] chunk upload failed after %d attempts: %v", chunk.ID, maxAttempts, lastErr))
 	}
+}
+
+// noteRunCancellationOnce re-checks the run context between upload attempts
+// and reports (once) that retries continue detached: the run was cancelled,
+// but the chunk metadata still needs to reach the backend so the server can
+// converge the run from the chunk reports.
+func noteRunCancellationOnce(ctx context.Context, chunkID string, noted *bool, onFrame func(streamType, line string)) {
+	if *noted || ctx.Err() == nil {
+		return
+	}
+	*noted = true
+	onFrame("stdout", fmt.Sprintf("[SBOM] [chunk %s] run cancelled; completing chunk metadata upload detached", chunkID))
 }
 
 // errSummaryFor folds a chunk report's error (plus pre-flight/stderr warning
@@ -652,11 +741,14 @@ func errSummaryFor(report chunkReport) string {
 	return truncateForError(report.Err.Error(), maxChunkErrorSummaryLen)
 }
 
-// waitBeforeRetryDetached sleeps for the attempt's backoff using the (already
-// detached) attempt context, so chunk metadata retries survive run-level
-// cancellation.
+// waitBeforeRetryDetached sleeps for the attempt's backoff on the DETACHED
+// retry context (context.WithoutCancel of the run context). The backoff
+// ALWAYS elapses: the caller must never pass the already-cancelled per-
+// attempt context here (that made every retry fire instantly), and run-level
+// cancellation cannot shorten the wait — chunk metadata retries are
+// deliberately detached so the backend always receives the chunk report.
 func (c *Collector) waitBeforeRetryDetached(
-	ctx context.Context,
+	retryCtx context.Context,
 	attempt, maxAttempts int,
 	reason string,
 	onFrame func(streamType, line string),
@@ -668,7 +760,7 @@ func (c *Collector) waitBeforeRetryDetached(
 	timer := time.NewTimer(backoff)
 	defer timer.Stop()
 	select {
-	case <-ctx.Done():
+	case <-retryCtx.Done(): // WithoutCancel: Done() is nil; never fires.
 	case <-timer.C:
 	}
 }
@@ -712,6 +804,12 @@ func RunTier1Inventory(
 
 // buildChunkMultipartBody assembles the multipart/form-data body: part
 // 'metadata' (JSON) always, part 'sbom' (gzipped CycloneDX) when bytes exist.
+//
+// Wire contract: 'metadata' is a plain form FIELD (Content-Disposition WITHOUT
+// a filename) because the backend reads it via form["metadata"]; a
+// filename-bearing part would land in ASP.NET Core's form.Files instead and
+// every chunk upload would 400. The optional 'sbom' part stays a FILE part
+// (the backend reads it via form.Files["sbom"]).
 func buildChunkMultipartBody(metadata chunkMetadata, sbomBytes []byte) (string, string, error) {
 	var buf strings.Builder
 	writer := multipart.NewWriter(&buf)
@@ -720,13 +818,7 @@ func buildChunkMultipartBody(metadata chunkMetadata, sbomBytes []byte) (string, 
 	if err != nil {
 		return "", "", fmt.Errorf("failed to encode chunk metadata: %w", err)
 	}
-	metadataHeader := textproto.MIMEHeader{}
-	// The part needs BOTH a form name and a filename: Go's multipart.Reader
-	// only populates r.FormFile (and therefore ParseMultipartForm's file map)
-	// for parts whose Content-Disposition carries a filename attribute.
-	metadataHeader.Set("Content-Disposition", `form-data; name="metadata"; filename="metadata.json"`)
-	metadataHeader.Set("Content-Type", "application/json")
-	metadataPart, err := writer.CreatePart(metadataHeader)
+	metadataPart, err := writer.CreateFormField("metadata")
 	if err != nil {
 		return "", "", fmt.Errorf("failed to create metadata part: %w", err)
 	}

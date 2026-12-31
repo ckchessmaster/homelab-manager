@@ -152,7 +152,8 @@ func TestPlanWindowsAdditionalDrives(t *testing.T) {
 
 // TestPlanWindowsSplitUserDirs covers --split-user-dirs: C:\Users expands to
 // per-user chunks (win-c-users-<slug>), All Users/Default User/Public are
-// skipped, and the whole-users chunk is replaced.
+// skipped, and the whole-users chunk is replaced. The per-user ROOTS must be
+// properly joined ('C:\Users\alice smith', never 'C:\Usersalice smith').
 func TestPlanWindowsSplitUserDirs(t *testing.T) {
 	listing := fakeListing(map[string][]DirEntry{
 		`C:\`: {dir("Program Files"), dir("Users")},
@@ -182,6 +183,41 @@ func TestPlanWindowsSplitUserDirs(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("chunk ids mismatch:\n got: %v\nwant: %v", got, want)
+	}
+
+	// Per-user roots: proper path joining with exactly one separator.
+	byID := map[string]string{}
+	for _, c := range chunks {
+		byID[c.ID] = c.Root
+	}
+	if byID["win-c-users-chris"] != `C:\Users\chris` {
+		t.Errorf("unexpected chris root: %q (want %q)", byID["win-c-users-chris"], `C:\Users\chris`)
+	}
+	if byID["win-c-users-alice-smith"] != `C:\Users\alice smith` {
+		t.Errorf("unexpected alice root: %q (want %q)", byID["win-c-users-alice-smith"], `C:\Users\alice smith`)
+	}
+	// Canonical chunk roots keep the backslash spelling too.
+	if byID["win-c-program-files"] != `C:\Program Files` {
+		t.Errorf("unexpected Program Files root: %q", byID["win-c-program-files"])
+	}
+}
+
+// TestWindowsJoinPath verifies the Windows path joining helper: exactly one
+// backslash separator between directory and child, trailing separators not
+// doubled, and the empty-directory edge case.
+func TestWindowsJoinPath(t *testing.T) {
+	tests := []struct{ dir, name, expected string }{
+		{`C:\Users`, "Alice", `C:\Users\Alice`},         // the reported bug: was C:\UsersAlice
+		{`C:\Users\`, "Alice", `C:\Users\Alice`},        // trailing separator: not doubled
+		{`C:\`, "Users", `C:\Users`},                    // drive root
+		{`C:\Users/alice`, "bob", `C:\Users/alice\bob`}, // mixed spelling: joined as-is
+		{"", "Alice", "Alice"},                          // empty dir: the name alone
+		{`C:\Users`, "", `C:\Users\`},                   // empty child: separator kept
+	}
+	for _, tt := range tests {
+		if got := windowsJoinPath(tt.dir, tt.name); got != tt.expected {
+			t.Errorf("windowsJoinPath(%q, %q) = %q, want %q", tt.dir, tt.name, got, tt.expected)
+		}
 	}
 }
 
