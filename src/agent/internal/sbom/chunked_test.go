@@ -632,7 +632,10 @@ func TestParseDefenderExclusionOutput(t *testing.T) {
 		target   string
 		expected string
 	}{
-		{"present exact", "C:\\ProgramData\\ControlPlaneAgent\tmp\n", `C:\ProgramData\ControlPlaneAgent\tmp`, DefenderStatusPresent},
+		// NOTE: the fixture output uses an interpreted string, so the Windows path
+		// separator before 'tmp' must be escaped as \\t — a bare \t would be a TAB
+		// character and never match the target path.
+		{"present exact", "C:\\ProgramData\\ControlPlaneAgent\\tmp\n", `C:\ProgramData\ControlPlaneAgent\tmp`, DefenderStatusPresent},
 		{"present trailing slash", "C:/ProgramData/ControlPlaneAgent/tmp/\n", `C:\ProgramData\ControlPlaneAgent\tmp`, DefenderStatusPresent},
 		{"present case-insensitive", "c:\\programdata\\controlplaneagent\\tmp\n", `C:\ProgramData\ControlPlaneAgent\tmp`, DefenderStatusPresent},
 		{"absent other paths", "C:\\Windows\nC:\\Other\n", `C:\ProgramData\ControlPlaneAgent\tmp`, DefenderStatusAbsent},

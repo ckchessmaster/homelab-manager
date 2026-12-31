@@ -83,7 +83,7 @@ func TestTranslateExcludesForChunkProgramFiles(t *testing.T) {
 }
 
 // TestTranslateExcludesForChunkRootScope verifies the scope-root chunk
-// (rootRel == '') keeps every baseline pattern verbatim.
+// (rootRel == ”) keeps every baseline pattern verbatim.
 func TestTranslateExcludesForChunkRootScope(t *testing.T) {
 	got := TranslateExcludesForChunk(windowsExcludes, "")
 	if !reflect.DeepEqual(got, windowsExcludes) {
