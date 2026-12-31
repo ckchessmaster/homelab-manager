@@ -33,8 +33,20 @@ import (
 //     at low priority, per-chunk timeout (0 = no deadline)
 //  4. IMMEDIATE multipart upload to POST {apiBaseURL}/api/v1/agents/{nodeId}/
 //     sbom/chunks — even when the chunk timed out or failed (metadata-only
-//     report when no SBOM bytes were produced)
-//  5. scratch cleanup in defer; a failed chunk NEVER aborts siblings.
+//     report when no SBOM bytes were produced). Chunk uploads NEVER carry
+//     finalize=true: a concurrent worker pool completes chunks out of plan
+//     order, so tagging any single chunk to finalize could merge before slow
+//     siblings persist their payloads.
+//  5. After the worker pool DRAINS (every chunk scanned AND its upload
+//     attempted — success, failure, timeout, or skip), exactly ONE
+//     finalize-only report is POSTed to the same endpoint: a multipart body
+//     with ONLY the plain 'metadata' form field (finalize=true, expectedChunks,
+//     optional errorSummary — no chunkId, no sbom part) triggers the
+//     server-side merge/rollup. It is sent even when chunks failed/timed out,
+//     and even when zero chunks uploaded (the server marks the run Failed);
+//     it is NOT sent when the run context was cancelled (the dispatcher/
+//     reaper converges cancelled runs instead).
+//  6. scratch cleanup in defer; a failed chunk NEVER aborts siblings.
 //
 // Backward compatibility: with no chunking args the dispatcher keeps the
 // legacy CollectAndUpload path unchanged.
@@ -99,7 +111,10 @@ type ChunkRunSummary struct {
 //   - String fields serialize "" for the zero value, valid for string?.
 //   - SampleWarnings/DynamicExcludes are normalized to [] (never nil) by
 //     uploadChunkResult, so they serialize as [] rather than null.
-//   - Finalize serializes false for the zero value, valid for bool?.
+//   - Finalize is ALWAYS false on chunk uploads (uploadChunkResult pins it):
+//     the run merge is triggered exclusively by the separate finalize-only
+//     report (finalizeMetadata / uploadFinalizeReport), because a concurrent
+//     worker pool completes chunks out of plan order.
 type chunkMetadata struct {
 	RunID                   string   `json:"runId,omitempty"`
 	ChunkID                 string   `json:"chunkId"`
@@ -120,6 +135,22 @@ type chunkMetadata struct {
 	DefenderExclusionStatus string   `json:"defenderExclusionStatus"`
 	Finalize                bool     `json:"finalize"`
 	ExpectedChunks          int      `json:"expectedChunks"`
+}
+
+// finalizeMetadata is the 'metadata' part payload of the finalize-only report
+// (new wire contract; see uploadFinalizeReport). Sent exactly once per chunked
+// run AFTER the worker pool drains, to trigger the server-side merge/rollup:
+//   - No ChunkID field at all: the backend treats a finalize-only report (no
+//     chunkId) as a pure merge/rollup trigger, never a chunk report.
+//   - RunID is omitempty for the same Guid? wire reason as chunkMetadata:
+//     the literal "" would fail backend deserialization.
+//   - ErrorSummary is omitempty: omitted when every chunk succeeded,
+//     populated with the bounded run-level summary otherwise.
+type finalizeMetadata struct {
+	RunID          string `json:"runId,omitempty"`
+	Finalize       bool   `json:"finalize"`
+	ExpectedChunks int    `json:"expectedChunks"`
+	ErrorSummary   string `json:"errorSummary,omitempty"`
 }
 
 // chunkReport is the internal per-chunk outcome used for the summary frame.
@@ -192,22 +223,17 @@ func (c *Collector) CollectChunked(ctx context.Context, onFrame func(streamType,
 		concurrency = len(plan)
 	}
 
-	// queuedChunk pairs a planned chunk with its DETERMINISTIC finalize flag:
-	// exactly the LAST chunk in plan order finalizes the run server-side. The
-	// flag is assigned at queue-fill time (never claimed dynamically by a
-	// worker mid-run), so no mid-run chunk can ever carry finalize=true and
-	// trigger a premature Partial merge while siblings are still scanning.
-	// runChunk uploads a chunk only AFTER its own scan attempt completes —
-	// including failed/timed-out chunks, which upload metadata-only WITH
-	// finalize=true so the server merges what succeeded (Overall: Partial).
-	type queuedChunk struct {
-		chunk   Chunk
-		isFinal bool
-	}
-
-	chunkQueue := make(chan queuedChunk, len(plan))
-	for i, chunk := range plan {
-		chunkQueue <- queuedChunk{chunk: chunk, isFinal: i == len(plan)-1}
+	// Chunk queue: the DETERMINISTIC plan order is preserved for scanning, but
+	// chunk uploads NEVER carry finalize=true. With a concurrent worker pool
+	// chunks COMPLETE out of plan order (and uploads interleave), so tagging
+	// the last-PLANNED chunk to finalize could trigger a premature server-side
+	// merge before slower siblings persist their payloads — leaving the run
+	// stuck at Partial even when every chunk succeeds. Instead, after the pool
+	// drains (every chunk scanned AND its upload attempted), exactly ONE
+	// finalize-only report (uploadFinalizeReport) triggers the merge.
+	chunkQueue := make(chan Chunk, len(plan))
+	for _, chunk := range plan {
+		chunkQueue <- chunk
 	}
 	close(chunkQueue)
 
@@ -221,8 +247,8 @@ func (c *Collector) CollectChunked(ctx context.Context, onFrame func(streamType,
 	for i := 0; i < concurrency; i++ {
 		go func() {
 			defer workers.Done()
-			for queued := range chunkQueue {
-				report := c.runChunk(ctx, syftPath, syftVersion, scratchDir, opts, queued.chunk, queued.isFinal, len(plan), defenderStatus, onFrame)
+			for chunk := range chunkQueue {
+				report := c.runChunk(ctx, syftPath, syftVersion, scratchDir, opts, chunk, len(plan), defenderStatus, onFrame)
 
 				mu.Lock()
 				reports = append(reports, report)
@@ -233,6 +259,13 @@ func (c *Collector) CollectChunked(ctx context.Context, onFrame func(streamType,
 	workers.Wait()
 
 	summary := summarizeChunkRun(opts.RunID, plan, reports)
+
+	// Finalize protocol: the pool has fully drained (every chunk scanned AND
+	// its upload attempted), so the single finalize-only report can safely
+	// trigger the server-side merge/rollup. Sent synchronously (with bounded
+	// retries) BEFORE the summary frame so the command does not return before
+	// the server has converged the run.
+	c.uploadFinalizeReport(ctx, opts, len(plan), runErrorSummary(summary), onFrame)
 
 	overallLine := fmt.Sprintf("[SBOM] Chunked SBOM run %s: %s (%d/%d chunks succeeded, %d skipped paths, %d warnings)",
 		summary.RunID, summary.Overall, summary.SucceededChunks, summary.TotalChunks,
@@ -279,13 +312,13 @@ func summarizeChunkRun(runID string, plan []Chunk, reports []chunkReport) *Chunk
 }
 
 // runChunk executes ONE chunk end to end (scan + immediate upload) and always
-// returns a report; it never panics and never aborts sibling chunks.
+// returns a report; it never panics and never aborts sibling chunks. Chunk
+// uploads never finalize the run (the post-drain finalize-only report does).
 func (c *Collector) runChunk(
 	ctx context.Context,
 	syftPath, syftVersion, scratchDir string,
 	opts *ChunkRunOptions,
 	chunk Chunk,
-	isFinal bool,
 	expectedChunks int,
 	defenderStatus string,
 	onFrame func(streamType, line string),
@@ -298,7 +331,7 @@ func (c *Collector) runChunk(
 	if err := ctx.Err(); err != nil {
 		report.Status = ChunkStatusSkipped
 		report.Err = err
-		c.uploadChunkResult(ctx, opts, chunk, isFinal, expectedChunks, syftVersion, defenderStatus,
+		c.uploadChunkResult(ctx, opts, chunk, expectedChunks, syftVersion, defenderStatus,
 			startedAt, startedAt, "", report, onFrame)
 		return report
 	}
@@ -365,7 +398,7 @@ func (c *Collector) runChunk(
 	report.UncompressedBytes = rawBytes
 	report.DynamicExcludes = dynamicExcludes
 
-	c.uploadChunkResult(ctx, opts, chunk, isFinal, expectedChunks, syftVersion, defenderStatus,
+	c.uploadChunkResult(ctx, opts, chunk, expectedChunks, syftVersion, defenderStatus,
 		chunkStart, completedAt, tmpPath, report, onFrame,
 	)
 
@@ -589,11 +622,13 @@ func (c *Collector) scanChunkToTempFile(
 // uploadChunkResult POSTs one chunk's metadata (and gzipped SBOM bytes when
 // available) to /api/v1/agents/{nodeId}/sbom/chunks as multipart/form-data,
 // with bounded retries. Failures are logged as frames and never abort the run.
+// Chunk uploads NEVER carry finalize=true (the wire contract pins Finalize to
+// false): the run merge is triggered exclusively by the post-drain
+// finalize-only report (uploadFinalizeReport).
 func (c *Collector) uploadChunkResult(
 	ctx context.Context,
 	opts *ChunkRunOptions,
 	chunk Chunk,
-	isFinal bool,
 	expectedChunks int,
 	syftVersion, defenderStatus string,
 	startedAt, completedAt time.Time,
@@ -643,8 +678,11 @@ func (c *Collector) uploadChunkResult(
 		SyftVersion:             syftVersion,
 		DynamicExcludes:         dynamicExcludes,
 		DefenderExclusionStatus: defenderStatus,
-		Finalize:                isFinal,
-		ExpectedChunks:          expectedChunks,
+		// Finalize is ALWAYS false on chunk uploads: a concurrent worker pool
+		// completes chunks out of plan order, so no chunk may trigger the
+		// server-side merge. The post-drain finalize-only report does.
+		Finalize:       false,
+		ExpectedChunks: expectedChunks,
 	}
 	if report.Status == ChunkStatusCompleted && len(sbomBytes) > 0 {
 		metadata.ComponentCount = countCycloneDXComponentsFromGzip(sbomBytes)
@@ -718,6 +756,144 @@ func (c *Collector) uploadChunkResult(
 		}
 		onFrame("stderr", fmt.Sprintf("[SBOM] [chunk %s] chunk upload failed after %d attempts: %v", chunk.ID, maxAttempts, lastErr))
 	}
+}
+
+// uploadFinalizeReport sends the SINGLE finalize-only report for a chunked
+// run: a multipart/form-data POST to the same /sbom/chunks endpoint carrying
+// ONLY the plain 'metadata' form field (finalizeMetadata: finalize=true,
+// expectedChunks, optional errorSummary — no chunkId, no sbom part). The
+// backend treats it as a pure merge/rollup trigger for the run.
+//
+// Protocol (review fix): chunk uploads never carry finalize=true — a
+// concurrent worker pool completes chunks out of plan order, so tagging the
+// last-planned chunk could merge before slower siblings persist their
+// payloads. The runner calls this AFTER the pool drains (every chunk scanned
+// AND its upload attempted), so the merge only runs once every chunk payload
+// is persisted. The report is sent even when chunks failed/timed out (that is
+// when the server needs the rollup) and even when zero chunks uploaded
+// successfully (the server then marks the run Failed).
+//
+// Cancellation gate: when the RUN context was cancelled (operator
+// CANCEL_COMMAND) the report is NOT sent — the dispatcher/reaper converge the
+// run instead.
+//
+// Retries use the same bounded pattern as chunk uploads, with the backoff
+// paced off a detached parent (context.WithoutCancel) so a cancelled
+// per-attempt context can never disable the backoff.
+func (c *Collector) uploadFinalizeReport(
+	ctx context.Context,
+	opts *ChunkRunOptions,
+	expectedChunks int,
+	errorSummary string,
+	onFrame func(streamType, line string),
+) {
+	// Cancellation gate: on operator cancel the dispatcher/reaper converges
+	// the run; sending a finalize report would race that convergence.
+	if ctx.Err() != nil {
+		onFrame("stdout", "[SBOM] Run cancelled; finalize report skipped (dispatcher/reaper will converge the run)")
+		return
+	}
+
+	endpoint := fmt.Sprintf("%s/api/v1/agents/%s/sbom/chunks",
+		strings.TrimRight(c.APIBaseURL, "/"),
+		url.PathEscape(c.NodeID))
+
+	metadataJSON, err := json.Marshal(finalizeMetadata{
+		RunID:          opts.RunID,
+		Finalize:       true,
+		ExpectedChunks: expectedChunks,
+		ErrorSummary:   errorSummary,
+	})
+	if err != nil {
+		onFrame("stderr", fmt.Sprintf("[SBOM] finalize report: failed to encode metadata: %v", err))
+		return
+	}
+	body, contentType, err := buildMultipartFromJSON(metadataJSON, nil)
+	if err != nil {
+		onFrame("stderr", fmt.Sprintf("[SBOM] finalize report: failed to build upload: %v", err))
+		return
+	}
+
+	client := c.httpClient()
+	maxAttempts := c.maxUploadAttempts()
+
+	// Same detached-retry pattern as chunk uploads: the backoff paces off a
+	// WithoutCancel parent (Done() is nil, so it always elapses) and each
+	// attempt gets its own fresh timeout context.
+	retryCtx := context.WithoutCancel(ctx)
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		attemptCtx, cancelAttempt := context.WithTimeout(retryCtx, c.uploadTimeout())
+		req, reqErr := http.NewRequestWithContext(attemptCtx, http.MethodPost, endpoint, strings.NewReader(body))
+		if reqErr != nil {
+			cancelAttempt()
+			onFrame("stderr", fmt.Sprintf("[SBOM] finalize report: failed to build upload request: %v", reqErr))
+			return
+		}
+		req.ContentLength = int64(len(body))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(body)), nil
+		}
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+		req.Header.Set("Content-Type", contentType)
+
+		resp, err := client.Do(req)
+		if err != nil {
+			cancelAttempt()
+			if attempt < maxAttempts {
+				c.waitBeforeRetryDetached(retryCtx, attempt, maxAttempts, err.Error(), onFrame)
+				continue
+			}
+			onFrame("stderr", fmt.Sprintf("[SBOM] finalize report failed after %d attempts: %v", maxAttempts, err))
+			return
+		}
+
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		status := resp.StatusCode
+		_ = resp.Body.Close()
+		cancelAttempt()
+
+		if status == http.StatusOK || status == http.StatusAccepted || status == http.StatusCreated {
+			onFrame("stdout", "[SBOM] Finalize report uploaded; server merge triggered")
+			return
+		}
+
+		lastErr := fmt.Errorf("API returned HTTP %d: %s", status, strings.TrimSpace(string(respBody)))
+		if !isRetryableStatus(status) {
+			onFrame("stderr", fmt.Sprintf("[SBOM] finalize report rejected: %v", lastErr))
+			return
+		}
+		if attempt < maxAttempts {
+			c.waitBeforeRetryDetached(retryCtx, attempt, maxAttempts, lastErr.Error(), onFrame)
+			continue
+		}
+		onFrame("stderr", fmt.Sprintf("[SBOM] finalize report failed after %d attempts: %v", maxAttempts, lastErr))
+	}
+}
+
+// runErrorSummary builds the bounded errorSummary for the finalize-only
+// report: empty when every chunk succeeded, otherwise a short run-level
+// summary (e.g. "2/3 chunks failed (1 timed out)").
+func runErrorSummary(summary *ChunkRunSummary) string {
+	if summary == nil || summary.Overall == ChunkStatusCompleted {
+		return ""
+	}
+	notSucceeded := summary.TotalChunks - summary.SucceededChunks
+	summaryText := fmt.Sprintf("%d/%d chunks failed", notSucceeded, summary.TotalChunks)
+	var details []string
+	if summary.TimedOutChunks > 0 {
+		details = append(details, fmt.Sprintf("%d timed out", summary.TimedOutChunks))
+	}
+	if summary.FailedChunks > 0 {
+		details = append(details, fmt.Sprintf("%d failed", summary.FailedChunks))
+	}
+	if summary.SkippedChunks > 0 {
+		details = append(details, fmt.Sprintf("%d skipped", summary.SkippedChunks))
+	}
+	if len(details) > 0 {
+		summaryText += " (" + strings.Join(details, ", ") + ")"
+	}
+	return truncateForError(summaryText, maxChunkErrorSummaryLen)
 }
 
 // noteRunCancellationOnce re-checks the run context between upload attempts
@@ -804,20 +980,29 @@ func RunTier1Inventory(
 
 // buildChunkMultipartBody assembles the multipart/form-data body: part
 // 'metadata' (JSON) always, part 'sbom' (gzipped CycloneDX) when bytes exist.
+func buildChunkMultipartBody(metadata chunkMetadata, sbomBytes []byte) (string, string, error) {
+	metadataJSON, err := json.Marshal(metadata)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to encode chunk metadata: %w", err)
+	}
+	return buildMultipartFromJSON(metadataJSON, sbomBytes)
+}
+
+// buildMultipartFromJSON assembles a multipart/form-data body from an
+// already-encoded metadata payload: part 'metadata' (JSON) always, part 'sbom'
+// (gzipped CycloneDX) when bytes exist.
 //
 // Wire contract: 'metadata' is a plain form FIELD (Content-Disposition WITHOUT
 // a filename) because the backend reads it via form["metadata"]; a
 // filename-bearing part would land in ASP.NET Core's form.Files instead and
 // every chunk upload would 400. The optional 'sbom' part stays a FILE part
-// (the backend reads it via form.Files["sbom"]).
-func buildChunkMultipartBody(metadata chunkMetadata, sbomBytes []byte) (string, string, error) {
+// (the backend reads it via form.Files["sbom"]). The finalize-only report
+// (uploadFinalizeReport) reuses this builder with nil sbom bytes, so its body
+// carries ONLY the 'metadata' field part.
+func buildMultipartFromJSON(metadataJSON, sbomBytes []byte) (string, string, error) {
 	var buf strings.Builder
 	writer := multipart.NewWriter(&buf)
 
-	metadataJSON, err := json.Marshal(metadata)
-	if err != nil {
-		return "", "", fmt.Errorf("failed to encode chunk metadata: %w", err)
-	}
 	metadataPart, err := writer.CreateFormField("metadata")
 	if err != nil {
 		return "", "", fmt.Errorf("failed to create metadata part: %w", err)
