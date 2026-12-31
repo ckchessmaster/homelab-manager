@@ -31,6 +31,7 @@ vi.mock('../../api/security', async () => {
     updateSuppressionRule: vi.fn(),
     deleteSuppressionRule: vi.fn(),
     fetchHostSboms: vi.fn(),
+    fetchSbomDefaultExcludes: vi.fn(),
     collectHostSbom: vi.fn(),
     collectAllHostSboms: vi.fn(),
     cancelHostSbom: vi.fn(),
@@ -191,6 +192,11 @@ describe('SecurityAuditView', () => {
       reopenedFindings: 1,
     })
     vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({ hosts: [] })
+    vi.mocked(securityApi.fetchSbomDefaultExcludes).mockResolvedValue({
+      linux: ['./proc/**', './sys/**', './data/replicas/**'],
+      windows: ['./Windows/**', './AgentMesh/**', './GitLab-Runner/**', '**/OneDrive/**'],
+      dynamicMountsNote: 'Linux hosts also dynamically exclude mounts from /proc/mounts.',
+    })
     vi.mocked(securityApi.collectHostSbom).mockResolvedValue({
       dispatched: true,
       message: 'dispatched',
@@ -1099,6 +1105,68 @@ describe('SecurityAuditView', () => {
     expect(within(sbomPanel).queryByTestId('edit-sbom-excludes-host-1')).not.toBeInTheDocument()
     // The Operator collect action is absent too (Viewer), proving gating works.
     expect(within(sbomPanel).queryByTestId('collect-sbom-host-1')).not.toBeInTheDocument()
+  })
+
+  it('shows built-in default excludes inside SecurityAuditSettingsCard disclosure', async () => {
+    renderWithProviders(<SecurityAuditSettingsCard />)
+    const toggle = await screen.findByTestId('toggle-builtin-sbom-excludes')
+    expect(screen.queryByTestId('builtin-sbom-excludes-panel')).not.toBeInTheDocument()
+
+    fireEvent.click(toggle)
+    const panel = await screen.findByTestId('builtin-sbom-excludes-panel')
+    expect(within(panel).getByTestId('builtin-sbom-excludes-linux')).toHaveTextContent('./data/replicas/**')
+    expect(within(panel).getByTestId('builtin-sbom-excludes-windows')).toHaveTextContent('./AgentMesh/**')
+    expect(within(panel).getByText(/\/proc\/mounts/i)).toBeInTheDocument()
+  })
+
+  it('shows inherited defaults, dynamic mounts, and global excludes in HostSbomExcludesDialog', async () => {
+    vi.mocked(securityApi.fetchSecurityAuditSettings).mockResolvedValue({
+      enabled: true,
+      intervalHours: 24,
+      notifyCriticalHigh: true,
+      minSeverityToReport: 'Low',
+      sbomExtraExcludes: ['./data/global-extra/**'],
+    })
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [
+        {
+          ...SBOM_HOST_BASE,
+          osFamily: 'linux_ubuntu',
+          defaultExcludePatterns: ['./proc/**', './data/replicas/**'],
+          dynamicExcludePatterns: ['./data/kubelet/plugins/longhorn/**'],
+          sbomExcludePatterns: ['./custom/**'],
+        },
+      ],
+    })
+
+    const sbomPanel = await openSbomsTab()
+    fireEvent.click(within(sbomPanel).getByTestId('edit-sbom-excludes-host-1'))
+    const dialog = await screen.findByRole('dialog')
+
+    fireEvent.click(within(dialog).getByTestId('toggle-host-inherited-excludes'))
+    const inherited = await within(dialog).findByTestId('host-inherited-excludes-panel')
+    expect(inherited).toHaveTextContent('./data/replicas/**')
+    expect(inherited).toHaveTextContent('./data/kubelet/plugins/longhorn/**')
+    expect(inherited).toHaveTextContent('./data/global-extra/**')
+  })
+
+  it('displays stale-token HTTP 401 remediation hint on Host SBOMs', async () => {
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [
+        {
+          ...SBOM_HOST_BASE,
+          hasSbom: false,
+          lastCollectStatus: 'Failed',
+          lastCollectError: 'Process error: SBOM collection failed: API returned HTTP 401:',
+          hasAuthError: true,
+        },
+      ],
+    })
+
+    const sbomPanel = await openSbomsTab()
+    const hint = await within(sbomPanel).findByTestId('sbom-auth-hint-host-1')
+    expect(hint).toHaveTextContent(/Stale node token \(HTTP 401\)/i)
+    expect(hint).toHaveTextContent(/re-adopt/i)
   })
 
   it('captures an ignore reason and submits it with the status change', async () => {

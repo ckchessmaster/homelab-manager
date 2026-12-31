@@ -1364,6 +1364,11 @@ namespace ControlPlane.Api.Migrations
                                 .HasColumnType("character varying(32)")
                                 .HasColumnName("agent_sbom_last_collect_status");
 
+                            b1.Property<string>("LastSbomDynamicExcludesJson")
+                                .HasMaxLength(4096)
+                                .HasColumnType("character varying(4096)")
+                                .HasColumnName("agent_sbom_last_dynamic_excludes_json");
+
                             b1.Property<DateTimeOffset?>("LastSbomUploadedAt")
                                 .HasColumnType("timestamp with time zone")
                                 .HasColumnName("agent_sbom_last_uploaded_at");

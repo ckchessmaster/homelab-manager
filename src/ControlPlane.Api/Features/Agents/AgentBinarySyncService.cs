@@ -21,6 +21,9 @@ public class AgentBinarySyncService : IAgentBinarySyncService
     private readonly ILogger<AgentBinarySyncService> _logger;
 
     private readonly SemaphoreSlim _syncLock = new(1, 1);
+    // Stored as UTC ticks via Interlocked for thread-safe cooldown checks across concurrent requests.
+    private long _lastFailedLazySyncUtcTicks;
+    private static readonly TimeSpan LazySyncFailureCooldown = TimeSpan.FromSeconds(60);
 
     private DateTimeOffset? _lastCheckedAtUtc;
     private DateTimeOffset? _lastDownloadedAtUtc;
@@ -99,7 +102,17 @@ public class AgentBinarySyncService : IAgentBinarySyncService
             };
 
             var json = JsonSerializer.Serialize(payload, IndentedJsonOptions);
-            File.WriteAllText(metaFile, json);
+            // Unique per-write temp filename avoids collisions across replicas sharing an RWX PVC.
+            var tempMetaFile = $"{metaFile}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllText(tempMetaFile, json);
+                File.Move(tempMetaFile, metaFile, overwrite: true);
+            }
+            finally
+            {
+                try { if (File.Exists(tempMetaFile)) File.Delete(tempMetaFile); } catch { /* best effort */ }
+            }
         }
         catch (Exception ex)
         {
@@ -128,6 +141,72 @@ public class AgentBinarySyncService : IAgentBinarySyncService
         );
 
         return Task.FromResult(status);
+    }
+
+    public async Task<string?> EnsureBinaryAvailableAsync(
+        string arch,
+        string? targetVersion = null,
+        CancellationToken cancellationToken = default)
+    {
+        var normalizedTarget = string.IsNullOrWhiteSpace(targetVersion)
+            ? null
+            : targetVersion.Trim().TrimStart('v', 'V');
+
+        bool MatchesTarget(string? path, string? synced) =>
+            !string.IsNullOrEmpty(path) && File.Exists(path) &&
+            (normalizedTarget is null ||
+             string.Equals(synced?.TrimStart('v', 'V'), normalizedTarget, StringComparison.OrdinalIgnoreCase));
+
+        var currentPath = _binaryService.GetBinaryPath(arch);
+        var syncedVersion = _binaryService.GetSyncedTargetVersion();
+        if (MatchesTarget(currentPath, syncedVersion))
+        {
+            return currentPath;
+        }
+
+        // Negative-cache cooldown so repeated requests never hammer GitHub while offline/rate-limited.
+        var lastFailTicks = Interlocked.Read(ref _lastFailedLazySyncUtcTicks);
+        if (lastFailTicks > 0 &&
+            DateTimeOffset.UtcNow - new DateTimeOffset(lastFailTicks, TimeSpan.Zero) < LazySyncFailureCooldown)
+        {
+            return null;
+        }
+
+        _logger.LogInformation(
+            "Agent binary cache miss on this replica for arch={Arch} requestedVersion={Version} (localVersion={Local}); triggering coalesced sync.",
+            arch, normalizedTarget ?? "latest", syncedVersion ?? "none");
+
+        var result = await SyncBinariesAsync(force: false, cancellationToken);
+        if (!result.Success)
+        {
+            if (string.Equals(result.Message, "Synchronization is already running.", StringComparison.OrdinalIgnoreCase))
+            {
+                // Coalesce behind the active sync before checking disk so callers never
+                // receive a stale wrong-version binary while the target is downloading.
+                await _syncLock.WaitAsync(cancellationToken);
+                _syncLock.Release();
+                var coalescedPath = _binaryService.GetBinaryPath(arch);
+                var coalescedVersion = _binaryService.GetSyncedTargetVersion();
+                if (MatchesTarget(coalescedPath, coalescedVersion))
+                {
+                    return coalescedPath;
+                }
+            }
+            else
+            {
+                Interlocked.Exchange(ref _lastFailedLazySyncUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
+            }
+
+            _logger.LogWarning(
+                "Lazy agent binary sync failed for arch={Arch} requestedVersion={Version}: {Message}",
+                arch, normalizedTarget ?? "latest", result.Message);
+            return null;
+        }
+
+        Interlocked.Exchange(ref _lastFailedLazySyncUtcTicks, 0);
+        var finalPath = _binaryService.GetBinaryPath(arch);
+        var finalVersion = _binaryService.GetSyncedTargetVersion();
+        return MatchesTarget(finalPath, finalVersion) ? finalPath : null;
     }
 
     public async Task<AgentBinarySyncResultDto> SyncBinariesAsync(bool force = false, CancellationToken cancellationToken = default)
@@ -362,99 +441,107 @@ public class AgentBinarySyncService : IAgentBinarySyncService
         response.EnsureSuccessStatusCode();
 
         var targetPath = Path.Combine(distDir, targetFileName);
-        var tempTargetPath = targetPath + ".tmp";
+        // Unique per-write temp filename prevents collisions across replicas sharing an RWX PVC.
+        var tempTargetPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
 
-        if (assetName.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase) ||
-            assetName.EndsWith(".tgz", StringComparison.OrdinalIgnoreCase))
+        try
         {
-            await using var contentStream = await response.Content.ReadAsStreamAsync(cancellationToken);
-            await using var gzipStream = new GZipStream(contentStream, CompressionMode.Decompress);
-            await using var tarReader = new TarReader(gzipStream);
-
-            var extracted = false;
-            while (await tarReader.GetNextEntryAsync(cancellationToken: cancellationToken) is { } entry)
+            if (assetName.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase) ||
+                assetName.EndsWith(".tgz", StringComparison.OrdinalIgnoreCase))
             {
-                if (entry.EntryType is TarEntryType.RegularFile or TarEntryType.V7RegularFile)
+                await using var contentStream = await response.Content.ReadAsStreamAsync(cancellationToken);
+                await using var gzipStream = new GZipStream(contentStream, CompressionMode.Decompress);
+                await using var tarReader = new TarReader(gzipStream);
+
+                var extracted = false;
+                while (await tarReader.GetNextEntryAsync(cancellationToken: cancellationToken) is { } entry)
                 {
-                    var entryFileName = Path.GetFileName(entry.Name);
-                    // Match either exact target filename or general agent binary
-                    if (string.Equals(entryFileName, targetFileName, StringComparison.OrdinalIgnoreCase) ||
-                        entryFileName.StartsWith("controlplane-agent", StringComparison.OrdinalIgnoreCase))
+                    if (entry.EntryType is TarEntryType.RegularFile or TarEntryType.V7RegularFile)
                     {
-                        if (File.Exists(tempTargetPath)) File.Delete(tempTargetPath);
-                        await entry.ExtractToFileAsync(tempTargetPath, overwrite: true, cancellationToken);
-                        extracted = true;
-                        break;
+                        var entryFileName = Path.GetFileName(entry.Name);
+                        // Match either exact target filename or general agent binary
+                        if (string.Equals(entryFileName, targetFileName, StringComparison.OrdinalIgnoreCase) ||
+                            entryFileName.StartsWith("controlplane-agent", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (File.Exists(tempTargetPath)) File.Delete(tempTargetPath);
+                            await entry.ExtractToFileAsync(tempTargetPath, overwrite: true, cancellationToken);
+                            extracted = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!extracted)
+                {
+                    throw new InvalidOperationException($"Archive {assetName} did not contain a recognizable binary for {targetFileName}");
+                }
+            }
+            else if (assetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                // Read zip to temp file or memory
+                var tempZip = Path.Combine(Path.GetTempPath(), $"agent-download-{Guid.NewGuid()}.zip");
+                try
+                {
+                    await using (var fs = File.Create(tempZip))
+                    {
+                        await response.Content.CopyToAsync(fs, cancellationToken);
+                    }
+
+                    using var zip = ZipFile.OpenRead(tempZip);
+                    var entry = zip.Entries.FirstOrDefault(e =>
+                        string.Equals(e.Name, targetFileName, StringComparison.OrdinalIgnoreCase) ||
+                        (e.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                         e.Name.StartsWith("controlplane-agent", StringComparison.OrdinalIgnoreCase)));
+
+                    if (entry == null)
+                    {
+                        throw new InvalidOperationException($"Zip archive {assetName} did not contain {targetFileName}");
+                    }
+
+                    if (File.Exists(tempTargetPath)) File.Delete(tempTargetPath);
+                    entry.ExtractToFile(tempTargetPath, overwrite: true);
+                }
+                finally
+                {
+                    if (File.Exists(tempZip))
+                    {
+                        try { File.Delete(tempZip); } catch { }
                     }
                 }
             }
-
-            if (!extracted)
+            else
             {
-                throw new InvalidOperationException($"Archive {assetName} did not contain a recognizable binary for {targetFileName}");
-            }
-        }
-        else if (assetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-        {
-            // Read zip to temp file or memory
-            var tempZip = Path.Combine(Path.GetTempPath(), $"agent-download-{Guid.NewGuid()}.zip");
-            try
-            {
-                await using (var fs = File.Create(tempZip))
+                // Direct binary download
+                await using (var fs = File.Create(tempTargetPath))
                 {
                     await response.Content.CopyToAsync(fs, cancellationToken);
                 }
-
-                using var zip = ZipFile.OpenRead(tempZip);
-                var entry = zip.Entries.FirstOrDefault(e =>
-                    string.Equals(e.Name, targetFileName, StringComparison.OrdinalIgnoreCase) ||
-                    (e.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
-                     e.Name.StartsWith("controlplane-agent", StringComparison.OrdinalIgnoreCase)));
-
-                if (entry == null)
-                {
-                    throw new InvalidOperationException($"Zip archive {assetName} did not contain {targetFileName}");
-                }
-
-                if (File.Exists(tempTargetPath)) File.Delete(tempTargetPath);
-                entry.ExtractToFile(tempTargetPath, overwrite: true);
             }
-            finally
+
+            // Apply executable permissions on Unix systems
+            if (!OperatingSystem.IsWindows())
             {
-                if (File.Exists(tempZip))
+                try
                 {
-                    try { File.Delete(tempZip); } catch { }
+                    File.SetUnixFileMode(tempTargetPath,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                        UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                        UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Could not set unix execute permissions on {Path}", tempTargetPath);
                 }
             }
-        }
-        else
-        {
-            // Direct binary download
-            await using (var fs = File.Create(tempTargetPath))
-            {
-                await response.Content.CopyToAsync(fs, cancellationToken);
-            }
-        }
 
-        // Apply executable permissions on Unix systems
-        if (!OperatingSystem.IsWindows())
-        {
-            try
-            {
-                File.SetUnixFileMode(tempTargetPath,
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
-                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "Could not set unix execute permissions on {Path}", tempTargetPath);
-            }
+            // Atomic replace
+            File.Move(tempTargetPath, targetPath, overwrite: true);
+            _logger.LogInformation("Successfully saved binary to {Path}", targetPath);
         }
-
-        // Atomic replace
-        File.Move(tempTargetPath, targetPath, overwrite: true);
-        _logger.LogInformation("Successfully saved binary to {Path}", targetPath);
+        finally
+        {
+            try { if (File.Exists(tempTargetPath)) File.Delete(tempTargetPath); } catch { /* best effort */ }
+        }
     }
 
     private HttpClient CreateHttpClient()

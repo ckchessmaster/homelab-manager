@@ -142,6 +142,10 @@ public class HostConfiguration : IEntityTypeConfiguration<HostEntity>
             a.Property(x => x.LastSbomCollectError)
                 .HasColumnName("agent_sbom_last_collect_error")
                 .HasMaxLength(512);
+
+            a.Property(x => x.LastSbomDynamicExcludesJson)
+                .HasColumnName("agent_sbom_last_dynamic_excludes_json")
+                .HasMaxLength(4096);
         });
 
         builder.Property(h => h.HardwareInventoryJson)

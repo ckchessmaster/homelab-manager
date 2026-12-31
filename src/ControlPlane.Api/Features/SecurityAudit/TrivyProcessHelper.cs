@@ -115,6 +115,93 @@ internal static class TrivyProcessHelper
     }
 
     /// <summary>
+    /// Runs a trivy subprocess that writes its JSON report directly to
+    /// <paramref name="outputFilePath"/> (via --output) under a bounded timeout,
+    /// avoiding buffering multi-MB reports as UTF-16 strings inside the API pod.
+    /// On timeout/failure/cancellation the process tree is killed and the partial
+    /// output file is removed (best effort).
+    /// </summary>
+    internal static async Task<string?> RunToFileAsync(
+        ProcessStartInfo psi,
+        string outputFilePath,
+        int timeoutSeconds,
+        string timeoutLabel,
+        CancellationToken ct)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, timeoutSeconds)));
+
+        Process? process = null;
+        try
+        {
+            process = Process.Start(psi);
+            if (process is null)
+            {
+                TryDeleteFile(outputFilePath);
+                return "failed to start trivy process";
+            }
+
+            // Drain stdout/stderr concurrently so child pipes can never block even
+            // though the JSON report goes to outputFilePath.
+            var stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
+
+            await process.WaitForExitAsync(timeoutCts.Token);
+            await Task.WhenAll(stdoutTask, stderrTask);
+
+            var hasOutput = File.Exists(outputFilePath) && new FileInfo(outputFilePath).Length > 0;
+            if (process.ExitCode != 0)
+            {
+                var stderr = await stderrTask;
+                var stdout = await stdoutTask;
+                var diagnostic = !string.IsNullOrWhiteSpace(stderr) ? stderr : stdout;
+                TryDeleteFile(outputFilePath);
+                return string.IsNullOrWhiteSpace(diagnostic)
+                    ? $"trivy exited with code {process.ExitCode}"
+                    : Truncate(diagnostic, 400);
+            }
+
+            if (!hasOutput)
+            {
+                var stderr = await stderrTask;
+                TryDeleteFile(outputFilePath);
+                return string.IsNullOrWhiteSpace(stderr)
+                    ? "trivy produced no output file"
+                    : Truncate(stderr, 400);
+            }
+
+            return null;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            KillTree(process);
+            TryDeleteFile(outputFilePath);
+            return $"{timeoutLabel} timed out after {timeoutSeconds}s";
+        }
+        catch (OperationCanceledException)
+        {
+            KillTree(process);
+            TryDeleteFile(outputFilePath);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            KillTree(process);
+            TryDeleteFile(outputFilePath);
+            return ex.Message;
+        }
+        finally
+        {
+            process?.Dispose();
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); } catch { /* best effort */ }
+    }
+
+    /// <summary>
     /// Best-effort refresh of the trivy vulnerability DB and the Java index DB
     /// (trivy's Java catalogue used for JAR analysis). Respects TRIVY_CACHE_DIR
     /// and runs under a bounded timeout. Returns null on success or a diagnostic

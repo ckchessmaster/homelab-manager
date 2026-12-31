@@ -1,11 +1,15 @@
 import { useEffect, useState } from 'react'
-import { ShieldCheck } from 'lucide-react'
+import { ChevronDown, ChevronRight, ShieldCheck } from 'lucide-react'
 import { Button } from '../../components/ui/button'
 import { Input } from '../../components/ui/input'
 import { Select } from '../../components/ui/select'
 import { Badge } from '../../components/ui/badge'
 import { RoleGate } from '../auth/RoleGate'
-import { useSecurityAuditSettings, useUpdateSecurityAuditSettings } from './useSecurityAudit'
+import {
+  useSbomDefaultExcludes,
+  useSecurityAuditSettings,
+  useUpdateSecurityAuditSettings,
+} from './useSecurityAudit'
 import {
   SECURITY_SEVERITIES,
   parseExcludeLines,
@@ -66,7 +70,9 @@ function ToggleSwitch({ checked, onChange, ariaLabel, label, disabled, testId }:
  */
 export function SecurityAuditSettingsCard() {
   const { data: settings, isLoading } = useSecurityAuditSettings()
+  const { data: defaultExcludes, isError: defaultsError } = useSbomDefaultExcludes()
   const updateMutation = useUpdateSecurityAuditSettings()
+  const [showDefaults, setShowDefaults] = useState(false)
 
   const [enabled, setEnabled] = useState(true)
   const [intervalHours, setIntervalHours] = useState('24')
@@ -305,6 +311,69 @@ export function SecurityAuditSettingsCard() {
             </span>
           </div>
         </RoleGate>
+
+        <div className="pt-1">
+          <button
+            type="button"
+            onClick={() => setShowDefaults((prev) => !prev)}
+            aria-expanded={showDefaults}
+            data-testid="toggle-builtin-sbom-excludes"
+            className="flex items-center gap-1.5 text-xs font-medium text-sky-400 hover:text-sky-300 min-h-[44px] sm:min-h-[32px] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 rounded-md"
+          >
+            {showDefaults ? (
+              <ChevronDown className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" />
+            )}
+            Built-in default excludes (Linux / Windows)
+          </button>
+          {showDefaults && (
+            <div
+              className="mt-2 p-3 rounded-lg bg-zinc-950/70 border border-zinc-800 space-y-3"
+              data-testid="builtin-sbom-excludes-panel"
+            >
+              {defaultsError ? (
+                <p className="text-xs text-rose-300">
+                  Could not load built-in exclude defaults from the API.
+                </p>
+              ) : !defaultExcludes ? (
+                <p className="text-xs text-zinc-500">Loading built-in default excludes…</p>
+              ) : (
+                <>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-zinc-200">Linux defaults</span>
+                      <Badge variant="default" className="text-[10px] px-1.5 py-0">
+                        {defaultExcludes.linux.length}
+                      </Badge>
+                    </div>
+                    <pre
+                      className="max-h-40 overflow-y-auto rounded bg-zinc-900/80 border border-zinc-800/80 p-2 font-mono text-[11px] text-zinc-300 whitespace-pre-wrap break-all"
+                      data-testid="builtin-sbom-excludes-linux"
+                    >
+                      {defaultExcludes.linux.join('\n')}
+                    </pre>
+                    <p className="text-[11px] text-zinc-500">{defaultExcludes.dynamicMountsNote}</p>
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-zinc-200">Windows defaults</span>
+                      <Badge variant="default" className="text-[10px] px-1.5 py-0">
+                        {defaultExcludes.windows.length}
+                      </Badge>
+                    </div>
+                    <pre
+                      className="max-h-40 overflow-y-auto rounded bg-zinc-900/80 border border-zinc-800/80 p-2 font-mono text-[11px] text-zinc-300 whitespace-pre-wrap break-all"
+                      data-testid="builtin-sbom-excludes-windows"
+                    >
+                      {defaultExcludes.windows.join('\n')}
+                    </pre>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       <div className="flex items-center gap-3 pt-2 border-t border-zinc-800">

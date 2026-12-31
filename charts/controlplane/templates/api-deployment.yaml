@@ -173,8 +173,13 @@ spec:
           emptyDir:
             sizeLimit: 512Mi
         - name: agent-dist
+          {{- if and .Values.api.agentDist .Values.api.agentDist.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.api.agentDist.existingClaim }}
+          {{- else }}
           emptyDir:
-            sizeLimit: 256Mi
+            sizeLimit: {{ if and .Values.api.agentDist .Values.api.agentDist.sizeLimit }}{{ .Values.api.agentDist.sizeLimit }}{{ else }}256Mi{{ end }}
+          {{- end }}
         {{- if and .Values.securityAudit .Values.securityAudit.trivyCache .Values.securityAudit.trivyCache.enabled }}
         - name: trivy-cache
           {{- if .Values.securityAudit.trivyCache.existingClaim }}

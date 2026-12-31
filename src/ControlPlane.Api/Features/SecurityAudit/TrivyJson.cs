@@ -27,6 +27,11 @@ internal static class TrivyJson
         return null;
     }
 
+    internal static bool IsCvssMetricName(string name) =>
+        name.Equals("V3Score", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("V40Score", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("score", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>
     /// Extracts a numeric CVSS base score (0.0-10.0) from a Trivy vulnerability entry.
     /// Prefers the NVD source score; otherwise returns the highest score across all
@@ -50,9 +55,7 @@ internal static class TrivyJson
 
                 foreach (var metric in source.Value.EnumerateObject())
                 {
-                    if (!metric.Name.Equals("V3Score", StringComparison.OrdinalIgnoreCase) &&
-                        !metric.Name.Equals("V40Score", StringComparison.OrdinalIgnoreCase) &&
-                        !metric.Name.Equals("score", StringComparison.OrdinalIgnoreCase))
+                    if (!IsCvssMetricName(metric.Name))
                     {
                         continue;
                     }

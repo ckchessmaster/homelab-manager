@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -80,6 +81,7 @@ func TestSelectExcludesAndSource(t *testing.T) {
 		"./data/containerd/**",
 		"./data/docker/**",
 		"./data/longhorn/**",
+		"./data/replicas/**",
 		"./var/lib/longhorn/**",
 		"**/kubelet/pods/**",
 		"**/kubelet/plugins/**",
@@ -111,9 +113,14 @@ func TestSelectExcludesAndSource(t *testing.T) {
 		"./Users/All Users/**",
 		"./Users/Default User/**",
 		"./Program Files/WindowsApps/**",
-		// AgentMesh workspaces (restricted ACLs + large session clones) and
+		// AgentMesh (restricted ACLs + large session clones/runner/tools) and
 		// bulk non-software workstation directories.
-		"./AgentMesh/workspaces/**",
+		"./AgentMesh/**",
+		"./GitLab-Runner/**",
+		"./OneDriveTemp/**",
+		"**/OneDrive/**",
+		"./$Windows.~WS/**",
+		"./SQL2022/**",
 		"./XboxGames/**",
 		"./SWSetup/**",
 		"./ProgramData/Docker/**",
@@ -473,7 +480,7 @@ func TestScanToTempFileDrainsLargeStderr(t *testing.T) {
 
 	c := &Collector{Timeout: 30 * time.Second, SyftPath: exe}
 	tmpPath, _, _, stderrText, err := c.scanToTempFile(
-		context.Background(), exe, "dir:/", nil, 1024*1024)
+		context.Background(), exe, "dir:/", nil, 1024*1024, nil)
 	if err != nil {
 		t.Fatalf("scanToTempFile deadlocked or failed on chatty stderr: %v", err)
 	}
@@ -1168,5 +1175,77 @@ func TestCollectAndUploadCancelReturnsContextCanceled(t *testing.T) {
 	after := sbomTempFileSnapshot(t)
 	if len(after) != len(before) {
 		t.Errorf("temp file leak: before=%v after=%v", before, after)
+	}
+}
+
+func TestFormatDynamicExcludesHeader(t *testing.T) {
+	if got := formatDynamicExcludesHeader(nil, 100); got != "" {
+		t.Errorf("expected empty header for nil slice, got %q", got)
+	}
+
+	got := formatDynamicExcludesHeader([]string{"./mnt/a/**", "./data/pvc\n/**", "./ok/**", "bad,val"}, 25)
+	if got != "./mnt/a/**,./ok/**" {
+		t.Errorf("unexpected header value: %q", got)
+	}
+
+	// Never truncates mid-pattern when the next entry exceeds maxBytes.
+	capped := formatDynamicExcludesHeader([]string{"./short/**", "./very-long-pattern/**"}, 12)
+	if capped != "./short/**" {
+		t.Errorf("expected clean entry boundary cap, got %q", capped)
+	}
+}
+
+func TestScanToTempFile_DisablesFileMetadataAndEmitsProgress(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test requires POSIX sh")
+	}
+
+	origInterval := scanProgressInterval
+	scanProgressInterval = 30 * time.Millisecond
+	t.Cleanup(func() { scanProgressInterval = origInterval })
+
+	envCapture := filepath.Join(t.TempDir(), "metadata-env.txt")
+	script := "#!/bin/sh\n" +
+		"printf '%s' \"$SYFT_FILE_METADATA_SELECTION\" > '" + envCapture + "'\n" +
+		"sleep 0.12\n" +
+		"printf '%s' '{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.6\",\"components\":[]}'\n"
+	dir := t.TempDir()
+	syftPath := filepath.Join(dir, "fake-syft-meta")
+	if err := os.WriteFile(syftPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("failed to write fake syft: %v", err)
+	}
+
+	var mu sync.Mutex
+	var lines []string
+	c := &Collector{Timeout: 10 * time.Second, SyftPath: syftPath}
+	tmpPath, _, _, _, err := c.scanToTempFile(context.Background(), syftPath, "dir:/", nil, 1024*1024, func(stream, line string) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, stream+": "+line)
+	})
+	if err != nil {
+		t.Fatalf("scanToTempFile failed: %v", err)
+	}
+	_ = os.Remove(tmpPath)
+
+	gotEnv, err := os.ReadFile(envCapture)
+	if err != nil {
+		t.Fatalf("failed to read captured env: %v", err)
+	}
+	if string(gotEnv) != "none" {
+		t.Errorf("expected SYFT_FILE_METADATA_SELECTION=none, got %q", string(gotEnv))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	sawProgress := false
+	for _, l := range lines {
+		if strings.Contains(l, "Scan still running") {
+			sawProgress = true
+			break
+		}
+	}
+	if !sawProgress {
+		t.Errorf("expected periodic progress frame, got: %v", lines)
 	}
 }

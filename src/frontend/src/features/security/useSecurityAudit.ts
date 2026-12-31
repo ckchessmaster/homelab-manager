@@ -13,6 +13,7 @@ import {
   updateSuppressionRule,
   deleteSuppressionRule,
   fetchHostSboms,
+  fetchSbomDefaultExcludes,
   collectHostSbom,
   collectAllHostSboms,
   cancelHostSbom,
@@ -38,6 +39,16 @@ export const SECURITY_SUMMARY_QUERY_KEY = [...SECURITY_QUERY_KEY, 'summary']
 export const SECURITY_SCANS_QUERY_KEY = [...SECURITY_QUERY_KEY, 'scans']
 export const SECURITY_SUPPRESSION_RULES_QUERY_KEY = [...SECURITY_QUERY_KEY, 'suppression-rules']
 export const SECURITY_SBOMS_QUERY_KEY = [...SECURITY_QUERY_KEY, 'sboms']
+export const SECURITY_SBOM_DEFAULTS_QUERY_KEY = [...SECURITY_QUERY_KEY, 'sbom-defaults']
+
+export function useSbomDefaultExcludes() {
+  return useQuery({
+    queryKey: SECURITY_SBOM_DEFAULTS_QUERY_KEY,
+    queryFn: fetchSbomDefaultExcludes,
+    staleTime: 10 * 60_000,
+    retry: false,
+  })
+}
 
 export function useSecuritySummary(options?: {
   refetchInterval?: number | false | ((data: SecuritySummaryDto | undefined) => number | false)

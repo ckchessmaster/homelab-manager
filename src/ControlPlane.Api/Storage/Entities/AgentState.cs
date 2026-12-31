@@ -85,4 +85,10 @@ public class AgentState
     /// (null when the last attempt succeeded or was never made).
     /// </summary>
     public string? LastSbomCollectError { get; set; }
+
+    /// <summary>
+    /// Dynamic mount excludes (/proc/mounts) reported by the agent on its last
+    /// successful SBOM upload (JSON string array; null when none reported).
+    /// </summary>
+    public string? LastSbomDynamicExcludesJson { get; set; }
 }

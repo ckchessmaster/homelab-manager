@@ -178,6 +178,12 @@ test.describe('Security Audit View (desktop)', () => {
     const textarea = dialog.getByTestId('host-sbom-excludes-textarea')
     await expect(textarea).toHaveValue('./data/custom/**')
 
+    // Expand inherited read-only defaults & dynamic mounts.
+    await dialog.getByTestId('toggle-host-inherited-excludes').click()
+    await expect(dialog.getByTestId('host-inherited-excludes-panel')).toContainText('./data/replicas/**')
+    await expect(dialog.getByTestId('host-inherited-excludes-panel')).toContainText('./data/kubelet/plugins/csi/**')
+    await expect(dialog.getByTestId('host-inherited-excludes-panel')).toContainText('./data/global/**')
+
     await textarea.fill('./data/custom/**\n./sessions/**')
     await dialog.getByTestId('save-host-sbom-excludes').click()
 
@@ -240,5 +246,13 @@ test.describe('Security audit settings (desktop)', () => {
     await expect(page.getByTestId('security-settings-notice')).toContainText(
       'Invalid SBOM exclude pattern(s)'
     )
+  })
+
+  test('expands built-in Linux and Windows default SBOM excludes', async ({ page }) => {
+    await page.getByTestId('toggle-builtin-sbom-excludes').click()
+    const panel = page.getByTestId('builtin-sbom-excludes-panel')
+    await expect(panel).toBeVisible()
+    await expect(panel.getByTestId('builtin-sbom-excludes-linux')).toContainText('./data/replicas/**')
+    await expect(panel.getByTestId('builtin-sbom-excludes-windows')).toContainText('./AgentMesh/**')
   })
 })

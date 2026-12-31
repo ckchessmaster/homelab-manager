@@ -20,10 +20,10 @@ api:
   resources:
     limits:
       cpu: 1000m
-      memory: 1Gi
+      memory: 2Gi
     requests:
       cpu: 100m
-      memory: 128Mi
+      memory: 256Mi
 
   # Runtime identity: UID/GID 10001 (> 10000) matches the dedicated
   # `controlplane` user in docker/api/Dockerfile and satisfies the
@@ -85,6 +85,14 @@ api:
   pdb:
     enabled: true
     minAvailable: 1
+
+  # Storage for downloaded agent binaries (/app/agent-dist).
+  # Defaults to emptyDir (lazy per-pod sync in GET /api/v1/agents/binaries/{arch}
+  # eliminates 2-replica 404s); set existingClaim to an RWX PVC to share across
+  # replicas and survive pod restarts without re-downloading.
+  agentDist:
+    existingClaim: ""
+    sizeLimit: 256Mi
 
 frontend:
   replicaCount: 1
