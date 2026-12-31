@@ -1050,6 +1050,38 @@ public class SyftProvisioningTests
             HeartbeatInterval = interval ?? TimeSpan.FromMilliseconds(25)
         };
 
+    /// <summary>
+    /// Polls (bounded window) until the host's LastSbomCollectAttemptAt stamp
+    /// advances beyond <paramref name="baseline"/>; returns the first advanced
+    /// stamp observed, or null when it never advanced within the timeout.
+    ///
+    /// Bounded polling instead of a fixed sleep: under full-suite CI load the
+    /// thread pool and SQLite fsync latency can starve the fixture's 25ms
+    /// heartbeat ticks for hundreds of milliseconds, which made fixed-window
+    /// assertions flaky — while a host whose heartbeat NEVER advances still
+    /// fails, preserving the PR #36 regression assertion.
+    /// </summary>
+    private static async Task<DateTimeOffset?> WaitForStampAdvanceAsync(
+        DispatcherFixture fixture,
+        Guid hostId,
+        DateTimeOffset baseline,
+        int timeoutMs = 5_000)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTime.UtcNow < deadline)
+        {
+            var stamp = await fixture.ReadAttemptAtForAsync(hostId);
+            if (stamp is not null && stamp > baseline)
+            {
+                return stamp;
+            }
+
+            await Task.Delay(50);
+        }
+
+        return null;
+    }
+
     [Fact]
     public async Task Dispatcher_RunningHost_HeartbeatsAttemptAt_WhileCommandRuns()
     {
@@ -1074,11 +1106,11 @@ public class SyftProvisioningTests
         Assert.NotNull(first);
         Assert.Equal(SbomCollectStatuses.Collecting, await fixture.ReadStatusForAsync(fixture.HostId));
 
-        // Several heartbeat ticks elapse while the command is still gated.
-        await Task.Delay(400);
-        var second = await fixture.ReadAttemptAtForAsync(fixture.HostId);
-        Assert.NotNull(second);
-        Assert.True(second > first,
+        // Heartbeat ticks keep advancing the stamp while the command is still
+        // gated (bounded polling — see WaitForStampAdvanceAsync).
+        var advanced = await WaitForStampAdvanceAsync(fixture, fixture.HostId, first.Value);
+        Assert.NotNull(advanced);
+        Assert.True(advanced > first,
             "Expected the heartbeat to advance LastSbomCollectAttemptAt while the command runs.");
         Assert.Equal(SbomCollectStatuses.Collecting, await fixture.ReadStatusForAsync(fixture.HostId));
 
@@ -1124,9 +1156,11 @@ public class SyftProvisioningTests
         var queued = fixture.HostIds.Where(id => !started.Contains(id)).ToList();
         Assert.Equal(fixture.HostIds.Count - SbomCollectionDispatcher.MaxConcurrentCollections, queued.Count);
 
-        // Record the queued hosts' stamps, let several heartbeat ticks elapse,
-        // and confirm every queued host's stamp ADVANCED while it stays 'Collecting'
-        // — i.e. the reaper's age check can never catch it.
+        // Record the queued hosts' stamps, then (bounded) confirm every queued
+        // host's stamp ADVANCES while it stays 'Collecting' — i.e. the reaper's
+        // age check can never catch it. Bounded polling instead of a fixed sleep:
+        // under full-suite CI load the 25ms ticks can be starved for hundreds of
+        // ms, but a host whose heartbeat NEVER advances still fails.
         var before = new Dictionary<Guid, DateTimeOffset>();
         foreach (var id in queued)
         {
@@ -1135,14 +1169,29 @@ public class SyftProvisioningTests
             before[id] = stamp!.Value;
         }
 
-        await Task.Delay(400);
+        var advanced = new Dictionary<Guid, DateTimeOffset>();
+        var heartbeatDeadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < heartbeatDeadline && advanced.Count < queued.Count)
+        {
+            foreach (var id in queued.Where(id => !advanced.ContainsKey(id)).ToList())
+            {
+                var stamp = await fixture.ReadAttemptAtForAsync(id);
+                if (stamp is not null && stamp > before[id])
+                {
+                    advanced[id] = stamp.Value;
+                }
+            }
+
+            if (advanced.Count < queued.Count)
+            {
+                await Task.Delay(50);
+            }
+        }
 
         foreach (var id in queued)
         {
-            var after = await fixture.ReadAttemptAtForAsync(id);
-            Assert.NotNull(after);
-            Assert.True(after > before[id],
-                $"Queued host {id} heartbeat did not advance LastSbomCollectAttemptAt.");
+            Assert.True(advanced.ContainsKey(id),
+                $"Queued host {id} heartbeat did not advance LastSbomCollectAttemptAt within 5s.");
         }
 
         statuses = await fixture.ReadAllStatusesAsync();
