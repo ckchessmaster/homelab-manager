@@ -96,6 +96,12 @@ export function HostDetailsModal({
 
   if (!host) return null
 
+  // A null rearm count means Windows CIM never reported one; that is NOT the same
+  // as a verified 0 (exhausted). Only a verified 0 disables the rearm action.
+  const licenseRearms = host.windowsLicense?.rearmsRemaining ?? null
+  const rearmsKnown = typeof licenseRearms === 'number'
+  const rearmsExhausted = rearmsKnown && (licenseRearms as number) <= 0
+
   const linkedBmcInstance = Array.isArray(idracInstances)
     ? idracInstances.find(
         (inst) =>
@@ -303,7 +309,7 @@ export function HostDetailsModal({
                         variant="outline"
                         size="sm"
                         onClick={() => setRearmModalOpen(true)}
-                        disabled={host.windowsLicense.rearmsRemaining <= 0}
+                        disabled={rearmsExhausted}
                         className="text-xs h-7 gap-1 border-sky-800/60 bg-sky-950/30 text-sky-300 hover:bg-sky-900/50 hover:text-white cursor-pointer"
                       >
                         <KeyRound className="h-3 w-3" />
@@ -332,9 +338,11 @@ export function HostDetailsModal({
                       </div>
 
                       <div className={`p-2.5 rounded-lg border ${
-                        host.windowsLicense.rearmsRemaining <= 0
+                        rearmsExhausted
                           ? 'bg-rose-950/30 border-rose-800/50 text-rose-300'
-                          : host.windowsLicense.rearmsRemaining === 1
+                          : !rearmsKnown
+                          ? 'bg-amber-950/30 border-amber-800/50 text-amber-300'
+                          : licenseRearms === 1
                           ? 'bg-amber-950/30 border-amber-800/50 text-amber-300'
                           : 'bg-zinc-900/60 border-zinc-800/60 text-zinc-200'
                       }`}>
@@ -343,10 +351,14 @@ export function HostDetailsModal({
                           Rearms Left
                         </span>
                         <p className="font-bold text-sm mt-1">
-                          {host.windowsLicense.rearmsRemaining} / 6
+                          {rearmsKnown ? `${licenseRearms} / 6` : 'Unknown'}
                         </p>
-                        <p className="text-[10px] text-zinc-400 mt-0.5">
-                          {host.windowsLicense.rearmsRemaining <= 0 ? 'Exhausted' : `${host.windowsLicense.rearmsRemaining - 1} left after next`}
+                        <p className="text-[10px] text-zinc-400 mt-0.5 truncate">
+                          {rearmsExhausted
+                            ? 'Exhausted'
+                            : !rearmsKnown
+                            ? (host.windowsLicense.error ? `CIM warning: ${host.windowsLicense.error}` : 'CIM warning: count unavailable')
+                            : `${(licenseRearms as number) - 1} left after next`}
                         </p>
                       </div>
 
@@ -364,7 +376,7 @@ export function HostDetailsModal({
                       </div>
                     </div>
 
-                    {host.windowsLicense.rearmsRemaining <= 0 && (
+                    {rearmsExhausted && (
                       <div className="p-2.5 rounded-lg bg-rose-950/40 border border-rose-800/50 text-xs text-rose-300 flex items-start gap-2">
                         <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
                         <div>

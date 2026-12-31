@@ -58,8 +58,31 @@ public class SecurityAuditOptions
     /// <summary>
     /// Maximum age in minutes before a 'Running' SecurityScanRun is considered stale/orphaned
     /// (e.g. after an unexpected pod restart) and automatically marked 'Failed'.
+    /// This is the hard wall-clock ceiling for an ACTIVE scan, not the dead-pod
+    /// recovery latency: recovery is bounded by <see cref="ScanLeaseTtlMinutes"/>
+    /// because a live scan renews its lease every
+    /// <see cref="ScanLeaseHeartbeatSeconds"/>.
     /// </summary>
     public int StaleRunTimeoutMinutes { get; set; } = 30;
+
+    /// <summary>
+    /// Lifetime (minutes) of the <c>SECURITY_AUDIT_SCAN_LOCK</c> cluster lease.
+    /// An active scan renews it every <see cref="ScanLeaseHeartbeatSeconds"/>, so a
+    /// pod that is evicted or SIGKILLed stops renewing and the lease expires within
+    /// this window — letting the next worker tick / manual scan reap the orphaned
+    /// 'Running' run instead of waiting out <see cref="StaleRunTimeoutMinutes"/>.
+    /// Clamped in code to a minimum of 2 minutes.
+    /// </summary>
+    public int ScanLeaseTtlMinutes { get; set; } = 5;
+
+    /// <summary>
+    /// Interval (seconds) between lease renewals performed by the background
+    /// heartbeat inside <c>RunScanCoreAsync</c>. Must be well under
+    /// <see cref="ScanLeaseTtlMinutes"/> so a single missed renewal cannot expire
+    /// the lease; clamped in code to at least 15 seconds and to less than half the
+    /// lease TTL.
+    /// </summary>
+    public int ScanLeaseHeartbeatSeconds { get; set; } = 60;
 
     // ------------------------------------------------------------------
     // Trivy Security Scanning Enhancements

@@ -20,7 +20,8 @@ public class WindowsLicenseRearmWorkflowState
     public string Status { get; set; } = "Pending";
     public string? ActiveStep { get; set; }
     public List<string> CompletedSteps { get; set; } = new();
-    public int RearmsRemaining { get; set; }
+    /// <summary>Null when the rearm count could not be verified from Windows CIM.</summary>
+    public int? RearmsRemaining { get; set; }
     public int DaysRemaining { get; set; }
     public bool RebootRequested { get; set; }
     public string? FailureReason { get; set; }

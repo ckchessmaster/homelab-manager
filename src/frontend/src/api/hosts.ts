@@ -604,7 +604,13 @@ export interface WindowsLicenseSummary {
   daysRemaining: number
   hoursRemaining: number
   expirationDate?: string | null
-  rearmsRemaining: number
+  /**
+   * Null when Windows CIM did not report a rearm count (property null, or the
+   * SoftwareLicensingService query failed). Distinct from a verified 0, which
+   * means the evaluation rearm budget is exhausted.
+   */
+  rearmsRemaining: number | null
+  error?: string | null
   partialProductKey?: string | null
   isExpiringSoon: boolean
   isCritical: boolean

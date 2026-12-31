@@ -105,7 +105,7 @@ describe('HostStatusBadge Primitives', () => {
       isExpiringSoon: true,
     }
     rerender(<WindowsLicenseBadge license={warningLicense} />)
-    expect(screen.getByText(/License Expiring \(10d, 2 rearms\)/i)).toBeInTheDocument()
+    expect(screen.getByText(/License Expiring \(10d, 2 rearms left\)/i)).toBeInTheDocument()
 
     const criticalLicense: WindowsLicenseSummary = {
       ...healthyLicense,
@@ -116,7 +116,7 @@ describe('HostStatusBadge Primitives', () => {
       isCritical: true,
     }
     rerender(<WindowsLicenseBadge license={criticalLicense} />)
-    expect(screen.getByText(/License Expiring \(2d, 1 rearms\)/i)).toBeInTheDocument()
+    expect(screen.getByText(/License Expiring \(2d, 1 rearms left\)/i)).toBeInTheDocument()
 
     const expiredLicense: WindowsLicenseSummary = {
       ...healthyLicense,
@@ -131,5 +131,97 @@ describe('HostStatusBadge Primitives', () => {
 
     rerender(<WindowsLicenseBadge license={null} />)
     expect(screen.queryByText(/rearm/i)).not.toBeInTheDocument()
+  })
+
+  const evalBase: WindowsLicenseSummary = {
+    isEvaluation: true,
+    edition: 'Windows Server 2022 Standard Evaluation',
+    licenseStatus: 'OOBGrace',
+    gracePeriodMinutes: 146880,
+    daysRemaining: 102,
+    hoursRemaining: 2448,
+    expirationDate: new Date(Date.now() + 102 * 86400000).toISOString(),
+    rearmsRemaining: 0,
+    isExpiringSoon: false,
+    isCritical: false,
+    collectedAt: new Date().toISOString(),
+  }
+
+  // The WIN-TITA-SERVER false alarm: a verified 0 rearms 102 days from expiry is
+  // NOT critical. Only 0 rearms near expiry burns the remaining grace period.
+  it('renders a neutral badge for an eval host far from expiry with verified 0 rearms', () => {
+    render(<WindowsLicenseBadge license={evalBase} />)
+    expect(screen.getByText(/102d eval \(0 rearms left\)/i)).toBeInTheDocument()
+    expect(screen.queryByText(/License Expiring/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/License Expired/i)).not.toBeInTheDocument()
+  })
+
+  it('renders a critical badge for an eval host near expiry with verified 0 rearms', () => {
+    render(<WindowsLicenseBadge license={{ ...evalBase, daysRemaining: 10, hoursRemaining: 240 }} />)
+    expect(screen.getByText(/License Expiring \(10d, 0 rearms left\)/i)).toBeInTheDocument()
+  })
+
+  it('renders an unknown-rearms badge and surfaces the CIM error in the tooltip', () => {
+    render(
+      <WindowsLicenseBadge
+        license={{ ...evalBase, rearmsRemaining: null, error: 'SoftwareLicensingService query failed: Access is denied.' }}
+      />
+    )
+    expect(screen.getByText(/102d eval \(rearms unknown\)/i)).toBeInTheDocument()
+
+    const badge = screen.getByText(/rearms unknown/i).closest('span[title]')
+    expect(badge).not.toBeNull()
+    expect(badge!.getAttribute('title')).toContain('SoftwareLicensingService')
+  })
+
+  it('renders nothing for a non-evaluation host with 0 rearms', () => {
+    render(
+      <WindowsLicenseBadge
+        license={{ ...evalBase, isEvaluation: false, licenseStatus: 'Licensed', rearmsRemaining: 0 }}
+      />
+    )
+    expect(screen.queryByText(/rearm/i)).not.toBeInTheDocument()
+  })
+
+  // An evaluation license whose grace period has fully run out (gracePeriodMinutes 0,
+  // daysRemaining 0) is EXPIRED. Gating the alert purely on gracePeriodMinutes > 0 used
+  // to render a dead eval license as a neutral badge.
+  it('renders a critical badge for an expired evaluation license with zero grace minutes', () => {
+    render(
+      <WindowsLicenseBadge
+        license={{
+          ...evalBase,
+          gracePeriodMinutes: 0,
+          daysRemaining: 0,
+          hoursRemaining: 0,
+          expirationDate: null,
+          rearmsRemaining: 3,
+          isExpiringSoon: false,
+          isCritical: false,
+        }}
+      />
+    )
+    expect(screen.getByText(/License Expired/i)).toBeInTheDocument()
+  })
+
+  // The same zero-grace shape on a permanent license stays neutral.
+  it('stays neutral for a non-evaluation host with zero grace minutes', () => {
+    render(
+      <WindowsLicenseBadge
+        license={{
+          ...evalBase,
+          isEvaluation: false,
+          licenseStatus: 'Licensed',
+          gracePeriodMinutes: 0,
+          daysRemaining: 0,
+          hoursRemaining: 0,
+          expirationDate: null,
+          rearmsRemaining: 0,
+          isExpiringSoon: false,
+          isCritical: false,
+        }}
+      />
+    )
+    expect(screen.queryByText(/License Expired/i)).not.toBeInTheDocument()
   })
 })

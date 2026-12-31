@@ -42,8 +42,13 @@ export function RearmLicenseModal({
   if (!open || !host) return null
 
   const license = host.windowsLicense
-  const rearmsRemaining = license?.rearmsRemaining ?? 0
-  const canRearm = rearmsRemaining > 0
+  // A null rearm count means CIM never reported one — unknown, NOT exhausted.
+  // Only a verified 0 hard-blocks the rearm; an unknown count stays attemptable
+  // (Windows itself rejects the rearm if the limit really is reached).
+  const rearmsKnown = typeof license?.rearmsRemaining === 'number'
+  const rearmsRemaining = license?.rearmsRemaining ?? null
+  const isExhausted = rearmsKnown && (rearmsRemaining as number) <= 0
+  const canRearm = !isExhausted
 
   const handleRearm = async () => {
     if (!canRearm) return
@@ -115,8 +120,26 @@ export function RearmLicenseModal({
           </div>
         )}
 
+        {/* Unknown Rearm Count Warning (attempt still allowed) */}
+        {!rearmsKnown && (
+          <div className="p-3.5 bg-amber-950/50 border border-amber-700/60 rounded-xl text-xs space-y-1.5">
+            <div className="flex items-center gap-2 text-amber-300 font-semibold">
+              <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+              <span>Rearm Count Unverified</span>
+            </div>
+            <p className="text-amber-200/90 leading-relaxed text-[11px]">
+              Remaining rearms count could not be verified from Windows CIM. You may still attempt a rearm; Windows will reject it if the limit is already reached.
+            </p>
+            {license?.error && (
+              <p className="text-[11px] text-amber-300/80 font-mono break-words">
+                CIM detail: {license.error}
+              </p>
+            )}
+          </div>
+        )}
+
         {/* 0 Rearms Exhausted Warning */}
-        {!canRearm && (
+        {isExhausted && (
           <div className="p-3.5 bg-rose-950/60 border border-rose-700/60 rounded-xl text-xs space-y-2">
             <div className="flex items-center gap-2 text-rose-300 font-semibold">
               <AlertOctagon className="h-4 w-4 text-rose-400 shrink-0" />
@@ -160,10 +183,14 @@ export function RearmLicenseModal({
                 Rearms Remaining
               </span>
               <p className="font-semibold text-zinc-100 mt-1">
-                {rearmsRemaining} {rearmsRemaining === 1 ? 'rearm' : 'rearms'} left
+                {rearmsKnown
+                  ? `${rearmsRemaining} ${rearmsRemaining === 1 ? 'rearm' : 'rearms'} left`
+                  : 'Unknown'}
               </p>
               <p className="text-[10px] text-zinc-500 mt-0.5">
-                {canRearm ? `Projected: ${rearmsRemaining - 1} left after rearm` : 'Limit reached'}
+                {rearmsKnown
+                  ? (isExhausted ? 'Limit reached' : `Projected: ${(rearmsRemaining as number) - 1} left after rearm`)
+                  : 'Verify via slmgr.vbs /dlv if rearm fails'}
               </p>
             </div>
           </div>

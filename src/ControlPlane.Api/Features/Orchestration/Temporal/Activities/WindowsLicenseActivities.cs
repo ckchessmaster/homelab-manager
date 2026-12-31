@@ -58,10 +58,12 @@ public class WindowsLicenseActivities : IWindowsLicenseActivities
         {
             var msg = $"Agent for Windows host '{host.Hostname}' is currently offline.";
             await _logEmitter.EmitLogAsync(input.JobId, "stderr", $"[PREFLIGHT] [ERROR] {msg}");
-            return new WindowsLicensePreflightResult(false, 0, "", msg);
+            return new WindowsLicensePreflightResult(false, null, "", msg);
         }
 
-        int rearms = 1;
+        // Null = the agent never reported a count (CIM null / query failure), which is
+        // NOT the same as a verified 0. Only a verified 0 hard-blocks the rearm.
+        int? rearms = null;
         string edition = "Windows Server";
         if (!string.IsNullOrWhiteSpace(host.WindowsLicenseJson))
         {
@@ -82,14 +84,21 @@ public class WindowsLicenseActivities : IWindowsLicenseActivities
             }
         }
 
-        if (rearms <= 0)
+        if (rearms.HasValue && rearms.Value <= 0)
         {
             var msg = $"Windows Server license on {host.Hostname} has 0 rearms remaining. System cannot be rearmed.";
             await _logEmitter.EmitLogAsync(input.JobId, "stderr", $"[PREFLIGHT] [ERROR] {msg}");
-            return new WindowsLicensePreflightResult(false, 0, edition, msg);
+            return new WindowsLicensePreflightResult(false, rearms, edition, msg);
         }
 
-        await _logEmitter.EmitLogAsync(input.JobId, "stdout", $"[PREFLIGHT] Verified: Agent is online. Edition: '{edition}'. Remaining rearms: {rearms}.");
+        if (!rearms.HasValue)
+        {
+            await _logEmitter.EmitLogAsync(input.JobId, "stdout",
+                "[PREFLIGHT] [WARN] Rearms remaining count is unknown (CIM did not report a value); proceeding with rearm attempt.");
+        }
+
+        var rearmsLabel = rearms.HasValue ? rearms.Value.ToString() : "unknown";
+        await _logEmitter.EmitLogAsync(input.JobId, "stdout", $"[PREFLIGHT] Verified: Agent is online. Edition: '{edition}'. Remaining rearms: {rearmsLabel}.");
         return new WindowsLicensePreflightResult(true, rearms, edition, "Preflight check passed.");
     }
 
@@ -157,7 +166,7 @@ public class WindowsLicenseActivities : IWindowsLicenseActivities
                         CaseInsensitiveJsonOptions);
                     if (lic != null)
                     {
-                        oldRearms = lic.RearmsRemaining;
+                        oldRearms = lic.RearmsRemaining ?? oldRearms;
                         edition = lic.Edition;
                         key = lic.PartialProductKey ?? "ABCDE";
                     }
@@ -181,7 +190,7 @@ public class WindowsLicenseActivities : IWindowsLicenseActivities
                 RearmsRemaining: newRearms,
                 PartialProductKey: key,
                 IsExpiringSoon: false,
-                IsCritical: newRearms == 0,
+                IsCritical: newRearms == 0 && newDays <= 14,
                 CollectedAt: DateTimeOffset.UtcNow.ToString("o")
             );
 
