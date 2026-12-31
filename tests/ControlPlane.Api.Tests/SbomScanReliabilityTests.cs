@@ -378,6 +378,95 @@ public class SbomScanReliabilityTests
         Assert.Empty(await db.ClusterLeases.ToListAsync());
     }
 
+    // CI regression guard (PR #41): a 'Running' row with NO lease row is not proof the
+    // owner is dead. StartScanAsync calls this reaper before its alreadyRunning check,
+    // so reaping lease-less runs lets a second concurrent scan silently begin while the
+    // first is still in flight.
+    [Fact]
+    public async Task ReapStaleRunningScansAsync_DoesNotReapAFreshLeaselessRun()
+    {
+        var (db, service) = await CreateLeaseHarnessAsync();
+
+        var now = DateTimeOffset.UtcNow;
+        var run = new SecurityScanRun
+        {
+            Id = Guid.NewGuid(),
+            StartedAt = now.AddMinutes(-1), // fresh: well inside the wall-clock ceiling
+            Status = "Running",
+            TriggeredBy = "Scheduled",
+            Scope = "all",
+        };
+        db.SecurityScanRuns.Add(run);
+        await db.SaveChangesAsync(); // deliberately NO ClusterLeases row
+
+        var reaped = await service.ReapStaleRunningScansAsync(db, now, recoverOrphanedOnStartup: false);
+
+        Assert.Equal(0, reaped);
+        var updated = await db.SecurityScanRuns.AsNoTracking().FirstAsync(r => r.Id == run.Id);
+        Assert.Equal("Running", updated.Status);
+    }
+
+    // Startup orphan recovery keeps its historical wording: an operator reading
+    // 'process restart' knows what happened, and the lease-expiry message stays
+    // reserved for the every-tick dead-pod path where it is the sharper diagnosis.
+    [Fact]
+    public async Task ReapStaleRunningScansAsync_StartupRecovery_KeepsProcessRestartMessage()
+    {
+        var (db, service) = await CreateLeaseHarnessAsync();
+
+        var now = DateTimeOffset.UtcNow;
+        var run = new SecurityScanRun
+        {
+            Id = Guid.NewGuid(),
+            StartedAt = now.AddMinutes(-2),
+            Status = "Running",
+            TriggeredBy = "Scheduled",
+            Scope = "all",
+        };
+        db.SecurityScanRuns.Add(run);
+        await db.SaveChangesAsync(); // no lease row: the prior process on this pod died
+
+        var reaped = await service.ReapStaleRunningScansAsync(db, now, recoverOrphanedOnStartup: true);
+
+        Assert.Equal(1, reaped);
+        var updated = await db.SecurityScanRuns.AsNoTracking().FirstAsync(r => r.Id == run.Id);
+        Assert.Equal("Failed", updated.Status);
+        Assert.Contains("restart", updated.Error, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Startup recovery outranks the lease-expiry diagnosis: when both apply, the run
+    // really was orphaned by a process restart, so the historical message wins.
+    [Fact]
+    public async Task ReapStaleRunningScansAsync_StartupRecovery_OuteranksLeaseExpiryMessage()
+    {
+        var (db, service) = await CreateLeaseHarnessAsync();
+
+        var now = DateTimeOffset.UtcNow;
+        var run = new SecurityScanRun
+        {
+            Id = Guid.NewGuid(),
+            StartedAt = now.AddMinutes(-2),
+            Status = "Running",
+            TriggeredBy = "Scheduled",
+            Scope = "all",
+        };
+        db.SecurityScanRuns.Add(run);
+        db.ClusterLeases.Add(new ClusterLease
+        {
+            LeaseKey = SecurityAuditService.ScanLockLeaseKey,
+            HolderIdentifier = "dead-pod-1a2b:31:cafe",
+            AcquiredAt = now.AddMinutes(-20),
+            ExpiresAt = now.AddMinutes(-15), // lapsed well before this startup pass
+        });
+        await db.SaveChangesAsync();
+
+        var reaped = await service.ReapStaleRunningScansAsync(db, now, recoverOrphanedOnStartup: true);
+
+        Assert.Equal(1, reaped);
+        var updated = await db.SecurityScanRuns.AsNoTracking().FirstAsync(r => r.Id == run.Id);
+        Assert.Contains("restart", updated.Error, StringComparison.OrdinalIgnoreCase);
+    }
+
     [Fact]
     public async Task TryAcquireOrRenewScanLeaseAsync_OnSqlite_ClaimsExpiredLeaseAndRefusesALiveOne()
     {

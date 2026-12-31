@@ -870,7 +870,14 @@ public class SecurityAuditService : ISecurityAuditService
         // ScanLeaseTtlMinutes and any 'Running' row it left behind is reclaimed then.
         // Safe across replicas because a healthy sibling's active scan renews its lease
         // every ScanLeaseHeartbeatSeconds, so a live lease is never mistaken for dead.
-        var leaseExpired = lease is null || lease.ExpiresAt <= now;
+        //
+        // A MISSING lease row is deliberately NOT treated as expired. An evicted pod
+        // always leaves its (now lapsed) lease row behind, because StartScanAsync
+        // acquires the lease before the run starts; "no row" only means nothing ever
+        // recorded a lock. Reaping on that signal would let a sibling replica — or a
+        // second StartScanAsync call — kill a healthy in-flight scan and then start a
+        // concurrent one. Lease-less rows still converge via the wall-clock ceiling.
+        var leaseExpired = lease is not null && lease.ExpiresAt <= now;
 
         var reaped = 0;
         foreach (var run in runningRuns)
@@ -884,9 +891,13 @@ public class SecurityAuditService : ISecurityAuditService
             run.Status = "Failed";
             run.CompletedAt = now;
             run.DurationSeconds = Math.Max(0, (now - run.StartedAt).TotalSeconds);
+            // Startup orphan recovery keeps its historical 'process restart' wording.
+            // The lease-expiry message is reserved for the every-tick dead-pod path
+            // (scheduled worker tick / manual StartScan), where it is the sharper
+            // diagnosis: the lock lapsed rather than the process being restarted.
             run.Error = isStale
                 ? $"Scan timed out after {_options.StaleRunTimeoutMinutes} minutes without completing."
-                : leaseExpired
+                : leaseExpired && !canRecoverOrphans
                     ? "Scan lease expired (pod evicted or stopped heartbeating)."
                     : "Scan interrupted by process restart.";
             reaped++;
