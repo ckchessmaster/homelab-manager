@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Net.WebSockets;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
@@ -1043,6 +1044,273 @@ public class ChunkedSbomHostAuthTests : IDisposable
         Assert.True(AgentAuthenticationService.MatchesHostToken(stored, existing.Token));
         // A replacement hash exists alongside it (previous-hash retention).
         Assert.NotNull(stored.Agent.AgentTokenPreviousHash);
+    }
+
+    // -----------------------------------------------------------------
+    // Review round 5: MCP bricking guard + WS keyless revocation lockout
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public async Task McpTokenService_RefusesKeylessIssuance_HostKeepsGuidAuth()
+    {
+        // Review fix #1 (keyless brick): an MCP-wired token service
+        // (requireDeliverableRotation=false) must REFUSE issuance on a keyless
+        // host — setting AgentTokenHash would flip keyless off and 401 the
+        // host's GUID uploads with no delivery path for the replacement.
+        var host = await SeedHostAsync("mcp-keyless-refuse");
+
+        var mcpTokenService = new AgentTokenService(
+            _provider.GetRequiredService<IServiceScopeFactory>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentTokenService>.Instance,
+            requireDeliverableRotation: false);
+
+        await Assert.ThrowsAsync<UndeliverableTokenRotationException>(
+            () => mcpTokenService.IssueHostTokenAsync(host.Id, "AI Agent via MCP", revokeExisting: false));
+
+        // The host is UNCHANGED: no hash issued, keyless GUID auth still works.
+        using var db = CreateDb();
+        var stored = await db.Hosts.AsNoTracking().FirstAsync(h => h.Id == host.Id);
+        Assert.Null(stored.Agent.AgentTokenHash);
+        Assert.Null(stored.Agent.AgentTokenPreviousHash);
+
+        var keyless = CreateAuth(null);
+        var result = await keyless.AuthenticateUploadAsync(db, HttpContextWithBearer(host.Id.ToString()), stored, CancellationToken.None);
+        Assert.True(result.Authorized);
+        Assert.Equal(AgentAuthModes.HostGuidLegacy, result.AuthMode);
+    }
+
+    [Fact]
+    public async Task McpTokenService_RepeatedRetentionCalls_NeverEvictWorkingToken()
+    {
+        // Review fix #1 (retention cascade): even on a HostToken host, repeated
+        // MCP retention issuances must be refused — the second call would shift
+        // the first DISCARDED token's hash into AgentTokenPreviousHash and the
+        // third over the working one, permanently evicting it.
+        var host = await SeedHostAsync("mcp-cascade-refuse");
+
+        var deliverable = new AgentTokenService(
+            _provider.GetRequiredService<IServiceScopeFactory>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentTokenService>.Instance,
+            requireDeliverableRotation: true);
+        var working = await deliverable.IssueHostTokenAsync(host.Id, "admin-ui");
+
+        var mcpTokenService = new AgentTokenService(
+            _provider.GetRequiredService<IServiceScopeFactory>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentTokenService>.Instance,
+            requireDeliverableRotation: false);
+
+        await Assert.ThrowsAsync<UndeliverableTokenRotationException>(
+            () => mcpTokenService.IssueHostTokenAsync(host.Id, "AI Agent via MCP", revokeExisting: false));
+        await Assert.ThrowsAsync<UndeliverableTokenRotationException>(
+            () => mcpTokenService.IssueHostTokenAsync(host.Id, "AI Agent via MCP", revokeExisting: false));
+
+        // The working token is untouched and still authenticates.
+        using var db = CreateDb();
+        var stored = await db.Hosts.AsNoTracking().FirstAsync(h => h.Id == host.Id);
+        Assert.Equal(AgentAuthenticationService.HashToken(working.Token), stored.Agent.AgentTokenHash);
+        Assert.Null(stored.Agent.AgentTokenPreviousHash);
+        Assert.True(AgentAuthenticationService.MatchesHostToken(stored, working.Token));
+    }
+
+    [Fact]
+    public async Task DeliverableTokenService_StillIssuesForAdminRotation()
+    {
+        // The Admin REST / adoption path (requireDeliverableRotation=true) must
+        // STILL be able to issue — it displays/injects the replacement. Keyless
+        // hosts included (the Admin UI shows the one-time command).
+        var host = await SeedHostAsync("admin-rotate-ok");
+        var deliverable = new AgentTokenService(
+            _provider.GetRequiredService<IServiceScopeFactory>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentTokenService>.Instance,
+            requireDeliverableRotation: true);
+
+        var issued = await deliverable.IssueHostTokenAsync(host.Id, "admin-ui");
+        Assert.StartsWith(AgentAuthenticationService.HostTokenPrefix, issued.Token);
+
+        using var db = CreateDb();
+        var stored = await db.Hosts.AsNoTracking().FirstAsync(h => h.Id == host.Id);
+        Assert.Equal(AgentAuthenticationService.HashToken(issued.Token), stored.Agent.AgentTokenHash);
+    }
+
+    [Fact]
+    public async Task AgentHub_RevokedHost_IsRejectedOnLegacyFallback_KeylessMode()
+    {
+        // Review fix #2: a host whose per-host token was REVOKED must not ride
+        // the legacy GUID WebSocket fallback in keyless mode (HTTP uploads
+        // already 401 it). The middleware rejects the connection (401) and does
+        // NOT clear AuthMismatchDetected.
+        var host = await SeedHostAsync("ws-revoked-keyless");
+
+        // Issue then revoke a per-host token (stamp AgentTokenRevokedAt).
+        var deliverable = new AgentTokenService(
+            _provider.GetRequiredService<IServiceScopeFactory>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentTokenService>.Instance,
+            requireDeliverableRotation: true);
+        await deliverable.IssueHostTokenAsync(host.Id, "admin-ui");
+        await deliverable.RevokeHostTokenAsync(host.Id, "admin-ui");
+
+        var connManager = new ControlPlane.Api.Features.Agents.AgentConnectionManager(
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ControlPlane.Api.Features.Agents.AgentConnectionManager>.Instance);
+        var middleware = BuildMiddleware(connManager, apiKey: null, bypass: false);
+        var context = WsContext(token: host.Id.ToString(), nodeId: host.Id.ToString());
+
+        await InvokeAuthenticateAsync(middleware, context);
+
+        // Rejected: 401 short-circuit, host never registered online.
+        Assert.Equal(StatusCodes.Status401Unauthorized, context.Response.StatusCode);
+        Assert.False(connManager.IsOnline(host.Id));
+
+        // The revocation stamp persists (rejection must not clear telemetry).
+        using var db = CreateDb();
+        var stored = await db.Hosts.AsNoTracking().FirstAsync(h => h.Id == host.Id);
+        Assert.NotNull(stored.Agent.AgentTokenRevokedAt);
+    }
+
+    [Fact]
+    public async Task AgentHub_HealthyKeylessHost_StillAcceptedOnLegacyFallback()
+    {
+        // The legacy fallback must STILL work for genuinely keyless hosts (no
+        // token ever issued, no revocation) — the fix only locks out revoked ones.
+        var host = await SeedHostAsync("ws-keyless-healthy");
+
+        var connManager = new ControlPlane.Api.Features.Agents.AgentConnectionManager(
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ControlPlane.Api.Features.Agents.AgentConnectionManager>.Instance);
+        var middleware = BuildMiddleware(connManager, apiKey: null, bypass: false);
+        var context = WsContext(token: host.Id.ToString(), nodeId: host.Id.ToString());
+
+        await InvokeAuthenticateAsync(middleware, context);
+
+        // Accepted: the middleware reached AcceptWebSocketAsync (the fake socket
+        // refuses the upgrade → NotSupportedException), which only happens AFTER
+        // authentication resolved the host. A rejection would have short-circuited
+        // with 401 BEFORE the upgrade attempt.
+        Assert.NotEqual(StatusCodes.Status401Unauthorized, context.Response.StatusCode);
+        Assert.True(InvokedAcceptAttempted, "healthy keyless host must reach the socket-upgrade stage (auth accepted)");
+    }
+
+    [Fact]
+    public async Task AgentHub_RevokedCpatTokenString_IsRejected()
+    {
+        // Branch 0 already rejects revoked cpat_ token strings (revokedAt==null
+        // query); assert end-to-end that a revoked token string does not resolve
+        // (and the legacy fallback stays locked out by the revocation stamp).
+        var host = await SeedHostAsync("ws-revoked-cpat");
+        var deliverable = new AgentTokenService(
+            _provider.GetRequiredService<IServiceScopeFactory>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentTokenService>.Instance,
+            requireDeliverableRotation: true);
+        var issued = await deliverable.IssueHostTokenAsync(host.Id, "admin-ui");
+        await deliverable.RevokeHostTokenAsync(host.Id, "admin-ui");
+
+        var connManager = new ControlPlane.Api.Features.Agents.AgentConnectionManager(
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ControlPlane.Api.Features.Agents.AgentConnectionManager>.Instance);
+        var middleware = BuildMiddleware(connManager, apiKey: null, bypass: false);
+        var context = WsContext(token: issued.Token, nodeId: host.Id.ToString());
+
+        await InvokeAuthenticateAsync(middleware, context);
+
+        Assert.Equal(StatusCodes.Status401Unauthorized, context.Response.StatusCode);
+        Assert.False(connManager.IsOnline(host.Id));
+    }
+
+    // --- WS authentication test helpers (construct the middleware directly;
+    // the full WebApplicationFactory path requires Docker/Postgres) ---
+
+    private AgentHubMiddleware BuildMiddleware(
+        ControlPlane.Api.Features.Agents.AgentConnectionManager connManager,
+        string? apiKey,
+        bool bypass)
+    {
+        var scopeFactory = _provider.GetRequiredService<IServiceScopeFactory>();
+        var auth = new AgentAuthenticationService(
+            new FixedOptionsMonitor { CurrentValue = new ApiKeyAuthenticationOptions { ApiKey = apiKey, BypassAuth = bypass } },
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentAuthenticationService>.Instance);
+
+        return new AgentHubMiddleware(
+            _ => Task.CompletedTask,
+            connManager,
+            new ControlPlane.Api.Features.Agents.AgentHeartbeatHandler(
+                scopeFactory,
+                connManager,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<ControlPlane.Api.Features.Agents.AgentHeartbeatHandler>.Instance),
+            scopeFactory,
+            new FixedOptionsMonitor { CurrentValue = new ApiKeyAuthenticationOptions { ApiKey = apiKey, BypassAuth = bypass } },
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentHubMiddleware>.Instance,
+            authService: auth);
+    }
+
+    private static DefaultHttpContext WsContext(string? token, string? nodeId)
+    {
+        var http = new DefaultHttpContext();
+        http.Request.Path = "/agent-hub";
+        if (token is not null)
+        {
+            http.Request.QueryString = new QueryString($"?token={Uri.EscapeDataString(token)}");
+        }
+
+        if (nodeId is not null)
+        {
+            http.Request.Headers["X-ControlPlane-Node-Id"] = nodeId;
+        }
+
+        return http;
+    }
+
+    /// <summary>
+    /// Invokes the middleware over a fake WebSocket request. Authentication runs
+    /// BEFORE AcceptWebSocketAsync: a rejected host gets the 401 short-circuit;
+    /// an accepted host proceeds to AcceptWebSocketAsync, which the fake socket
+    /// refuses (the resulting exception is swallowed — the verdict is observed
+    /// via the response status / connection-manager registration instead).
+    /// </summary>
+    /// <summary>Set when the middleware reached AcceptWebSocketAsync (auth accepted).</summary>
+    private static bool InvokedAcceptAttempted;
+
+    private static async Task InvokeAuthenticateAsync(AgentHubMiddleware middleware, DefaultHttpContext context)
+    {
+        // IHttpWebSocketFeature lives in Microsoft.AspNetCore.Http.Features; the
+        // context.WebSockets accessor / AcceptWebSocketAsync() extension resolve
+        // it from the feature collection. Register the fake BEFORE invoking.
+        InvokedAcceptAttempted = false;
+        context.Features.Set<Microsoft.AspNetCore.Http.Features.IHttpWebSocketFeature>(new FakeWebSockets());
+        try
+        {
+            await middleware.InvokeAsync(context);
+        }
+        catch (NotSupportedException)
+        {
+            // Accepted-connection path faulted upgrading the fake socket: fine —
+            // the upgrade attempt IS the acceptance signal.
+            InvokedAcceptAttempted = true;
+        }
+        catch (InvalidOperationException)
+        {
+            // Accepted-connection path faulted on the fake socket: fine.
+            InvokedAcceptAttempted = true;
+        }
+    }
+
+    /// <summary>
+    /// Fake WebSocket FEATURE collection: reports IsWebSocketRequest=true so the
+    /// middleware passes its upgrade gate and reaches authentication; the socket
+    /// itself is never upgraded (AcceptWebSocketAsync throws NotSupportedException,
+    /// which InvokeAuthenticateAsync swallows — the auth verdict is observed via
+    /// the 401 short-circuit / connection-manager registration instead).
+    /// </summary>
+    private sealed class FakeWebSockets : Microsoft.AspNetCore.Http.Features.IHttpWebSocketFeature
+    {
+        public bool IsWebSocketRequest => true;
+        public WebSocket AcceptWebSocket() => throw new NotSupportedException("fake sockets: no upgrade");
+        public WebSocket AcceptWebSocket(string? subProtocol) => throw new NotSupportedException("fake sockets: no upgrade");
+        public WebSocket AcceptWebSocket(ArraySegment<byte> subProtocols) => throw new NotSupportedException("fake sockets: no upgrade");
+        public WebSocket AcceptWebSocket(string? subProtocol, ArraySegment<byte> subProtocols) => throw new NotSupportedException("fake sockets: no upgrade");
+        public WebSocket AcceptWebSocket(Microsoft.AspNetCore.Http.WebSocketAcceptContext context) => throw new NotSupportedException("fake sockets: no upgrade");
+        public Task<WebSocket> AcceptAsync(Microsoft.AspNetCore.Http.WebSocketAcceptContext context) => throw new NotSupportedException("fake sockets: no upgrade");
+        public Task<WebSocket> AcceptWebSocketAsync() => throw new NotSupportedException("fake sockets: no upgrade");
+        public Task<WebSocket> AcceptWebSocketAsync(string? subProtocol) => throw new NotSupportedException("fake sockets: no upgrade");
+        public Task<WebSocket> AcceptWebSocketAsync(ArraySegment<byte> subProtocols) => throw new NotSupportedException("fake sockets: no upgrade");
+        public Task<WebSocket> AcceptWebSocketAsync(string? subProtocol, ArraySegment<byte> subProtocols) => throw new NotSupportedException("fake sockets: no upgrade");
+        public Task<WebSocket> AcceptWebSocketAsync(Microsoft.AspNetCore.Http.WebSocketAcceptContext context) => throw new NotSupportedException("fake sockets: no upgrade");
     }
 
     // -----------------------------------------------------------------

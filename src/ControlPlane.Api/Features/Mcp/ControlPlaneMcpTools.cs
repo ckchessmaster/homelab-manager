@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection;
 using System.ComponentModel;
 using System.Text.Json;
 using ControlPlane.Api.Features.Adapters.Authentik;
@@ -92,7 +93,7 @@ public class ControlPlaneMcpTools
         Features.Security.ISecretEncryptionService? secretEncryption = null,
         McpToolAuthorizationFilter? mcpAuthFilter = null,
         Features.SecurityAudit.ISbomCollectionDispatcher? sbomDispatcher = null,
-        AgentTokenService? agentTokenService = null)
+        [FromKeyedServices(McpServiceCollectionExtensions.McpTokenServiceKey)] AgentTokenService? agentTokenService = null)
     {
         _db = db;
         _hostService = hostService;
@@ -2893,16 +2894,21 @@ public class ControlPlaneMcpTools
             return new { error = "Agent token service is not available." };
         }
 
-        // Bricking guard (review fix): MCP can never deliver a raw token, so
-        // revoking the working token through this tool would leave the host
-        // with an unrecoverable credential. Refuse explicit revocation — the
-        // operator must use the Admin UI one-time rotation (which displays the
-        // replacement once) or server-side re-adoption (which injects it).
+        // Bricking guard (review fix, root cause): MCP can NEVER deliver a raw
+        // token, so ANY issuance through this tool risks stranding the host's
+        // working credential — keyless hosts would be locked out of GUID auth
+        // (setting AgentTokenHash flips keyless off), and HostToken hosts could
+        // have their working hash evicted by a retention cascade across
+        // repeated calls. The AgentTokenService instance wired for MCP is
+        // constructed with requireDeliverableRotation=false, which REFUSES
+        // every issuance; this tool surfaces that refusal as guidance instead
+        // of mutating the host. Explicit revocation is refused outright.
         if (revokeExisting)
         {
             return new
             {
                 rotated = false,
+                revokedActiveToken = false,
                 error = "Refusing to revoke the active token via MCP: the replacement secret cannot be delivered through MCP (raw tokens are never returned), which would brick the host's auth until an Admin re-rotates. " +
                     "Deliver the replacement via the authenticated Admin UI rotation modal (host row → Auth → Rotate Token) or server-side re-adoption (POST /api/v1/hosts/{hostId}/re-adopt). No token was issued or revoked."
             };
@@ -2916,9 +2922,9 @@ public class ControlPlaneMcpTools
 
         try
         {
-            // Retention issuance: the previous token KEEPS authenticating
-            // (AgentTokenPreviousHash window), so the host is never bricked by
-            // an MCP call regardless of what happens next.
+            // The MCP-wired token service refuses undeliverable issuance
+            // (UndeliverableTokenRotationException); the success path below is
+            // defensive completeness only.
             var issued = await _agentTokenService.IssueHostTokenAsync(
                 host.Id, McpToolAuthorizationFilter.McpAuditActor, revokeExisting: false, ct);
 
@@ -2946,6 +2952,23 @@ public class ControlPlaneMcpTools
                 issuedAt = issued.IssuedAt,
                 reAdoptionSucceeded = false,
                 steps
+            };
+        }
+        catch (UndeliverableTokenRotationException ex)
+        {
+            return new
+            {
+                rotated = false,
+                revokedActiveToken = false,
+                hostId = host.Id,
+                hostname = host.Hostname,
+                error = ex.Message,
+                steps = new List<string>
+                {
+                    "No token was issued or revoked — the host's current credential is unchanged and keeps authenticating.",
+                    "Rotate via the authenticated Admin UI: host row → Auth → Rotate Token (one-time copyable Windows/Linux re-enroll command).",
+                    "Or use server-side re-adoption: POST /api/v1/hosts/{hostId}/re-adopt (Admin) injects a freshly minted token over SSH/WinRM.",
+                }
             };
         }
         catch (KeyNotFoundException)

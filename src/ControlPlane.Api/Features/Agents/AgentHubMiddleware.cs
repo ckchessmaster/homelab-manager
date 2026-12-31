@@ -293,6 +293,22 @@ public class AgentHubMiddleware
         // because their HTTP uploads will 401 until the token is rotated/re-adopted.
         var mode = _authService?.ClassifyWebSocketAuthMode(matched, token)
                    ?? ClassifyLegacy(matched, token);
+
+        // Keyless revocation lockout invariant (review fix): a host whose
+        // per-host token was REVOKED must not ride the legacy GUID fallback —
+        // HTTP uploads already 401 it (AuthenticateUploadAsync's keyless branch
+        // requires AgentTokenRevokedAt is null), so accepting the WS session and
+        // CLEARING AuthMismatchDetected would hide a real lockout. Reject revoked
+        // hosts on the legacy path entirely (branch 0 already rejected revoked
+        // cpat_ token STRINGS via its revokedAt==null query).
+        if (mode == AgentAuthModes.HostGuidLegacy && matched.Agent.AgentTokenRevokedAt is not null)
+        {
+            _logger.LogWarning(
+                "Agent WebSocket connection rejected for host {Hostname} ({HostId}): per-host token revoked; legacy GUID fallback is disabled while a revocation stamp is set.",
+                matched.Hostname, matched.Id);
+            return (null, null);
+        }
+
         var apiKeyConfigured = !string.IsNullOrWhiteSpace(_apiKeyOptions.CurrentValue.ApiKey);
         await RecordWebSocketAuthModeAsync(
             db, matched, mode,

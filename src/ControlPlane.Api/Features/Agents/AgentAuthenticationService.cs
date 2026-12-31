@@ -294,6 +294,21 @@ public class AgentAuthenticationService
 public sealed record IssuedHostToken(string Token, string TokenPrefix, DateTimeOffset IssuedAt);
 
 /// <summary>
+/// Raised when a rotation would strand the host's ONLY usable credential: the
+/// caller cannot deliver the replacement secret (raw tokens never leave the
+/// issuing surface), so persisting it would evict the working token and brick
+/// the host (keyless GUID lockout / HostToken 401). Carries delivery guidance.
+/// </summary>
+public sealed class UndeliverableTokenRotationException : Exception
+{
+    public UndeliverableTokenRotationException(string message) : base(message) { }
+
+    public const string DeliveryGuidance =
+        "Deliver the replacement via the authenticated Admin UI rotation modal (host row → Auth → Rotate Token, one-time copyable command) " +
+        "or server-side re-adoption (POST /api/v1/hosts/{hostId}/re-adopt), which inject the token where the agent can read it.";
+}
+
+/// <summary>
 /// Mints, rotates, and revokes per-host scoped agent tokens ('cpat_' + 256-bit
 /// CSPRNG). Stored exclusively as a SHA-256 hash + non-secret prefix hint +
 /// issued/revoked timestamps. Rotation is applied to the node via (1) a one-time
@@ -306,10 +321,24 @@ public class AgentTokenService
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<AgentTokenService> _logger;
 
-    public AgentTokenService(IServiceScopeFactory scopeFactory, ILogger<AgentTokenService> logger)
+    /// <summary>
+    /// When true (default), issuance/rotation is restricted to callers that can
+    /// DELIVER the replacement secret to the agent (Admin REST endpoints and the
+    /// adoption flow). MCP-driven rotation passes false and is refused whenever
+    /// it would evict the host's only usable credential.
+    /// </summary>
+    private readonly bool _requireDeliverableRotation;
+
+    public AgentTokenService(
+        IServiceScopeFactory scopeFactory,
+        ILogger<AgentTokenService> logger,
+        bool requireDeliverableRotation = true,
+        IOptionsMonitor<ApiKeyAuthenticationOptions>? apiKeyOptions = null)
     {
         _scopeFactory = scopeFactory;
         _logger = logger;
+        _requireDeliverableRotation = requireDeliverableRotation;
+        _apiKeyOptionsMonitor = apiKeyOptions;
     }
 
     /// <summary>
@@ -322,6 +351,16 @@ public class AgentTokenService
     ///  - false: the previous token is RETAINED in AgentTokenPreviousHash and
     ///    keeps authenticating alongside the new one (transition window) until
     ///    the next rotate-with-revoke or revoke clears it.
+    ///
+    /// BRICKING GUARD (review fix): when this instance requires deliverable
+    /// rotations (all non-MCP callers), issuance that would evict the host's
+    /// ONLY usable credential is REFUSED with
+    /// <see cref="UndeliverableTokenRotationException"/> — the host keeps its
+    /// current credential and the caller is pointed at a delivery path. This
+    /// prevents: (a) keyless hosts flipping to a discarded hash → HTTP 401s on
+    /// GUID uploads, and (b) retained-hash rotation cascades where a second
+    /// call shifts the first discarded token into AgentTokenPreviousHash and
+    /// permanently evicts the working token.
     ///
     /// Returns the RAW token to the caller exactly once.
     /// </summary>
@@ -336,6 +375,44 @@ public class AgentTokenService
 
         var host = await db.Hosts.FirstOrDefaultAsync(h => h.Id == hostId, ct)
             ?? throw new KeyNotFoundException($"Host '{hostId}' not found.");
+
+        // Bricking guard (review fix): MCP-driven issuance (requireDeliverable-
+        // Rotation=false) can NEVER deliver the replacement secret, so it must
+        // not mutate the host's credential at all:
+        //  - Keyless hosts (no ApiKey, no hash yet): their working credential is
+        //    the bare host GUID. Setting AgentTokenHash would lock GUID auth out
+        //    (keyless requires AgentTokenHash is null) → immediate HTTP 401s with
+        //    no recovery path.
+        //  - HostToken hosts: a retention issuance would shift the working hash
+        //    into AgentTokenPreviousHash; a SECOND such call shifts the first
+        //    DISCARDED token's hash over the working one, permanently evicting it.
+        // Deliverable callers (Admin REST rotation, adoption) skip this guard —
+        // they display/inject the replacement, so issuance is their job.
+        if (!_requireDeliverableRotation)
+        {
+            var apiKeyConfigured = !string.IsNullOrWhiteSpace(GetConfiguredApiKey());
+            var hasIssuedCredential = host.Agent.AgentTokenHash is not null
+                                      || host.Agent.AgentTokenPreviousHash is not null;
+
+            if (!apiKeyConfigured && !hasIssuedCredential)
+            {
+                throw new UndeliverableTokenRotationException(
+                    $"Refusing MCP-driven token issuance for keyless host '{host.Hostname}': the host authenticates with " +
+                    "the bare host GUID, and a new token hash would lock it out of GUID auth (HTTP 401) with no delivery " +
+                    "path for the replacement. " + UndeliverableTokenRotationException.DeliveryGuidance);
+            }
+
+            if (apiKeyConfigured || hasIssuedCredential)
+            {
+                // Even with a configured ApiKey or an existing credential, an
+                // MCP caller cannot deliver the new secret — refuse rather than
+                // risk evicting the working token via a retention cascade.
+                throw new UndeliverableTokenRotationException(
+                    $"Refusing MCP-driven token issuance for host '{host.Hostname}': MCP cannot deliver the replacement " +
+                    "secret (raw tokens are never returned), and rotating would risk evicting the working credential. " +
+                    UndeliverableTokenRotationException.DeliveryGuidance);
+            }
+        }
 
         var random = RandomNumberGenerator.GetBytes(32);
         var raw = AgentAuthenticationService.HostTokenPrefix +
@@ -369,6 +446,16 @@ public class AgentTokenService
 
         return new IssuedHostToken(raw, host.Agent.AgentTokenPrefix, now);
     }
+
+    /// <summary>
+    /// Resolves the configured master API key for the bricking guard. Injected
+    /// as an optional monitor; when absent the guard treats the deployment as
+    /// keyless (the conservative branch — issuance refused for undeliverable
+    /// rotations). DI always supplies the monitor in production.
+    /// </summary>
+    protected virtual string? GetConfiguredApiKey() => _apiKeyOptionsMonitor?.CurrentValue.ApiKey;
+
+    private readonly IOptionsMonitor<ApiKeyAuthenticationOptions>? _apiKeyOptionsMonitor;
 
     /// <summary>
     /// Revokes the current per-host token (BOTH hash slots cleared, revokedAt
