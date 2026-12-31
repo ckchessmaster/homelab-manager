@@ -336,6 +336,16 @@ export async function mockSecurityApi(page: Page) {
         : {}
       return {
         ...h,
+        osFamily: h.hostname.includes('win') ? 'windows' : 'linux_ubuntu',
+        defaultExcludePatterns: h.hostname.includes('win')
+          ? ['./Windows/**', './AgentMesh/**']
+          : ['./proc/**', './data/replicas/**'],
+        dynamicExcludePatterns: h.hostname.includes('win')
+          ? []
+          : ['./data/kubelet/plugins/csi/**'],
+        hasAuthError:
+          h.lastCollectStatus === 'Failed' &&
+          (h.lastCollectError?.includes('HTTP 401') ?? false),
         sbomScanEnabled: settings.sbomScanEnabled,
         sbomExcludePatterns: settings.sbomExcludePatterns,
         ...cancelled,
@@ -389,6 +399,19 @@ export async function mockSecurityApi(page: Page) {
       })
     }
   )
+
+  await page.route(/^https?:\/\/[^/]+\/api\/v1\/security\/sboms\/defaults$/, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        linux: ['./proc/**', './sys/**', './data/replicas/**'],
+        windows: ['./Windows/**', './AgentMesh/**', './GitLab-Runner/**', '**/OneDrive/**'],
+        dynamicMountsNote:
+          'Linux hosts also dynamically exclude virtual, network, overlay, and Kubernetes/Longhorn storage mounts read from /proc/mounts at scan time.',
+      }),
+    })
+  })
 
   await page.route(/^https?:\/\/[^/]+\/api\/v1\/security\/sboms(\?.*)?$/, async (route) => {
     await route.fulfill({

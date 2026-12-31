@@ -36,6 +36,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -128,12 +129,22 @@ type Collector struct {
 	ExtraExcludes []string
 }
 
+// DefaultMaxDynamicExcludesHeaderBytes bounds the optional
+// X-Syft-Dynamic-Excludes header sent on upload so reverse proxies never reject
+// the request for oversized headers.
+const maxDynamicExcludesHeaderBytes = 3072
+
+// scanProgressInterval controls how often scanToTempFile emits a liveness line
+// while syft is indexing (so live job logs distinguish active work from hangs).
+var scanProgressInterval = 60 * time.Second
+
 // Result summarizes one successful collection+upload pass.
 type Result struct {
 	SyftVersion       string
 	CompressedBytes   int64
 	UncompressedBytes int64
 	PackageCount      int
+	DynamicExcludes   []string
 }
 
 // unixExcludes are glob patterns skipped on Linux/Unix roots. They bound CPU/IO
@@ -166,6 +177,7 @@ var unixExcludes = []string{
 	"./data/containerd/**",
 	"./data/docker/**",
 	"./data/longhorn/**",
+	"./data/replicas/**",
 	"./var/lib/longhorn/**",
 	// Non-standard kubelet roots: any nested kubelet pods/plugins tree.
 	"**/kubelet/pods/**",
@@ -207,10 +219,17 @@ var windowsExcludes = []string{
 	"./Users/All Users/**",
 	"./Users/Default User/**",
 	"./Program Files/WindowsApps/**",
-	// AgentMesh workspaces hold restricted-ACL session state (.state/auth-vault)
-	// plus large repo clones: syft hit "Access is denied" on CHLOES-LAPTOP and
-	// crawled tens of GB of non-software data.
-	"./AgentMesh/workspaces/**",
+	// AgentMesh holds restricted-ACL session state (.state/auth-vault), runner
+	// internals, tools, and large repo clones: syft hit "Access is denied" on
+	// CHLOES-LAPTOP and crawled tens of GB of non-software data on CHRIS-DESKTOP.
+	"./AgentMesh/**",
+	// High-churn Windows workstation/server directories (CI runners, OneDrive,
+	// Windows upgrade staging, SQL Server media/caches).
+	"./GitLab-Runner/**",
+	"./OneDriveTemp/**",
+	"**/OneDrive/**",
+	"./$Windows.~WS/**",
+	"./SQL2022/**",
 	// Bulk non-software workstation directories (game installs, OEM driver
 	// packs, container storage on Windows hosts).
 	"./XboxGames/**",
@@ -376,14 +395,16 @@ func ValidateExcludePattern(pattern string) (string, error) {
 	return normalized, nil
 }
 
-// mergedExcludes builds the final syft --exclude list for one collection, in
-// precedence order: static per-OS excludes, Linux dynamic mount excludes
-// (/proc/mounts; no-op on other OSes), then the validated operator-configured
-// ExtraExcludes. Invalid extra patterns are reported through onFrame("stderr")
-// and skipped WITHOUT aborting the scan (a bad operator edit must never break
-// SBOM collection); duplicates are removed while preserving first-seen order.
-func (c *Collector) mergedExcludes(onFrame func(streamType, line string)) []string {
-	merged := make([]string, 0, len(SelectExcludes(runtime.GOOS))+len(c.ExtraExcludes)+32)
+// mergedExcludesWithDynamic builds the final syft --exclude list for one
+// collection (returning the dynamic /proc/mounts subset separately so the agent
+// can report it to the API via X-Syft-Dynamic-Excludes). Precedence order:
+// static per-OS excludes, Linux dynamic mount excludes (/proc/mounts; no-op on
+// other OSes), then validated operator-configured ExtraExcludes. Invalid extra
+// patterns are reported through onFrame("stderr") and skipped WITHOUT aborting
+// the scan; duplicates are removed while preserving first-seen order.
+func (c *Collector) mergedExcludesWithDynamic(onFrame func(streamType, line string)) (merged []string, dynamic []string) {
+	dynamic = DynamicMountExcludes(onFrame)
+	merged = make([]string, 0, len(SelectExcludes(runtime.GOOS))+len(dynamic)+len(c.ExtraExcludes))
 	seen := make(map[string]struct{}, len(merged))
 	add := func(pattern string) {
 		if pattern == "" {
@@ -399,7 +420,7 @@ func (c *Collector) mergedExcludes(onFrame func(streamType, line string)) []stri
 	for _, pattern := range SelectExcludes(runtime.GOOS) {
 		add(pattern)
 	}
-	for _, pattern := range DynamicMountExcludes(onFrame) {
+	for _, pattern := range dynamic {
 		add(pattern)
 	}
 	for _, raw := range c.ExtraExcludes {
@@ -412,7 +433,40 @@ func (c *Collector) mergedExcludes(onFrame func(streamType, line string)) []stri
 		}
 		add(pattern)
 	}
+	return merged, dynamic
+}
+
+// mergedExcludes preserves the existing helper signature for unit tests.
+func (c *Collector) mergedExcludes(onFrame func(streamType, line string)) []string {
+	merged, _ := c.mergedExcludesWithDynamic(onFrame)
 	return merged
+}
+
+// formatDynamicExcludesHeader encodes dynamic mount excludes as a comma-joined
+// header value capped at maxBytes (whole entries only, never mid-pattern).
+func formatDynamicExcludesHeader(patterns []string, maxBytes int) string {
+	if len(patterns) == 0 || maxBytes <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, p := range patterns {
+		p = strings.TrimSpace(p)
+		if p == "" || strings.ContainsAny(p, "\r\n,") {
+			continue
+		}
+		sep := 0
+		if b.Len() > 0 {
+			sep = 1
+		}
+		if b.Len()+sep+len(p) > maxBytes {
+			break
+		}
+		if sep == 1 {
+			b.WriteByte(',')
+		}
+		b.WriteString(p)
+	}
+	return b.String()
 }
 
 var versionPattern = regexp.MustCompile(`\d+\.\d+\.\d+`)
@@ -633,12 +687,12 @@ func (c *Collector) CollectAndUpload(ctx context.Context, onFrame func(streamTyp
 	onFrame("stdout", fmt.Sprintf("[SBOM] Detected syft %s", syftVersion))
 
 	source := SelectSource(runtime.GOOS)
-	excludes := c.mergedExcludes(onFrame)
+	excludes, dynamicExcludes := c.mergedExcludesWithDynamic(onFrame)
 
-	onFrame("stdout", fmt.Sprintf("[SBOM] Scanning %s (%d exclude patterns)...", source, len(excludes)))
+	onFrame("stdout", fmt.Sprintf("[SBOM] Scanning %s (%d exclude patterns, %d dynamic mount excludes)...", source, len(excludes), len(dynamicExcludes)))
 
 	tmpPath, rawBytes, compressedBytes, stderrText, err := c.scanToTempFile(
-		ctx, syftPath, source, excludes, c.maxCompressedBytes())
+		ctx, syftPath, source, excludes, c.maxCompressedBytes(), onFrame)
 	if err != nil {
 		// Scan failed, timed out, exceeded the compressed cap, or was cancelled:
 		// report the REAL scan outcome and open no HTTP request at all.
@@ -651,7 +705,7 @@ func (c *Collector) CollectAndUpload(ctx context.Context, onFrame func(streamTyp
 	onFrame("stdout", fmt.Sprintf("[SBOM] Scan complete (%d compressed bytes, %d uncompressed); uploading...",
 		compressedBytes, rawBytes))
 
-	packageCount, err := c.uploadSBOMFile(ctx, tmpPath, compressedBytes, syftVersion, onFrame)
+	packageCount, err := c.uploadSBOMFile(ctx, tmpPath, compressedBytes, syftVersion, dynamicExcludes, onFrame)
 	if err != nil {
 		return nil, err
 	}
@@ -661,6 +715,7 @@ func (c *Collector) CollectAndUpload(ctx context.Context, onFrame func(streamTyp
 		CompressedBytes:   compressedBytes,
 		UncompressedBytes: rawBytes,
 		PackageCount:      packageCount,
+		DynamicExcludes:   dynamicExcludes,
 	}
 
 	onFrame("stdout", fmt.Sprintf("[SBOM] Uploaded %d compressed bytes (%d uncompressed, %d components)",
@@ -810,6 +865,7 @@ func (c *Collector) scanToTempFile(
 	syftPath, source string,
 	excludes []string,
 	maxCompressed int64,
+	onFrame func(streamType, line string),
 ) (tmpPath string, rawBytes, compressedBytes int64, stderrText string, err error) {
 	scanCtx, cancel := context.WithTimeout(ctx, c.timeout())
 	defer cancel()
@@ -837,8 +893,12 @@ func (c *Collector) scanToTempFile(
 	cmd := exec.CommandContext(scanCtx, syftPath, args...)
 	// Force-kill the process if it ignores context cancellation.
 	cmd.WaitDelay = 10 * time.Second
-	// Suppress syft's outbound update check (see detectVersionAtPath).
-	cmd.Env = append(os.Environ(), "SYFT_CHECK_FOR_APP_UPDATE=false")
+	// Suppress syft's outbound update check (see detectVersionAtPath) and skip
+	// expensive full-file metadata/digest hashing during directory indexing.
+	cmd.Env = append(os.Environ(),
+		"SYFT_CHECK_FOR_APP_UPDATE=false",
+		"SYFT_FILE_METADATA_SELECTION=none",
+	)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -891,11 +951,37 @@ func (c *Collector) scanToTempFile(
 		streamDone <- nil
 	}()
 
+	// Emit periodic liveness lines while syft indexes so operators can tell an
+	// active scan from a dead/orphaned job in the live job console.
+	progressDone := make(chan struct{})
+	progressStopped := make(chan struct{})
+	go func() {
+		defer close(progressStopped)
+		if onFrame == nil || scanProgressInterval <= 0 {
+			return
+		}
+		ticker := time.NewTicker(scanProgressInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-progressDone:
+				return
+			case <-scanCtx.Done():
+				return
+			case <-ticker.C:
+				elapsed := time.Since(scanStarted).Round(time.Second)
+				onFrame("stdout", fmt.Sprintf("[SBOM] Scan still running (elapsed %s, %d compressed bytes)...", elapsed, atomicCount(compressedCounter)))
+			}
+		}
+	}()
+
 	// Join both pipe readers BEFORE cmd.Wait() so Wait's pipe cleanup can never
 	// truncate a concurrent read (deterministic stderr capture for diagnostics).
 	streamErr := <-streamDone
 	stderrText = <-stderrDone
 	waitErr := cmd.Wait()
+	close(progressDone)
+	<-progressStopped
 	closeErr := tmpFile.Close()
 
 	rawBytes = rawCounter.count
@@ -951,6 +1037,7 @@ func (c *Collector) uploadSBOMFile(
 	tmpPath string,
 	compressedBytes int64,
 	syftVersion string,
+	dynamicExcludes []string,
 	onFrame func(streamType, line string),
 ) (int, error) {
 	endpoint := fmt.Sprintf("%s/api/v1/agents/%s/sbom",
@@ -959,6 +1046,7 @@ func (c *Collector) uploadSBOMFile(
 
 	client := c.httpClient()
 	maxAttempts := c.maxUploadAttempts()
+	dynamicHeader := formatDynamicExcludesHeader(dynamicExcludes, maxDynamicExcludesHeaderBytes)
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -987,6 +1075,9 @@ func (c *Collector) uploadSBOMFile(
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 		req.Header.Set("Content-Type", "application/gzip")
 		req.Header.Set("X-Syft-Version", syftVersion)
+		if dynamicHeader != "" {
+			req.Header.Set("X-Syft-Dynamic-Excludes", dynamicHeader)
+		}
 
 		resp, err := client.Do(req)
 		if err != nil {
@@ -1074,6 +1165,10 @@ type byteCounter struct {
 }
 
 func (w *byteCounter) Write(p []byte) (int, error) {
-	w.count += int64(len(p))
+	atomic.AddInt64(&w.count, int64(len(p)))
 	return len(p), nil
+}
+
+func atomicCount(c *byteCounter) int64 {
+	return atomic.LoadInt64(&c.count)
 }

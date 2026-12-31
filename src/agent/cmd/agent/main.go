@@ -109,6 +109,99 @@ func (pc *PackageCache) Set(s *packages.PackageSummary) {
 	pc.summary = s
 }
 
+// activeSessionWriter routes long-lived background job frames (e.g.,
+// collect_sbom) through whichever WebSocket session is currently connected so
+// an API pod restart/OOMKill mid-scan never strands completion frames on a dead
+// socket. Pending terminal system frames are buffered while disconnected (capped)
+// and flushed automatically when the next session binds.
+type activeSessionWriter struct {
+	mu      sync.Mutex
+	session string
+	fn      func(interface{}) error
+	pending []interface{}
+}
+
+const maxPendingTerminalFrames = 32
+
+func newActiveSessionWriter() *activeSessionWriter {
+	return &activeSessionWriter{}
+}
+
+// Set binds the active WebSocket writer for sessionID and flushes any buffered
+// terminal frames captured while disconnected.
+func (w *activeSessionWriter) Set(sessionID string, fn func(interface{}) error) {
+	w.mu.Lock()
+	w.session = sessionID
+	w.fn = fn
+	pending := w.pending
+	w.pending = nil
+	w.mu.Unlock()
+
+	if fn == nil || len(pending) == 0 {
+		return
+	}
+	var retry []interface{}
+	for _, msg := range pending {
+		if err := fn(msg); err != nil {
+			retry = append(retry, msg)
+		}
+	}
+	if len(retry) > 0 {
+		w.mu.Lock()
+		// Prepend unsent frames (respecting cap) so ordering stays intact.
+		combined := append(retry, w.pending...)
+		if len(combined) > maxPendingTerminalFrames {
+			combined = combined[len(combined)-maxPendingTerminalFrames:]
+		}
+		w.pending = combined
+		w.mu.Unlock()
+	}
+}
+
+// Clear detaches the writer only if it still belongs to sessionID, preventing a
+// closing old session from clearing a newer reconnected session.
+func (w *activeSessionWriter) Clear(sessionID string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.session == sessionID {
+		w.session = ""
+		w.fn = nil
+	}
+}
+
+// WriteJSON sends v on the active session writer. When persistOnFailure is true
+// (terminal system frames), a disconnected or failing write buffers v for flush
+// on the next reconnect.
+func (w *activeSessionWriter) WriteJSON(v interface{}, persistOnFailure bool) error {
+	w.mu.Lock()
+	fn := w.fn
+	w.mu.Unlock()
+
+	if fn == nil {
+		if persistOnFailure {
+			w.bufferPending(v)
+		}
+		return errors.New("no active agent session")
+	}
+
+	err := fn(v)
+	if err != nil && persistOnFailure {
+		w.bufferPending(v)
+	}
+	return err
+}
+
+func (w *activeSessionWriter) bufferPending(v interface{}) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.pending) >= maxPendingTerminalFrames {
+		copy(w.pending, w.pending[1:])
+		w.pending[len(w.pending)-1] = v
+		return
+	}
+	w.pending = append(w.pending, v)
+}
+
 // sbomCancelRegistry tracks in-flight collect_sbom runs so the backend can
 // cancel them (CANCEL_COMMAND). Cancellation kills the syft subprocess (via the
 // linked context), deletes the phase-1 temp file, and aborts upload retries.
@@ -277,6 +370,7 @@ func runAgentLoop(
 	hwCache := &HardwareCache{}
 	licenseCache := &LicenseCache{}
 	sbomCancels := newSBOMCancelRegistry()
+	sessionWriter := newActiveSessionWriter()
 
 	// Initial package inspection in background immediately
 	go func() {
@@ -396,7 +490,7 @@ func runAgentLoop(
 		}
 
 		sessionStart := time.Now()
-		err := runAgentSession(ctx, targetHubURL, cfg, hostname, collector, pkgCache, hwCache, licenseCache, hwInspector, licenseInspector, procRunner, detachedRunner, sbomCancels, func() {
+		err := runAgentSession(ctx, targetHubURL, cfg, hostname, collector, pkgCache, hwCache, licenseCache, hwInspector, licenseInspector, procRunner, detachedRunner, sbomCancels, sessionWriter, func() {
 			// Successfully connected & registered
 			backoff = 1 * time.Second
 			consecutiveFailures = 0
@@ -454,6 +548,7 @@ func runAgentSession(
 	procRunner *runner.ProcessRunner,
 	detachedRunner *runner.DetachedRunner,
 	sbomCancels *sbomCancelRegistry,
+	sessionWriter *activeSessionWriter,
 	onConnected func(),
 ) error {
 	sessionID := generateSessionID()
@@ -499,6 +594,13 @@ func runAgentSession(
 		defer writeMu.Unlock()
 		conn.SetWriteDeadline(time.Now().Add(writeWait))
 		return conn.WriteJSON(v)
+	}
+
+	// Bind the reconnect-safe writer for long-lived collect_sbom frames so a
+	// disconnect/reconnect does not silently discard terminal frames.
+	if sessionWriter != nil {
+		sessionWriter.Set(sessionID, writeJSON)
+		defer sessionWriter.Clear(sessionID)
 	}
 
 	// Set initial read deadline
@@ -638,7 +740,17 @@ func runAgentSession(
 							defer cancel()
 							defer sbomCancels.unregister(envelope.JobID)
 							log.Printf("[Agent] Handling collect_sbom for Job %s", envelope.JobID)
-							runSBOMCollection(runCtx, cfg, envelope.JobID, envelope.Args, writeJSON)
+							sbomWrite := func(v interface{}) error {
+								if sessionWriter != nil {
+									persist := false
+									if fe, ok := v.(FrameEnvelope); ok && fe.Frame.StreamType == "system" {
+										persist = true
+									}
+									return sessionWriter.WriteJSON(v, persist)
+								}
+								return writeJSON(v)
+							}
+							runSBOMCollection(runCtx, cfg, envelope.JobID, envelope.Args, sbomWrite)
 						}(cmd, sbomCtx, sbomCancel)
 					} else {
 						go func(envelope CommandEnvelope) {

@@ -21,6 +21,8 @@ public class AgentBinarySyncService : IAgentBinarySyncService
     private readonly ILogger<AgentBinarySyncService> _logger;
 
     private readonly SemaphoreSlim _syncLock = new(1, 1);
+    private DateTimeOffset? _lastFailedLazySyncUtc;
+    private static readonly TimeSpan LazySyncFailureCooldown = TimeSpan.FromSeconds(60);
 
     private DateTimeOffset? _lastCheckedAtUtc;
     private DateTimeOffset? _lastDownloadedAtUtc;
@@ -99,7 +101,9 @@ public class AgentBinarySyncService : IAgentBinarySyncService
             };
 
             var json = JsonSerializer.Serialize(payload, IndentedJsonOptions);
-            File.WriteAllText(metaFile, json);
+            var tempMetaFile = metaFile + ".tmp";
+            File.WriteAllText(tempMetaFile, json);
+            File.Move(tempMetaFile, metaFile, overwrite: true);
         }
         catch (Exception ex)
         {
@@ -128,6 +132,75 @@ public class AgentBinarySyncService : IAgentBinarySyncService
         );
 
         return Task.FromResult(status);
+    }
+
+    public async Task<string?> EnsureBinaryAvailableAsync(
+        string arch,
+        string? targetVersion = null,
+        CancellationToken cancellationToken = default)
+    {
+        var normalizedTarget = string.IsNullOrWhiteSpace(targetVersion)
+            ? null
+            : targetVersion.Trim().TrimStart('v', 'V');
+
+        bool MatchesTarget(string? path, string? synced) =>
+            !string.IsNullOrEmpty(path) && File.Exists(path) &&
+            (normalizedTarget is null ||
+             string.Equals(synced?.TrimStart('v', 'V'), normalizedTarget, StringComparison.OrdinalIgnoreCase));
+
+        var currentPath = _binaryService.GetBinaryPath(arch);
+        var syncedVersion = _binaryService.GetSyncedTargetVersion();
+        if (MatchesTarget(currentPath, syncedVersion))
+        {
+            return currentPath;
+        }
+
+        // Negative-cache cooldown so repeated requests never hammer GitHub while offline/rate-limited.
+        var lastFail = _lastFailedLazySyncUtc;
+        if (lastFail.HasValue && DateTimeOffset.UtcNow - lastFail.Value < LazySyncFailureCooldown)
+        {
+            return !string.IsNullOrEmpty(currentPath) && File.Exists(currentPath) ? currentPath : null;
+        }
+
+        _logger.LogInformation(
+            "Agent binary cache miss on this replica for arch={Arch} requestedVersion={Version} (localVersion={Local}); triggering coalesced sync.",
+            arch, normalizedTarget ?? "latest", syncedVersion ?? "none");
+
+        var result = await SyncBinariesAsync(force: false, cancellationToken);
+        if (!result.Success)
+        {
+            // Another request may have just finished syncing; wait only if still missing.
+            var refreshedPath = _binaryService.GetBinaryPath(arch);
+            if (!string.IsNullOrEmpty(refreshedPath) && File.Exists(refreshedPath))
+            {
+                return refreshedPath;
+            }
+
+            if (!string.Equals(result.Message, "Synchronization is already running.", StringComparison.OrdinalIgnoreCase))
+            {
+                _lastFailedLazySyncUtc = DateTimeOffset.UtcNow;
+            }
+            else
+            {
+                // Coalesce briefly behind the active download.
+                await _syncLock.WaitAsync(cancellationToken);
+                _syncLock.Release();
+                refreshedPath = _binaryService.GetBinaryPath(arch);
+                if (!string.IsNullOrEmpty(refreshedPath) && File.Exists(refreshedPath))
+                {
+                    return refreshedPath;
+                }
+            }
+
+            _logger.LogWarning(
+                "Lazy agent binary sync failed for arch={Arch} requestedVersion={Version}: {Message}",
+                arch, normalizedTarget ?? "latest", result.Message);
+            return null;
+        }
+
+        _lastFailedLazySyncUtc = null;
+        var finalPath = _binaryService.GetBinaryPath(arch);
+        return !string.IsNullOrEmpty(finalPath) && File.Exists(finalPath) ? finalPath : null;
     }
 
     public async Task<AgentBinarySyncResultDto> SyncBinariesAsync(bool force = false, CancellationToken cancellationToken = default)

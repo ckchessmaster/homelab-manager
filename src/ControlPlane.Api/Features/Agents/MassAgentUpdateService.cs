@@ -186,7 +186,7 @@ public class MassAgentUpdateService
             {
                 effectiveBaseUrl = ResolveLanAddress(serverBaseUrl, _configuration);
             }
-            var downloadUrl = $"{effectiveBaseUrl.TrimEnd('/')}/api/v1/agents/binaries/{arch}";
+            var downloadUrl = $"{effectiveBaseUrl.TrimEnd('/')}/api/v1/agents/binaries/{arch}?version={Uri.EscapeDataString(targetVersion)}";
             var jobId = Guid.NewGuid();
 
             var envelope = new AgentCommandEnvelope

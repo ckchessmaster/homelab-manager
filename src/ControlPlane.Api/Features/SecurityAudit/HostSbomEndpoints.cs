@@ -86,7 +86,12 @@ public static class HostSbomEndpoints
                 logger.LogWarning(
                     "Rejected SBOM upload for host {Hostname} ({HostId}) with HTTP 401: {Reason}. If this host was adopted before ApiKey was configured, re-adopt it or re-run the agent installer with the current API key.",
                     host.Hostname, host.Id, GetAuthFailureReason(http, apiKeyOptions));
-                return Results.Unauthorized();
+                return Results.Json(
+                    new
+                    {
+                        message = "Unauthorized: stale or invalid node token. Re-adopt this host or re-run the agent installer with the current API key."
+                    },
+                    statusCode: StatusCodes.Status401Unauthorized);
             }
 
             if (!await UploadThrottle.WaitAsync(UploadThrottleWait, ct))
@@ -140,6 +145,39 @@ public static class HostSbomEndpoints
                     syftVersion = syftVersion[..64];
                 }
 
+                // Persist optional dynamic /proc/mounts excludes reported by Linux agents
+                // (bounded + validated) so the UI can display effective excludes per host.
+                if (http.Request.Headers.TryGetValue("X-Syft-Dynamic-Excludes", out var dynamicHeaderValues))
+                {
+                    var rawDynamic = dynamicHeaderValues.ToString();
+                    if (!string.IsNullOrWhiteSpace(rawDynamic))
+                    {
+                        var candidates = rawDynamic
+                            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                        var (validDynamic, _) = SbomExcludePatternValidator.Validate(candidates);
+                        var serializedDynamic = SbomExcludePatternValidator.SerializePatterns(validDynamic);
+                        if (serializedDynamic is null || serializedDynamic.Length <= 4096)
+                        {
+                            host.Agent.LastSbomDynamicExcludesJson = serializedDynamic;
+                        }
+                        else
+                        {
+                            // Keep as many leading entries as fit inside the 4096-char column.
+                            var trimmed = validDynamic.ToList();
+                            while (trimmed.Count > 0)
+                            {
+                                trimmed.RemoveAt(trimmed.Count - 1);
+                                serializedDynamic = SbomExcludePatternValidator.SerializePatterns(trimmed);
+                                if (serializedDynamic is null || serializedDynamic.Length <= 4096)
+                                {
+                                    break;
+                                }
+                            }
+                            host.Agent.LastSbomDynamicExcludesJson = serializedDynamic;
+                        }
+                    }
+                }
+
                 var now = DateTimeOffset.UtcNow;
                 var sbom = await db.HostSboms.FirstOrDefaultAsync(s => s.HostId == hostId, ct);
                 if (sbom is null)
@@ -183,6 +221,9 @@ public static class HostSbomEndpoints
         var viewerGroup = app.MapGroup("/api/v1/security")
             .RequireAuthorization(AuthConstants.RequireViewer);
 
+        // --- Viewer: compiled-in default syft exclude lists ---
+        viewerGroup.MapGet("/sboms/defaults", () => Results.Ok(SbomDefaultExcludes.ToDto()));
+
         viewerGroup.MapGet("/sboms", async (ControlPlaneDbContext db, CancellationToken ct) =>
         {
             var hosts = await db.Hosts
@@ -194,12 +235,14 @@ public static class HostSbomEndpoints
                     h.Id,
                     h.Hostname,
                     h.FriendlyName,
+                    h.OsFamily,
                     h.Agent.SbomScanEnabled,
                     h.Agent.SyftVersion,
                     h.Agent.LastSbomCollectAttemptAt,
                     h.Agent.LastSbomCollectStatus,
                     h.Agent.LastSbomCollectError,
-                    h.Agent.SbomExcludePatternsJson
+                    h.Agent.SbomExcludePatternsJson,
+                    h.Agent.LastSbomDynamicExcludesJson
                 })
                 .ToListAsync(ct);
 
@@ -222,41 +265,57 @@ public static class HostSbomEndpoints
             var sbomByHost = sboms.ToDictionary(s => s.HostId);
 
             var dtos = hosts
-                .Select(h => sbomByHost.TryGetValue(h.Id, out var sbom)
-                    ? new HostSbomStatusDto(
-                        HostId: h.Id,
-                        Hostname: h.Hostname,
-                        FriendlyName: h.FriendlyName,
-                        SbomScanEnabled: h.SbomScanEnabled,
-                        SyftVersion: h.SyftVersion,
-                        HasSbom: true,
-                        PackageCount: sbom.PackageCount,
-                        CompressedBytes: sbom.Compressed,
-                        UncompressedBytes: sbom.UncompressedBytes,
-                        UploadedAt: sbom.UploadedAt,
-                        LastScannedAt: sbom.LastScannedAt,
-                        Sha256: sbom.Sha256,
-                        LastCollectAttemptAt: h.LastSbomCollectAttemptAt,
-                        LastCollectStatus: h.LastSbomCollectStatus,
-                        LastCollectError: h.LastSbomCollectError,
-                        SbomExcludePatterns: SbomExcludePatternValidator.DeserializePatterns(h.SbomExcludePatternsJson))
-                    : new HostSbomStatusDto(
-                        HostId: h.Id,
-                        Hostname: h.Hostname,
-                        FriendlyName: h.FriendlyName,
-                        SbomScanEnabled: h.SbomScanEnabled,
-                        SyftVersion: h.SyftVersion,
-                        HasSbom: false,
-                        PackageCount: 0,
-                        CompressedBytes: 0,
-                        UncompressedBytes: 0,
-                        UploadedAt: null,
-                        LastScannedAt: null,
-                        Sha256: null,
-                        LastCollectAttemptAt: h.LastSbomCollectAttemptAt,
-                        LastCollectStatus: h.LastSbomCollectStatus,
-                        LastCollectError: h.LastSbomCollectError,
-                        SbomExcludePatterns: SbomExcludePatternValidator.DeserializePatterns(h.SbomExcludePatternsJson)))
+                .Select(h =>
+                {
+                    var hasAuthError = IsAuthErrorStatus(h.LastSbomCollectStatus, h.LastSbomCollectError);
+                    var defaultExcludes = SbomDefaultExcludes.ForOsFamily(h.OsFamily);
+                    var dynamicExcludes = SbomExcludePatternValidator.DeserializePatterns(h.LastSbomDynamicExcludesJson);
+                    var customExcludes = SbomExcludePatternValidator.DeserializePatterns(h.SbomExcludePatternsJson);
+
+                    return sbomByHost.TryGetValue(h.Id, out var sbom)
+                        ? new HostSbomStatusDto(
+                            HostId: h.Id,
+                            Hostname: h.Hostname,
+                            FriendlyName: h.FriendlyName,
+                            SbomScanEnabled: h.SbomScanEnabled,
+                            SyftVersion: h.SyftVersion,
+                            HasSbom: true,
+                            PackageCount: sbom.PackageCount,
+                            CompressedBytes: sbom.Compressed,
+                            UncompressedBytes: sbom.UncompressedBytes,
+                            UploadedAt: sbom.UploadedAt,
+                            LastScannedAt: sbom.LastScannedAt,
+                            Sha256: sbom.Sha256,
+                            LastCollectAttemptAt: h.LastSbomCollectAttemptAt,
+                            LastCollectStatus: h.LastSbomCollectStatus,
+                            LastCollectError: h.LastSbomCollectError,
+                            SbomExcludePatterns: customExcludes,
+                            OsFamily: h.OsFamily,
+                            DefaultExcludePatterns: defaultExcludes,
+                            DynamicExcludePatterns: dynamicExcludes,
+                            HasAuthError: hasAuthError)
+                        : new HostSbomStatusDto(
+                            HostId: h.Id,
+                            Hostname: h.Hostname,
+                            FriendlyName: h.FriendlyName,
+                            SbomScanEnabled: h.SbomScanEnabled,
+                            SyftVersion: h.SyftVersion,
+                            HasSbom: false,
+                            PackageCount: 0,
+                            CompressedBytes: 0,
+                            UncompressedBytes: 0,
+                            UploadedAt: null,
+                            LastScannedAt: null,
+                            Sha256: null,
+                            LastCollectAttemptAt: h.LastSbomCollectAttemptAt,
+                            LastCollectStatus: h.LastSbomCollectStatus,
+                            LastCollectError: h.LastSbomCollectError,
+                            SbomExcludePatterns: customExcludes,
+                            OsFamily: h.OsFamily,
+                            DefaultExcludePatterns: defaultExcludes,
+                            DynamicExcludePatterns: dynamicExcludes,
+                            HasAuthError: hasAuthError);
+                })
                 .ToList();
 
             return Results.Ok(new HostSbomListDto(dtos));
@@ -447,6 +506,10 @@ public static class HostSbomEndpoints
 
         return app;
     }
+
+    internal static bool IsAuthErrorStatus(string? status, string? error) =>
+        string.Equals(status, SbomCollectStatuses.Failed, StringComparison.OrdinalIgnoreCase)
+        && error?.Contains("HTTP 401", StringComparison.OrdinalIgnoreCase) == true;
 
     /// <summary>
     /// Builds the collect-all summary message. When nothing was dispatched the

@@ -25,11 +25,13 @@ import {
   useCollectAllHostSboms,
   useCollectHostSbom,
   useHostSboms,
+  useSbomDefaultExcludes,
+  useSecurityAuditSettings,
   useUpdateHostSbomSettings,
 } from './useSecurityAudit'
 import { parseExcludeLines, validateExcludePatternsClient } from '../../api/security'
 import type { HostSbomStatusDto } from '../../api/security'
-import { FileArchive, ListFilter, Play, RefreshCw, Radar, Square, XCircle } from 'lucide-react'
+import { ChevronDown, ChevronRight, FileArchive, ListFilter, Play, RefreshCw, Radar, Square, XCircle } from 'lucide-react'
 
 export interface HostSbomStatusPanelProps {
   /** Called after a successful collect dispatch so the parent can surface a toast. */
@@ -187,10 +189,23 @@ function SbomExcludesBadge({ host }: { host: HostSbomStatusDto }) {
   )
 }
 
+const STALE_TOKEN_HINT =
+  'Stale node token (HTTP 401) — re-adopt this host or re-run the agent installer with the current API key.'
+
+function hasHostAuthError(host: HostSbomStatusDto): boolean {
+  return (
+    host.hasAuthError === true ||
+    (host.lastCollectStatus === 'Failed' &&
+      (host.lastCollectError?.includes('HTTP 401') ?? false))
+  )
+}
+
 /**
  * Admin-only per-host SBOM exclude editor: one glob per line, validated
  * client-side (the API re-validates and returns 400 with the offending list).
  * Saving sends ONLY sbomExcludePatterns, so the scan toggle is never touched.
+ * Includes a read-only collapsible preview of built-in OS defaults, dynamic
+ * /proc/mounts excludes from the last upload, and global extra excludes.
  */
 function HostSbomExcludesDialog({
   host,
@@ -202,8 +217,19 @@ function HostSbomExcludesDialog({
   onNotice: (message: string) => void
 }) {
   const updateMutation = useUpdateHostSbomSettings()
+  const { data: defaultExcludes } = useSbomDefaultExcludes()
+  const { data: auditSettings } = useSecurityAuditSettings()
   const [text, setText] = useState(() => (host.sbomExcludePatterns ?? []).join('\n'))
   const [error, setError] = useState<string | null>(null)
+  const [showInherited, setShowInherited] = useState(false)
+
+  const isWindows = host.osFamily?.toLowerCase().includes('windows') ?? false
+  const osDefaults =
+    host.defaultExcludePatterns ??
+    (isWindows ? defaultExcludes?.windows : defaultExcludes?.linux) ??
+    []
+  const dynamicExcludes = host.dynamicExcludePatterns ?? []
+  const globalExcludes = auditSettings?.sbomExtraExcludes ?? []
 
   const handleSave = () => {
     const patterns = parseExcludeLines(text)
@@ -272,6 +298,87 @@ function HostSbomExcludesDialog({
           Root-relative syft globs using forward slashes (must start with ./, *&#47;, or
           **&#47;). Clear all lines and save to remove the custom excludes.
         </p>
+
+        <div className="pt-1 border-t border-zinc-800/80">
+          <button
+            type="button"
+            onClick={() => setShowInherited((prev) => !prev)}
+            aria-expanded={showInherited}
+            data-testid="toggle-host-inherited-excludes"
+            className="flex items-center gap-1.5 text-xs font-medium text-sky-400 hover:text-sky-300 min-h-[44px] sm:min-h-[32px] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 rounded-md"
+          >
+            {showInherited ? (
+              <ChevronDown className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" />
+            )}
+            Effective defaults &amp; inherited excludes
+          </button>
+          {showInherited && (
+            <div
+              className="mt-2 p-3 rounded-lg bg-zinc-950/70 border border-zinc-800 space-y-3"
+              data-testid="host-inherited-excludes-panel"
+            >
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-semibold text-zinc-200">
+                    Built-in OS defaults ({isWindows ? 'Windows' : 'Linux'})
+                  </span>
+                  <Badge variant="default" className="text-[10px] px-1.5 py-0">
+                    {osDefaults.length}
+                  </Badge>
+                </div>
+                {osDefaults.length > 0 ? (
+                  <pre className="max-h-32 overflow-y-auto rounded bg-zinc-900/80 border border-zinc-800/80 p-2 font-mono text-[11px] text-zinc-300 whitespace-pre-wrap break-all">
+                    {osDefaults.join('\n')}
+                  </pre>
+                ) : (
+                  <p className="text-[11px] text-zinc-500">Loading built-in defaults…</p>
+                )}
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-semibold text-zinc-200">
+                    Dynamic mount excludes (last run)
+                  </span>
+                  <Badge variant="default" className="text-[10px] px-1.5 py-0">
+                    {dynamicExcludes.length}
+                  </Badge>
+                </div>
+                {dynamicExcludes.length > 0 ? (
+                  <pre className="max-h-28 overflow-y-auto rounded bg-zinc-900/80 border border-zinc-800/80 p-2 font-mono text-[11px] text-zinc-300 whitespace-pre-wrap break-all">
+                    {dynamicExcludes.join('\n')}
+                  </pre>
+                ) : (
+                  <p className="text-[11px] text-zinc-500">
+                    {isWindows
+                      ? 'Not applicable on Windows.'
+                      : 'None reported yet (populated on the next successful SBOM upload).'}
+                  </p>
+                )}
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-semibold text-zinc-200">
+                    Global extra excludes
+                  </span>
+                  <Badge variant="default" className="text-[10px] px-1.5 py-0">
+                    {globalExcludes.length}
+                  </Badge>
+                </div>
+                {globalExcludes.length > 0 ? (
+                  <pre className="max-h-24 overflow-y-auto rounded bg-zinc-900/80 border border-zinc-800/80 p-2 font-mono text-[11px] text-zinc-300 whitespace-pre-wrap break-all">
+                    {globalExcludes.join('\n')}
+                  </pre>
+                ) : (
+                  <p className="text-[11px] text-zinc-500">None configured in Settings.</p>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
       </DialogBody>
       <DialogFooter>
         <Button
@@ -488,6 +595,14 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                   {host.lastCollectError}
                 </p>
               )}
+              {hasHostAuthError(host) && (
+                <p
+                  className="text-[10px] text-amber-300 break-words"
+                  data-testid={`sbom-auth-hint-${host.hostId}`}
+                >
+                  {STALE_TOKEN_HINT}
+                </p>
+              )}
               <div className="grid grid-cols-2 gap-1 text-[10px] text-zinc-500">
                 <span>syft: {host.syftVersion || '—'}</span>
                 <span>uploaded: {formatRelativeTime(host.uploadedAt)}</span>
@@ -577,6 +692,15 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                         data-testid={`sbom-error-${host.hostId}`}
                       >
                         {host.lastCollectError}
+                      </div>
+                    )}
+                    {hasHostAuthError(host) && (
+                      <div
+                        className="text-[10px] text-amber-300 max-w-[220px]"
+                        title={STALE_TOKEN_HINT}
+                        data-testid={`sbom-auth-hint-${host.hostId}`}
+                      >
+                        {STALE_TOKEN_HINT}
                       </div>
                     )}
                     {host.lastCollectStatus === 'Collecting' && (

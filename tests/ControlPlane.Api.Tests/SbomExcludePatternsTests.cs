@@ -401,4 +401,120 @@ public class SbomExcludePatternsTests : IAsyncLifetime
         var withoutExcludes = hosts.First(h => h.GetProperty("hostname").GetString() == "sbom-excl-02");
         Assert.Equal(0, withoutExcludes.GetProperty("sbomExcludePatterns").GetArrayLength());
     }
+
+    // --- Built-in default excludes & parity with Go agent ----------------
+
+    [Fact]
+    public async Task GetSbomDefaults_ReturnsLinuxWindowsAndDynamicNote()
+    {
+        var response = await _client.GetAsync("/api/v1/security/sboms/defaults");
+        response.EnsureSuccessStatusCode();
+
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var linux = doc.RootElement.GetProperty("linux").EnumerateArray().Select(e => e.GetString()).ToArray();
+        var windows = doc.RootElement.GetProperty("windows").EnumerateArray().Select(e => e.GetString()).ToArray();
+
+        Assert.Contains("./data/replicas/**", linux);
+        Assert.Contains("./AgentMesh/**", windows);
+        Assert.Contains("./GitLab-Runner/**", windows);
+        Assert.Contains("**/OneDrive/**", windows);
+        Assert.False(string.IsNullOrWhiteSpace(doc.RootElement.GetProperty("dynamicMountsNote").GetString()));
+    }
+
+    [Fact]
+    public void SbomDefaultExcludes_MatchGoAgentCollectorLists()
+    {
+        // Locate src/agent/internal/sbom/collector.go from test bin directory.
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        string? collectorPath = null;
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, "src", "agent", "internal", "sbom", "collector.go");
+            if (File.Exists(candidate))
+            {
+                collectorPath = candidate;
+                break;
+            }
+            dir = dir.Parent;
+        }
+
+        if (collectorPath is null) return; // skip gracefully outside full repo checkout
+
+        var goSource = File.ReadAllText(collectorPath);
+        static string[] ExtractGoSlice(string source, string name)
+        {
+            var start = source.IndexOf($"var {name} = []string{{", StringComparison.Ordinal);
+            Assert.True(start >= 0, $"Could not find {name} in collector.go");
+            var open = source.IndexOf('{', start);
+            var close = source.IndexOf("\n}", open, StringComparison.Ordinal);
+            Assert.True(close > open, $"Could not find closing brace for {name}");
+            var block = source[(open + 1)..close];
+
+            var entries = new List<string>();
+            foreach (var rawLine in block.Split('\n'))
+            {
+                var line = rawLine.Trim();
+                if (line.StartsWith("//", StringComparison.Ordinal) || line.Length == 0) continue;
+                if (line.StartsWith('"'))
+                {
+                    var endQuote = line.IndexOf('"', 1);
+                    entries.Add(line[1..endQuote]);
+                }
+                else if (line.StartsWith('`'))
+                {
+                    var endTick = line.IndexOf('`', 1);
+                    entries.Add(line[1..endTick]);
+                }
+            }
+            return entries.ToArray();
+        }
+
+        Assert.Equal(ExtractGoSlice(goSource, "unixExcludes"), SbomDefaultExcludes.UnixExcludes);
+        Assert.Equal(ExtractGoSlice(goSource, "windowsExcludes"), SbomDefaultExcludes.WindowsExcludes);
+    }
+
+    [Fact]
+    public void IsAuthErrorStatus_DetectsOnlyFailedHttp401()
+    {
+        Assert.True(HostSbomEndpoints.IsAuthErrorStatus(SbomCollectStatuses.Failed, "Process error: SBOM collection failed: API returned HTTP 401: "));
+        Assert.False(HostSbomEndpoints.IsAuthErrorStatus(SbomCollectStatuses.Succeeded, "HTTP 401"));
+        Assert.False(HostSbomEndpoints.IsAuthErrorStatus(SbomCollectStatuses.Failed, "syft scan timed out"));
+    }
+
+    [Fact]
+    public async Task UploadSbom_PersistsDynamicExcludesHeader_AndProjectsInGetSboms()
+    {
+        var hostId = await HostIdByNameAsync("sbom-excl-01");
+        var jsonBytes = System.Text.Encoding.UTF8.GetBytes("""{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"type":"library","name":"pkg","version":"1.0"}]}""");
+        using var gzStream = new MemoryStream();
+        using (var gz = new System.IO.Compression.GZipStream(gzStream, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+        {
+            gz.Write(jsonBytes);
+        }
+        var payload = gzStream.ToArray();
+
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/agents/{hostId}/sbom")
+        {
+            Content = new ByteArrayContent(payload),
+        };
+        req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/gzip");
+        req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", hostId.ToString());
+        req.Headers.Add("X-Syft-Version", "1.58.0");
+        req.Headers.Add("X-Syft-Dynamic-Excludes", "./data/kubelet/plugins/csi/**, /invalid/abs/**, ./var/lib/overlay/**");
+
+        var uploadResp = await _client.SendAsync(req);
+        Assert.Equal(HttpStatusCode.OK, uploadResp.StatusCode);
+
+        var listResp = await _client.GetAsync("/api/v1/security/sboms");
+        listResp.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await listResp.Content.ReadAsStringAsync());
+        var host = doc.RootElement.GetProperty("hosts").EnumerateArray()
+            .First(h => h.GetProperty("hostname").GetString() == "sbom-excl-01");
+
+        var dynamicExcludes = host.GetProperty("dynamicExcludePatterns").EnumerateArray()
+            .Select(e => e.GetString()).ToArray();
+        Assert.Equal(new[] { "./data/kubelet/plugins/csi/**", "./var/lib/overlay/**" }, dynamicExcludes);
+        Assert.False(host.GetProperty("hasAuthError").GetBoolean());
+        Assert.Equal(SbomDefaultExcludes.UnixExcludes.Count, host.GetProperty("defaultExcludePatterns").GetArrayLength());
+    }
 }

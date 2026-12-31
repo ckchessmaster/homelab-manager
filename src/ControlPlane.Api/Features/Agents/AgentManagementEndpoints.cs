@@ -9,12 +9,38 @@ public static class AgentManagementEndpoints
 {
     public static IEndpointRouteBuilder MapAgentManagementEndpoints(this IEndpointRouteBuilder app)
     {
-        // Anonymous binary download endpoint for agents to fetch static binaries
-        app.MapGet("/api/v1/agents/binaries/{arch}", (string arch, AgentBinaryService binaryService) =>
+        // Anonymous binary download endpoint for agents to fetch static binaries.
+        // Lazily syncs on cache miss (or version mismatch) so multi-replica emptyDir
+        // deployments and restarted pods never return HTTP 404 to updating agents.
+        app.MapGet("/api/v1/agents/binaries/{arch}", async (
+            string arch,
+            string? version,
+            AgentBinaryService binaryService,
+            IAgentBinarySyncService syncService,
+            ILoggerFactory loggerFactory,
+            CancellationToken ct) =>
         {
             var binaryPath = binaryService.GetBinaryPath(arch);
+            var syncedVersion = binaryService.GetSyncedTargetVersion();
+            var requestedVersion = string.IsNullOrWhiteSpace(version) ? null : version.Trim().TrimStart('v', 'V');
+            var versionMatches = requestedVersion is null ||
+                string.Equals(syncedVersion?.TrimStart('v', 'V'), requestedVersion, StringComparison.OrdinalIgnoreCase);
+
+            if (string.IsNullOrEmpty(binaryPath) || !File.Exists(binaryPath) || !versionMatches)
+            {
+                var resolved = await syncService.EnsureBinaryAvailableAsync(arch, requestedVersion, ct);
+                if (!string.IsNullOrEmpty(resolved) && File.Exists(resolved))
+                {
+                    binaryPath = resolved;
+                }
+            }
+
             if (string.IsNullOrEmpty(binaryPath) || !File.Exists(binaryPath))
             {
+                var logger = loggerFactory.CreateLogger("ControlPlane.Api.Features.Agents.AgentManagementEndpoints");
+                logger.LogWarning(
+                    "Returning HTTP 404 for agent binary download: arch={Arch}, requestedVersion={Version}, localVersion={Local}.",
+                    arch, requestedVersion ?? "latest", binaryService.GetSyncedTargetVersion() ?? "none");
                 return Results.NotFound(new { message = $"Agent binary for architecture '{arch}' not found." });
             }
 

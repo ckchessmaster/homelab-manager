@@ -419,4 +419,104 @@ public class AgentBinarySyncTests : IDisposable
 
         Assert.True(fakeSync.SyncCallCount >= 1);
     }
+
+    [Fact]
+    public async Task EnsureBinaryAvailableAsync_SyncsOnMissAndVersionMismatch_AndCoolsDownOnFailure()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"cp-lazy-sync-{Guid.NewGuid()}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["ControlPlane:AgentDistDir"] = tempDir })
+                .Build();
+            var binaryService = new IsolatedAgentBinaryService(config, tempDir);
+            var options = Options.Create(new AgentBinarySyncOptions { Repository = "test/repo" });
+            var linuxTar = CreateSampleTarGz("controlplane-agent-linux-amd64", "binary-v1.17.16");
+
+            var githubRequests = 0;
+            var failGithub = false;
+            var handler = new MockHttpMessageHandler(req =>
+            {
+                var url = req.RequestUri?.ToString() ?? "";
+                if (url.Contains("/releases/latest"))
+                {
+                    githubRequests++;
+                    if (failGithub)
+                    {
+                        return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                    }
+                    var release = new
+                    {
+                        tag_name = "v1.17.16",
+                        assets = new[]
+                        {
+                            new
+                            {
+                                name = "controlplane-agent_v1.17.16_linux_amd64.tar.gz",
+                                browser_download_url = "https://github.com/test/repo/releases/download/v1.17.16/controlplane-agent_v1.17.16_linux_amd64.tar.gz",
+                                size = linuxTar.Length
+                            }
+                        }
+                    };
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(JsonSerializer.Serialize(release), Encoding.UTF8, "application/json")
+                    };
+                }
+                if (url.Contains("linux_amd64.tar.gz"))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(linuxTar) };
+                }
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            });
+
+            var sync = new AgentBinarySyncService(
+                new FakeHttpClientFactory(handler),
+                binaryService,
+                options,
+                config,
+                NullLogger<AgentBinarySyncService>.Instance);
+
+            // 1) Cache miss triggers lazy sync and returns the downloaded file.
+            var resolved = await sync.EnsureBinaryAvailableAsync("linux-amd64", "1.17.16");
+            Assert.NotNull(resolved);
+            Assert.True(File.Exists(resolved));
+            Assert.Equal(1, githubRequests);
+
+            // 2) Subsequent hit matching target version skips GitHub entirely.
+            var hit = await sync.EnsureBinaryAvailableAsync("linux-amd64", "1.17.16");
+            Assert.Equal(resolved, hit);
+            Assert.Equal(1, githubRequests);
+
+            // 3) Failure sets cooldown so repeated requests do not stampede GitHub.
+            failGithub = true;
+            var miss1 = await sync.EnsureBinaryAvailableAsync("windows-amd64", "1.17.16");
+            Assert.Null(miss1);
+            Assert.Equal(2, githubRequests);
+
+            var miss2 = await sync.EnsureBinaryAvailableAsync("windows-amd64", "1.17.16");
+            Assert.Null(miss2);
+            Assert.Equal(2, githubRequests);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private sealed class IsolatedAgentBinaryService(IConfiguration config, string dir) : AgentBinaryService(config)
+    {
+        public override string? GetBinaryPath(string arch)
+        {
+            var filename = arch.ToLowerInvariant().Replace("_", "-") switch
+            {
+                "linux-arm64" or "aarch64" or "arm64" => "controlplane-agent-linux-arm64",
+                "windows-amd64" or "windows-x64" or "win-x64" or "windows" => "controlplane-agent-windows-amd64.exe",
+                _ => "controlplane-agent-linux-amd64"
+            };
+            var path = Path.Combine(dir, filename);
+            return File.Exists(path) ? path : null;
+        }
+    }
 }

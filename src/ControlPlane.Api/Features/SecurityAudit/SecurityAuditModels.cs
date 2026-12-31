@@ -309,7 +309,15 @@ public record HostSbomStatusDto(
     string? LastCollectError = null,
     // Operator-configured per-host syft --exclude patterns (empty/null when
     // unset); merged with the global extra excludes at dispatch time.
-    IReadOnlyList<string>? SbomExcludePatterns = null
+    IReadOnlyList<string>? SbomExcludePatterns = null,
+    // OS family used to select the matching built-in exclude defaults.
+    string? OsFamily = null,
+    // Compiled-in OS default exclude patterns matching this host's platform.
+    IReadOnlyList<string>? DefaultExcludePatterns = null,
+    // Dynamic /proc/mounts excludes reported on the last successful SBOM upload.
+    IReadOnlyList<string>? DynamicExcludePatterns = null,
+    // True when the last collection failed with an HTTP 401 stale-token error.
+    bool HasAuthError = false
 );
 
 public record HostSbomListDto(List<HostSbomStatusDto> Hosts);

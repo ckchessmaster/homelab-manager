@@ -55,7 +55,11 @@ public interface ISecurityAuditService
 public class SecurityAuditService : ISecurityAuditService
 {
     internal const string ScanLockLeaseKey = "SECURITY_AUDIT_SCAN_LOCK";
-    internal static readonly string HolderIdentifier = $"{Environment.MachineName}:{Environment.ProcessId}";
+    // Include a random per-process suffix: Kubernetes container restarts preserve
+    // both pod hostname (MachineName) and PID 1, so "{MachineName}:{ProcessId}"
+    // collided across OOMKill restarts and blocked startup orphan recovery.
+    internal static readonly string ProcessInstanceId = Guid.NewGuid().ToString("N")[..12];
+    internal static readonly string HolderIdentifier = $"{Environment.MachineName}:{Environment.ProcessId}:{ProcessInstanceId}";
 
     private static readonly JsonSerializerOptions SettingsJsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -887,7 +891,9 @@ public class SecurityAuditService : ISecurityAuditService
             }
 
             await db.SaveChangesAsync(ct);
-            _logger.LogWarning("Reaped {Count} stale/orphaned 'Running' security scan run(s).", reaped);
+            _logger.LogWarning(
+                "Reaped {Count} stale/orphaned 'Running' security scan run(s) (previous holder: {Holder}, recoverOrphanedOnStartup: {RecoverOrphans}).",
+                reaped, lease?.HolderIdentifier ?? "none", canRecoverOrphans);
         }
 
         return reaped;

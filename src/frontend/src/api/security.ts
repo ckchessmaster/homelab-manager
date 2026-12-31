@@ -237,6 +237,20 @@ export interface HostSbomStatusDto {
    * OS/mount excludes at collection time.
    */
   sbomExcludePatterns?: string[]
+  /** OS family used to match the compiled-in exclude defaults. */
+  osFamily?: string | null
+  /** Compiled-in OS default exclude patterns matching this host's platform. */
+  defaultExcludePatterns?: string[]
+  /** Dynamic /proc/mounts excludes reported on the last successful SBOM upload. */
+  dynamicExcludePatterns?: string[]
+  /** True when the last collection failed with an HTTP 401 stale-token error. */
+  hasAuthError?: boolean
+}
+
+export interface SbomDefaultExcludesDto {
+  linux: string[]
+  windows: string[]
+  dynamicMountsNote: string
 }
 
 export interface HostSbomListResponse {
@@ -398,6 +412,10 @@ export async function deleteSuppressionRule(
 
 export async function fetchHostSboms(): Promise<HostSbomListResponse> {
   return apiClient<HostSbomListResponse>('/api/v1/security/sboms')
+}
+
+export async function fetchSbomDefaultExcludes(): Promise<SbomDefaultExcludesDto> {
+  return apiClient<SbomDefaultExcludesDto>('/api/v1/security/sboms/defaults')
 }
 
 export async function collectHostSbom(hostId: string): Promise<CollectSbomResponse> {
