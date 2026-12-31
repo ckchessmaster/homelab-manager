@@ -99,19 +99,23 @@ public class AgentAuthenticationService
 
     /// <summary>
     /// True when the supplied token is a valid, non-revoked per-host scoped token
-    /// for this host (SHA-256 + constant-time compare against AgentTokenHash).
+    /// for this host (SHA-256 + constant-time compare against AgentTokenHash, or
+    /// against the retained AgentTokenPreviousHash during a revokeExisting=false
+    /// transition window). A revocation stamp invalidates BOTH slots.
     /// </summary>
     public static bool MatchesHostToken(HostEntity host, string? token)
     {
         if (string.IsNullOrWhiteSpace(token) ||
             !token.StartsWith(HostTokenPrefix, StringComparison.Ordinal) ||
-            host.Agent.AgentTokenHash is null ||
-            host.Agent.AgentTokenRevokedAt is not null)
+            host.Agent.AgentTokenRevokedAt is not null ||
+            (host.Agent.AgentTokenHash is null && host.Agent.AgentTokenPreviousHash is null))
         {
             return false;
         }
 
-        return FixedTimeEquals(HashToken(token), host.Agent.AgentTokenHash);
+        var hash = HashToken(token);
+        return (host.Agent.AgentTokenHash is not null && FixedTimeEquals(hash, host.Agent.AgentTokenHash))
+               || (host.Agent.AgentTokenPreviousHash is not null && FixedTimeEquals(hash, host.Agent.AgentTokenPreviousHash));
     }
 
     /// <summary>
@@ -233,9 +237,15 @@ public class AgentAuthenticationService
             return new AgentAuthResult(true, AgentAuthModes.ApiKey);
         }
 
-        // 3. Legacy host GUID: accepted ONLY in keyless mode (no ApiKey configured
-        //    AND no per-host token issued) — mirrors unattended-agent deployments.
-        var keyless = string.IsNullOrWhiteSpace(opts.ApiKey) && host.Agent.AgentTokenHash is null;
+        // 3. Legacy host GUID: accepted ONLY in keyless mode (no ApiKey configured,
+        //    no per-host token issued, AND no revocation stamp) — mirrors
+        //    unattended-agent deployments. The AgentTokenRevokedAt check is a
+        //    security invariant: revoking a per-host token in keyless mode must
+        //    LOCK the host out (401) instead of silently downgrading HTTP auth to
+        //    the bare, non-secret host GUID. A new issuance clears the stamp.
+        var keyless = string.IsNullOrWhiteSpace(opts.ApiKey)
+                      && host.Agent.AgentTokenHash is null
+                      && host.Agent.AgentTokenRevokedAt is null;
         if (keyless && FixedTimeEquals(token, host.Id.ToString()))
         {
             host.Agent.LastHttpAuthMode = AgentAuthModes.HostGuidLegacy;
@@ -304,8 +314,15 @@ public class AgentTokenService
 
     /// <summary>
     /// Issues a fresh per-host token, persisting its hash/prefix/issuedAt and
-    /// clearing any prior revocation. When <paramref name="revokeExisting"/> is
-    /// true (default) the previous token stops authenticating immediately.
+    /// clearing any prior revocation.
+    ///
+    /// <paramref name="revokeExisting"/> semantics (zero-downtime rotation):
+    ///  - true (default): the previous token stops authenticating immediately —
+    ///    its hash is discarded (AgentTokenPreviousHash cleared).
+    ///  - false: the previous token is RETAINED in AgentTokenPreviousHash and
+    ///    keeps authenticating alongside the new one (transition window) until
+    ///    the next rotate-with-revoke or revoke clears it.
+    ///
     /// Returns the RAW token to the caller exactly once.
     /// </summary>
     public async Task<IssuedHostToken> IssueHostTokenAsync(
@@ -328,12 +345,19 @@ public class AgentTokenService
                       .Replace('/', '_');
 
         var now = DateTimeOffset.UtcNow;
+
+        // Retain the outgoing hash ONLY when the caller explicitly asked to keep
+        // the previous token valid (revokeExisting=false). Default rotation
+        // invalidates it immediately.
+        host.Agent.AgentTokenPreviousHash = revokeExisting
+            ? null
+            : host.Agent.AgentTokenHash;
+
         host.Agent.AgentTokenHash = AgentAuthenticationService.HashToken(raw);
         host.Agent.AgentTokenPrefix = raw[..Math.Min(11, raw.Length)]; // 'cpat_' + 6 chars hint
         host.Agent.AgentTokenIssuedAt = now;
         // The freshly issued token is valid immediately; any prior revocation stamp
-        // is superseded (revokeExisting only matters for invalidating the OLD token,
-        // which the new hash replaces atomically).
+        // is superseded.
         host.Agent.AgentTokenRevokedAt = null;
 
         await db.SaveChangesAsync(ct);
@@ -341,13 +365,14 @@ public class AgentTokenService
         _logger.LogInformation(
             "Issued per-host agent token for {Hostname} ({HostId}) prefix {Prefix} by {Actor} (previous token {PreviousState}).",
             host.Hostname, host.Id, host.Agent.AgentTokenPrefix, actor,
-            revokeExisting ? "revoked" : "retained alongside");
+            revokeExisting ? "revoked" : host.Agent.AgentTokenPreviousHash is null ? "none existed" : "retained alongside");
 
         return new IssuedHostToken(raw, host.Agent.AgentTokenPrefix, now);
     }
 
     /// <summary>
-    /// Revokes the current per-host token (hash cleared, revokedAt stamped).
+    /// Revokes the current per-host token (BOTH hash slots cleared, revokedAt
+    /// stamped — which also locks out keyless GUID auth until a new issuance).
     /// Returns false when no token was issued.
     /// </summary>
     public async Task<bool> RevokeHostTokenAsync(Guid hostId, string actor, CancellationToken ct = default)
@@ -356,12 +381,13 @@ public class AgentTokenService
         var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
 
         var host = await db.Hosts.FirstOrDefaultAsync(h => h.Id == hostId, ct);
-        if (host is null || host.Agent.AgentTokenHash is null)
+        if (host is null || (host.Agent.AgentTokenHash is null && host.Agent.AgentTokenPreviousHash is null))
         {
             return false;
         }
 
         host.Agent.AgentTokenHash = null;
+        host.Agent.AgentTokenPreviousHash = null;
         host.Agent.AgentTokenRevokedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(ct);
 

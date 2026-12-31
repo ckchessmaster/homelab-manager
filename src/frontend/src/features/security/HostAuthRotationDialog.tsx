@@ -28,6 +28,11 @@ export interface HostAuthRotationDialogProps {
 
 type DialogPhase = 'idle' | 'confirm-rotate' | 'rotated'
 
+/** Shared input styling: >=44px touch targets, zinc-950 field on zinc-800 border. */
+const FIELD_CLASS =
+  'w-full min-h-[44px] px-3 py-2 text-sm bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-sky-500'
+const FIELD_LABEL_CLASS = 'block text-xs font-medium text-zinc-300 mb-1.5'
+
 function copyToClipboard(text: string): void {
   try {
     void navigator.clipboard?.writeText(text)
@@ -100,10 +105,14 @@ function uploadStatusColor(status: number | null): string {
  * GET /api/v1/hosts/{hostId}/auth-health, then offers:
  *  - Token rotation (one-time confirmation + optional "revoke previous
  *    token"), revealing the ONE-TIME Windows/Linux installer commands;
- *  - "Re-adopt Host Now" (confirm -> POST re-adopt -> step-by-step result);
+ *  - "Re-adopt Host Now" (collect target host + SSH/WinRM credentials ->
+ *    client-side validation -> POST re-adopt -> step-by-step result). The
+ *    backend requires a reachable TargetHost and credentials, so the form
+ *    validates both before dispatching;
  *  - Destructive "Revoke Token" with an explicit confirmation guard.
  * The raw token never persists past the dialog's lifetime: closing it clears
- * the rotation result from component state.
+ * the rotation result and the entered re-adoption credentials from component
+ * state.
  */
 export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialogProps) {
   const healthQuery = useHostAuthHealth(host.hostId)
@@ -112,7 +121,9 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
   const reAdoptMutation = useReAdoptHost()
 
   const [phase, setPhase] = useState<DialogPhase>('idle')
-  const [revokeExisting, setRevokeExisting] = useState(false)
+  // Default TRUE: rotation revokes the previous token immediately (zero-downtime
+  // retention is opt-in via the checkbox; see IssueHostTokenAsync semantics).
+  const [revokeExisting, setRevokeExisting] = useState(true)
   const [rotationResult, setRotationResult] = useState<RotateHostAuthTokenResponse | null>(null)
   const [reAdoptResult, setReAdoptResult] = useState<{
     reAdopted: boolean
@@ -124,9 +135,33 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
   const [actionError, setActionError] = useState<string | null>(null)
   const [revokeMessage, setRevokeMessage] = useState<string | null>(null)
 
+  // Re-adopt credentials form (the backend AdoptNodeRequest requires a
+  // reachable target host + SSH/WinRM credentials; neither the auth-health
+  // DTO nor the SBOM host row carries the host IP, so the operator supplies it).
+  const [reAdoptTarget, setReAdoptTarget] = useState('')
+  const [reAdoptPort, setReAdoptPort] = useState('22')
+  const [reAdoptUsername, setReAdoptUsername] = useState('root')
+  const [reAdoptPassword, setReAdoptPassword] = useState('')
+  const [reAdoptPrivateKey, setReAdoptPrivateKey] = useState('')
+  const [reAdoptHubUrl, setReAdoptHubUrl] = useState('')
+  const [reAdoptInsecure, setReAdoptInsecure] = useState(false)
+  const [reAdoptValidationErrors, setReAdoptValidationErrors] = useState<string[]>([])
+
   const health = healthQuery.data
 
-  /** Clears the one-time secret (and all transient flow state) before closing. */
+  /** Resets every re-adopt form field (including entered credentials). */
+  const resetReAdoptForm = () => {
+    setReAdoptTarget('')
+    setReAdoptPort('22')
+    setReAdoptUsername('root')
+    setReAdoptPassword('')
+    setReAdoptPrivateKey('')
+    setReAdoptHubUrl('')
+    setReAdoptInsecure(false)
+    setReAdoptValidationErrors([])
+  }
+
+  /** Clears the one-time secret, entered credentials, and transient state before closing. */
   const handleClose = () => {
     setRotationResult(null)
     setReAdoptResult(null)
@@ -134,6 +169,7 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
     setConfirmingRevoke(false)
     setConfirmingReAdopt(false)
     setActionError(null)
+    resetReAdoptForm()
     onClose()
   }
 
@@ -177,17 +213,57 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
 
   const handleReAdopt = () => {
     setActionError(null)
-    reAdoptMutation.mutate(host.hostId, {
-      onSuccess: (result) => {
-        setReAdoptResult(result)
-        setConfirmingReAdopt(false)
+
+    // Client-side validation mirroring the backend contract: a reachable
+    // TargetHost plus at least one credential are required, otherwise the
+    // API answers 400 ("Re-adoption requires a reachable TargetHost ...").
+    const errors: string[] = []
+    const target = reAdoptTarget.trim()
+    const password = reAdoptPassword
+    const privateKey = reAdoptPrivateKey.trim()
+    if (!target) {
+      errors.push('Target Host (IP or hostname) is required.')
+    }
+    if (!password && !privateKey) {
+      errors.push('Provide a Password or a Private Key — at least one credential is required.')
+    }
+    if (errors.length > 0) {
+      setReAdoptValidationErrors(errors)
+      return
+    }
+    setReAdoptValidationErrors([])
+
+    const parsedPort = Number.parseInt(reAdoptPort, 10)
+    reAdoptMutation.mutate(
+      {
+        hostId: host.hostId,
+        request: {
+          hostId: host.hostId,
+          hostname: host.friendlyName || host.hostname,
+          targetHost: target,
+          port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 22,
+          username: reAdoptUsername.trim() || 'root',
+          password: password || null,
+          privateKey: privateKey || null,
+          hubUrl: reAdoptHubUrl.trim() || null,
+          insecure: reAdoptInsecure,
+        },
       },
-      onError: (err) => {
-        setActionError(
-          err instanceof Error ? err.message : 'Failed to re-adopt the host.'
-        )
-      },
-    })
+      {
+        onSuccess: (result) => {
+          setReAdoptResult(result)
+          setConfirmingReAdopt(false)
+          // Wipe the entered credentials as soon as the run is dispatched.
+          setReAdoptPassword('')
+          setReAdoptPrivateKey('')
+        },
+        onError: (err) => {
+          setActionError(
+            err instanceof Error ? err.message : 'Failed to re-adopt the host.'
+          )
+        },
+      }
+    )
   }
 
   return (
@@ -375,6 +451,146 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
             </ol>
           </div>
         )}
+
+        {/* Re-adopt credentials form (AdoptNodeRequest body) */}
+        {confirmingReAdopt && (
+          <div
+            className="p-3.5 bg-zinc-950/60 border border-zinc-800 rounded-xl space-y-3"
+            data-testid="readopt-form"
+          >
+            <div>
+              <h4 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                Re-adoption target &amp; credentials
+              </h4>
+              <p className="text-[11px] text-zinc-500 mt-0.5">
+                ControlPlane SSHes/WinRMs into this host to inject a freshly minted
+                per-host token. Credentials are sent once and never stored.
+              </p>
+            </div>
+
+            {reAdoptValidationErrors.length > 0 && (
+              <div
+                className="p-2.5 bg-rose-950/40 border border-rose-800/60 rounded-lg text-[11px] text-rose-300 space-y-0.5"
+                data-testid="readopt-validation-error"
+                role="alert"
+              >
+                {reAdoptValidationErrors.map((message) => (
+                  <p key={message}>{message}</p>
+                ))}
+              </div>
+            )}
+
+            <div className="grid gap-3 md:grid-cols-3">
+              <div className="md:col-span-1">
+                <label htmlFor="readopt-target-host" className={FIELD_LABEL_CLASS}>
+                  Target Host (IP or hostname) <span className="text-rose-400">*</span>
+                </label>
+                <input
+                  id="readopt-target-host"
+                  type="text"
+                  value={reAdoptTarget}
+                  onChange={(e) => setReAdoptTarget(e.target.value)}
+                  placeholder="192.168.1.50"
+                  autoComplete="off"
+                  className={`${FIELD_CLASS} font-mono`}
+                  data-testid="readopt-target-host"
+                />
+              </div>
+              <div>
+                <label htmlFor="readopt-port" className={FIELD_LABEL_CLASS}>
+                  Port
+                </label>
+                <input
+                  id="readopt-port"
+                  type="number"
+                  min={1}
+                  value={reAdoptPort}
+                  onChange={(e) => setReAdoptPort(e.target.value)}
+                  className={FIELD_CLASS}
+                  data-testid="readopt-port"
+                />
+              </div>
+              <div>
+                <label htmlFor="readopt-username" className={FIELD_LABEL_CLASS}>
+                  Username
+                </label>
+                <input
+                  id="readopt-username"
+                  type="text"
+                  value={reAdoptUsername}
+                  onChange={(e) => setReAdoptUsername(e.target.value)}
+                  placeholder="root"
+                  autoComplete="off"
+                  className={FIELD_CLASS}
+                  data-testid="readopt-username"
+                />
+              </div>
+            </div>
+
+            <div className="grid gap-3 md:grid-cols-2">
+              <div>
+                <label htmlFor="readopt-password" className={FIELD_LABEL_CLASS}>
+                  Password{' '}
+                  <span className="text-zinc-500 font-normal">(password or private key required)</span>
+                </label>
+                <input
+                  id="readopt-password"
+                  type="password"
+                  value={reAdoptPassword}
+                  onChange={(e) => setReAdoptPassword(e.target.value)}
+                  placeholder="••••••••"
+                  autoComplete="new-password"
+                  className={FIELD_CLASS}
+                  data-testid="readopt-password"
+                />
+              </div>
+              <div>
+                <label htmlFor="readopt-private-key" className={FIELD_LABEL_CLASS}>
+                  Private Key PEM{' '}
+                  <span className="text-zinc-500 font-normal">(optional if password set)</span>
+                </label>
+                <textarea
+                  id="readopt-private-key"
+                  rows={2}
+                  value={reAdoptPrivateKey}
+                  onChange={(e) => setReAdoptPrivateKey(e.target.value)}
+                  placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                  autoComplete="off"
+                  className="w-full px-3 py-2 text-xs font-mono bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-sky-500 resize-none"
+                  data-testid="readopt-private-key"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="readopt-hub-url" className={FIELD_LABEL_CLASS}>
+                Hub URL{' '}
+                <span className="text-zinc-500 font-normal">(optional — agent --hub-url)</span>
+              </label>
+              <input
+                id="readopt-hub-url"
+                type="text"
+                value={reAdoptHubUrl}
+                onChange={(e) => setReAdoptHubUrl(e.target.value)}
+                placeholder="wss://controlplane.example.com/agent-hub"
+                autoComplete="off"
+                className={`${FIELD_CLASS} font-mono text-xs`}
+                data-testid="readopt-hub-url"
+              />
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer min-h-[44px]">
+              <input
+                type="checkbox"
+                checked={reAdoptInsecure}
+                onChange={(e) => setReAdoptInsecure(e.target.checked)}
+                className="h-4 w-4 accent-sky-500"
+                data-testid="readopt-insecure"
+              />
+              Insecure (self-signed certs)
+            </label>
+          </div>
+        )}
       </DialogBody>
 
       <DialogFooter className="flex-wrap">
@@ -436,7 +652,10 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
                   variant="ghost"
                   size="sm"
                   className="min-h-[44px]"
-                  onClick={() => setConfirmingReAdopt(false)}
+                  onClick={() => {
+                    setConfirmingReAdopt(false)
+                    setReAdoptValidationErrors([])
+                  }}
                   data-testid="readopt-cancel"
                 >
                   Cancel
@@ -460,6 +679,7 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
                 className="min-h-[44px] gap-1.5"
                 onClick={() => {
                   setActionError(null)
+                  setReAdoptValidationErrors([])
                   setConfirmingReAdopt(true)
                 }}
                 title="Re-run host adoption to repair a stale or revoked agent identity"

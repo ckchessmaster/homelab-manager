@@ -263,6 +263,21 @@ public static class HostSbomEndpoints
                 var maxCompressed = Math.Max(1024, options.Value.MaxSbomUploadBytes);
                 var maxUncompressed = Math.Max(maxCompressed, options.Value.MaxSbomUncompressedBytes);
 
+                // Guard the body size BEFORE ASP.NET Core buffers the multipart
+                // form (whose default MultipartBodyLengthLimit is 128 MiB): a
+                // chunk upload can never legitimately exceed MaxSbomUploadBytes
+                // compressed + a small multipart-overhead slack, so reject
+                // oversized requests up front instead of materializing them.
+                var maxCompressedForGuard = Math.Max(1024, options.Value.MaxSbomUploadBytes);
+                var multipartSlack = 64 * 1024; // metadata part + boundaries + headers
+                if (http.Request.ContentLength is { } declaredLength &&
+                    declaredLength > maxCompressedForGuard + multipartSlack)
+                {
+                    return Results.Json(
+                        new { message = $"SBOM chunk upload exceeds the {maxCompressedForGuard} byte compressed cap." },
+                        statusCode: StatusCodes.Status413PayloadTooLarge);
+                }
+
                 IFormCollection form;
                 try
                 {
@@ -275,7 +290,20 @@ public static class HostSbomEndpoints
                         statusCode: StatusCodes.Status413PayloadTooLarge);
                 }
 
-                var metadataJson = form["metadata"].ToString();
+                // The metadata part arrives as a plain form field; tolerate a
+                // file-shaped 'metadata' part as well (some HTTP clients / older
+                // agents send it with a filename, which lands in form.Files).
+                string metadataJson;
+                if (!string.IsNullOrWhiteSpace(form["metadata"]))
+                {
+                    metadataJson = form["metadata"].ToString();
+                }
+                else
+                {
+                    var metadataFile = form.Files
+                        .FirstOrDefault(f => string.Equals(f.Name, "metadata", StringComparison.OrdinalIgnoreCase));
+                    metadataJson = metadataFile is null ? string.Empty : await ReadFormFileTextAsync(metadataFile, ct);
+                }
                 if (string.IsNullOrWhiteSpace(metadataJson) || metadataJson.Length > 64 * 1024)
                 {
                     return Results.BadRequest(new { message = "Missing or oversized 'metadata' JSON part." });
@@ -381,16 +409,31 @@ public static class HostSbomEndpoints
                 var markLatest = string.Equals(metadata.Status, SbomChunkStatuses.Completed, StringComparison.Ordinal) && gzip is not null;
                 if (markLatest)
                 {
-                    // Exactly one completed row per (HostId, ChunkId) participates in merges.
-                    var superseded = await db.HostSbomChunks
-                        .Where(c => c.HostId == hostId && c.ChunkId == metadata.ChunkId && c.Id != chunk.Id && c.IsLatestForChunk)
-                        .ToListAsync(ct);
-                    foreach (var old in superseded)
+                    // Exactly one completed row per (HostId, ChunkId) participates in
+                    // merges. The supersede sweep runs UNDER the per-host merge lock
+                    // (the same lock MergeRunChunksAsync holds) so two concurrent
+                    // chunk finalizes for the same chunk can never interleave and
+                    // leave duplicate IsLatestForChunk rows. The lock is released
+                    // before the finalize/merge pass below (which re-acquires it),
+                    // so there is no self-deadlock.
+                    var markLock = MergeLocks.GetOrAdd(hostId, _ => new SemaphoreSlim(1, 1));
+                    await markLock.WaitAsync(ct);
+                    try
                     {
-                        old.IsLatestForChunk = false;
-                    }
+                        var superseded = await db.HostSbomChunks
+                            .Where(c => c.HostId == hostId && c.ChunkId == metadata.ChunkId && c.Id != chunk.Id && c.IsLatestForChunk)
+                            .ToListAsync(ct);
+                        foreach (var old in superseded)
+                        {
+                            old.IsLatestForChunk = false;
+                        }
 
-                    chunk.IsLatestForChunk = true;
+                        chunk.IsLatestForChunk = true;
+                    }
+                    finally
+                    {
+                        markLock.Release();
+                    }
                 }
 
                 if (isNewChunk)
@@ -430,19 +473,31 @@ public static class HostSbomEndpoints
                     merged = mergeOutcome.Merged;
 
                     host.Agent.LastSbomOverallStatus = overallStatus;
-                    host.Agent.LastSbomCollectStatus = overallStatus == SbomOverallStatuses.Failed
+
+                    // A finalize MERGE failure (merged payload over the cap, corrupt
+                    // chunk JSON, ...) must surface as a FAILED collection with the
+                    // error preserved — never silently as 'Succeeded' with the error
+                    // cleared, which would hide an SBOM that was never stored.
+                    var mergeFailed = !string.IsNullOrWhiteSpace(mergeOutcome.ErrorSummary);
+                    host.Agent.LastSbomCollectStatus = overallStatus == SbomOverallStatuses.Failed || mergeFailed
                         ? SbomCollectStatuses.Failed
                         : SbomCollectStatuses.Succeeded;
-                    host.Agent.LastSbomCollectError = overallStatus == SbomOverallStatuses.Failed
-                        ? TruncateText(mergeOutcome.ErrorSummary, 512)
+                    host.Agent.LastSbomCollectError = overallStatus == SbomOverallStatuses.Failed || mergeFailed
+                        ? TruncateText(mergeOutcome.ErrorSummary ?? $"SBOM collection rollup marked '{overallStatus}'.", 512)
                         : null;
-                    if (overallStatus != SbomOverallStatuses.Failed)
+
+                    // LastSbomUploadedAt tracks the STORED SBOM: stamp it only when
+                    // the merge actually replaced HostSbom.ContentGzip. The syft
+                    // version is agent-reported per chunk and stays useful for
+                    // diagnostics even when the merge itself failed.
+                    if (merged)
                     {
                         host.Agent.LastSbomUploadedAt = now;
-                        if (mergeOutcome.SyftVersion is not null)
-                        {
-                            host.Agent.SyftVersion = mergeOutcome.SyftVersion;
-                        }
+                    }
+
+                    if (mergeOutcome.SyftVersion is not null)
+                    {
+                        host.Agent.SyftVersion = mergeOutcome.SyftVersion;
                     }
 
                     await db.SaveChangesAsync(ct);
@@ -1314,34 +1369,48 @@ public static class HostSbomEndpoints
 
             // Latest successful payload per chunk (IsLatestForChunk marks exactly
             // one completed row per (HostId, ChunkId)); sorted by ChunkId for a
-            // deterministic merge.
-            var latestPayloads = await db.HostSbomChunks
+            // deterministic merge. ONLY the bounded chunk IDs + syft version are
+            // loaded here — each gzip blob is fetched one-at-a-time during the
+            // merge pass so peak memory stays ~1 chunk payload + the deduped
+            // component set instead of N x MaxSbomUploadBytes on a 2Gi pod.
+            var latestChunkIds = await db.HostSbomChunks
                 .AsNoTracking()
                 .Where(c => c.HostId == host.Id &&
                             c.IsLatestForChunk &&
                             c.Status == SbomChunkStatuses.Completed &&
                             c.ContentGzip != null)
                 .OrderBy(c => c.ChunkId)
-                .Select(c => new { c.ChunkId, Content = c.ContentGzip!, c.SyftVersion })
+                .Select(c => new { c.Id, c.ChunkId, c.SyftVersion })
                 .ToListAsync(ct);
 
             var merged = false;
             string? errorSummary = null;
 
-            if (latestPayloads.Count > 0 && overallStatus != SbomOverallStatuses.Failed)
+            if (latestChunkIds.Count > 0 && overallStatus != SbomOverallStatuses.Failed)
             {
                 try
                 {
                     var maxMergedUncompressed = Math.Max(1024, options.MaxMergedSbomUncompressedBytes);
-                    var result = CycloneDxMerger.Merge(
-                        latestPayloads.Select(p => new CycloneDxMerger.MergeChunk(p.ChunkId, p.Content)).ToList(),
+                    var result = await CycloneDxMerger.MergeStreamedAsync(
+                        new CycloneDxMerger.MergeChunkSource(
+                            async (chunkId, fetchCt) =>
+                            {
+                                var entry = latestChunkIds.First(c => c.ChunkId == chunkId);
+                                var blob = await db.HostSbomChunks
+                                    .AsNoTracking()
+                                    .Where(c => c.Id == entry.Id)
+                                    .Select(c => c.ContentGzip)
+                                    .FirstOrDefaultAsync(fetchCt);
+                                return blob ?? Array.Empty<byte>();
+                            },
+                            latestChunkIds.Select(c => c.ChunkId).ToList()),
                         new CycloneDxMerger.MergeOptions(
                             MaxUncompressedBytes: maxMergedUncompressed,
                             RunId: runId,
                             ChunksCompleted: completed,
                             ChunksTotal: total,
                             OverallStatus: overallStatus,
-                            SyftVersion: syftVersion ?? latestPayloads.Select(p => p.SyftVersion).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)),
+                            SyftVersion: syftVersion ?? latestChunkIds.Select(c => c.SyftVersion).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)),
                             Timestamp: DateTimeOffset.UtcNow));
 
                     if (result.ContentGzip.Length > Math.Max(1024, options.MaxMergedSbomUploadBytes))
@@ -1402,6 +1471,23 @@ public static class HostSbomEndpoints
 
     internal static string? TruncateText(string? value, int maxLength) =>
         string.IsNullOrEmpty(value) || value.Length <= maxLength ? value : value[..maxLength];
+
+    /// <summary>
+    /// Reads a (small, bounded) multipart file part into a string — used for the
+    /// file-shaped 'metadata' fallback. Capped at 64 KiB to match the field path.
+    /// </summary>
+    private static async Task<string> ReadFormFileTextAsync(IFormFile file, CancellationToken ct)
+    {
+        const int cap = 64 * 1024;
+        if (file.Length > cap)
+        {
+            return string.Empty;
+        }
+
+        using var ms = new MemoryStream((int)file.Length);
+        await file.CopyToAsync(ms, ct);
+        return Encoding.UTF8.GetString(ms.ToArray());
+    }
 
     /// <summary>
     /// Bounds the warning sample to 20 unique truncated strings (plan invariant:

@@ -105,9 +105,13 @@ public sealed class DynamicConcurrencyGate
     {
         lock (_sync)
         {
-            // Hand this holder's slot to the next non-cancelled waiter: _active
-            // stays unchanged (the slot transfers, it is not re-created).
-            while (_waiters.Count > 0)
+            // Hand this holder's slot to the next non-cancelled waiter ONLY while
+            // there is headroom: after SetLimit LOWERED the capacity under load,
+            // _active can still exceed the new _limit (running holders are never
+            // aborted), and handing slots over unconditionally would defeat the
+            // throttle-down. When there is no headroom, give the slot back and
+            // let DrainLocked re-admit waiters as _active falls under the limit.
+            while (_waiters.Count > 0 && _active < _limit)
             {
                 var next = _waiters.Dequeue();
                 if (next.TrySetResult(true))
@@ -119,7 +123,7 @@ public sealed class DynamicConcurrencyGate
                 // It never claimed a slot; try the next waiter.
             }
 
-            // Nobody waiting: give the slot back.
+            // Nobody (admissible) waiting: give the slot back.
             _active = Math.Max(0, _active - 1);
             DrainLocked();
         }

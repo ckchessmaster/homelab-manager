@@ -239,9 +239,22 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
             return (null, null, args.ToArray());
         }
 
-        var scanTimeout = TimeSpan.FromMinutes(minutes);
+        // TimeSpan.FromMinutes overflows (ArgumentOutOfRangeException) beyond
+        // ~1.5e11 minutes; int.MaxValue minutes (~2.1e9) is representable but
+        // the +headroom sum and downstream TimeSpan arithmetic get uncomfortably
+        // close to TimeSpan.MaxValue. Clamp to a decade-scale ceiling (still far
+        // beyond any legitimate scan) so no configured value can throw.
+        var safeMinutes = Math.Min(minutes, MaxSafeScanTimeoutMinutes);
+        var scanTimeout = TimeSpan.FromMinutes(safeMinutes);
         return (scanTimeout, scanTimeout + CollectionHeadroom, args.ToArray());
     }
+
+    /// <summary>
+    /// Ceiling applied when CONVERTING minutes to a TimeSpan (~68 years): the
+    /// configured budget stays semantically uncapped (any int >= 1 is accepted),
+    /// but TimeSpan.FromMinutes(minutes) can never overflow for extreme values.
+    /// </summary>
+    internal const int MaxSafeScanTimeoutMinutes = 35_791_393;
 
     /// <summary>
     /// DEFAULT fleet-wide number of agent-side syft scans running simultaneously.
@@ -420,14 +433,17 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
                 var (configuredMinutes, extraExcludes, chunkConcurrency, splitUserDirs) = collection;
 
                 // Merge per-dispatch overrides with the persisted settings: an
-                // explicit option wins; otherwise the global setting applies.
-                var effectiveOptions = options is null
-                    ? null
-                    : options with
-                    {
-                        ChunkConcurrency = options.ChunkConcurrency ?? Math.Max(1, chunkConcurrency),
-                        SplitUserDirs = options.SplitUserDirs ?? splitUserDirs,
-                    };
+                // explicit option wins; otherwise the GLOBAL setting applies. The
+                // global SbomPerHostChunkConcurrency / SbomSplitUserDirs are
+                // forwarded even when the dispatch carries no options (collect-all,
+                // scheduled, and body-less single-host runs) — otherwise the global
+                // settings would be silently ignored for every non-targeted run.
+                // Older agents ignore unknown args (backward-compatible wire).
+                var effectiveOptions = (options ?? new SbomCollectOptions()) with
+                {
+                    ChunkConcurrency = options?.ChunkConcurrency ?? Math.Max(1, chunkConcurrency),
+                    SplitUserDirs = options?.SplitUserDirs ?? splitUserDirs,
+                };
                 var budget = BuildCommandBudget(configuredMinutes, extraExcludes, effectiveOptions, runId);
                 dispatcherTimeout = budget.DispatcherTimeout;
 

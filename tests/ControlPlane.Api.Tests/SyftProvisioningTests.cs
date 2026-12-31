@@ -612,6 +612,17 @@ public class SyftProvisioningTests
         var (negScan, _, negArgs) = SbomCollectionDispatcher.BuildCommandBudget(-5);
         Assert.Equal(TimeSpan.FromMinutes(15), negScan);
         Assert.Equal(new[] { "--timeout-seconds", "900" }, negArgs);
+
+        // Review #23: extreme values clamp at the TimeSpan-conversion ceiling so
+        // TimeSpan.FromMinutes can never overflow/throw; the agent-side arg keeps
+        // the RAW configured value (the agent applies its own deadline math).
+        var (clampedScan, clampedDispatcher, clampedArgs) = SbomCollectionDispatcher.BuildCommandBudget(int.MaxValue);
+        Assert.Equal(TimeSpan.FromMinutes(SbomCollectionDispatcher.MaxSafeScanTimeoutMinutes), clampedScan);
+        Assert.Equal(
+            TimeSpan.FromMinutes(SbomCollectionDispatcher.MaxSafeScanTimeoutMinutes) + SbomCollectionDispatcher.CollectionHeadroom,
+            clampedDispatcher);
+        Assert.Equal("--timeout-seconds", clampedArgs[0]);
+        Assert.Equal(((long)int.MaxValue * 60).ToString(System.Globalization.CultureInfo.InvariantCulture), clampedArgs[1]);
     }
 
     [Fact]
@@ -676,11 +687,19 @@ public class SyftProvisioningTests
 
         var call = Assert.Single(fixture.FakeExecutor.Calls, c => c.Command == "collect_sbom");
         // Legacy wire shape preserved: timeout first, then the dispatcher-stamped
-        // chunked-run id (--run-id) so per-chunk uploads correlate with the run.
-        Assert.StartsWith("--timeout-seconds", call.Args[0], StringComparison.Ordinal);
+        // chunked-run id (--run-id) so per-chunk uploads correlate with the run,
+        // then the GLOBAL chunking settings (review #24: SbomPerHostChunkConcurrency
+        // and SbomSplitUserDirs are forwarded even for body-less dispatches;
+        // defaults here are concurrency 1, split off). Older agents ignore the
+        // extra args (backward-compatible wire).
+        Assert.Equal("--timeout-seconds", call.Args[0]);
         Assert.Equal("900", call.Args[1]);
-        Assert.Contains("--run-id", call.Args);
-        Assert.Equal(4, call.Args.Length);
+        Assert.Equal("--run-id", call.Args[2]);
+        Assert.True(Guid.TryParse(call.Args[3], out _));
+        Assert.Equal("--chunk-concurrency", call.Args[4]);
+        Assert.Equal("1", call.Args[5]);
+        Assert.DoesNotContain("--split-user-dirs", call.Args);
+        Assert.Equal(6, call.Args.Length);
     }
 
     [Fact]
@@ -708,6 +727,7 @@ public class SyftProvisioningTests
         Assert.Equal("--timeout-seconds", call.Args[0]);
         Assert.Equal("1800", call.Args[1]);
         Assert.Contains("--run-id", call.Args);
+        Assert.Contains("--chunk-concurrency", call.Args);
     }
 
     // ------------------------------------------------------------------
@@ -766,7 +786,8 @@ public class SyftProvisioningTests
 
         var call = Assert.Single(fixture.FakeExecutor.Calls, c => c.Command == "collect_sbom");
         // Global excludes first, then host-only; the duplicate is dropped once.
-        // The dispatcher-appended '--run-id <guid>' pair trails the excludes.
+        // The dispatcher-appended '--run-id <guid>' pair trails the excludes,
+        // followed by the global chunking settings (review #24).
         Assert.Equal("--timeout-seconds", call.Args[0]);
         Assert.Equal("1200", call.Args[1]);
         Assert.Equal(
@@ -779,7 +800,9 @@ public class SyftProvisioningTests
             call.Args.Skip(2).Take(6).ToArray());
         Assert.Equal("--run-id", call.Args[8]);
         Assert.True(Guid.TryParse(call.Args[9], out _));
-        Assert.Equal(10, call.Args.Length);
+        Assert.Equal("--chunk-concurrency", call.Args[10]);
+        Assert.Equal("1", call.Args[11]);
+        Assert.Equal(12, call.Args.Length);
     }
 
     [Fact]

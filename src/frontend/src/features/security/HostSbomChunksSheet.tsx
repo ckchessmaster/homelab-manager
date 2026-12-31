@@ -113,7 +113,8 @@ function ChunkWarnings({
           className="p-2 rounded-lg bg-zinc-950/70 border border-zinc-800 space-y-1.5"
           data-testid={`sbom-chunk-warnings-${chunk.chunkId}`}
         >
-          {chunk.sampleWarnings.map((warning, index) => (
+          {/* sampleWarnings is NULL when the chunk has no warnings — guard every access. */}
+          {(chunk.sampleWarnings ?? []).map((warning, index) => (
             <p
               key={`${chunk.chunkId}-warning-${index}`}
               className="text-[11px] text-amber-200/90 font-mono break-words"
@@ -121,6 +122,11 @@ function ChunkWarnings({
               {warning}
             </p>
           ))}
+          {(chunk.sampleWarnings ?? []).length === 0 && !chunk.errorSummary && (
+            <p className="text-[11px] text-zinc-500" data-testid={`sbom-chunk-no-warnings-${chunk.chunkId}`}>
+              No warnings recorded.
+            </p>
+          )}
           {chunk.errorSummary && (
             <p
               className="text-[11px] text-rose-300 break-words"

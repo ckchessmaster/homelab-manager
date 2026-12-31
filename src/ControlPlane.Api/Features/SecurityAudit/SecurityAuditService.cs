@@ -675,15 +675,20 @@ public class SecurityAuditService : ISecurityAuditService
         {
             // UNCAPPED timeout: 0 = unlimited (no wall-clock deadline; the
             // dispatcher heartbeat + StaleRunTimeoutMinutes reaper remain the
-            // dead-pod detector), any integer >= 1 accepted with NO upper bound,
-            // negative rejected with HTTP 400.
+            // dead-pod detector), any integer >= 1 accepted with NO practical
+            // upper bound, negative rejected with HTTP 400. The persisted value
+            // is clamped to the TimeSpan-conversion ceiling so no extreme value
+            // can ever throw OverflowException/ArgumentOutOfRangeException in
+            // TimeSpan.FromMinutes downstream (dispatcher + reaper).
             if (request.SbomScanTimeoutMinutes.Value < 0)
             {
                 throw new ArgumentException(
                     "sbomScanTimeoutMinutes must be 0 (unlimited) or a positive integer (minutes); no upper cap.");
             }
 
-            settings.SbomScanTimeoutMinutes = request.SbomScanTimeoutMinutes.Value;
+            settings.SbomScanTimeoutMinutes = Math.Min(
+                request.SbomScanTimeoutMinutes.Value,
+                SbomCollectionDispatcher.MaxSafeScanTimeoutMinutes);
         }
         if (request.SbomMaxConcurrentCollections.HasValue)
         {

@@ -184,8 +184,12 @@ public class AgentHubMiddleware
             token.StartsWith(AgentAuthenticationService.HostTokenPrefix, StringComparison.Ordinal))
         {
             var tokenHash = AgentAuthenticationService.HashToken(token);
+            // Match EITHER the active hash or the retained previous hash (the
+            // revokeExisting=false transition window); MatchesHostToken then
+            // re-verifies with a constant-time compare and honors revocation.
             var tokenHost = await db.Hosts.FirstOrDefaultAsync(
-                h => h.Agent.AgentTokenHash == tokenHash && h.Agent.AgentTokenRevokedAt == null);
+                h => (h.Agent.AgentTokenHash == tokenHash || h.Agent.AgentTokenPreviousHash == tokenHash)
+                     && h.Agent.AgentTokenRevokedAt == null);
             if (tokenHost != null && AgentAuthenticationService.MatchesHostToken(tokenHost, token))
             {
                 await RecordWebSocketAuthModeAsync(db, tokenHost, AgentAuthModes.HostToken, mismatch: false);

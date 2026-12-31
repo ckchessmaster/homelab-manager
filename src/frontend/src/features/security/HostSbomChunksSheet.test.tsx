@@ -108,7 +108,9 @@ const CHUNKS_RESPONSE: HostSbomChunksResponse = {
       componentCount: 0,
       skippedPathsCount: 0,
       warningCount: 0,
-      sampleWarnings: [],
+      // The backend returns sampleWarnings: null when the chunk has no
+      // warnings (SampleWarningsJson null/empty) — must not crash rendering.
+      sampleWarnings: null,
       errorSummary: 'syft exceeded the per-chunk timeout',
       syftVersion: '1.58.0',
     },
@@ -200,6 +202,40 @@ describe('HostSbomChunksSheet', () => {
     expect(screen.queryByTestId('retry-chunk-chunk-2')).not.toBeInTheDocument()
     // Read-only diagnostics stay visible.
     expect(screen.getByTestId('sbom-chunks-defender-badge')).toBeInTheDocument()
+  })
+
+  it('renders a clean chunk with sampleWarnings: null without crashing', async () => {
+    vi.mocked(securityApi.fetchHostSbomChunks).mockResolvedValue({
+      ...CHUNKS_RESPONSE,
+      chunks: [
+        {
+          chunkId: 'chunk-clean',
+          rootPath: '/opt',
+          status: 'Completed',
+          startedAt: new Date(Date.now() - 60_000).toISOString(),
+          completedAt: new Date().toISOString(),
+          durationMs: 42000,
+          compressedBytes: 1024,
+          uncompressedBytes: 4096,
+          componentCount: 12,
+          skippedPathsCount: 0,
+          warningCount: 0,
+          sampleWarnings: null,
+          errorSummary: null,
+          syftVersion: '1.58.0',
+        },
+      ],
+    })
+
+    renderSheet()
+
+    const rows = await screen.findAllByTestId('sbom-chunk-row')
+    expect(rows).toHaveLength(1)
+    expect(within(rows[0]).getByTestId('sbom-chunk-status-chunk-clean')).toHaveTextContent('Completed')
+    // Clean chunk: no warnings toggle is offered (hidden empty state).
+    expect(
+      within(rows[0]).queryByTestId('sbom-chunk-warnings-toggle-chunk-clean')
+    ).not.toBeInTheDocument()
   })
 
   it('renders the empty state when no run is recorded', async () => {

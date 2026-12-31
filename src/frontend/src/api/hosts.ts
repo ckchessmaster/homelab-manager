@@ -696,16 +696,48 @@ export async function revokeHostAuthToken(hostId: string): Promise<RevokeHostAut
 }
 
 export interface ReAdoptHostResponse {
+  hostId: string
   reAdopted: boolean
   /** Human-readable, ordered remediation steps executed server-side. */
   steps: string[]
   message: string
 }
 
-/** Re-runs host adoption to repair a stale/revoked agent identity (Admin). */
-export async function reAdoptHost(hostId: string): Promise<ReAdoptHostResponse> {
+/**
+ * Body for POST /api/v1/hosts/{hostId}/re-adopt — mirrors the backend
+ * `AdoptNodeRequest` record. The endpoint requires a reachable `targetHost`
+ * plus SSH/WinRM credentials (password and/or private key); the server
+ * injects a freshly minted per-host token during the adoption run.
+ */
+export interface ReAdoptHostRequest {
+  hostId?: string
+  hostname?: string | null
+  /** REQUIRED — IP or hostname reachable over SSH/WinRM. */
+  targetHost: string
+  /** SSH/WinRM port (defaults to 22 server-side). */
+  port?: number
+  /** SSH username (defaults to "root" server-side). */
+  username?: string
+  password?: string | null
+  privateKey?: string | null
+  /** Agent hub WebSocket URL (e.g. wss://controlplane.example.com/agent-hub). */
+  hubUrl?: string | null
+  /** Allow self-signed TLS certificates (defaults to false server-side). */
+  insecure?: boolean
+}
+
+/**
+ * Re-runs host adoption over SSH/WinRM to repair a stale/revoked agent
+ * identity (Admin). The full AdoptNodeRequest-shaped body is REQUIRED —
+ * the backend rejects a bodyless call with 400.
+ */
+export async function reAdoptHost(
+  hostId: string,
+  request: ReAdoptHostRequest
+): Promise<ReAdoptHostResponse> {
   return apiClient<ReAdoptHostResponse>(`/api/v1/hosts/${hostId}/re-adopt`, {
     method: 'POST',
+    body: JSON.stringify({ ...request, hostId: request.hostId ?? hostId }),
   })
 }
 

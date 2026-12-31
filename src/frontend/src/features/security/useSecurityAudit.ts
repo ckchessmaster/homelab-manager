@@ -43,6 +43,7 @@ import {
   rotateHostAuthToken,
   revokeHostAuthToken,
   reAdoptHost,
+  type ReAdoptHostRequest,
 } from '../../api/hosts'
 
 export const SECURITY_QUERY_KEY = ['security']
@@ -437,13 +438,18 @@ export function useRevokeHostAuthToken() {
   })
 }
 
-/** Re-runs host adoption to repair a stale/revoked agent identity (Admin). */
+/**
+ * Re-runs host adoption to repair a stale/revoked agent identity (Admin).
+ * The backend requires the full AdoptNodeRequest-shaped body (reachable
+ * target host + SSH/WinRM credentials) — a bodyless call is rejected 400.
+ */
 export function useReAdoptHost() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (hostId: string) => reAdoptHost(hostId),
-    onSuccess: (_result, hostId) => {
-      queryClient.invalidateQueries({ queryKey: hostAuthHealthQueryKey(hostId) })
+    mutationFn: (vars: { hostId: string; request: ReAdoptHostRequest }) =>
+      reAdoptHost(vars.hostId, vars.request),
+    onSuccess: (_result, vars) => {
+      queryClient.invalidateQueries({ queryKey: hostAuthHealthQueryKey(vars.hostId) })
       queryClient.invalidateQueries({ queryKey: AGENTS_AUTH_HEALTH_QUERY_KEY })
       queryClient.invalidateQueries({ queryKey: SECURITY_SBOMS_QUERY_KEY })
     },

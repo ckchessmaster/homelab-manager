@@ -2298,9 +2298,18 @@ public class SecurityAuditEnhancementsTests
         updated = await service.UpdateSettingsAsync(new UpdateSecurityAuditSettingsRequest(SbomScanTimeoutMinutes: 0));
         Assert.Equal(0, updated.SbomScanTimeoutMinutes);
 
-        // Large values persist UNCHANGED (no 120-minute upper cap anymore).
+        // Large values persist UNCHANGED (no 120-minute upper cap anymore)...
         updated = await service.UpdateSettingsAsync(new UpdateSecurityAuditSettingsRequest(SbomScanTimeoutMinutes: 999));
         Assert.Equal(999, updated.SbomScanTimeoutMinutes);
+
+        // ...but extreme values clamp at the TimeSpan-conversion ceiling so no
+        // persisted value can ever overflow TimeSpan.FromMinutes downstream
+        // (review #23). int.MaxValue minutes (~4085 years) clamps to the ceiling.
+        updated = await service.UpdateSettingsAsync(new UpdateSecurityAuditSettingsRequest(
+            SbomScanTimeoutMinutes: int.MaxValue));
+        Assert.Equal(SbomCollectionDispatcher.MaxSafeScanTimeoutMinutes, updated.SbomScanTimeoutMinutes);
+        var refetched = await service.GetSettingsAsync();
+        Assert.Equal(SbomCollectionDispatcher.MaxSafeScanTimeoutMinutes, refetched.SbomScanTimeoutMinutes);
 
         // Negative values are rejected with HTTP 400 semantics (ArgumentException).
         await Assert.ThrowsAsync<ArgumentException>(
@@ -2308,7 +2317,7 @@ public class SecurityAuditEnhancementsTests
 
         // Partial updates omitting the field preserve the persisted value.
         updated = await service.UpdateSettingsAsync(new UpdateSecurityAuditSettingsRequest(IntervalHours: 12));
-        Assert.Equal(999, updated.SbomScanTimeoutMinutes);
+        Assert.Equal(SbomCollectionDispatcher.MaxSafeScanTimeoutMinutes, updated.SbomScanTimeoutMinutes);
         Assert.Equal(12, updated.IntervalHours);
 
         // New chunking settings: concurrency floors at 1, split toggle persists.

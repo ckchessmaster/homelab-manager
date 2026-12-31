@@ -153,6 +153,10 @@ public class HostConfiguration : IEntityTypeConfiguration<HostEntity>
                 .HasColumnName("agent_token_hash")
                 .HasMaxLength(128);
 
+            a.Property(x => x.AgentTokenPreviousHash)
+                .HasColumnName("agent_token_previous_hash")
+                .HasMaxLength(128);
+
             a.Property(x => x.AgentTokenPrefix)
                 .HasColumnName("agent_token_prefix")
                 .HasMaxLength(16);

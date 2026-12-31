@@ -104,6 +104,14 @@ public class AgentState
     public string? AgentTokenHash { get; set; }
 
     /// <summary>
+    /// Hash of the PREVIOUS per-host token, retained only when a rotation was
+    /// performed with revokeExisting=false (zero-downtime transition window):
+    /// both the old and the new token authenticate until the next revoke/rotate
+    /// clears it. Null in the default single-active-token mode.
+    /// </summary>
+    public string? AgentTokenPreviousHash { get; set; }
+
+    /// <summary>
     /// Non-secret display prefix of the issued per-host token (e.g. 'cpat_9f2a')
     /// so operators can correlate which token is active without exposing secrets.
     /// </summary>

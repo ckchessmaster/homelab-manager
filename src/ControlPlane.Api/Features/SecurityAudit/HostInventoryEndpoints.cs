@@ -244,14 +244,17 @@ public static class HostInventoryEndpoints
             if (includePackages == true)
             {
                 var packages = DecompressInventoryPackages(inventory.PayloadGzip, options.Value.MaxOsInventoryUncompressedBytes);
-                totalCount = packages.Count;
 
+                // Apply filters FIRST, then paginate: totalCount must reflect the
+                // FILTERED set so the drawer's page counts match the visible rows.
                 var filtered = packages
                     .Where(p => string.IsNullOrWhiteSpace(search) ||
                                 (p.Name?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false))
                     .Where(p => string.IsNullOrWhiteSpace(source) ||
                                 string.Equals(p.Source, source, StringComparison.OrdinalIgnoreCase))
                     .ToList();
+
+                totalCount = filtered.Count;
 
                 items = filtered
                     .Skip((effectivePage - 1) * effectivePageSize)

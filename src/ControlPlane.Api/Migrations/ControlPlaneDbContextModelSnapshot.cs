@@ -1533,6 +1533,11 @@ namespace ControlPlane.Api.Migrations
                                 .HasColumnType("character varying(16)")
                                 .HasColumnName("agent_token_prefix");
 
+                            b1.Property<string>("AgentTokenPreviousHash")
+                                .HasMaxLength(128)
+                                .HasColumnType("character varying(128)")
+                                .HasColumnName("agent_token_previous_hash");
+
                             b1.Property<DateTimeOffset?>("AgentTokenRevokedAt")
                                 .HasColumnType("timestamp with time zone")
                                 .HasColumnName("agent_token_revoked_at");

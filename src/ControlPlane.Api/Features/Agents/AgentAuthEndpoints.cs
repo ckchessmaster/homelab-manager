@@ -147,12 +147,8 @@ public static class AgentAuthEndpoints
                     ct);
 
                 var hubUrl = BuildHubUrl(http);
-                var windowsCommand =
-                    $"& \"C:\\Program Files\\ControlPlaneAgent\\controlplane-agent.exe\" --hub-url \"{hubUrl}\" --token {issued.Token} --node-id {hostId}";
-                var linuxCommand =
-                    $"sudo install -m 0755 /usr/local/bin/controlplane-agent /tmp/cp-agent-reenroll && " +
-                    $"sudo sed -i 's|--token [^ ]*|--token {issued.Token}|' /etc/systemd/system/controlplane-agent.service && " +
-                    $"sudo systemctl daemon-reload && sudo systemctl restart controlplane-agent";
+                var windowsCommand = BuildWindowsReEnrollCommand(hubUrl, issued.Token, hostId);
+                var linuxCommand = BuildLinuxReEnrollCommand(issued.Token);
 
                 http.Response.Headers.CacheControl = "no-store";
                 http.Response.Headers.Pragma = "no-cache";
@@ -172,11 +168,14 @@ public static class AgentAuthEndpoints
 
         // --- Admin: revoke the current per-host token ---
         adminGroup.MapPost("/{hostId:guid}/auth-token/revoke", async (
+            HttpContext http,
             Guid hostId,
             AgentTokenService tokenService,
             CancellationToken ct) =>
         {
-            var revoked = await tokenService.RevokeHostTokenAsync(hostId, "Admin UI", ct);
+            // Record the REAL actor (OIDC claim / scheme marker) in the audit log,
+            // not a hardcoded label.
+            var revoked = await tokenService.RevokeHostTokenAsync(hostId, ResolveActor(http), ct);
             return revoked
                 ? Results.Ok(new { revoked = true, message = "Per-host agent token revoked; the agent must be re-enrolled with a new token." })
                 : Results.NotFound(new { message = $"Host '{hostId}' has no per-host token to revoke." });
@@ -184,8 +183,11 @@ public static class AgentAuthEndpoints
 
         // --- Admin: re-adopt a host over SSH/WinRM, injecting a freshly minted
         // per-host token into the remote service definition (NodeAdoptionService
-        // issues the token itself as part of the adoption flow). ---
+        // issues the token itself as part of the adoption flow, AFTER the probe
+        // and binary deployment succeed so a failed re-adoption never destroys a
+        // healthy host's working token). ---
         adminGroup.MapPost("/{hostId:guid}/re-adopt", async (
+            HttpContext http,
             Guid hostId,
             AdoptNodeRequest request,
             NodeAdoptionService adoptionService,
@@ -205,7 +207,9 @@ public static class AgentAuthEndpoints
             }
 
             var reqWithId = request with { HostId = hostId, TargetHost = targetHost };
-            var result = await adoptionService.AdoptNodeAsync(reqWithId, null, ct);
+            // Propagate the authenticated Admin identity into the adoption audit
+            // trail (token issuance actor) instead of losing it at the endpoint.
+            var result = await adoptionService.AdoptNodeAsync(reqWithId, null, ct, ResolveActor(http));
 
             return Results.Ok(new ReAdoptHostResponse(
                 HostId: result.HostId,
@@ -237,6 +241,28 @@ public static class AgentAuthEndpoints
 
         return "WebSocket and HTTP upload credentials disagree for this host. Rotate the per-host token or re-adopt the host to converge both transports.";
     }
+
+    /// <summary>
+    /// Windows re-enrollment command: RECONFIGURES the ControlPlaneAgent service
+    /// (sc.exe config binPath, mirroring NodeAdoptionService's quoting) and
+    /// restarts it. Running the exe directly would leave a foreground process
+    /// fighting the service and would not persist the new token. Exposed
+    /// internally for unit tests (review #13).
+    /// </summary>
+    internal static string BuildWindowsReEnrollCommand(string hubUrl, string token, Guid hostId)
+    {
+        var binPath = $"\"\\\"C:\\Program Files\\ControlPlaneAgent\\controlplane-agent.exe\\\" --hub-url \\\"{hubUrl}\\\" --token \\\"{token}\\\" --node-id \\\"{hostId}\\\"\"";
+        return $"powershell.exe -NoProfile -Command \"& sc.exe config ControlPlaneAgent binPath= '{binPath}'; Restart-Service ControlPlaneAgent\"";
+    }
+
+    /// <summary>
+    /// Linux re-enrollment command: rewrites the token in the installed systemd
+    /// unit, then daemon-reload + restart. No stray binary copy — the installed
+    /// unit is authoritative (review #13).
+    /// </summary>
+    internal static string BuildLinuxReEnrollCommand(string token) =>
+        $"sudo sed -i 's|--token [^ ]*|--token {token}|' /etc/systemd/system/controlplane-agent.service && " +
+        $"sudo systemctl daemon-reload && sudo systemctl restart controlplane-agent";
 
     /// <summary>
     /// Best-effort actor identity for audit trails: OIDC claim when present,

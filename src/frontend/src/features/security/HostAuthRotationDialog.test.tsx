@@ -110,6 +110,7 @@ describe('HostAuthRotationDialog', () => {
       message: 'Token revoked.',
     })
     vi.mocked(hostsApi.reAdoptHost).mockResolvedValue({
+      hostId: 'host-1',
       reAdopted: true,
       steps: ['Verified host identity', 'Reissued agent token', 'Agent reconnect pending'],
       message: 'Host re-adopted.',
@@ -148,8 +149,8 @@ describe('HostAuthRotationDialog', () => {
     fireEvent.click(screen.getByTestId('rotate-token-button'))
     const confirmPanel = await screen.findByTestId('rotation-confirm-panel')
 
-    // Opt in to revoking the previous token.
-    fireEvent.click(within(confirmPanel).getByTestId('rotation-revoke-existing'))
+    // Revoke-previous defaults to CHECKED (safe default); confirm directly.
+    expect(within(confirmPanel).getByTestId('rotation-revoke-existing')).toBeChecked()
     fireEvent.click(within(confirmPanel).getByTestId('rotation-confirm'))
 
     await waitFor(() =>
@@ -191,20 +192,119 @@ describe('HostAuthRotationDialog', () => {
     expect(screen.queryByText(ROTATION.windowsCommand)).not.toBeInTheDocument()
   })
 
-  it('re-adopts the host after confirmation and shows the step-by-step result', async () => {
+  it('re-adopts the host with the collected target + credentials body and shows the step-by-step result', async () => {
     renderDialog()
     await screen.findByTestId('auth-mismatch-banner')
 
+    // Open the re-adopt confirmation form.
     fireEvent.click(screen.getByTestId('readopt-button'))
-    fireEvent.click(await screen.findByTestId('readopt-confirm'))
+    const form = await screen.findByTestId('readopt-form')
 
-    await waitFor(() => expect(hostsApi.reAdoptHost).toHaveBeenCalledWith('host-1'))
+    // Port and username are prefilled with the backend defaults.
+    expect(within(form).getByTestId('readopt-port')).toHaveValue(22)
+    expect(within(form).getByTestId('readopt-username')).toHaveValue('root')
+
+    fireEvent.change(within(form).getByTestId('readopt-target-host'), {
+      target: { value: '10.0.0.55' },
+    })
+    fireEvent.change(within(form).getByTestId('readopt-password'), {
+      target: { value: 's3cr3t-pass' },
+    })
+
+    fireEvent.click(screen.getByTestId('readopt-confirm'))
+
+    await waitFor(() =>
+      expect(hostsApi.reAdoptHost).toHaveBeenCalledWith(
+        'host-1',
+        expect.objectContaining({
+          targetHost: '10.0.0.55',
+          port: 22,
+          username: 'root',
+          password: 's3cr3t-pass',
+          privateKey: null,
+          insecure: false,
+        })
+      )
+    )
 
     const result = await screen.findByTestId('readopt-result')
     expect(result).toHaveTextContent('Host re-adopted.')
     const steps = within(result).getByTestId('readopt-steps')
     expect(within(steps).getAllByRole('listitem')).toHaveLength(3)
     expect(steps).toHaveTextContent('Reissued agent token')
+  })
+
+  it('blocks re-adopt submission without a target host or credential (client-side validation)', async () => {
+    renderDialog()
+    await screen.findByTestId('auth-mismatch-banner')
+
+    fireEvent.click(screen.getByTestId('readopt-button'))
+    const form = await screen.findByTestId('readopt-form')
+
+    // Submit with everything empty — both required fields must be flagged.
+    fireEvent.click(screen.getByTestId('readopt-confirm'))
+    expect(hostsApi.reAdoptHost).not.toHaveBeenCalled()
+    const validation = await screen.findByTestId('readopt-validation-error')
+    expect(validation).toHaveTextContent(/Target Host/i)
+    expect(validation).toHaveTextContent(/Password or a Private Key/i)
+    // The form stays open so the operator can correct it.
+    expect(screen.getByTestId('readopt-form')).toBeInTheDocument()
+
+    // Target host supplied, but no credential — still blocked.
+    fireEvent.change(within(form).getByTestId('readopt-target-host'), {
+      target: { value: '10.0.0.55' },
+    })
+    fireEvent.click(screen.getByTestId('readopt-confirm'))
+    expect(hostsApi.reAdoptHost).not.toHaveBeenCalled()
+    expect(screen.getByTestId('readopt-validation-error')).toHaveTextContent(
+      /Password or a Private Key/i
+    )
+
+    // Credential supplied via private key (instead of password) — now valid.
+    fireEvent.change(within(form).getByTestId('readopt-private-key'), {
+      target: { value: '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----' },
+    })
+    fireEvent.click(screen.getByTestId('readopt-confirm'))
+    await waitFor(() =>
+      expect(hostsApi.reAdoptHost).toHaveBeenCalledWith(
+        'host-1',
+        expect.objectContaining({
+          targetHost: '10.0.0.55',
+          privateKey: expect.stringContaining('BEGIN OPENSSH PRIVATE KEY'),
+          password: null,
+        })
+      )
+    )
+  })
+
+  it('clears the entered re-adopt credentials when the dialog closes', async () => {
+    renderDialog()
+    await screen.findByTestId('auth-mismatch-banner')
+
+    fireEvent.click(screen.getByTestId('readopt-button'))
+    const form = await screen.findByTestId('readopt-form')
+    fireEvent.change(within(form).getByTestId('readopt-target-host'), {
+      target: { value: '10.0.0.55' },
+    })
+    fireEvent.change(within(form).getByTestId('readopt-password'), {
+      target: { value: 's3cr3t-pass' },
+    })
+
+    // Cancel merely collapses the confirmation panel.
+    fireEvent.click(screen.getByTestId('readopt-cancel'))
+    expect(screen.queryByTestId('readopt-form')).not.toBeInTheDocument()
+
+    // Closing the dialog wipes the entered credentials from state (the
+    // component stays mounted in this test; production unmounts it via the parent).
+    fireEvent.click(screen.getByTestId('auth-dialog-close'))
+    await waitFor(() => expect(screen.queryByTestId('readopt-form')).not.toBeInTheDocument())
+
+    fireEvent.click(screen.getByTestId('readopt-button'))
+    const reopened = await screen.findByTestId('readopt-form')
+    expect(within(reopened).getByTestId('readopt-target-host')).toHaveValue('')
+    expect(within(reopened).getByTestId('readopt-password')).toHaveValue('')
+    expect(within(reopened).getByTestId('readopt-port')).toHaveValue(22)
+    expect(within(reopened).getByTestId('readopt-username')).toHaveValue('root')
   })
 
   it('revokes the token behind a destructive confirmation guard', async () => {

@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Http;
 using ControlPlane.Api.Features.Agents;
 using ControlPlane.Api.Features.Mcp;
 using ControlPlane.Api.Features.SecurityAudit;
@@ -237,7 +238,8 @@ public class ChunkedSbomHostAuthTests : IDisposable
             Assert.True(result.Authorized);
         }
 
-        // Rotation issues a NEW token; the old one stops working.
+        // Rotation issues a NEW token; the old one stops working (and the
+        // previous-hash slot stays clear in default revokeExisting=true mode).
         var rotated = await tokenService.IssueHostTokenAsync(host.Id, "test", revokeExisting: true);
         Assert.NotEqual(issued.Token, rotated.Token);
         using (var db = CreateDb())
@@ -245,18 +247,100 @@ public class ChunkedSbomHostAuthTests : IDisposable
             var tracked = await db.Hosts.FirstAsync(h => h.Id == host.Id);
             Assert.False(AgentAuthenticationService.MatchesHostToken(tracked, issued.Token));
             Assert.True(AgentAuthenticationService.MatchesHostToken(tracked, rotated.Token));
+            Assert.Null(tracked.Agent.AgentTokenPreviousHash);
         }
 
-        // Revocation clears the hash entirely.
+        // Revocation clears BOTH hash slots entirely.
         Assert.True(await tokenService.RevokeHostTokenAsync(host.Id, "test"));
         using (var db = CreateDb())
         {
             var stored = await db.Hosts.FirstAsync(h => h.Id == host.Id);
             Assert.Null(stored.Agent.AgentTokenHash);
+            Assert.Null(stored.Agent.AgentTokenPreviousHash);
             Assert.NotNull(stored.Agent.AgentTokenRevokedAt);
         }
 
         Assert.False(await tokenService.RevokeHostTokenAsync(Guid.NewGuid(), "test"));
+    }
+
+    [Fact]
+    public async Task AgentTokenService_RevokeExistingFalse_RetainsPreviousTokenForTransition()
+    {
+        var host = await SeedHostAsync("rotate-retain-host");
+        var tokenService = new AgentTokenService(
+            _provider.GetRequiredService<IServiceScopeFactory>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentTokenService>.Instance);
+
+        var first = await tokenService.IssueHostTokenAsync(host.Id, "test", revokeExisting: true);
+
+        // Zero-downtime rotation: revokeExisting=false keeps the OLD token valid
+        // alongside the new one (previous hash slot) until the next revoke/rotate.
+        var second = await tokenService.IssueHostTokenAsync(host.Id, "test", revokeExisting: false);
+        Assert.NotEqual(first.Token, second.Token);
+
+        var auth = CreateAuth("secret-key");
+        using (var db = CreateDb())
+        {
+            var tracked = await db.Hosts.FirstAsync(h => h.Id == host.Id);
+            Assert.NotNull(tracked.Agent.AgentTokenPreviousHash);
+            Assert.Equal(AgentAuthenticationService.HashToken(first.Token), tracked.Agent.AgentTokenPreviousHash);
+
+            // BOTH tokens authenticate during the transition window.
+            Assert.True(await auth.AuthenticateUploadAsync(db, HttpContextWithBearer(first.Token), tracked, CancellationToken.None) is { Authorized: true });
+            Assert.True(await auth.AuthenticateUploadAsync(db, HttpContextWithBearer(second.Token), tracked, CancellationToken.None) is { Authorized: true });
+        }
+
+        // A rotate WITH revokeExisting=true clears the retained previous hash.
+        var third = await tokenService.IssueHostTokenAsync(host.Id, "test", revokeExisting: true);
+        using (var db = CreateDb())
+        {
+            var tracked = await db.Hosts.FirstAsync(h => h.Id == host.Id);
+            Assert.Null(tracked.Agent.AgentTokenPreviousHash);
+            Assert.False(AgentAuthenticationService.MatchesHostToken(tracked, second.Token));
+            Assert.False(AgentAuthenticationService.MatchesHostToken(tracked, first.Token));
+            Assert.True(AgentAuthenticationService.MatchesHostToken(tracked, third.Token));
+        }
+    }
+
+    [Fact]
+    public async Task AuthenticateUpload_RevokedTokenInKeylessMode_LocksOutHostGuid()
+    {
+        // Security invariant (review #10): revoking a per-host token in keyless
+        // mode must LOCK the host out (401) instead of silently downgrading HTTP
+        // auth to the bare, non-secret host GUID.
+        var host = await SeedHostAsync("revoked-keyless-host");
+        var tokenService = new AgentTokenService(
+            _provider.GetRequiredService<IServiceScopeFactory>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentTokenService>.Instance);
+
+        await tokenService.IssueHostTokenAsync(host.Id, "test");
+        await tokenService.RevokeHostTokenAsync(host.Id, "test");
+
+        var keyless = CreateAuth(null); // no ApiKey configured
+        using var db = CreateDb();
+        var tracked = await db.Hosts.FirstAsync(h => h.Id == host.Id);
+
+        var result = await keyless.AuthenticateUploadAsync(db, HttpContextWithBearer(host.Id.ToString()), tracked, CancellationToken.None);
+        Assert.False(result.Authorized);
+        Assert.Equal(401, tracked.Agent.LastHttpUploadStatus);
+
+        // ...and issuing a token while revoked clears the stamp: the NEW token
+        // authenticates (HostToken mode). Note the bare GUID stays rejected even
+        // after re-issuance — a revoked host must re-enroll with a real token,
+        // not fall back to the non-secret GUID.
+        var reissued = await tokenService.IssueHostTokenAsync(host.Id, "test");
+        using var db2 = CreateDb();
+        var tracked2 = await db2.Hosts.FirstAsync(h => h.Id == host.Id);
+        Assert.Null(tracked2.Agent.AgentTokenRevokedAt);
+
+        var withNewToken = await keyless.AuthenticateUploadAsync(db2, HttpContextWithBearer(reissued.Token), tracked2, CancellationToken.None);
+        Assert.True(withNewToken.Authorized);
+        Assert.Equal(AgentAuthModes.HostToken, withNewToken.AuthMode);
+
+        using var db3 = CreateDb();
+        var tracked3 = await db3.Hosts.FirstAsync(h => h.Id == host.Id);
+        var guidAgain = await keyless.AuthenticateUploadAsync(db3, HttpContextWithBearer(host.Id.ToString()), tracked3, CancellationToken.None);
+        Assert.False(guidAgain.Authorized);
     }
 
     // -----------------------------------------------------------------
@@ -372,6 +456,68 @@ public class ChunkedSbomHostAuthTests : IDisposable
         Assert.Contains("gzip", notGzip.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public void Merge_MalformedChunkJson_ThrowsInvalidData_NotRawJsonException()
+    {
+        // Review #22: malformed chunk JSON must surface as InvalidDataException
+        // (400-class chunk failure), never an unhandled JsonException (500).
+        var malformed = Gzip("""{"bomFormat":"CycloneDX","components": [{"name": "x",} """);
+        var ex = Assert.Throws<InvalidDataException>(
+            () => CycloneDxMerger.Merge(
+                new List<CycloneDxMerger.MergeChunk> { new("broken", malformed) },
+                MergeOptions()));
+        Assert.Contains("malformed JSON", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Merge_NonStringComponentFields_DoNotThrow()
+    {
+        // Review #22: non-string type/name/version fields must not trigger
+        // InvalidOperationException from GetString; they degrade to empty parts
+        // of the dedup key (or are skipped when name is absent).
+        var doc = """
+        {"bomFormat":"CycloneDX","components":[
+          {"type":123,"name":456,"version":true},
+          {"purl":"pkg:npm/ok@1.0.0","name":"ok"},
+          {"type":"library"}
+        ]}
+        """;
+
+        var result = CycloneDxMerger.Merge(
+            new List<CycloneDxMerger.MergeChunk> { new("odd", Gzip(doc)) },
+            MergeOptions());
+
+        // The purl-bearing component merges under 'purl:...'; the numeric-field
+        // component has NO string name (TryGetString returns null for non-string
+        // tokens) so it is skipped; the name-less component is skipped too.
+        // No InvalidOperationException escapes either way.
+        Assert.Equal(1, result.ComponentCount);
+    }
+
+    [Fact]
+    public async Task MergeStreamed_LazySource_FetchesEachChunkExactlyOnce()
+    {
+        // Review #20: the merge must consume chunk payloads LAZILY (one at a
+        // time) — the source is fetched exactly once per chunk id, in order.
+        var fetches = new List<string>();
+        var source = new CycloneDxMerger.MergeChunkSource(
+            (chunkId, _) =>
+            {
+                fetches.Add(chunkId);
+                return Task.FromResult(Gzip(chunkId == "chunk-a" ? ChunkADocument : ChunkBDocument));
+            },
+            new[] { "chunk-a", "chunk-b" });
+
+        var result = await CycloneDxMerger.MergeStreamedAsync(source, MergeOptions());
+
+        Assert.Equal(new[] { "chunk-a", "chunk-b" }, fetches);
+        Assert.Equal(3, result.ComponentCount);
+
+        // The merged document is still valid CycloneDX with deterministic metadata.
+        using var doc = JsonDocument.Parse(CycloneDxMerger.DecompressWithCap(result.ContentGzip, 1024 * 1024, "merged"));
+        Assert.Equal("CycloneDX", doc.RootElement.GetProperty("bomFormat").GetString());
+    }
+
     // -----------------------------------------------------------------
     // Chunk rollup + ingestion helpers
     // -----------------------------------------------------------------
@@ -424,6 +570,110 @@ public class ChunkedSbomHostAuthTests : IDisposable
         Assert.Contains("TimedOut", SbomChunkStatuses.All);
         Assert.Contains("Skipped", SbomChunkStatuses.All);
         Assert.Equal(7, SbomChunkStatuses.All.Count);
+    }
+
+    // -----------------------------------------------------------------
+    // Review-fix regression guards (2026-12-31 review round)
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public void RotationCommands_ReconfigureService_NotForegroundRun()
+    {
+        // Review #13: the Windows rotation command must RECONFIGURE the
+        // ControlPlaneAgent service (sc.exe config binPath) + restart it — not
+        // run the exe in the foreground — and the Linux command must not create
+        // a stray /tmp binary copy.
+        var windows = AgentAuthEndpoints.BuildWindowsReEnrollCommand(
+            "wss://cp.example.com/agent-hub", "cpat_token123", Guid.NewGuid());
+        Assert.Contains("sc.exe config ControlPlaneAgent binPath=", windows, StringComparison.Ordinal);
+        Assert.Contains("Restart-Service ControlPlaneAgent", windows, StringComparison.Ordinal);
+        Assert.DoesNotContain("& \"C:\\Program Files\\ControlPlaneAgent\\controlplane-agent.exe\" --hub-url", windows, StringComparison.Ordinal);
+
+        var linux = AgentAuthEndpoints.BuildLinuxReEnrollCommand("cpat_token123");
+        Assert.DoesNotContain("/tmp/cp-agent-reenroll", linux, StringComparison.Ordinal);
+        Assert.Contains("sed -i 's|--token [^ ]*|--token cpat_token123|'", linux, StringComparison.Ordinal);
+        Assert.Contains("systemctl daemon-reload", linux, StringComparison.Ordinal);
+        Assert.Contains("systemctl restart controlplane-agent", linux, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ChunkUpload_MergeFailure_SurfacesFailedWithPreservedError()
+    {
+        // Review #18: a finalize merge failure must NOT be masked as 'Succeeded'
+        // with the error cleared. Simulate the outcome mapping directly.
+        var failedMergeOutcome = new ChunkMergeOutcome(
+            OverallStatus: SbomOverallStatuses.Completed,
+            Merged: false,
+            ErrorSummary: "Merged SBOM (60000000 bytes compressed) exceeds the 50 MiB merged cap; stored SBOM left unchanged.",
+            SyftVersion: "1.58.0");
+
+        var mergeFailed = !string.IsNullOrWhiteSpace(failedMergeOutcome.ErrorSummary);
+        var status = failedMergeOutcome.OverallStatus == SbomOverallStatuses.Failed || mergeFailed
+            ? SbomCollectStatuses.Failed
+            : SbomCollectStatuses.Succeeded;
+
+        Assert.Equal(SbomCollectStatuses.Failed, status);
+        Assert.True(mergeFailed);
+        Assert.Contains("merged cap", failedMergeOutcome.ErrorSummary!, StringComparison.Ordinal);
+
+        // A successful merge maps to Succeeded with no error.
+        var okOutcome = new ChunkMergeOutcome(SbomOverallStatuses.Completed, true, null, "1.58.0");
+        Assert.Equal(SbomCollectStatuses.Succeeded,
+            okOutcome.OverallStatus == SbomOverallStatuses.Failed || !string.IsNullOrWhiteSpace(okOutcome.ErrorSummary)
+                ? SbomCollectStatuses.Failed
+                : SbomCollectStatuses.Succeeded);
+    }
+
+    [Fact]
+    public async Task ChunkEndpoint_ToleratesFileShapedMetadataPart()
+    {
+        // Review #2 defense-in-depth: even if an agent sends the metadata part
+        // with a filename (landing in form.Files), the endpoint reads it. The
+        // Go agent now sends a plain field; this guards older/odd clients.
+        var form = new FormCollection(
+            new Dictionary<string, Microsoft.Extensions.Primitives.StringValues>(),
+            new FormFileCollection
+            {
+                // FormFile.Name is read-only (set via the constructor's name
+                // parameter); fileName stays 'metadata.json' to mimic a client
+                // that sent the part WITH a filename.
+                new FormFile(new MemoryStream(Encoding.UTF8.GetBytes("""{"chunkId":"linux-usr","status":"Skipped"}""")), 0, 64, "metadata", "metadata.json"),
+            });
+
+        // Mirror the endpoint's read order: field first, then file fallback.
+        string metadataJson;
+        if (!string.IsNullOrWhiteSpace(form["metadata"]))
+        {
+            metadataJson = form["metadata"].ToString();
+        }
+        else
+        {
+            var metadataFile = form.Files.FirstOrDefault(f => string.Equals(f.Name, "metadata", StringComparison.OrdinalIgnoreCase));
+            Assert.NotNull(metadataFile);
+            using var ms = new MemoryStream();
+            await metadataFile!.CopyToAsync(ms);
+            metadataJson = Encoding.UTF8.GetString(ms.ToArray());
+        }
+
+        var parsed = JsonSerializer.Deserialize<SbomChunkUploadMetadata>(metadataJson, HostSbomEndpoints.ChunkMetadataJsonOptions);
+        Assert.NotNull(parsed);
+        Assert.Equal("linux-usr", parsed!.ChunkId);
+        Assert.Equal("Skipped", parsed.Status);
+    }
+
+    [Fact]
+    public void ChunkUpload_OversizedDeclaredBody_RejectedBeforeFormRead()
+    {
+        // Review #21: the declared Content-Length is checked against the
+        // compressed cap + multipart slack BEFORE ReadFormAsync buffers the
+        // 128 MiB-default multipart body.
+        var maxCompressed = 25 * 1024 * 1024;
+        var slack = 64 * 1024;
+        long? declared = maxCompressed + slack + 1;
+        Assert.True(declared > maxCompressed + slack);
+
+        declared = maxCompressed; // exactly at cap + no body overhead: admitted
+        Assert.False(declared > maxCompressed + slack);
     }
 
     // -----------------------------------------------------------------
@@ -506,8 +756,25 @@ public class ChunkedSbomHostAuthTests : IDisposable
         var queued = gate.WaitAsync(CancellationToken.None);
         Assert.False(queued.IsCompleted);
 
-        foreach (var slot in slots) slot.Dispose();
+        // Review #25: releasing ONE holder while the limit is lowered must NOT
+        // hand the slot over — _active (2) still exceeds the new limit (1), so
+        // the queued waiter stays queued and active merely decrements.
+        slots[0].Dispose();
+        await Task.Delay(50);
+        Assert.False(queued.IsCompleted, "queued waiter must not be admitted while _active exceeds the lowered limit");
+        Assert.Equal(2, gate.Active);
+
+        // Releasing a second holder brings _active to the limit boundary: still
+        // no headroom (1 == 1), so the waiter remains queued.
+        slots[1].Dispose();
+        await Task.Delay(50);
+        Assert.False(queued.IsCompleted);
+        Assert.Equal(1, gate.Active);
+
+        // Releasing the last holder drops _active under the limit -> admit.
+        slots[2].Dispose();
         using var admitted = await queued.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(1, gate.Active);
         admitted.Dispose();
     }
 

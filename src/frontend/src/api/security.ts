@@ -312,7 +312,8 @@ export interface HostSbomChunkDto {
   componentCount: number
   skippedPathsCount: number
   warningCount: number
-  sampleWarnings: string[]
+  /** Sample warning lines — NULL when the chunk has no warnings (SampleWarningsJson null/empty). */
+  sampleWarnings: string[] | null
   errorSummary: string | null
   syftVersion: string | null
 }
