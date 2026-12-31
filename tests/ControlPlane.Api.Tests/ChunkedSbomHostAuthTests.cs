@@ -959,6 +959,93 @@ public class ChunkedSbomHostAuthTests : IDisposable
     }
 
     // -----------------------------------------------------------------
+    // MCP rotate_host_auth_token safety contract (review fix: bricking guard)
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public async Task McpRotateHostAuthToken_ExplicitRevokeIsRefused_NothingIssued()
+    {
+        // Review fix: MCP can never deliver a raw token, so revoking the
+        // working token through the tool would brick the host. An explicit
+        // revokeExisting=true must be REFUSED with nothing issued or revoked.
+        var host = await SeedHostAsync("mcp-rotate-refuse");
+        var tokenService = new AgentTokenService(
+            _provider.GetRequiredService<IServiceScopeFactory>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentTokenService>.Instance);
+
+        // Give the host an existing working token.
+        var existing = await tokenService.IssueHostTokenAsync(host.Id, "test");
+
+        var tools = new ControlPlaneMcpTools(
+            CreateDb(),
+            new ControlPlane.Api.Features.Hosts.HostService(
+                CreateDb(),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<ControlPlane.Api.Features.Hosts.HostService>.Instance,
+                new ControlPlane.Api.Features.Agents.AgentConnectionManager(
+                    Microsoft.Extensions.Logging.Abstractions.NullLogger<ControlPlane.Api.Features.Agents.AgentConnectionManager>.Instance)),
+            null!, null!, null!,
+            new ControlPlane.Api.Features.Agents.AgentConnectionManager(
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<ControlPlane.Api.Features.Agents.AgentConnectionManager>.Instance),
+            agentTokenService: tokenService);
+
+        var result = await tools.rotate_host_auth_token(hostId: host.Id, revokeExisting: true);
+
+        // Refusal shape: rotated=false, an explanatory error, NO token issued.
+        var json = JsonSerializer.SerializeToElement(result);
+        Assert.False(json.GetProperty("rotated").GetBoolean());
+        Assert.Contains("Refusing to revoke", json.GetProperty("error").GetString()!, StringComparison.Ordinal);
+        Assert.False(json.TryGetProperty("tokenPrefix", out _));
+
+        // The host's working token is UNCHANGED and still authenticates.
+        using var db = CreateDb();
+        var stored = await db.Hosts.AsNoTracking().FirstAsync(h => h.Id == host.Id);
+        Assert.Equal(AgentAuthenticationService.HashToken(existing.Token), stored.Agent.AgentTokenHash);
+        Assert.True(AgentAuthenticationService.MatchesHostToken(stored, existing.Token));
+    }
+
+    [Fact]
+    public async Task McpRotateHostAuthToken_DefaultRetention_NeverBricksActiveToken()
+    {
+        // Review fix: the DEFAULT parameters (revokeExisting omitted) must not
+        // brick the host — the previous token keeps authenticating (retention
+        // window) and the response never contains a raw token.
+        var host = await SeedHostAsync("mcp-rotate-retain");
+        var tokenService = new AgentTokenService(
+            _provider.GetRequiredService<IServiceScopeFactory>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AgentTokenService>.Instance);
+
+        var existing = await tokenService.IssueHostTokenAsync(host.Id, "test");
+
+        var tools = new ControlPlaneMcpTools(
+            CreateDb(),
+            new ControlPlane.Api.Features.Hosts.HostService(
+                CreateDb(),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<ControlPlane.Api.Features.Hosts.HostService>.Instance,
+                new ControlPlane.Api.Features.Agents.AgentConnectionManager(
+                    Microsoft.Extensions.Logging.Abstractions.NullLogger<ControlPlane.Api.Features.Agents.AgentConnectionManager>.Instance)),
+            null!, null!, null!,
+            new ControlPlane.Api.Features.Agents.AgentConnectionManager(
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<ControlPlane.Api.Features.Agents.AgentConnectionManager>.Instance),
+            agentTokenService: tokenService);
+
+        var result = await tools.rotate_host_auth_token(hostId: host.Id);
+
+        var json = JsonSerializer.SerializeToElement(result);
+        Assert.True(json.GetProperty("rotated").GetBoolean());
+        Assert.False(json.GetProperty("revokedActiveToken").GetBoolean());
+        // SECURITY: no raw token in the MCP response.
+        Assert.DoesNotContain(existing.Token, json.GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain("cpat_", json.GetProperty("steps").EnumerateArray().Select(s => s.GetString()).FirstOrDefault() ?? string.Empty);
+
+        // The host's PREVIOUS token still authenticates (retention window).
+        using var db = CreateDb();
+        var stored = await db.Hosts.AsNoTracking().FirstAsync(h => h.Id == host.Id);
+        Assert.True(AgentAuthenticationService.MatchesHostToken(stored, existing.Token));
+        // A replacement hash exists alongside it (previous-hash retention).
+        Assert.NotNull(stored.Agent.AgentTokenPreviousHash);
+    }
+
+    // -----------------------------------------------------------------
     // MCP write gates (AllowSbomWrites / AllowHostAuthWrites default-deny)
     // -----------------------------------------------------------------
 

@@ -472,7 +472,13 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
                     // The agent's gzipped upload may land just before or just after the
                     // completion frame; the upload endpoint also marks success, so this
                     // is idempotent convergence rather than a race.
-                    await UpdateStatusAsync(hostId, SbomCollectStatuses.Succeeded, error: null);
+                    //
+                    // skipIfCancelled: a peer replica may have persisted 'Cancelled'
+                    // (cross-replica cancel) while this replica was finishing the
+                    // command — a late agent success frame must NEVER overwrite that
+                    // terminal verdict (the same-replica case is already guarded by
+                    // the CancelRequested check above).
+                    await UpdateStatusAsync(hostId, SbomCollectStatuses.Succeeded, error: null, skipIfCancelled: true);
                     _logger.LogInformation("SBOM collection for {Hostname} ({Trigger}) completed.", hostname, trigger);
                 }
                 else

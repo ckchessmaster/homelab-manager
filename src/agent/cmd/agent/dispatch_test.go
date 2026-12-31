@@ -6,6 +6,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -132,6 +137,101 @@ func TestBuildSBOMCollectorChunkedPath(t *testing.T) {
 	if len(collector.ExtraExcludes) != 1 || collector.ExtraExcludes[0] != "./x/**" {
 		t.Errorf("unexpected extra excludes: %v", collector.ExtraExcludes)
 	}
+}
+
+// TestRunChunkedSBOMCancellationEmitsCancelSentinel verifies the cross-replica
+// cancel race guard (review fix): when the run context is cancelled,
+// CollectChunked returns (summary, nil) — runChunkedSBOM must STILL emit the
+// cancel sentinel ("Process error: SBOM collection cancelled by operator")
+// instead of a success frame, so the dispatcher converges to 'Cancelled'
+// rather than overwriting a peer replica's persisted cancel with 'Succeeded'.
+func TestRunChunkedSBOMCancellationEmitsCancelSentinel(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("chunk roots are Linux paths in this test")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+
+	// A fake syft that sleeps so cancellation lands mid-scan.
+	syftPath := fakeSyftSleepScriptForDispatch(t, 3)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	collector := &sbom.Collector{
+		APIBaseURL: server.URL,
+		NodeID:     "node-cancel",
+		Token:      "tok",
+		SyftPath:   syftPath,
+		Timeout:    30 * time.Second,
+		ChunkRun: &sbom.ChunkRunOptions{
+			RunID:            "run-cancel-test",
+			ChunkConcurrency: 1,
+			Roots:            []string{"/etc", "/usr"},
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		cancel()
+	}()
+	defer cancel()
+
+	var mu sync.Mutex
+	var frames []string
+	emit := func(streamType, line string) {
+		mu.Lock()
+		frames = append(frames, streamType+": "+line)
+		mu.Unlock()
+	}
+
+	runChunkedSBOM(ctx, collector, *collector.ChunkRun, emit)
+
+	mu.Lock()
+	defer mu.Unlock()
+	sawSentinel := false
+	sawSuccess := false
+	for _, f := range frames {
+		if strings.Contains(f, "cancelled by operator") {
+			sawSentinel = true
+		}
+		if strings.Contains(f, "Process completed successfully") {
+			sawSuccess = true
+		}
+	}
+	if !sawSentinel {
+		t.Errorf("expected the cancel sentinel frame on cancellation; frames: %v", frames)
+	}
+	if sawSuccess {
+		t.Errorf("success frame emitted despite run cancellation (would overwrite a peer replica's Cancelled): %v", frames)
+	}
+}
+
+// fakeSyftSleepScriptForDispatch writes a fake syft whose scan branch sleeps
+// for the given seconds (cancellation lands mid-scan). Mirrors the
+// fakeSyftSleepScript contract in internal/sbom tests.
+func fakeSyftSleepScriptForDispatch(t *testing.T, seconds int) string {
+	t.Helper()
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+
+	script := "#!/bin/sh\n" +
+		"case \"$1\" in\n" +
+		"  version) echo 'syft 9.9.9' ;;\n" +
+		"  scan) sleep " + strconv.Itoa(seconds) + " ;;\n" +
+		"  *) echo \"unexpected args: $@\" >&2; exit 2 ;;\n" +
+		"esac\n"
+
+	path := filepath.Join(t.TempDir(), "fake-syft-sleep")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("failed to write fake syft: %v", err)
+	}
+	return path
 }
 
 // ---------------------------------------------------------------------------

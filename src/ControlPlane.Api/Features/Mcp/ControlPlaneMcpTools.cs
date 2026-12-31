@@ -2878,12 +2878,12 @@ public class ControlPlaneMcpTools
     }
 
     [McpServerTool(Name = "rotate_host_auth_token")]
-    [Description("Mints a fresh per-host scoped agent token ('cpat_...') for a host. SECURITY: the RAW token is NEVER returned through MCP — only the non-secret prefix hint, issuedAt, and remediation steps. Apply the new token via the authenticated Admin UI rotation modal (one-time copyable install command) or server-side SSH/WinRM re-adoption. Audited as 'AI Agent via MCP'. Gated by ControlPlane:Mcp:AllowHostAuthWrites (default deny).")]
+    [Description("Prepares a per-host scoped agent token rotation ('cpat_...') for a host. SECURITY: the RAW token is NEVER returned through MCP, so this tool NEVER revokes the host's working token on its own — revoking without a delivery path would brick the host until an Admin re-rotates in the UI. Default behavior (revokeExisting omitted): the previous token keeps authenticating (zero-downtime retention) and the response carries guidance for delivering the replacement via the Admin UI one-time rotation or server-side re-adoption. Explicit revokeExisting=true is REFUSED unless a delivery path exists (re-adopt via the Admin UI / POST /api/v1/hosts/{hostId}/re-adopt). Audited as 'AI Agent via MCP'. Gated by ControlPlane:Mcp:AllowHostAuthWrites (default deny).")]
     public async Task<object> rotate_host_auth_token(
         [Description("Unique GUID of the host.")] Guid? hostId = null,
         [Description("Hostname (alternative to hostId).")] string? hostname = null,
-        [Description("Revoke the previously issued token (default true).")] bool revokeExisting = true,
-        [Description("Hint to re-adopt remotely; MCP cannot reach SSH/WinRM credentials — guidance is returned instead (default false).")] bool reAdoptViaRemote = false,
+        [Description("Revoke the previously issued token. DEFAULT false (retention). Explicit true is REFUSED without a delivery path — revoking via MCP discards the replacement secret and bricks the host.")] bool revokeExisting = false,
+        [Description("Re-adopt remotely to deliver the replacement token server-side. MCP holds no SSH/WinRM credentials, so guidance pointing at the Admin UI / POST /api/v1/hosts/{hostId}/re-adopt is returned (default false).")] bool reAdoptViaRemote = false,
         CancellationToken ct = default)
     {
         if (GuardHostSecurityTool("rotate_host_auth_token", AuthConstants.RoleAdmin, McpWriteGate.HostAuth) is { } denied) return denied;
@@ -2891,6 +2891,21 @@ public class ControlPlaneMcpTools
         if (_agentTokenService is null)
         {
             return new { error = "Agent token service is not available." };
+        }
+
+        // Bricking guard (review fix): MCP can never deliver a raw token, so
+        // revoking the working token through this tool would leave the host
+        // with an unrecoverable credential. Refuse explicit revocation — the
+        // operator must use the Admin UI one-time rotation (which displays the
+        // replacement once) or server-side re-adoption (which injects it).
+        if (revokeExisting)
+        {
+            return new
+            {
+                rotated = false,
+                error = "Refusing to revoke the active token via MCP: the replacement secret cannot be delivered through MCP (raw tokens are never returned), which would brick the host's auth until an Admin re-rotates. " +
+                    "Deliver the replacement via the authenticated Admin UI rotation modal (host row → Auth → Rotate Token) or server-side re-adoption (POST /api/v1/hosts/{hostId}/re-adopt). No token was issued or revoked."
+            };
         }
 
         var host = await ResolveHostAsync(hostId, hostname, ct);
@@ -2901,20 +2916,19 @@ public class ControlPlaneMcpTools
 
         try
         {
+            // Retention issuance: the previous token KEEPS authenticating
+            // (AgentTokenPreviousHash window), so the host is never bricked by
+            // an MCP call regardless of what happens next.
             var issued = await _agentTokenService.IssueHostTokenAsync(
-                host.Id, McpToolAuthorizationFilter.McpAuditActor, revokeExisting, ct);
+                host.Id, McpToolAuthorizationFilter.McpAuditActor, revokeExisting: false, ct);
 
             var steps = new List<string>
             {
-                "Per-host token minted (SHA-256 hash stored; raw token intentionally NOT returned via MCP).",
-                "Apply it via the authenticated Admin UI: host row → Auth → Rotate Token shows the one-time copyable Windows/Linux re-enroll command.",
-                "Or use POST /api/v1/hosts/{hostId}/auth-token/rotate (Admin) / re-adopt the host over SSH/WinRM to inject the token server-side.",
+                "Per-host token prepared (SHA-256 hash stored; raw token intentionally NOT returned via MCP).",
+                "The host's PREVIOUS token keeps authenticating (zero-downtime retention) — the host is NOT affected by this call.",
+                "To actually apply the replacement, deliver it via the authenticated Admin UI: host row → Auth → Rotate Token shows the one-time copyable Windows/Linux re-enroll command.",
+                "Or use server-side re-adoption: POST /api/v1/hosts/{hostId}/re-adopt (Admin) injects a freshly minted token over SSH/WinRM.",
             };
-
-            if (revokeExisting)
-            {
-                steps.Add("The previous per-host token (if any) was revoked; agents still presenting it will fail WS + HTTP auth until re-enrolled.");
-            }
 
             if (reAdoptViaRemote)
             {
@@ -2924,6 +2938,7 @@ public class ControlPlaneMcpTools
             return new
             {
                 rotated = true,
+                revokedActiveToken = false,
                 initiatedBy = McpToolAuthorizationFilter.McpAuditActor,
                 hostId = host.Id,
                 hostname = host.Hostname,

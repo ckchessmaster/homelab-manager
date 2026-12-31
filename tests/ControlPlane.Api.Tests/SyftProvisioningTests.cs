@@ -888,6 +888,42 @@ public class SyftProvisioningTests
     }
 
     [Fact]
+    public async Task Dispatcher_PeerCancelled_LateAgentSuccess_NeverOverwritesCancelled()
+    {
+        // Cross-replica cancel race (review fix): a peer replica persists
+        // 'Cancelled' (via CancelAsync -> agent message bus) while THIS replica
+        // is still running the command. When the agent's late frame reports
+        // success, the terminal write must NOT overwrite the persisted
+        // 'Cancelled' verdict — the success path now passes skipIfCancelled.
+        // Deterministic: the Cancelled write lands while the executor gate is
+        // still closed, so the terminal write is guaranteed to observe it.
+        using var fixture = new DispatcherFixture();
+        var gate = new TaskCompletionSource<AgentCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.FakeExecutor.Gate = gate;
+
+        Assert.True(fixture.Dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
+        var collecting = await fixture.WaitForStatusAsync(SbomCollectStatuses.Collecting);
+        Assert.Equal(SbomCollectStatuses.Collecting, collecting);
+
+        // Simulate the peer replica's cancel persisting mid-run.
+        using (var scope = fixture.Provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+            var host = await db.Hosts.FirstAsync(h => h.Id == fixture.HostId);
+            host.Agent.LastSbomCollectStatus = SbomCollectStatuses.Cancelled;
+            host.Agent.LastSbomCollectError = null;
+            await db.SaveChangesAsync();
+        }
+
+        // The agent's late frame reports SUCCESS — must not overwrite Cancelled.
+        gate.TrySetResult(new AgentCommandResult(true, 0, null));
+
+        await Task.Delay(300);
+        var (status, _, _) = await fixture.ReadStatusAsync();
+        Assert.Equal(SbomCollectStatuses.Cancelled, status);
+    }
+
+    [Fact]
     public async Task Dispatcher_FailedOverFailed_KeepsExistingPreciseError()
     {
         // A Failed-over-Failed terminal write (agent exit error arriving after

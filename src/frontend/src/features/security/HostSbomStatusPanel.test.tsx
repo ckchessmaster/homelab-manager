@@ -263,6 +263,40 @@ describe('HostSbomStatusPanel', () => {
     expect(screen.queryByTestId('rotate-token-host-1')).not.toBeInTheDocument()
   })
 
+  it('exposes the Admin auth/token action for HEALTHY hosts (no mismatch)', async () => {
+    // Review fix: the action must be reachable proactively on hosts WITHOUT an
+    // auth mismatch (rotate / revoke / re-adopt), not only when a mismatch is
+    // already present.
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [{ ...HOST_BASE, authMismatchDetected: false, wsAuthMode: 'HostToken', httpAuthMode: 'HostToken', lastHttpUploadStatus: 200 }],
+    })
+
+    renderPanel()
+    await waitForHostRows()
+
+    // No mismatch badge...
+    expect(screen.queryByTestId('sbom-auth-mismatch-host-1')).not.toBeInTheDocument()
+    // ...but the Admin-only action IS present and opens the dialog.
+    const authButton = await screen.findByTestId('rotate-token-host-1')
+    expect(authButton).toBeInTheDocument()
+    expect(authButton).toHaveAttribute('aria-label', expect.stringContaining('Manage agent auth token'))
+
+    fireEvent.click(authButton)
+    await screen.findByRole('dialog')
+    await waitFor(() => expect(hostsApi.fetchHostAuthHealth).toHaveBeenCalledWith('host-1'))
+  })
+
+  it('keeps the Admin auth/token action hidden for Viewer on healthy hosts', async () => {
+    vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
+      hosts: [{ ...HOST_BASE, authMismatchDetected: false, wsAuthMode: 'HostToken', httpAuthMode: 'HostToken' }],
+    })
+
+    renderPanel(['Viewer'])
+    await waitForHostRows()
+
+    expect(screen.queryByTestId('rotate-token-host-1')).not.toBeInTheDocument()
+  })
+
   it('renders the Tier 1 inventory summary with View Inventory and Refresh Inventory actions', async () => {
     vi.mocked(securityApi.fetchHostSboms).mockResolvedValue({
       hosts: [

@@ -774,21 +774,25 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                     </Button>
                   </div>
                 </RoleGate>
-                {host.authMismatchDetected && (
-                  <RoleGate requiredRole="Admin" mode="hide">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="min-h-[44px] gap-1.5 border-amber-700/60 text-amber-300 hover:bg-amber-950/40"
-                      onClick={() => setAuthDialogHost(host)}
-                      title={`Rotate the agent token for ${host.hostname} (auth mismatch detected)`}
-                      data-testid={`rotate-token-${host.hostId}`}
-                    >
-                      <KeyRound className="h-3 w-3" />
-                      Rotate Token
-                    </Button>
-                  </RoleGate>
-                )}
+                {/* Admin-only auth/token action: ALWAYS reachable (proactive
+                    rotate/revoke/re-adopt), not gated behind an existing auth
+                    mismatch. Amber styling + title only when a mismatch IS
+                    detected (review fix: healthy hosts were unreachable). */}
+                <RoleGate requiredRole="Admin" mode="hide">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className={`min-h-[44px] gap-1.5 ${host.authMismatchDetected ? 'border-amber-700/60 text-amber-300 hover:bg-amber-950/40' : ''}`}
+                    onClick={() => setAuthDialogHost(host)}
+                    title={host.authMismatchDetected
+                      ? `Rotate the agent token for ${host.hostname} (auth mismatch detected)`
+                      : `Manage the agent auth token for ${host.hostname} (rotate, revoke, or re-adopt)`}
+                    data-testid={`rotate-token-${host.hostId}`}
+                  >
+                    <KeyRound className="h-3 w-3" />
+                    {host.authMismatchDetected ? 'Rotate Token' : 'Auth'}
+                  </Button>
+                </RoleGate>
                 <Button
                   variant="outline"
                   size="sm"
@@ -955,21 +959,26 @@ export function HostSbomStatusPanel({ onCollectDispatched }: HostSbomStatusPanel
                       >
                         <Database className="h-3.5 w-3.5" />
                       </Button>
-                      {host.authMismatchDetected && (
-                        <RoleGate requiredRole="Admin" mode="hide">
-                          <Button
-                            variant="outline"
-                            size="icon"
-                            className="h-8 w-8 border-amber-700/60 text-amber-300 hover:bg-amber-950/40"
-                            onClick={() => setAuthDialogHost(host)}
-                            title={`Rotate the agent token for ${host.hostname} (auth mismatch detected)`}
-                            aria-label={`Rotate agent token for ${host.hostname}`}
-                            data-testid={`rotate-token-${host.hostId}`}
-                          >
-                            <KeyRound className="h-3.5 w-3.5" />
-                          </Button>
-                        </RoleGate>
-                      )}
+                      {/* Admin-only auth/token action: ALWAYS reachable
+                          (proactive rotate/revoke/re-adopt), not gated behind
+                          an existing auth mismatch (review fix). */}
+                      <RoleGate requiredRole="Admin" mode="hide">
+                        <Button
+                          variant="outline"
+                          size="icon"
+                          className={`h-8 w-8 ${host.authMismatchDetected ? 'border-amber-700/60 text-amber-300 hover:bg-amber-950/40' : ''}`}
+                          onClick={() => setAuthDialogHost(host)}
+                          title={host.authMismatchDetected
+                            ? `Rotate the agent token for ${host.hostname} (auth mismatch detected)`
+                            : `Manage the agent auth token for ${host.hostname} (rotate, revoke, or re-adopt)`}
+                          aria-label={host.authMismatchDetected
+                            ? `Rotate agent token for ${host.hostname} (auth mismatch)`
+                            : `Manage agent auth token for ${host.hostname}`}
+                          data-testid={`rotate-token-${host.hostId}`}
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                        </Button>
+                      </RoleGate>
                       <RoleGate requiredRole="Admin" mode="hide">
                         <Button
                           variant="outline"

@@ -1013,6 +1013,16 @@ func runChunkedSBOM(
 		return
 	}
 
+	// Cross-replica cancel race guard: CollectChunked returns (summary, nil)
+	// when the RUN context was cancelled (chunks are reported Skipped, the
+	// finalize report is skipped, and the dispatcher/reaper converge the run).
+	// Without this check the success frame below would tell the dispatcher the
+	// run SUCCEEDED, overwriting a peer replica's persisted 'Cancelled' status.
+	if ctx.Err() != nil {
+		emit("system", "Process error: SBOM collection cancelled by operator")
+		return
+	}
+
 	emit("system", fmt.Sprintf("Process completed successfully with code 0 (chunked SBOM run %s: %s, %d/%d chunks succeeded, %d timed out, %d skipped, %d skipped paths, %d warnings)",
 		summary.RunID, summary.Overall, summary.SucceededChunks, summary.TotalChunks,
 		summary.TimedOutChunks, summary.SkippedChunks, summary.SkippedPathsCount, summary.WarningCount))
