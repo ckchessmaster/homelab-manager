@@ -18,6 +18,10 @@ public class WorkloadServiceTests
         public List<K8sPodSummaryDto> Pods { get; set; } = new();
         public bool RestartResult { get; set; } = true;
         public bool ScaleResult { get; set; } = true;
+        public Dictionary<(string Namespace, string Name), K8sSecretDetailDto> Secrets { get; } = new();
+
+        public Task<K8sSecretDetailDto?> GetSecretAsync(string namespaceName, string secretName, bool maskValues = true, CancellationToken ct = default)
+            => Task.FromResult(Secrets.TryGetValue((namespaceName, secretName), out var s) ? s : null);
 
         public Task<bool> CordonNodeAsync(string nodeName, CancellationToken ct = default) => Task.FromResult(true);
         public Task<bool> UncordonNodeAsync(string nodeName, CancellationToken ct = default) => Task.FromResult(true);
@@ -253,6 +257,8 @@ public class WorkloadServiceTests
     private class InMemoryHelmRepoStore : IHelmRepoStore
     {
         private readonly Dictionary<string, string> _store = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, HelmReleaseAuthBinding> _authStore = new(StringComparer.OrdinalIgnoreCase);
+        private const string TestCipherPrefix = "enc-test:";
 
         public Task SaveReleaseRepoAsync(string clusterId, string namespaceName, string releaseName, string repoUrl, CancellationToken ct = default)
         {
@@ -275,12 +281,51 @@ public class WorkloadServiceTests
 
         public Task<IReadOnlyDictionary<string, string>> GetAllMappingsAsync(CancellationToken ct = default)
             => Task.FromResult<IReadOnlyDictionary<string, string>>(_store);
+
+        public Task SaveReleaseAuthAsync(string clusterId, string namespaceName, string releaseName, HelmReleaseAuthBinding binding, CancellationToken ct = default)
+        {
+            var key = HelmRepoStore.BuildReleaseKey(clusterId, namespaceName, releaseName);
+            // Simulate the real store's encrypt-at-rest behavior with a reversible test prefix so
+            // tests can assert plaintext passwords are never stored as-is.
+            var stored = binding with
+            {
+                Password = null,
+                EncryptedPassword = string.IsNullOrWhiteSpace(binding.Password)
+                    ? binding.EncryptedPassword
+                    : TestCipherPrefix + binding.Password,
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
+            _authStore[key] = stored;
+            return Task.CompletedTask;
+        }
+
+        public Task<HelmReleaseAuthBinding?> GetReleaseAuthAsync(string clusterId, string namespaceName, string releaseName, CancellationToken ct = default)
+            => Task.FromResult(_authStore.TryGetValue(HelmRepoStore.BuildReleaseKey(clusterId, namespaceName, releaseName), out var b) ? b : null);
+
+        public Task RemoveReleaseAuthAsync(string clusterId, string namespaceName, string releaseName, CancellationToken ct = default)
+        {
+            _authStore.Remove(HelmRepoStore.BuildReleaseKey(clusterId, namespaceName, releaseName));
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyDictionary<string, HelmReleaseAuthBinding>> GetAllAuthBindingsAsync(CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyDictionary<string, HelmReleaseAuthBinding>>(_authStore);
+
+        public string? DecryptPassword(HelmReleaseAuthBinding? binding)
+        {
+            if (binding == null || string.IsNullOrWhiteSpace(binding.EncryptedPassword)) return null;
+            return binding.EncryptedPassword.StartsWith(TestCipherPrefix, StringComparison.Ordinal)
+                ? binding.EncryptedPassword[TestCipherPrefix.Length..]
+                : binding.EncryptedPassword;
+        }
     }
 
     private class FakeHelmClient : IHelmClient
     {
         public List<HelmReleaseSummaryDto> Releases { get; set; } = new();
         public List<HelmRepositoryDto> Repositories { get; set; } = new();
+        public InstallHelmReleaseRequestDto? LastRequest { get; private set; }
+        public bool InstallResult { get; set; } = true;
 
         public Task<List<HelmReleaseSummaryDto>> ListReleasesAsync(string? kubeconfigYaml, string? apiServerUrl, string? token, bool skipTlsVerify, string? namespaceName = null, CancellationToken ct = default)
             => Task.FromResult(Releases);
@@ -292,7 +337,10 @@ public class WorkloadServiceTests
             => Task.FromResult(new List<HelmReleaseRevisionDto>());
 
         public Task<HelmOperationResultDto> InstallOrUpgradeReleaseAsync(string? kubeconfigYaml, string? apiServerUrl, string? token, bool skipTlsVerify, InstallHelmReleaseRequestDto request, CancellationToken ct = default)
-            => Task.FromResult(new HelmOperationResultDto(true, "ok", request.ReleaseName, 1));
+        {
+            LastRequest = request;
+            return Task.FromResult(new HelmOperationResultDto(InstallResult, InstallResult ? "ok" : "helm failed", request.ReleaseName, 1));
+        }
 
         public Task<HelmOperationResultDto> RollbackReleaseAsync(string? kubeconfigYaml, string? apiServerUrl, string? token, bool skipTlsVerify, string namespaceName, string releaseName, int revision, CancellationToken ct = default)
             => Task.FromResult(new HelmOperationResultDto(true, "ok", releaseName, revision));
@@ -307,17 +355,28 @@ public class WorkloadServiceTests
     private class FakeHelmUpdateService : IHelmUpdateService
     {
         public IReadOnlyDictionary<string, string>? LastRepoHints { get; private set; }
+        public IReadOnlyDictionary<string, HelmRegistryAuthContext>? LastAuthContexts { get; private set; }
+        public List<(string ChartName, string? RepoUrl)> Invalidated { get; } = new();
         private readonly Dictionary<string, HelmChartUpdateInfoDto> _cache = new(StringComparer.OrdinalIgnoreCase);
 
-        public Task<HelmChartUpdateInfoDto> CheckChartUpdateAsync(string chartName, string currentVersion, string? currentAppVersion = null, string? repoUrl = null, bool forceRefresh = false, CancellationToken ct = default)
+        public Task<HelmChartUpdateInfoDto> CheckChartUpdateAsync(string chartName, string currentVersion, string? currentAppVersion = null, string? repoUrl = null, bool forceRefresh = false, HelmRegistryAuthContext? auth = null, CancellationToken ct = default)
             => Task.FromResult(new HelmChartUpdateInfoDto(chartName, currentVersion, "2.0.0", currentAppVersion, "2.0.0", true, "major", repoUrl, "Major update available"));
 
         public Task<Dictionary<string, HelmChartUpdateInfoDto>> CheckReleasesAsync(IEnumerable<HelmReleaseSummaryDto> releases, bool forceRefresh = false, CancellationToken ct = default)
-            => CheckReleasesAsync(releases, null, forceRefresh, ct);
+            => CheckReleasesAsync(releases, null, null, forceRefresh, ct);
 
         public Task<Dictionary<string, HelmChartUpdateInfoDto>> CheckReleasesAsync(IEnumerable<HelmReleaseSummaryDto> releases, IReadOnlyDictionary<string, string>? repoHints, bool forceRefresh = false, CancellationToken ct = default)
+            => CheckReleasesAsync(releases, repoHints, null, forceRefresh, ct);
+
+        public Task<Dictionary<string, HelmChartUpdateInfoDto>> CheckReleasesAsync(
+            IEnumerable<HelmReleaseSummaryDto> releases,
+            IReadOnlyDictionary<string, string>? repoHints,
+            IReadOnlyDictionary<string, HelmRegistryAuthContext>? authContexts,
+            bool forceRefresh = false,
+            CancellationToken ct = default)
         {
             LastRepoHints = repoHints;
+            LastAuthContexts = authContexts;
             var dict = new Dictionary<string, HelmChartUpdateInfoDto>();
             foreach (var r in releases)
             {
@@ -330,13 +389,16 @@ public class WorkloadServiceTests
             return Task.FromResult(dict);
         }
 
-        public HelmChartUpdateInfoDto? GetCached(string chartName, string currentVersion, string? repoUrl = null)
+        public HelmChartUpdateInfoDto? GetCached(string chartName, string currentVersion, string? repoUrl = null, HelmRegistryAuthContext? auth = null)
             => _cache.TryGetValue($"{chartName}:{currentVersion}:{repoUrl ?? ""}", out var dto) ? dto : null;
 
         public IReadOnlyDictionary<string, HelmChartUpdateInfoDto> GetAllCached() => _cache;
 
         public Task<List<string>> GetChartVersionsAsync(string chartName, string? repoUrl = null, CancellationToken ct = default)
             => Task.FromResult(new List<string> { "2.0.0", "1.0.0" });
+
+        public void Invalidate(string chartName, string? repoUrl = null)
+            => Invalidated.Add((chartName, repoUrl));
     }
 
     [Fact]
@@ -802,5 +864,328 @@ public class WorkloadServiceTests
 
         Assert.True(result.Success);
         Assert.Null(await repoStore.GetReleaseRepoAsync("cluster-1", "monitoring", "promtail"));
+    }
+
+    // --- Per-release registry authentication persistence ---
+
+    private static K8sSecretDetailDto DockerConfigSecret(string ns, string name, string host, string user, string pass) =>
+        new(name, ns, "kubernetes.io/dockerconfigjson",
+            new Dictionary<string, string>
+            {
+                [".dockerconfigjson"] = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    auths = new Dictionary<string, object>
+                    {
+                        [host] = new { username = user, password = pass }
+                    }
+                })
+            },
+            null, null, null);
+
+    private static (WorkloadService Service, InMemoryHelmRepoStore RepoStore, FakeHelmClient HelmClient, FakeKubernetesClientFactory Factory, FakeKubernetesAdapter Adapter, FakeHelmUpdateService UpdateService)
+        CreateHelmAuthTestService(List<HelmReleaseSummaryDto>? releases = null, bool withSecret = true)
+    {
+        var configService = new FakeAdapterConfigService();
+        var factory = new FakeKubernetesClientFactory();
+        var adapter = new FakeKubernetesAdapter();
+        if (withSecret)
+        {
+            adapter.Secrets[("apps", "ghcr-pull-secret")] =
+                DockerConfigSecret("apps", "ghcr-pull-secret", "ghcr.io", "ckchessmaster", "ghp_token123");
+        }
+        factory.Adapters["cluster-1"] = adapter;
+
+        var repoStore = new InMemoryHelmRepoStore();
+        var helmClient = new FakeHelmClient { Releases = releases ?? new List<HelmReleaseSummaryDto>() };
+        var updateService = new FakeHelmUpdateService();
+
+        var service = new WorkloadService(
+            configService,
+            factory,
+            NullLogger<WorkloadService>.Instance,
+            helmClient: helmClient,
+            helmUpdateService: updateService,
+            helmRepoStore: repoStore);
+
+        return (service, repoStore, helmClient, factory, adapter, updateService);
+    }
+
+    [Fact]
+    public async Task InstallOrUpgradeHelmReleaseAsync_ExplicitSecret_ResolvesLiveAndPersistsBinding()
+    {
+        var (service, repoStore, helmClient, _, _, _) = CreateHelmAuthTestService();
+
+        var res = await service.InstallOrUpgradeHelmReleaseAsync("cluster-1", new InstallHelmReleaseRequestDto(
+            "resilience-reset", "apps", "resilience-reset", "oci://ghcr.io/ckchessmaster/charts/resilience-reset", "1.2.0",
+            RegistrySecretName: "ghcr-pull-secret"));
+
+        Assert.True(res.Success);
+
+        // Binding persisted after success.
+        var binding = await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "resilience-reset");
+        Assert.NotNull(binding);
+        Assert.Equal("secret", binding!.AuthType);
+        Assert.Equal("ghcr-pull-secret", binding.SecretName);
+        Assert.Equal("apps", binding.SecretNamespace);
+
+        // Secret credentials were resolved live and merged into the Helm request.
+        Assert.NotNull(helmClient.LastRequest);
+        Assert.Contains("ghp_token123", helmClient.LastRequest!.RegistryConfigJson ?? "");
+    }
+
+    [Fact]
+    public async Task InstallOrUpgradeHelmReleaseAsync_MissingSecret_FailsWithClearError_AndPersistsNothing()
+    {
+        var (service, repoStore, _, _, _, _) = CreateHelmAuthTestService();
+
+        var res = await service.InstallOrUpgradeHelmReleaseAsync("cluster-1", new InstallHelmReleaseRequestDto(
+            "resilience-reset", "apps", "resilience-reset", "oci://ghcr.io/ckchessmaster/charts/resilience-reset", "1.2.0",
+            RegistrySecretName: "no-such-secret"));
+
+        Assert.False(res.Success);
+        Assert.Contains("was not found", res.Message);
+        Assert.Null(await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "resilience-reset"));
+    }
+
+    [Fact]
+    public async Task InstallOrUpgradeHelmReleaseAsync_FailedOperation_DoesNotPersistBinding()
+    {
+        var (service, repoStore, helmClient, _, _, _) = CreateHelmAuthTestService();
+        helmClient.InstallResult = false;
+
+        var res = await service.InstallOrUpgradeHelmReleaseAsync("cluster-1", new InstallHelmReleaseRequestDto(
+            "resilience-reset", "apps", "resilience-reset", "oci://ghcr.io/ckchessmaster/charts/resilience-reset", "1.2.0",
+            RegistryUsername: "user", RegistryPassword: "token-abc"));
+
+        Assert.False(res.Success);
+        Assert.Null(await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "resilience-reset"));
+    }
+
+    [Fact]
+    public async Task InstallOrUpgradeHelmReleaseAsync_ReusesSavedSecretBinding_WithoutExplicitAuth()
+    {
+        var (service, repoStore, helmClient, _, _, updateService) = CreateHelmAuthTestService();
+        await repoStore.SaveReleaseAuthAsync("cluster-1", "apps", "rr", new HelmReleaseAuthBinding(
+            AuthType: "secret", SecretName: "ghcr-pull-secret", SecretNamespace: "apps"));
+
+        // Simulate a CLI/MCP version bump: no auth fields at all in the request.
+        var res = await service.InstallOrUpgradeHelmReleaseAsync("cluster-1", new InstallHelmReleaseRequestDto(
+            "rr", "apps", "rr-chart", "oci://ghcr.io/ckchessmaster/charts/rr", "1.0.0"));
+
+        Assert.True(res.Success);
+
+        // The saved binding was applied to the outgoing Helm request (secret resolved live).
+        Assert.NotNull(helmClient.LastRequest);
+        Assert.Contains("ghp_token123", helmClient.LastRequest!.RegistryConfigJson ?? "");
+
+        // Binding still persisted (idempotent re-save) and update cache invalidated.
+        Assert.NotNull(await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "rr"));
+        Assert.Contains(updateService.Invalidated, i => i.ChartName == "rr-chart");
+    }
+
+    [Fact]
+    public async Task InstallOrUpgradeHelmReleaseAsync_SavedSecretBindingMissing_FailsWithClearError()
+    {
+        var (service, repoStore, _, _, _, _) = CreateHelmAuthTestService(withSecret: false);
+        await repoStore.SaveReleaseAuthAsync("cluster-1", "apps", "rr", new HelmReleaseAuthBinding(
+            AuthType: "secret", SecretName: "deleted-secret", SecretNamespace: "apps"));
+
+        var res = await service.InstallOrUpgradeHelmReleaseAsync("cluster-1", new InstallHelmReleaseRequestDto(
+            "rr", "apps", "rr-chart", "oci://ghcr.io/ckchessmaster/charts/rr", "1.0.0"));
+
+        Assert.False(res.Success);
+        Assert.Contains("deleted-secret", res.Message);
+    }
+
+    [Fact]
+    public async Task InstallOrUpgradeHelmReleaseAsync_Credentials_PersistsEncryptedAndReusesSavedPasswordWhenBlank()
+    {
+        var (service, repoStore, helmClient, _, _, _) = CreateHelmAuthTestService();
+
+        var res = await service.InstallOrUpgradeHelmReleaseAsync("cluster-1", new InstallHelmReleaseRequestDto(
+            "rr", "apps", "rr-chart", "oci://ghcr.io/ckchessmaster/charts/rr", "1.0.0",
+            RegistryUsername: "user", RegistryPassword: "token-abc"));
+        Assert.True(res.Success);
+
+        var binding = await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "rr");
+        Assert.NotNull(binding);
+        Assert.Equal("credentials", binding!.AuthType);
+        Assert.Equal("user", binding.Username);
+        // The fake store simulates encrypt-at-rest: plaintext never stored as-is.
+        Assert.Null(binding.Password);
+        Assert.Equal("enc-test:token-abc", binding.EncryptedPassword);
+
+        // Second upgrade with username only (blank password): saved token is reused.
+        var res2 = await service.InstallOrUpgradeHelmReleaseAsync("cluster-1", new InstallHelmReleaseRequestDto(
+            "rr", "apps", "rr-chart", "oci://ghcr.io/ckchessmaster/charts/rr", "1.1.0",
+            RegistryUsername: "user"));
+        Assert.True(res2.Success);
+        Assert.Equal("token-abc", helmClient.LastRequest!.RegistryPassword);
+    }
+
+    [Fact]
+    public async Task InstallOrUpgradeHelmReleaseAsync_ClearRegistryAuth_RemovesBindingAndIgnoresSaved()
+    {
+        var (service, repoStore, helmClient, _, _, _) = CreateHelmAuthTestService();
+        await repoStore.SaveReleaseAuthAsync("cluster-1", "apps", "rr", new HelmReleaseAuthBinding(
+            AuthType: "secret", SecretName: "ghcr-pull-secret", SecretNamespace: "apps"));
+
+        var res = await service.InstallOrUpgradeHelmReleaseAsync("cluster-1", new InstallHelmReleaseRequestDto(
+            "rr", "apps", "rr-chart", "oci://ghcr.io/ckchessmaster/charts/rr", "1.0.0",
+            ClearRegistryAuth: true));
+
+        Assert.True(res.Success);
+        Assert.Null(await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "rr"));
+
+        // Saved auth must NOT have been applied to the outgoing request.
+        Assert.Null(helmClient.LastRequest!.RegistryConfigJson);
+        Assert.Null(helmClient.LastRequest.RegistryUsername);
+        Assert.Null(helmClient.LastRequest.RegistryPassword);
+    }
+
+    [Fact]
+    public async Task UninstallHelmReleaseAsync_RemovesAuthBindingAlongsideRepoMapping()
+    {
+        var (service, repoStore, _, _, _, _) = CreateHelmAuthTestService();
+        await repoStore.SaveReleaseRepoAsync("cluster-1", "apps", "rr", "oci://ghcr.io/ckchessmaster/charts/rr");
+        await repoStore.SaveReleaseAuthAsync("cluster-1", "apps", "rr", new HelmReleaseAuthBinding(
+            AuthType: "secret", SecretName: "ghcr-pull-secret"));
+
+        var result = await service.UninstallHelmReleaseAsync("cluster-1", "apps", "rr");
+
+        Assert.True(result.Success);
+        Assert.Null(await repoStore.GetReleaseRepoAsync("cluster-1", "apps", "rr"));
+        Assert.Null(await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "rr"));
+    }
+
+    [Fact]
+    public async Task ListHelmReleasesAsync_ReturnsMaskedRegistryAuth()
+    {
+        var releases = new List<HelmReleaseSummaryDto>
+        {
+            new("rr", "apps", 1, DateTimeOffset.UtcNow, "deployed", "rr-chart-1.0.0", "rr-chart", "1.0.0", "1.0.0")
+        };
+        var (service, repoStore, _, _, _, _) = CreateHelmAuthTestService(releases);
+        await repoStore.SaveReleaseAuthAsync("cluster-1", "apps", "rr", new HelmReleaseAuthBinding(
+            AuthType: "credentials", Username: "ckchessmaster", Password: "ghp_token123"));
+
+        var listed = await service.ListHelmReleasesAsync("cluster-1");
+
+        Assert.Single(listed);
+        var dto = listed[0].RegistryAuth;
+        Assert.NotNull(dto);
+        Assert.Equal("credentials", dto!.AuthType);
+        Assert.Equal("ckchessmaster", dto.RegistryUsername);
+        Assert.True(dto.HasRegistryCredentials);
+        // Masked DTO never carries secret material.
+        var json = System.Text.Json.JsonSerializer.Serialize(dto);
+        Assert.DoesNotContain("ghp_token123", json);
+        Assert.DoesNotContain("enc-test:", json);
+    }
+
+    [Fact]
+    public async Task SetHelmReleaseAuthAsync_Secret_ValidatesPersistsAndRechecks()
+    {
+        var releases = new List<HelmReleaseSummaryDto>
+        {
+            new("rr", "apps", 1, DateTimeOffset.UtcNow, "deployed", "rr-chart-1.0.0", "rr-chart", "1.0.0", "1.0.0")
+        };
+        var (service, repoStore, _, _, _, updateService) = CreateHelmAuthTestService(releases);
+        await repoStore.SaveReleaseRepoAsync("cluster-1", "apps", "rr", "oci://ghcr.io/ckchessmaster/charts/rr");
+
+        var res = await service.SetHelmReleaseAuthAsync("cluster-1", "apps", "rr",
+            new SetHelmReleaseAuthRequestDto("secret", RegistrySecretName: "ghcr-pull-secret"));
+
+        Assert.True(res.Success);
+        Assert.NotNull(res.RegistryAuth);
+        Assert.Equal("secret", res.RegistryAuth!.AuthType);
+        Assert.Equal("ghcr-pull-secret", res.RegistryAuth.RegistrySecretName);
+        Assert.False(res.RegistryAuth.HasRegistryCredentials);
+
+        var binding = await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "rr");
+        Assert.NotNull(binding);
+        Assert.Equal("ghcr-pull-secret", binding!.SecretName);
+
+        // Update cache invalidated and an immediate re-check ran through the update service.
+        Assert.Contains(updateService.Invalidated, i => i.ChartName == "rr-chart");
+        Assert.NotNull(res.UpdateInfo);
+    }
+
+    [Fact]
+    public async Task SetHelmReleaseAuthAsync_MissingSecret_ReturnsFailure()
+    {
+        var (service, _, _, _, _, _) = CreateHelmAuthTestService();
+
+        var res = await service.SetHelmReleaseAuthAsync("cluster-1", "apps", "rr",
+            new SetHelmReleaseAuthRequestDto("secret", RegistrySecretName: "no-such-secret"));
+
+        Assert.False(res.Success);
+        Assert.Contains("was not found", res.Message);
+    }
+
+    [Fact]
+    public async Task SetHelmReleaseAuthAsync_Credentials_EncryptsUsernameOnlyUpdateKeepsToken()
+    {
+        var releases = new List<HelmReleaseSummaryDto>
+        {
+            new("rr", "apps", 1, DateTimeOffset.UtcNow, "deployed", "rr-chart-1.0.0", "rr-chart", "1.0.0", "1.0.0")
+        };
+        var (service, repoStore, _, _, _, _) = CreateHelmAuthTestService(releases);
+
+        var res = await service.SetHelmReleaseAuthAsync("cluster-1", "apps", "rr",
+            new SetHelmReleaseAuthRequestDto("credentials", RegistryUsername: "user", RegistryPassword: "tok-1"));
+        Assert.True(res.Success);
+        Assert.True(res.RegistryAuth!.HasRegistryCredentials);
+        Assert.Equal("user", res.RegistryAuth.RegistryUsername);
+
+        var binding = await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "rr");
+        Assert.Equal("enc-test:tok-1", binding!.EncryptedPassword);
+
+        // Username-only update (blank password) keeps the saved token.
+        var res2 = await service.SetHelmReleaseAuthAsync("cluster-1", "apps", "rr",
+            new SetHelmReleaseAuthRequestDto("credentials", RegistryUsername: "newuser"));
+        Assert.True(res2.Success);
+        Assert.Equal("newuser", res2.RegistryAuth!.RegistryUsername);
+        Assert.True(res2.RegistryAuth.HasRegistryCredentials);
+        Assert.Equal("enc-test:tok-1", (await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "rr"))!.EncryptedPassword);
+
+        // Blank password with nothing saved yet -> validation failure.
+        var res3 = await service.SetHelmReleaseAuthAsync("cluster-1", "apps", "other-release",
+            new SetHelmReleaseAuthRequestDto("credentials", RegistryUsername: "u"));
+        Assert.False(res3.Success);
+        Assert.Contains("token or password is required", res3.Message);
+    }
+
+    [Fact]
+    public async Task SetHelmReleaseAuthAsync_None_ClearsBindingAndInvalidatesCache()
+    {
+        var releases = new List<HelmReleaseSummaryDto>
+        {
+            new("rr", "apps", 1, DateTimeOffset.UtcNow, "deployed", "rr-chart-1.0.0", "rr-chart", "1.0.0", "1.0.0")
+        };
+        var (service, repoStore, _, _, _, updateService) = CreateHelmAuthTestService(releases);
+        await repoStore.SaveReleaseAuthAsync("cluster-1", "apps", "rr", new HelmReleaseAuthBinding(
+            AuthType: "secret", SecretName: "ghcr-pull-secret", SecretNamespace: "apps"));
+        updateService.Invalidated.Clear();
+
+        var res = await service.SetHelmReleaseAuthAsync("cluster-1", "apps", "rr",
+            new SetHelmReleaseAuthRequestDto("none"));
+
+        Assert.True(res.Success);
+        Assert.Null(res.RegistryAuth);
+        Assert.Null(await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "rr"));
+        Assert.Contains(updateService.Invalidated, i => i.ChartName == "rr-chart");
+    }
+
+    [Fact]
+    public async Task SetHelmReleaseAuthAsync_InvalidType_ReturnsValidationError()
+    {
+        var (service, _, _, _, _, _) = CreateHelmAuthTestService();
+
+        var res = await service.SetHelmReleaseAuthAsync("cluster-1", "apps", "rr",
+            new SetHelmReleaseAuthRequestDto("bogus"));
+
+        Assert.False(res.Success);
+        Assert.Contains("Unsupported registry authentication type", res.Message);
     }
 }

@@ -499,13 +499,15 @@ public class HelmClient : IHelmClient
                     Success: true,
                     Message: $"Release '{request.ReleaseName}' installed/upgraded successfully.",
                     ReleaseName: request.ReleaseName,
-                    Output: stdout
+                    Output: SanitizeHelmOutput(stdout, CollectSecretsToMask(request))
                 );
             }
             else
             {
                 var errorMsg = !string.IsNullOrWhiteSpace(stderr) ? stderr : stdout;
-                errorMsg = SanitizeHelmOutput(errorMsg, request.RegistryPassword);
+                // Mask the explicit password AND any passwords embedded in a dockerconfigjson
+                // payload (e.g. resolved from a Cluster Secret or a persisted auth binding).
+                errorMsg = SanitizeHelmOutput(errorMsg, CollectSecretsToMask(request));
 
                 // Attempt hook job diagnostic extraction if a Job failed
                 var hookMatch = Regex.Match(errorMsg, @"job\s+([a-zA-Z0-9_-]+)\s+failed", RegexOptions.IgnoreCase);
@@ -565,6 +567,18 @@ public class HelmClient : IHelmClient
         }
     }
 
+    /// <summary>
+    /// Prepares a temporary Docker registry config file for OCI chart pulls.
+    /// </summary>
+    /// <remarks>
+    /// Credentials registered here into the global host-keyed <see cref="IRegistryCredentialStore"/>
+    /// are intentionally kept as a HOST-LEVEL FALLBACK only: the vulnerability scanner
+    /// (<c>KubernetesVulnerabilityScanner</c>) and unauthenticated update checks consult it via
+    /// <see cref="IRegistryCredentialStore.TryGetCredentials"/>. Per-release update checks and
+    /// upgrades always prefer the release's own persisted auth binding
+    /// (<see cref="HelmRegistryAuthContext"/> resolved by <c>WorkloadService</c>), so a release
+    /// never depends on — or poisons — the global cache for its own authentication.
+    /// </remarks>
     private async Task<(string? TempPath, Action Cleanup)> PrepareRegistryConfigFileAsync(
         InstallHelmReleaseRequestDto request,
         string effectiveChart,
@@ -847,17 +861,42 @@ public class HelmClient : IHelmClient
     }
 
     public static string SanitizeHelmOutput(string? output, string? passwordToMask = null)
+        => SanitizeHelmOutput(output, new[] { passwordToMask });
+
+    public static string SanitizeHelmOutput(string? output, IEnumerable<string?> passwordsToMask)
     {
         if (string.IsNullOrWhiteSpace(output)) return "";
         var lines = output.Split('\n');
         var filtered = lines.Where(l =>
             !l.Contains("WARNING: Kubernetes configuration file is", StringComparison.OrdinalIgnoreCase));
         var result = string.Join('\n', filtered).Trim();
-        if (!string.IsNullOrWhiteSpace(passwordToMask) && passwordToMask.Length >= 3)
+        foreach (var password in passwordsToMask)
         {
-            result = result.Replace(passwordToMask, "********");
+            if (!string.IsNullOrWhiteSpace(password) && password.Length >= 3)
+            {
+                result = result.Replace(password, "********");
+            }
         }
         return result;
+    }
+
+    /// <summary>
+    /// Collects every secret that must be masked in Helm CLI output for an install request:
+    /// the explicit registry password plus any passwords embedded in a raw dockerconfigjson payload
+    /// (e.g. resolved from a kubernetes.io/dockerconfigjson Cluster Secret or a persisted binding).
+    /// </summary>
+    public static List<string?> CollectSecretsToMask(InstallHelmReleaseRequestDto request)
+    {
+        var secrets = new List<string?>();
+        if (!string.IsNullOrWhiteSpace(request.RegistryPassword))
+        {
+            secrets.Add(request.RegistryPassword);
+        }
+        if (!string.IsNullOrWhiteSpace(request.RegistryConfigJson))
+        {
+            secrets.AddRange(RegistryCredentialStore.ExtractAllPasswords(request.RegistryConfigJson));
+        }
+        return secrets.Distinct().ToList();
     }
 
     private static async Task<(int ExitCode, string Stdout, string Stderr)> RunCommandAsync(

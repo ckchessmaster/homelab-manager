@@ -18,6 +18,10 @@ public class HelmUpdateService : IHelmUpdateService
     private readonly IRegistryCredentialStore? _credentialStore;
     private readonly ConcurrentDictionary<string, HelmChartUpdateInfoDto> _latestResults = new(StringComparer.OrdinalIgnoreCase);
 
+    // Index of every tracked memory-cache key -> (chartName, repoUrl) so Invalidate(...) can
+    // remove matching entries even though IMemoryCache does not support enumeration.
+    private readonly ConcurrentDictionary<string, (string ChartName, string? RepoUrl)> _cacheEntryIndex = new(StringComparer.OrdinalIgnoreCase);
+
     public const string HttpClientName = "HelmRegistryClient";
     private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan NegativeCacheDuration = TimeSpan.FromMinutes(5);
@@ -32,6 +36,23 @@ public class HelmUpdateService : IHelmUpdateService
         @"(?:[-._](?:pre|preview|rc|beta|alpha|dev|nightly|canary|next|test|snapshot|edge)(?:$|[-._\d]))",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+    private enum RegistryFetchOutcome
+    {
+        Found,
+        Empty,
+        AuthRequired,
+        NotFound,
+        Error
+    }
+
+    private sealed record RegistryFetchResult(
+        string? Version,
+        string? AppVersion,
+        List<string> Versions,
+        RegistryFetchOutcome Outcome,
+        HttpStatusCode? StatusCode = null,
+        bool HadCredentials = false);
+
     public HelmUpdateService(
         IHttpClientFactory httpClientFactory,
         IMemoryCache cache,
@@ -44,11 +65,15 @@ public class HelmUpdateService : IHelmUpdateService
         _credentialStore = credentialStore;
     }
 
-    public HelmChartUpdateInfoDto? GetCached(string chartName, string currentVersion, string? repoUrl = null)
+    public HelmChartUpdateInfoDto? GetCached(
+        string chartName,
+        string currentVersion,
+        string? repoUrl = null,
+        HelmRegistryAuthContext? auth = null)
     {
         if (string.IsNullOrWhiteSpace(chartName) || string.IsNullOrWhiteSpace(currentVersion)) return null;
         var effectiveRepoUrl = ResolveEffectiveRepoUrl(chartName.Trim(), repoUrl);
-        var key = BuildKey(chartName, currentVersion, effectiveRepoUrl);
+        var key = BuildKey(chartName, currentVersion, effectiveRepoUrl, ResolveAuthScope(auth));
 
         if (_latestResults.TryGetValue(key, out var cached))
         {
@@ -67,7 +92,7 @@ public class HelmUpdateService : IHelmUpdateService
                 _latestResults[key] = memCached;
                 return memCached;
             }
-            _cache.Remove(cacheKey);
+            UntrackAndRemove(cacheKey);
         }
 
         return null;
@@ -85,6 +110,28 @@ public class HelmUpdateService : IHelmUpdateService
         return _latestResults;
     }
 
+    public void Invalidate(string chartName, string? repoUrl = null)
+    {
+        if (string.IsNullOrWhiteSpace(chartName)) return;
+        var chartTrimmed = chartName.Trim();
+        var repoNorm = string.IsNullOrWhiteSpace(repoUrl) ? null : NormalizeRepoUrlForCache(repoUrl);
+
+        foreach (var kv in _latestResults.ToArray())
+        {
+            var value = kv.Value;
+            if (!string.Equals(value.ChartName, chartTrimmed, StringComparison.OrdinalIgnoreCase)) continue;
+            if (repoNorm != null && !string.Equals(NormalizeRepoUrlForCache(value.RepoUrl), repoNorm, StringComparison.OrdinalIgnoreCase)) continue;
+            _latestResults.TryRemove(kv.Key, out _);
+        }
+
+        foreach (var kv in _cacheEntryIndex.ToArray())
+        {
+            if (!string.Equals(kv.Value.ChartName, chartTrimmed, StringComparison.OrdinalIgnoreCase)) continue;
+            if (repoNorm != null && !string.Equals(NormalizeRepoUrlForCache(kv.Value.RepoUrl), repoNorm, StringComparison.OrdinalIgnoreCase)) continue;
+            UntrackAndRemove(kv.Key);
+        }
+    }
+
     public async Task<List<string>> GetChartVersionsAsync(
         string chartName,
         string? repoUrl = null,
@@ -98,28 +145,33 @@ public class HelmUpdateService : IHelmUpdateService
             return new List<string>();
         }
 
-        var cacheKey = $"helm-versions:{clean.ToLowerInvariant()}:{NormalizeRepoUrlForCache(effectiveRepo)}";
+        var cacheKey = BuildVersionsCacheKey(clean, effectiveRepo);
         if (_cache.TryGetValue<List<string>>(cacheKey, out var memCached) && memCached != null && memCached.Count > 0)
         {
             return memCached;
         }
 
         var versions = new List<string>();
+        RegistryFetchOutcome primaryOutcome = RegistryFetchOutcome.Empty;
 
         // 1. Primary (authoritative): query the pinned repository directly
         if (effectiveRepo.StartsWith("oci://", StringComparison.OrdinalIgnoreCase))
         {
-            var (_, _, ociVersions) = await QueryOciTagsAsync(clean, effectiveRepo, allowPreRelease: true, ct);
-            versions.AddRange(ociVersions);
+            var oci = await QueryOciTagsAsync(clean, effectiveRepo, allowPreRelease: true, auth: null, ct);
+            versions.AddRange(oci.Versions);
+            primaryOutcome = oci.Outcome;
         }
         else
         {
-            var (_, _, yamlVersions) = await QueryIndexYamlAsync(clean, effectiveRepo, allowPreRelease: true, ct);
-            versions.AddRange(yamlVersions);
+            var yaml = await QueryIndexYamlAsync(clean, effectiveRepo, allowPreRelease: true, auth: null, ct);
+            versions.AddRange(yaml.Versions);
+            primaryOutcome = yaml.Outcome;
         }
 
-        // 2. Secondary (strictly repo-matched fallback): Artifact Hub only on exact repository URL match
-        if (versions.Count == 0)
+        // 2. Secondary (strictly repo-matched fallback): Artifact Hub only on exact repository URL match.
+        // Skipped when the repository demanded authentication — a private chart's Artifact Hub entries
+        // would be misleading version data for an unauthenticated check.
+        if (versions.Count == 0 && primaryOutcome != RegistryFetchOutcome.AuthRequired)
         {
             try
             {
@@ -153,6 +205,7 @@ public class HelmUpdateService : IHelmUpdateService
         if (sorted.Count > 0)
         {
             _cache.Set(cacheKey, sorted, CacheDuration);
+            TrackCacheEntry(cacheKey, clean, effectiveRepo);
         }
 
         return sorted;
@@ -162,11 +215,19 @@ public class HelmUpdateService : IHelmUpdateService
         IEnumerable<HelmReleaseSummaryDto> releases,
         bool forceRefresh = false,
         CancellationToken ct = default)
-        => CheckReleasesAsync(releases, null, forceRefresh, ct);
+        => CheckReleasesAsync(releases, null, null, forceRefresh, ct);
+
+    public Task<Dictionary<string, HelmChartUpdateInfoDto>> CheckReleasesAsync(
+        IEnumerable<HelmReleaseSummaryDto> releases,
+        IReadOnlyDictionary<string, string>? repoHints,
+        bool forceRefresh = false,
+        CancellationToken ct = default)
+        => CheckReleasesAsync(releases, repoHints, null, forceRefresh, ct);
 
     public async Task<Dictionary<string, HelmChartUpdateInfoDto>> CheckReleasesAsync(
         IEnumerable<HelmReleaseSummaryDto> releases,
         IReadOnlyDictionary<string, string>? repoHints,
+        IReadOnlyDictionary<string, HelmRegistryAuthContext>? authContexts,
         bool forceRefresh = false,
         CancellationToken ct = default)
     {
@@ -182,16 +243,31 @@ public class HelmUpdateService : IHelmUpdateService
             return null;
         }
 
-        // Group by distinct ChartName + ChartVersion + RepoUrl hint to avoid redundant upstream requests
+        static HelmRegistryAuthContext? ResolveAuthCtx(HelmReleaseSummaryDto r, IReadOnlyDictionary<string, HelmRegistryAuthContext>? contexts)
+        {
+            if (contexts == null || contexts.Count == 0) return null;
+            var relKey = $"{r.Namespace}/{r.Name}";
+            if (contexts.TryGetValue(relKey, out var ctx))
+                return ctx;
+            return null;
+        }
+
+        // Group by distinct ChartName + ChartVersion + RepoUrl + AuthScope to avoid redundant upstream
+        // requests while keeping releases with different credentials on independent cache scopes.
         var distinctCharts = releaseList
             .Where(r => !string.IsNullOrWhiteSpace(r.ChartName) && !string.IsNullOrWhiteSpace(r.ChartVersion))
-            .Select(r => (Release: r, ChartName: r.ChartName.Trim(), Version: r.ChartVersion.Trim(), RepoUrl: ResolveHint(r, repoHints)?.Trim() ?? ""))
-            .GroupBy(x => (x.ChartName, x.Version, x.RepoUrl),
+            .Select(r => (
+                Release: r,
+                ChartName: r.ChartName.Trim(),
+                Version: r.ChartVersion.Trim(),
+                RepoUrl: ResolveHint(r, repoHints)?.Trim() ?? "",
+                AuthScope: ResolveAuthScope(ResolveAuthCtx(r, authContexts))))
+            .GroupBy(x => (x.ChartName, x.Version, x.RepoUrl, x.AuthScope),
                      x => x.Release,
-                     (key, group) => (key.ChartName, key.Version, key.RepoUrl, Sample: group.First()))
+                     (key, group) => (key.ChartName, key.Version, key.RepoUrl, key.AuthScope, Sample: group.First()))
             .ToList();
 
-        var chartUpdates = new ConcurrentDictionary<(string ChartName, string Version, string RepoUrl), HelmChartUpdateInfoDto>();
+        var chartUpdates = new ConcurrentDictionary<(string ChartName, string Version, string RepoUrl, string AuthScope), HelmChartUpdateInfoDto>();
 
         var parallelOptions = new ParallelOptions
         {
@@ -203,15 +279,17 @@ public class HelmUpdateService : IHelmUpdateService
         {
             try
             {
+                var auth = ResolveAuthCtx(item.Sample, authContexts);
                 var update = await CheckChartUpdateAsync(
                     item.ChartName,
                     item.Version,
                     item.Sample.AppVersion,
                     string.IsNullOrWhiteSpace(item.RepoUrl) ? null : item.RepoUrl,
                     forceRefresh,
+                    auth,
                     token
                 );
-                chartUpdates[(item.ChartName, item.Version, item.RepoUrl)] = update;
+                chartUpdates[(item.ChartName, item.Version, item.RepoUrl, item.AuthScope)] = update;
             }
             catch (Exception ex)
             {
@@ -223,14 +301,16 @@ public class HelmUpdateService : IHelmUpdateService
         {
             var relKey = $"{r.Namespace}/{r.Name}";
             var hint = ResolveHint(r, repoHints)?.Trim() ?? "";
-            if (chartUpdates.TryGetValue((r.ChartName.Trim(), r.ChartVersion.Trim(), hint), out var update))
+            var auth = ResolveAuthCtx(r, authContexts);
+            var scope = ResolveAuthScope(auth);
+            if (chartUpdates.TryGetValue((r.ChartName.Trim(), r.ChartVersion.Trim(), hint, scope), out var update))
             {
                 results[relKey] = update;
             }
             else
             {
                 // Fallback to cache lookup
-                var cached = GetCached(r.ChartName, r.ChartVersion, string.IsNullOrWhiteSpace(hint) ? null : hint);
+                var cached = GetCached(r.ChartName, r.ChartVersion, string.IsNullOrWhiteSpace(hint) ? null : hint, auth);
                 if (cached != null)
                 {
                     results[relKey] = cached;
@@ -247,6 +327,7 @@ public class HelmUpdateService : IHelmUpdateService
         string? currentAppVersion = null,
         string? repoUrl = null,
         bool forceRefresh = false,
+        HelmRegistryAuthContext? auth = null,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(chartName))
@@ -257,10 +338,34 @@ public class HelmUpdateService : IHelmUpdateService
         var cleanChart = chartName.Trim();
         var cleanVer = (currentVersion ?? "").Trim();
         var effectiveRepoUrl = ResolveEffectiveRepoUrl(cleanChart, repoUrl);
-        var key = BuildKey(cleanChart, cleanVer, effectiveRepoUrl);
+        var authScope = ResolveAuthScope(auth);
+        var key = BuildKey(cleanChart, cleanVer, effectiveRepoUrl, authScope);
         var cacheKey = $"helm-upd:{key}";
 
-        if (!forceRefresh && GetCached(cleanChart, cleanVer, effectiveRepoUrl) is { } existing)
+        // Short-circuit: resolving this release's registry auth context failed (e.g. bound Cluster
+        // Secret missing, or saved credentials could not be decrypted). Never hit the network or
+        // fall back to Artifact Hub with credentials we know are unusable.
+        if (!string.IsNullOrWhiteSpace(auth?.ResolutionError))
+        {
+            var unresolved = new HelmChartUpdateInfoDto(
+                ChartName: cleanChart,
+                CurrentVersion: cleanVer,
+                LatestVersion: null,
+                CurrentAppVersion: currentAppVersion,
+                LatestAppVersion: null,
+                IsOutdated: false,
+                UpdateType: null,
+                RepoUrl: effectiveRepoUrl,
+                Message: auth!.ResolutionError,
+                CheckedAt: DateTimeOffset.UtcNow,
+                AvailableVersions: string.IsNullOrWhiteSpace(cleanVer) ? new List<string>() : new List<string> { cleanVer },
+                AuthRequired: true
+            );
+            SaveToCache(key, cacheKey, unresolved);
+            return unresolved;
+        }
+
+        if (!forceRefresh && GetCached(cleanChart, cleanVer, effectiveRepoUrl, auth) is { } existing)
         {
             return existing;
         }
@@ -288,35 +393,74 @@ public class HelmUpdateService : IHelmUpdateService
         {
             bool isCurrentPreRelease = PreReleaseRegex.IsMatch(cleanVer);
             var resolvedRepoUrl = effectiveRepoUrl;
-            var availableVersionsCacheKey = $"helm-versions:{cleanChart.ToLowerInvariant()}:{NormalizeRepoUrlForCache(resolvedRepoUrl)}";
+            var availableVersionsCacheKey = BuildVersionsCacheKey(cleanChart, resolvedRepoUrl, authScope);
             if (forceRefresh)
             {
-                _cache.Remove(availableVersionsCacheKey);
+                UntrackAndRemove(availableVersionsCacheKey);
             }
 
             string? candidateVersion = null;
             string? candidateAppVersion = null;
+            RegistryFetchOutcome primaryOutcome = RegistryFetchOutcome.Empty;
+            HttpStatusCode? primaryStatusCode = null;
+            bool primaryHadCredentials = false;
 
             // Step 1: Primary (authoritative) — query the pinned repository directly
             if (resolvedRepoUrl.StartsWith("oci://", StringComparison.OrdinalIgnoreCase))
             {
-                var (ociVersion, ociAppVersion, ociVersions) = await QueryOciTagsAsync(cleanChart, resolvedRepoUrl, isCurrentPreRelease, ct);
-                candidateVersion = ociVersion;
-                candidateAppVersion = ociAppVersion;
-                if (ociVersions.Count > 0)
+                var oci = await QueryOciTagsAsync(cleanChart, resolvedRepoUrl, isCurrentPreRelease, auth, ct);
+                primaryOutcome = oci.Outcome;
+                primaryStatusCode = oci.StatusCode;
+                primaryHadCredentials = oci.HadCredentials;
+                candidateVersion = oci.Version;
+                candidateAppVersion = oci.AppVersion;
+                if (oci.Versions.Count > 0)
                 {
-                    _cache.Set(availableVersionsCacheKey, ociVersions.Take(50).ToList(), CacheDuration);
+                    _cache.Set(availableVersionsCacheKey, oci.Versions.Take(50).ToList(), CacheDuration);
+                    TrackCacheEntry(availableVersionsCacheKey, cleanChart, resolvedRepoUrl);
                 }
             }
             else
             {
-                var (yamlVersion, yamlAppVersion, yamlVersions) = await QueryIndexYamlAsync(cleanChart, resolvedRepoUrl, isCurrentPreRelease, ct);
-                candidateVersion = yamlVersion;
-                candidateAppVersion = yamlAppVersion;
-                if (yamlVersions.Count > 0)
+                var yaml = await QueryIndexYamlAsync(cleanChart, resolvedRepoUrl, isCurrentPreRelease, auth, ct);
+                primaryOutcome = yaml.Outcome;
+                primaryStatusCode = yaml.StatusCode;
+                primaryHadCredentials = yaml.HadCredentials;
+                candidateVersion = yaml.Version;
+                candidateAppVersion = yaml.AppVersion;
+                if (yaml.Versions.Count > 0)
                 {
-                    _cache.Set(availableVersionsCacheKey, yamlVersions.Take(50).ToList(), CacheDuration);
+                    _cache.Set(availableVersionsCacheKey, yaml.Versions.Take(50).ToList(), CacheDuration);
+                    TrackCacheEntry(availableVersionsCacheKey, cleanChart, resolvedRepoUrl);
                 }
+            }
+
+            // Distinct "Auth required" diagnostic: a 401/403 from the pinned repository means the
+            // release needs credentials — never report it as "chart not found" and never fall back
+            // to Artifact Hub (which cannot see private repositories anyway).
+            if (primaryOutcome == RegistryFetchOutcome.AuthRequired)
+            {
+                var httpCode = (int)(primaryStatusCode ?? HttpStatusCode.Unauthorized);
+                var message = primaryHadCredentials
+                    ? $"Authentication failed (HTTP {httpCode}) for {resolvedRepoUrl}. Verify the configured secret or token has pull access."
+                    : $"Authentication required for {resolvedRepoUrl}. Configure a Cluster Secret or registry credentials to check for updates.";
+
+                var authRequired = new HelmChartUpdateInfoDto(
+                    ChartName: cleanChart,
+                    CurrentVersion: cleanVer,
+                    LatestVersion: null,
+                    CurrentAppVersion: currentAppVersion,
+                    LatestAppVersion: null,
+                    IsOutdated: false,
+                    UpdateType: null,
+                    RepoUrl: resolvedRepoUrl,
+                    Message: message,
+                    CheckedAt: DateTimeOffset.UtcNow,
+                    AvailableVersions: string.IsNullOrWhiteSpace(cleanVer) ? new List<string>() : new List<string> { cleanVer },
+                    AuthRequired: true
+                );
+                SaveToCache(key, cacheKey, authRequired);
+                return authRequired;
             }
 
             // Step 2: Secondary (strictly repo-matched fallback) — Artifact Hub only on exact repository URL match
@@ -336,6 +480,7 @@ public class HelmUpdateService : IHelmUpdateService
                     {
                         var sortedHubVersions = SortVersionsDescending(hubVersions);
                         _cache.Set(availableVersionsCacheKey, sortedHubVersions.Take(50).ToList(), CacheDuration);
+                        TrackCacheEntry(availableVersionsCacheKey, cleanChart, resolvedRepoUrl);
 
                         var bestStable = sortedHubVersions.FirstOrDefault(v => !PreReleaseRegex.IsMatch(v));
                         if (!string.IsNullOrWhiteSpace(bestStable))
@@ -647,10 +792,11 @@ public class HelmUpdateService : IHelmUpdateService
         return versions;
     }
 
-    private async Task<(string? Version, string? AppVersion, List<string> Versions)> QueryIndexYamlAsync(
+    private async Task<RegistryFetchResult> QueryIndexYamlAsync(
         string chartName,
         string repoUrl,
         bool allowPreRelease,
+        HelmRegistryAuthContext? auth,
         CancellationToken ct)
     {
         var versions = new List<string>();
@@ -663,19 +809,30 @@ public class HelmUpdateService : IHelmUpdateService
             using var request = new HttpRequestMessage(HttpMethod.Get, indexUrl);
             request.Headers.UserAgent.ParseAdd("ControlPlane-HomelabManager/1.0");
 
+            // Per-release credentials first (never written to the global store), then the
+            // global host-keyed fallback (env vars, host config files, previously registered installs).
             var repoHost = RegistryCredentialStore.NormalizeHost(repoUrl);
-            if (!string.IsNullOrWhiteSpace(repoHost) && _credentialStore != null)
+            var creds = ResolveRequestCredentials(repoHost, auth);
+            var hadCredentials = creds != null && !string.IsNullOrWhiteSpace(creds.Value.Password);
+            if (hadCredentials)
             {
-                var creds = _credentialStore.TryGetCredentials(repoHost);
-                if (creds != null && !string.IsNullOrWhiteSpace(creds.Value.Password))
-                {
-                    var basicAuth = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{creds.Value.Username}:{creds.Value.Password}"));
-                    request.Headers.Authorization = new AuthenticationHeaderValue("Basic", basicAuth);
-                }
+                var basicAuth = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{creds!.Value.Username}:{creds.Value.Password}"));
+                request.Headers.Authorization = new AuthenticationHeaderValue("Basic", basicAuth);
             }
 
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-            if (!response.IsSuccessStatusCode) return (null, null, versions);
+            if (response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden)
+            {
+                return new RegistryFetchResult(null, null, versions, RegistryFetchOutcome.AuthRequired, response.StatusCode, hadCredentials);
+            }
+            if (response.StatusCode == HttpStatusCode.NotFound)
+            {
+                return new RegistryFetchResult(null, null, versions, RegistryFetchOutcome.NotFound, response.StatusCode, hadCredentials);
+            }
+            if (!response.IsSuccessStatusCode)
+            {
+                return new RegistryFetchResult(null, null, versions, RegistryFetchOutcome.Error, response.StatusCode, hadCredentials);
+            }
 
             using var stream = await response.Content.ReadAsStreamAsync(ct);
             using var reader = new StreamReader(stream);
@@ -799,7 +956,10 @@ public class HelmUpdateService : IHelmUpdateService
 
             FlushCurrentItem();
 
-            if (entriesList.Count == 0) return (null, null, versions);
+            if (entriesList.Count == 0)
+            {
+                return new RegistryFetchResult(null, null, versions, RegistryFetchOutcome.Empty, null, hadCredentials);
+            }
 
             var sortedEntries = entriesList
                 .GroupBy(e => e.Version, StringComparer.OrdinalIgnoreCase)
@@ -822,19 +982,20 @@ public class HelmUpdateService : IHelmUpdateService
                 chosen = sortedEntries.FirstOrDefault();
             }
 
-            return (chosen.Version, chosen.AppVersion, versions);
+            return new RegistryFetchResult(chosen.Version, chosen.AppVersion, versions, RegistryFetchOutcome.Found, null, hadCredentials);
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Failed to query index.yaml from {RepoUrl} for chart {Chart}", repoUrl, chartName);
-            return (null, null, versions);
+            return new RegistryFetchResult(null, null, versions, RegistryFetchOutcome.Error, null, false);
         }
     }
 
-    private async Task<(string? Version, string? AppVersion, List<string> Versions)> QueryOciTagsAsync(
+    private async Task<RegistryFetchResult> QueryOciTagsAsync(
         string chartName,
         string ociUrl,
         bool allowPreRelease,
+        HelmRegistryAuthContext? auth,
         CancellationToken ct)
     {
         var versions = new List<string>();
@@ -853,7 +1014,10 @@ public class HelmUpdateService : IHelmUpdateService
             }
 
             var firstSlash = raw.IndexOf('/');
-            if (firstSlash <= 0) return (null, null, versions);
+            if (firstSlash <= 0)
+            {
+                return new RegistryFetchResult(null, null, versions, RegistryFetchOutcome.Error);
+            }
 
             var rawRegistry = raw.Substring(0, firstSlash);
             var registry = rawRegistry.Equals("docker.io", StringComparison.OrdinalIgnoreCase) ||
@@ -869,6 +1033,15 @@ public class HelmUpdateService : IHelmUpdateService
             string? bearerToken = null;
             string? basicAuthHeader = null;
 
+            // Resolve per-release credentials first (never written to the global store), then the
+            // global host-keyed fallback (env vars, host config files, previously registered installs).
+            var creds = ResolveRequestCredentials(registry, auth, rawRegistry);
+            var hadCredentials = creds != null && !string.IsNullOrWhiteSpace(creds.Value.Password);
+            if (hadCredentials)
+            {
+                basicAuthHeader = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{creds!.Value.Username}:{creds.Value.Password}"));
+            }
+
             // Probe first page & negotiate auth if needed
             using var probeReq = new HttpRequestMessage(HttpMethod.Get, initialTagsUrl);
             probeReq.Headers.UserAgent.ParseAdd("ControlPlane-HomelabManager/1.0");
@@ -877,7 +1050,7 @@ public class HelmUpdateService : IHelmUpdateService
             string? firstPageJson = null;
             string? nextPageUrl = null;
 
-            if (probeResp.StatusCode == HttpStatusCode.Unauthorized)
+            if (probeResp.StatusCode == HttpStatusCode.Unauthorized || probeResp.StatusCode == HttpStatusCode.Forbidden)
             {
                 var authHeader = probeResp.Headers.WwwAuthenticate.FirstOrDefault();
                 if (authHeader != null && authHeader.Scheme.Equals("Bearer", StringComparison.OrdinalIgnoreCase))
@@ -905,17 +1078,19 @@ public class HelmUpdateService : IHelmUpdateService
                         using var tokenReq = new HttpRequestMessage(HttpMethod.Get, tokenUrlBuilder.ToString());
                         tokenReq.Headers.UserAgent.ParseAdd("ControlPlane-HomelabManager/1.0");
 
-                        if (_credentialStore != null)
+                        // Send per-release (or global fallback) credentials on the token exchange
+                        if (!string.IsNullOrWhiteSpace(basicAuthHeader))
                         {
-                            var creds = _credentialStore.TryGetCredentials(registry) ?? _credentialStore.TryGetCredentials(rawRegistry);
-                            if (creds != null && !string.IsNullOrWhiteSpace(creds.Value.Password))
-                            {
-                                var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{creds.Value.Username}:{creds.Value.Password}"));
-                                tokenReq.Headers.Authorization = new AuthenticationHeaderValue("Basic", encoded);
-                            }
+                            tokenReq.Headers.Authorization = new AuthenticationHeaderValue("Basic", basicAuthHeader);
                         }
 
                         using var tokenResp = await client.SendAsync(tokenReq, ct);
+                        if (tokenResp.StatusCode == HttpStatusCode.Unauthorized || tokenResp.StatusCode == HttpStatusCode.Forbidden)
+                        {
+                            // Credentials were presented but rejected, or the registry refuses
+                            // anonymous token issuance for this (private) repository.
+                            return new RegistryFetchResult(null, null, versions, RegistryFetchOutcome.AuthRequired, tokenResp.StatusCode, hadCredentials);
+                        }
                         if (tokenResp.IsSuccessStatusCode)
                         {
                             var tokenBody = await tokenResp.Content.ReadAsStringAsync(ct);
@@ -928,18 +1103,16 @@ public class HelmUpdateService : IHelmUpdateService
                         }
                     }
                 }
-                else if (authHeader != null && authHeader.Scheme.Equals("Basic", StringComparison.OrdinalIgnoreCase) && _credentialStore != null)
+                else if (authHeader != null && authHeader.Scheme.Equals("Basic", StringComparison.OrdinalIgnoreCase))
                 {
-                    var creds = _credentialStore.TryGetCredentials(registry) ?? _credentialStore.TryGetCredentials(rawRegistry);
-                    if (creds != null && !string.IsNullOrWhiteSpace(creds.Value.Password))
-                    {
-                        basicAuthHeader = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{creds.Value.Username}:{creds.Value.Password}"));
-                    }
+                    // Basic challenge: reuse the resolved credentials directly (basicAuthHeader).
                 }
 
                 if (string.IsNullOrWhiteSpace(bearerToken) && string.IsNullOrWhiteSpace(basicAuthHeader))
                 {
-                    return (null, null, versions);
+                    // No credentials available for this registry — report "auth required",
+                    // never a misleading "chart not found".
+                    return new RegistryFetchResult(null, null, versions, RegistryFetchOutcome.AuthRequired, probeResp.StatusCode, false);
                 }
 
                 using var authReq = new HttpRequestMessage(HttpMethod.Get, initialTagsUrl);
@@ -950,13 +1123,27 @@ public class HelmUpdateService : IHelmUpdateService
                     authReq.Headers.Authorization = new AuthenticationHeaderValue("Basic", basicAuthHeader);
 
                 using var authResp = await client.SendAsync(authReq, ct);
-                if (!authResp.IsSuccessStatusCode) return (null, null, versions);
+                if (authResp.StatusCode == HttpStatusCode.Unauthorized || authResp.StatusCode == HttpStatusCode.Forbidden)
+                {
+                    return new RegistryFetchResult(null, null, versions, RegistryFetchOutcome.AuthRequired, authResp.StatusCode, hadCredentials);
+                }
+                if (!authResp.IsSuccessStatusCode)
+                {
+                    var outcome = authResp.StatusCode == HttpStatusCode.NotFound
+                        ? RegistryFetchOutcome.NotFound
+                        : RegistryFetchOutcome.Error;
+                    return new RegistryFetchResult(null, null, versions, outcome, authResp.StatusCode, hadCredentials);
+                }
                 firstPageJson = await authResp.Content.ReadAsStringAsync(ct);
                 nextPageUrl = ExtractNextOciLink(authResp, registry);
             }
+            else if (probeResp.StatusCode == HttpStatusCode.NotFound)
+            {
+                return new RegistryFetchResult(null, null, versions, RegistryFetchOutcome.NotFound, probeResp.StatusCode, hadCredentials);
+            }
             else if (!probeResp.IsSuccessStatusCode)
             {
-                return (null, null, versions);
+                return new RegistryFetchResult(null, null, versions, RegistryFetchOutcome.Error, probeResp.StatusCode, hadCredentials);
             }
             else
             {
@@ -1010,13 +1197,53 @@ public class HelmUpdateService : IHelmUpdateService
                 ? sorted.FirstOrDefault()
                 : sorted.FirstOrDefault(v => !PreReleaseRegex.IsMatch(v)) ?? sorted.FirstOrDefault();
 
-            return (candidateVersion, candidateVersion, sorted);
+            var finalOutcome = sorted.Count > 0 ? RegistryFetchOutcome.Found : RegistryFetchOutcome.Empty;
+            return new RegistryFetchResult(candidateVersion, candidateVersion, sorted, finalOutcome, null, hadCredentials);
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Failed to query OCI tags from {RepoUrl} for chart {Chart}", ociUrl, chartName);
-            return (null, null, versions);
+            return new RegistryFetchResult(null, null, versions, RegistryFetchOutcome.Error, null, false);
         }
+    }
+
+    /// <summary>
+    /// Resolves credentials for a registry host with strict precedence:
+    /// 1. Per-release <see cref="HelmRegistryAuthContext"/> username/password (never written to the global store).
+    /// 2. Per-release dockerconfigjson (e.g. from a bound kubernetes.io/dockerconfigjson Secret).
+    /// 3. Global host-keyed <see cref="IRegistryCredentialStore"/> fallback (env vars, host config files,
+    ///    previously registered installs — also consumed by the vulnerability scanner).
+    /// </summary>
+    private (string Username, string Password)? ResolveRequestCredentials(string host, HelmRegistryAuthContext? auth, string? rawHost = null)
+    {
+        if (auth != null && !string.IsNullOrWhiteSpace(auth.Password))
+        {
+            var username = string.IsNullOrWhiteSpace(auth.Username) ? "token" : auth.Username.Trim();
+            return (username, auth.Password);
+        }
+
+        if (!string.IsNullOrWhiteSpace(auth?.DockerConfigJson))
+        {
+            var fromConfig = RegistryCredentialStore.TryExtractCredentials(auth!.DockerConfigJson!, host, rawHost);
+            if (fromConfig != null) return fromConfig;
+        }
+
+        if (_credentialStore != null)
+        {
+            if (!string.IsNullOrWhiteSpace(host))
+            {
+                var globalCreds = _credentialStore.TryGetCredentials(host);
+                if (globalCreds != null) return globalCreds;
+            }
+
+            if (!string.IsNullOrWhiteSpace(rawHost) && !string.Equals(rawHost, host, StringComparison.OrdinalIgnoreCase))
+            {
+                var rawCreds = _credentialStore.TryGetCredentials(rawHost);
+                if (rawCreds != null) return rawCreds;
+            }
+        }
+
+        return null;
     }
 
     private static string? ExtractNextOciLink(HttpResponseMessage resp, string registry)
@@ -1085,10 +1312,26 @@ public class HelmUpdateService : IHelmUpdateService
         var ttl = string.IsNullOrWhiteSpace(result.LatestVersion) ? NegativeCacheDuration : CacheDuration;
         _latestResults[key] = result;
         _cache.Set(cacheKey, result, ttl);
+        TrackCacheEntry(cacheKey, result.ChartName, result.RepoUrl);
     }
 
-    private static string BuildKey(string chartName, string version, string? effectiveRepoUrl) =>
-        $"{chartName.Trim().ToLowerInvariant()}:{version.Trim().ToLowerInvariant()}:{NormalizeRepoUrlForCache(effectiveRepoUrl)}";
+    private void TrackCacheEntry(string cacheKey, string? chartName, string? repoUrl)
+        => _cacheEntryIndex[cacheKey] = (chartName ?? "", repoUrl);
+
+    private void UntrackAndRemove(string cacheKey)
+    {
+        _cache.Remove(cacheKey);
+        _cacheEntryIndex.TryRemove(cacheKey, out _);
+    }
+
+    private static string ResolveAuthScope(HelmRegistryAuthContext? auth) =>
+        string.IsNullOrWhiteSpace(auth?.CacheScope) ? "none" : auth!.CacheScope.Trim();
+
+    private static string BuildKey(string chartName, string version, string? effectiveRepoUrl, string? authScope = null) =>
+        $"{chartName.Trim().ToLowerInvariant()}:{version.Trim().ToLowerInvariant()}:{NormalizeRepoUrlForCache(effectiveRepoUrl)}:{(string.IsNullOrWhiteSpace(authScope) ? "none" : authScope.Trim().ToLowerInvariant())}";
+
+    private static string BuildVersionsCacheKey(string chartName, string? effectiveRepoUrl, string? authScope = null) =>
+        $"helm-versions:{chartName.Trim().ToLowerInvariant()}:{NormalizeRepoUrlForCache(effectiveRepoUrl)}:{(string.IsNullOrWhiteSpace(authScope) ? "none" : authScope.Trim().ToLowerInvariant())}";
 
     private static (int Major, int Minor, int Patch, int Build) ParseSemVer(Match m)
     {

@@ -28,7 +28,7 @@ import { Input } from '../../../components/ui/input'
 import { useInstallHelmRelease, useHelmCatalog } from './useHelm'
 import { useSecrets } from '../useKubernetesResources'
 import { CreateResourceModal } from '../CreateResourceModal'
-import { getHelmReleaseDetail, type InstallHelmReleasePayload } from '../../../api/helm'
+import { getHelmReleaseDetail, type InstallHelmReleasePayload, type HelmReleaseAuth } from '../../../api/helm'
 
 interface InstallHelmModalProps {
   open: boolean
@@ -36,6 +36,8 @@ interface InstallHelmModalProps {
   clusterId: string
   availableNamespaces?: string[]
   initialData?: Partial<InstallHelmReleasePayload> | null
+  /** Persisted registry auth (from the release summary/detail) to pre-select the auth section. */
+  initialAuth?: HelmReleaseAuth | null
   onSuccess?: (releaseName: string) => void
 }
 
@@ -50,6 +52,7 @@ export function InstallHelmModal({
   clusterId,
   availableNamespaces = EMPTY_NAMESPACES,
   initialData,
+  initialAuth,
   onSuccess,
 }: InstallHelmModalProps) {
   const [releaseName, setReleaseName] = useState('')
@@ -67,7 +70,9 @@ export function InstallHelmModal({
   const [registryUsername, setRegistryUsername] = useState('')
   const [registryPassword, setRegistryPassword] = useState('')
   const [registrySecretName, setRegistrySecretName] = useState('')
+  const [hasSavedCredentials, setHasSavedCredentials] = useState(false)
   const [showAuthSection, setShowAuthSection] = useState(false)
+  const [authPrompt, setAuthPrompt] = useState<string | null>(null)
   const [showPassword, setShowPassword] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [infoMessage, setInfoMessage] = useState<string | null>(null)
@@ -78,82 +83,164 @@ export function InstallHelmModal({
   // Tracks whether the user has touched the values textarea since the modal opened,
   // so a late live-values fetch can never overwrite (or resurrect) user edits/clears.
   const hasEditedValuesRef = useRef(false)
+  // Tracks whether the user has touched any registry-auth input, so a late detail
+  // fetch can never overwrite (or reset) the user's auth selection.
+  const hasEditedAuthRef = useRef(false)
+
+  // Latest-prop refs: the reset effect below keys ONLY on primitive identity so that
+  // background list refetches (new initialData / availableNamespaces object references)
+  // can never wipe user edits, auth selection, or error banners while the modal is open.
+  const initialDataRef = useRef(initialData)
+  initialDataRef.current = initialData
+  const availableNamespacesRef = useRef(availableNamespaces)
+  availableNamespacesRef.current = availableNamespaces
+  const initialAuthRef = useRef(initialAuth)
+  initialAuthRef.current = initialAuth
 
   const isUpgrade = Boolean(initialData?.releaseName && initialData?.chartName)
   const { data: catalog = [] } = useHelmCatalog()
   const { data: clusterSecrets = [] } = useSecrets(clusterId, namespace)
   const installMutation = useInstallHelmRelease(clusterId)
 
+  // Primitive identity keys for the reset effect (see Pre-PR checklist: never key
+  // modal initialization on object/array references).
+  const initRelKey = initialData?.releaseName || ''
+  const initNsKey = initialData?.namespace || ''
+  const initChartKey = initialData?.chartName || ''
+  const authInitKey = [
+    initialAuth?.authType ?? '',
+    initialAuth?.registrySecretName ?? '',
+    initialAuth?.registryUsername ?? '',
+    initialAuth?.hasRegistryCredentials ? '1' : '0',
+  ].join('')
+
+  const markAuthEdited = () => {
+    hasEditedAuthRef.current = true
+  }
+
+  // Applies a server-provided (masked) auth binding to the auth section when the
+  // user has not touched any auth input yet.
+  const hydrateAuthFromDetail = (auth: HelmReleaseAuth | null | undefined) => {
+    if (!auth || auth.authType === 'none') return
+    if (auth.authType === 'secret' && auth.registrySecretName) {
+      setAuthType('secret')
+      setRegistrySecretName(auth.registrySecretName)
+      setShowAuthSection(true)
+    } else if (auth.authType === 'credentials') {
+      setAuthType('credentials')
+      if (auth.registryUsername) setRegistryUsername(auth.registryUsername)
+      setHasSavedCredentials(Boolean(auth.hasRegistryCredentials))
+      setShowAuthSection(true)
+    }
+  }
+
   useEffect(() => {
-    if (open) {
-      hasEditedValuesRef.current = false
-      setAutoResetFromClear(false)
+    if (!open) return
 
-      const initRel = initialData?.releaseName || ''
-      const initNs = initialData?.namespace || availableNamespaces[0] || 'default'
-      const initChart = initialData?.chartName || ''
-      const fallbackRepo =
-        initialData?.repoUrl ||
-        (initRel && initNs
-          ? localStorage.getItem(`helm_repo_${clusterId}_${initNs}_${initRel}`)
-          : null) ||
-        ''
+    hasEditedValuesRef.current = false
+    hasEditedAuthRef.current = false
+    setAutoResetFromClear(false)
+    setAuthPrompt(null)
 
-      setReleaseName(initRel)
-      setNamespace(initNs)
-      setChartName(initChart)
-      setRepoUrl(fallbackRepo)
-      setVersion(initialData?.version || '')
-      setWait(initialData?.wait || false)
-      setTimeoutSeconds(initialData?.timeoutSeconds || 300)
-      setErrorMessage(null)
-      setInfoMessage(null)
-      setShowAdvanced(false)
+    const data = initialDataRef.current
+    const namespaces = availableNamespacesRef.current
+    const savedAuth = initialAuthRef.current
 
-      const initialValues = initialData?.valuesYaml || ''
-      setValuesYaml(initialValues)
-      setReuseValues(initialData?.reuseValues ?? (!initialValues && Boolean(initRel)))
-      setResetValues(initialData?.resetValues ?? false)
+    const initRel = data?.releaseName || ''
+    const initNs = data?.namespace || namespaces[0] || 'default'
+    const initChart = data?.chartName || ''
+    const fallbackRepo =
+      data?.repoUrl ||
+      (initRel && initNs
+        ? localStorage.getItem(`helm_repo_${clusterId}_${initNs}_${initRel}`)
+        : null) ||
+      ''
 
-      setRegistryUsername(initialData?.registryUsername || '')
-      setRegistryPassword(initialData?.registryPassword || '')
-      setRegistrySecretName(initialData?.registrySecretName || '')
-      if (initialData?.registryUsername || initialData?.registryPassword) {
-        setAuthType('credentials')
-        setShowAuthSection(true)
-      } else if (initialData?.registrySecretName) {
-        setAuthType('secret')
-        setShowAuthSection(true)
-      } else {
-        setAuthType('none')
-        setShowAuthSection(false)
-      }
-      setShowPassword(false)
+    setReleaseName(initRel)
+    setNamespace(initNs)
+    setChartName(initChart)
+    setRepoUrl(fallbackRepo)
+    setVersion(data?.version || '')
+    setWait(data?.wait || false)
+    setTimeoutSeconds(data?.timeoutSeconds || 300)
+    setErrorMessage(null)
+    setInfoMessage(null)
+    setShowAdvanced(false)
 
-      // Live cluster state is always the source of truth when opening an upgrade
-      // without values: never auto-fill from the helm_values_... localStorage backup
-      // (the explicit "Restore Backup" button remains available for intentional
-      // recovery). The fetch is cancelled on close and skipped if the user already
-      // edited the textarea so a late response can never resurrect stale values.
-      if (initRel && initNs && !initialValues) {
-        let cancelled = false
-        getHelmReleaseDetail(clusterId, initNs, initRel)
-          .then((detail) => {
-            if (cancelled || hasEditedValuesRef.current) return
+    const initialValues = data?.valuesYaml || ''
+    setValuesYaml(initialValues)
+    setReuseValues(data?.reuseValues ?? (!initialValues && Boolean(initRel)))
+    setResetValues(data?.resetValues ?? false)
+
+    // --- Registry auth initialization (persisted binding first, legacy payload fields second) ---
+    setRegistryPassword('')
+    setShowPassword(false)
+    const legacyUser = data?.registryUsername || ''
+    const legacyPass = data?.registryPassword || ''
+    const legacySecret = data?.registrySecretName || ''
+
+    if (savedAuth?.authType === 'secret' && savedAuth.registrySecretName) {
+      setAuthType('secret')
+      setRegistrySecretName(savedAuth.registrySecretName)
+      setRegistryUsername(legacyUser)
+      setHasSavedCredentials(false)
+      setShowAuthSection(true)
+    } else if (savedAuth?.authType === 'credentials') {
+      setAuthType('credentials')
+      setRegistryUsername(savedAuth.registryUsername || legacyUser)
+      setRegistrySecretName(legacySecret)
+      setHasSavedCredentials(Boolean(savedAuth.hasRegistryCredentials))
+      setShowAuthSection(true)
+    } else if (legacyUser || legacyPass) {
+      setAuthType('credentials')
+      setRegistryUsername(legacyUser)
+      setRegistrySecretName('')
+      setHasSavedCredentials(false)
+      setShowAuthSection(true)
+    } else if (legacySecret) {
+      setAuthType('secret')
+      setRegistrySecretName(legacySecret)
+      setRegistryUsername('')
+      setHasSavedCredentials(false)
+      setShowAuthSection(true)
+    } else {
+      setAuthType('none')
+      setRegistryUsername('')
+      setRegistrySecretName('')
+      setHasSavedCredentials(false)
+      setShowAuthSection(false)
+    }
+
+    // Live cluster state is always the source of truth when opening an upgrade
+    // without values: never auto-fill from the helm_values_... localStorage backup
+    // (the explicit "Restore Backup" button remains available for intentional
+    // recovery). The fetch is cancelled on close and skipped if the user already
+    // edited the textarea so a late response can never resurrect stale values.
+    // Auth hydration is guarded independently by hasEditedAuthRef.
+    if (initRel && initNs && !initialValues) {
+      let cancelled = false
+      getHelmReleaseDetail(clusterId, initNs, initRel)
+        .then((detail) => {
+          if (cancelled) return
+          if (!hasEditedValuesRef.current) {
             if (detail.valuesYaml) {
               setValuesYaml(detail.valuesYaml)
               setInfoMessage('Loaded live custom values from cluster.')
             } else {
               setInfoMessage('Release has no custom overrides; running on chart defaults.')
             }
-          })
-          .catch(() => {})
-        return () => {
-          cancelled = true
-        }
+          }
+          if (!hasEditedAuthRef.current) {
+            hydrateAuthFromDetail(detail.registryAuth)
+          }
+        })
+        .catch(() => {})
+      return () => {
+        cancelled = true
       }
     }
-  }, [open, initialData, availableNamespaces, clusterId])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, clusterId, initRelKey, initNsKey, initChartKey, authInitKey])
 
   const trimmedRelease = releaseName.trim()
   const trimmedChart = chartName.trim()
@@ -245,6 +332,26 @@ export function InstallHelmModal({
     if (!isValid || installMutation.isPending) return
     setErrorMessage(null)
 
+    const trimmedUser = registryUsername.trim()
+    const trimmedPass = registryPassword.trim()
+    const trimmedSecret = registrySecretName.trim()
+
+    // Client-side validation for explicitly selected auth modes.
+    if (authType === 'secret' && !trimmedSecret) {
+      setShowAuthSection(true)
+      setErrorMessage('Select or type a Cluster Secret name for private repository authentication, or switch authentication back to None (Public).')
+      return
+    }
+    if (authType === 'credentials' && !trimmedUser && !trimmedPass && !hasSavedCredentials) {
+      setShowAuthSection(true)
+      setErrorMessage('Enter a registry username and token/password, or choose a different authentication mode.')
+      return
+    }
+
+    // Switching back to "None (Public)" explicitly clears any persisted auth binding.
+    const hadPersistedAuth = Boolean(initialAuth && initialAuth.authType !== 'none')
+    const clearRegistryAuth = authType === 'none' && hadPersistedAuth
+
     try {
       const result = await installMutation.mutateAsync({
         releaseName: trimmedRelease,
@@ -258,9 +365,11 @@ export function InstallHelmModal({
         createNamespace: true,
         wait,
         timeoutSeconds,
-        registryUsername: authType === 'credentials' && registryUsername.trim() ? registryUsername.trim() : undefined,
-        registryPassword: authType === 'credentials' && registryPassword.trim() ? registryPassword.trim() : undefined,
-        registrySecretName: authType === 'secret' && registrySecretName.trim() ? registrySecretName.trim() : undefined,
+        // Blank password with a saved token: omit it so the backend keeps the existing encrypted token.
+        registryUsername: authType === 'credentials' && trimmedUser ? trimmedUser : undefined,
+        registryPassword: authType === 'credentials' && trimmedPass ? trimmedPass : undefined,
+        registrySecretName: authType === 'secret' ? trimmedSecret : undefined,
+        clearRegistryAuth: clearRegistryAuth || undefined,
       })
 
       if (result.success) {
@@ -277,10 +386,29 @@ export function InstallHelmModal({
         onSuccess?.(trimmedRelease)
         onClose()
       } else {
-        setErrorMessage(result.message || 'Helm chart deployment failed.')
+        handleInstallError(result.message || 'Helm chart deployment failed.')
       }
     } catch (err: any) {
-      setErrorMessage(err?.message || 'Failed to deploy Helm chart.')
+      // Never swallow non-400 errors (403/500/network): always surface the full message.
+      handleInstallError(err?.message || 'Failed to deploy Helm chart.')
+    }
+  }
+
+  // Shows the full error and, when the registry rejected authentication, auto-expands
+  // the auth section with a short prompt — without clearing the error banner.
+  const handleInstallError = (message: string) => {
+    setErrorMessage(message)
+    const lower = message.toLowerCase()
+    if (
+      lower.includes('401') ||
+      lower.includes('unauthorized') ||
+      lower.includes('authentication required') ||
+      lower.includes('authentication failed')
+    ) {
+      setShowAuthSection(true)
+      setAuthPrompt(
+        'The registry rejected this release. Select the Cluster Secret or credentials to use, then save again.'
+      )
     }
   }
 
@@ -458,7 +586,9 @@ export function InstallHelmModal({
                 </span>
                 <span className="text-[10px] text-zinc-500 font-normal">
                   {authType === 'credentials'
-                    ? '(Username & Token active)'
+                    ? hasSavedCredentials && !registryPassword.trim()
+                      ? `(Saved credentials: ${registryUsername.trim() || 'token'})`
+                      : '(Username & Token active)'
                     : authType === 'secret'
                     ? `(Secret: ${registrySecretName || 'selected'})`
                     : '(Optional)'}
@@ -475,13 +605,19 @@ export function InstallHelmModal({
 
             {showAuthSection && (
               <div className="space-y-3 pt-2 border-t border-zinc-800/80">
+                {authPrompt && (
+                  <div className="text-[11px] text-amber-300 bg-amber-950/30 border border-amber-800/40 rounded p-2">
+                    🔒 {authPrompt}
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center gap-4 text-xs">
                   <label className="flex items-center gap-1.5 cursor-pointer text-zinc-300">
                     <input
                       type="radio"
                       name="helm-auth-type"
                       checked={authType === 'none'}
-                      onChange={() => setAuthType('none')}
+                      onChange={() => { markAuthEdited(); setAuthType('none') }}
                       className="text-indigo-600 focus:ring-indigo-500 bg-zinc-900 border-zinc-700"
                     />
                     <span>None (Public)</span>
@@ -492,7 +628,7 @@ export function InstallHelmModal({
                       type="radio"
                       name="helm-auth-type"
                       checked={authType === 'credentials'}
-                      onChange={() => setAuthType('credentials')}
+                      onChange={() => { markAuthEdited(); setAuthType('credentials') }}
                       className="text-indigo-600 focus:ring-indigo-500 bg-zinc-900 border-zinc-700"
                     />
                     <span>Username & Token / Password</span>
@@ -503,7 +639,7 @@ export function InstallHelmModal({
                       type="radio"
                       name="helm-auth-type"
                       checked={authType === 'secret'}
-                      onChange={() => setAuthType('secret')}
+                      onChange={() => { markAuthEdited(); setAuthType('secret') }}
                       className="text-indigo-600 focus:ring-indigo-500 bg-zinc-900 border-zinc-700"
                     />
                     <span>Cluster Secret</span>
@@ -520,7 +656,7 @@ export function InstallHelmModal({
                         <Input
                           placeholder="e.g. ckchessmaster or GitHub username"
                           value={registryUsername}
-                          onChange={(e) => setRegistryUsername(e.target.value)}
+                          onChange={(e) => { markAuthEdited(); setRegistryUsername(e.target.value) }}
                           className="bg-zinc-900 border-zinc-700 text-zinc-100 text-xs"
                         />
                       </div>
@@ -539,13 +675,19 @@ export function InstallHelmModal({
                         </label>
                         <Input
                           type={showPassword ? 'text' : 'password'}
-                          placeholder="e.g. GitHub PAT (classic) with read:packages"
+                          placeholder={hasSavedCredentials ? 'Leave blank to keep the saved token' : 'e.g. GitHub PAT (classic) with read:packages'}
                           value={registryPassword}
-                          onChange={(e) => setRegistryPassword(e.target.value)}
+                          onChange={(e) => { markAuthEdited(); setRegistryPassword(e.target.value) }}
                           className="bg-zinc-900 border-zinc-700 text-zinc-100 text-xs font-mono"
                         />
                       </div>
                     </div>
+
+                    {hasSavedCredentials && (
+                      <p className="text-[10px] text-emerald-400/90 leading-normal">
+                        🔓 Saved token is active — leave blank to keep the existing token, or enter a new one to replace it.
+                      </p>
+                    )}
 
                     <p className="text-[10px] text-zinc-400 leading-normal">
                       💡 For private GitHub Container Registry (<code className="text-zinc-300 font-mono">ghcr.io</code>) charts, provide your GitHub username and a Personal Access Token with <code className="text-indigo-300 font-mono">read:packages</code> scope.
@@ -561,7 +703,7 @@ export function InstallHelmModal({
                     <div className="flex gap-2">
                       <select
                         value={registrySecretName}
-                        onChange={(e) => setRegistrySecretName(e.target.value)}
+                        onChange={(e) => { markAuthEdited(); setRegistrySecretName(e.target.value) }}
                         className="flex-1 bg-zinc-900 border border-zinc-700 rounded-md px-3 py-1.5 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-indigo-500"
                       >
                         <option value="">-- Select an existing Secret --</option>
@@ -574,12 +716,12 @@ export function InstallHelmModal({
                       <Input
                         placeholder="Or type secret name"
                         value={registrySecretName}
-                        onChange={(e) => setRegistrySecretName(e.target.value)}
+                        onChange={(e) => { markAuthEdited(); setRegistrySecretName(e.target.value) }}
                         className="w-48 bg-zinc-900 border-zinc-700 text-zinc-100 text-xs"
                       />
                     </div>
                     <p className="text-[10px] text-zinc-400">
-                      Uses authentication data from a Kubernetes Secret in namespace <code className="text-zinc-300 font-mono">{namespace}</code> (such as <code className="text-zinc-300 font-mono">kubernetes.io/dockerconfigjson</code>).
+                      Uses authentication data from a Kubernetes Secret in namespace <code className="text-zinc-300 font-mono">{namespace}</code> (such as <code className="text-zinc-300 font-mono">kubernetes.io/dockerconfigjson</code>). The selection is persisted for this release and resolved live on every update check and upgrade.
                     </p>
                   </div>
                 )}

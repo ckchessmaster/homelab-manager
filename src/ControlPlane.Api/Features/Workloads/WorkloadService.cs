@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using ControlPlane.Api.Features.Adapters.Config;
 using ControlPlane.Api.Features.Adapters.Kubernetes;
@@ -61,6 +63,13 @@ public interface IWorkloadService
         string? repoUrl,
         CancellationToken ct = default)
         => Task.FromResult(new SetHelmReleaseRepositoryResultDto(false, "Not supported"));
+    Task<SetHelmReleaseAuthResultDto> SetHelmReleaseAuthAsync(
+        string clusterId,
+        string namespaceName,
+        string releaseName,
+        SetHelmReleaseAuthRequestDto request,
+        CancellationToken ct = default)
+        => Task.FromResult(new SetHelmReleaseAuthResultDto(false, "Not supported"));
     Task<Dictionary<string, HelmChartUpdateInfoDto>> CheckHelmUpdatesAsync(string clusterId, bool force = false, IEnumerable<string>? releaseNames = null, CancellationToken ct = default)
         => Task.FromResult(new Dictionary<string, HelmChartUpdateInfoDto>());
     IReadOnlyList<HelmCatalogItemDto> GetHelmCatalog();
@@ -1075,6 +1084,302 @@ public class WorkloadService : IWorkloadService
         return null;
     }
 
+    // --- Per-release registry authentication (Cluster Secret / encrypted credentials) ---
+
+    /// <summary>
+    /// Loads persisted auth bindings for the given releases, keyed by "namespace/name".
+    /// </summary>
+    private async Task<Dictionary<string, HelmReleaseAuthBinding>> LoadAuthBindingsByReleaseAsync(
+        string clusterId,
+        IEnumerable<HelmReleaseSummaryDto> releases,
+        CancellationToken ct)
+    {
+        var map = new Dictionary<string, HelmReleaseAuthBinding>(StringComparer.OrdinalIgnoreCase);
+        if (_helmRepoStore == null) return map;
+
+        try
+        {
+            var all = await _helmRepoStore.GetAllAuthBindingsAsync(ct);
+            if (all.Count == 0) return map;
+
+            foreach (var r in releases)
+            {
+                var relKey = HelmRepoStore.BuildReleaseKey(clusterId, r.Namespace, r.Name);
+                if (all.TryGetValue(relKey, out var binding))
+                {
+                    map[$"{r.Namespace}/{r.Name}"] = binding;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to load saved Helm registry auth bindings");
+        }
+
+        return map;
+    }
+
+    /// <summary>
+    /// Resolves <see cref="HelmRegistryAuthContext"/> instances for every release that has a saved
+    /// auth binding. Cluster Secrets are read live from Kubernetes (deduplicated per check cycle via
+    /// a shared secret cache); credentials are decrypted via the repo store.
+    /// </summary>
+    private async Task<Dictionary<string, HelmRegistryAuthContext>> ResolveAuthContextsAsync(
+        string clusterId,
+        IReadOnlyDictionary<string, string> repoHints,
+        IEnumerable<HelmReleaseSummaryDto> releases,
+        Dictionary<string, HelmReleaseAuthBinding> bindingsByRelease,
+        CancellationToken ct)
+    {
+        var contexts = new Dictionary<string, HelmRegistryAuthContext>(StringComparer.OrdinalIgnoreCase);
+        if (bindingsByRelease.Count == 0) return contexts;
+
+        var secretCache = new Dictionary<(string Namespace, string SecretName), K8sSecretDetailDto?>();
+        foreach (var r in releases)
+        {
+            var relKey = $"{r.Namespace}/{r.Name}";
+            if (!bindingsByRelease.TryGetValue(relKey, out var binding)) continue;
+
+            repoHints.TryGetValue(relKey, out var repoUrl);
+            var ctx = await ResolveReleaseAuthContextAsync(
+                clusterId, r.Namespace, r.ChartName, repoUrl, binding, secretCache, ct);
+            if (ctx != null) contexts[relKey] = ctx;
+        }
+
+        return contexts;
+    }
+
+    /// <summary>
+    /// Resolves a single release's auth context from its persisted binding. Cluster Secret bindings
+    /// are read live from Kubernetes (searching the release namespace then "default") so secret
+    /// rotations apply immediately; credentials bindings are decrypted via the repo store. Never
+    /// returns plaintext secrets in DTOs — only into the internal <see cref="HelmRegistryAuthContext"/>.
+    /// </summary>
+    private async Task<HelmRegistryAuthContext?> ResolveReleaseAuthContextAsync(
+        string clusterId,
+        string releaseNamespace,
+        string? chartName,
+        string? repoUrl,
+        HelmReleaseAuthBinding? binding,
+        Dictionary<(string Namespace, string SecretName), K8sSecretDetailDto?> secretCache,
+        CancellationToken ct)
+    {
+        if (binding == null) return null;
+
+        var authType = (binding.AuthType ?? "").Trim().ToLowerInvariant();
+        if (authType is not ("secret" or "credentials")) return null;
+
+        if (authType == "secret")
+        {
+            var secretName = binding.SecretName?.Trim();
+            if (string.IsNullOrWhiteSpace(secretName)) return null;
+
+            var targetNs = string.IsNullOrWhiteSpace(binding.SecretNamespace) ? releaseNamespace : binding.SecretNamespace.Trim();
+            var secret = await GetSecretWithCacheAsync(clusterId, targetNs, secretName, secretCache, ct);
+            if (secret == null && !targetNs.Equals("default", StringComparison.OrdinalIgnoreCase))
+            {
+                secret = await GetSecretWithCacheAsync(clusterId, "default", secretName, secretCache, ct);
+            }
+
+            if (secret?.Data == null || secret.Data.Count == 0)
+            {
+                var searched = string.IsNullOrWhiteSpace(targetNs) ? "default" : targetNs;
+                return new HelmRegistryAuthContext(
+                    CacheScope: $"secret:{secretName}:missing",
+                    ResolutionError: $"Registry secret '{secretName}' was not found in namespace '{searched}' (or 'default'). Recreate the secret or update this release's registry authentication.");
+            }
+
+            string? dockerConfigJson = null;
+            if (secret.Data.TryGetValue(".dockerconfigjson", out var d1) && !string.IsNullOrWhiteSpace(d1)) dockerConfigJson = d1;
+            else if (secret.Data.TryGetValue("config.json", out var d2) && !string.IsNullOrWhiteSpace(d2)) dockerConfigJson = d2;
+            else if (secret.Data.TryGetValue(".dockercfg", out var d3) && !string.IsNullOrWhiteSpace(d3)) dockerConfigJson = d3;
+
+            string? username = null;
+            string? password = null;
+            if (secret.Data.TryGetValue("username", out var u)) username = u;
+            if (secret.Data.TryGetValue("password", out var p)) password = p;
+            else if (secret.Data.TryGetValue("token", out var t)) password = t;
+            else if (secret.Data.TryGetValue("pat", out var pat)) password = pat;
+
+            if (string.IsNullOrWhiteSpace(username) && !string.IsNullOrWhiteSpace(password))
+            {
+                username = "token";
+            }
+
+            // Classic HTTP repos (and explicit --username/--password passes) need plain credentials:
+            // extract the entry matching the repository host from the dockerconfigjson when present.
+            if (!string.IsNullOrWhiteSpace(dockerConfigJson) && string.IsNullOrWhiteSpace(password))
+            {
+                var host = ResolveRegistryAuthHost(repoUrl, chartName);
+                var extracted = RegistryCredentialStore.TryExtractCredentials(dockerConfigJson, host);
+                if (extracted != null)
+                {
+                    username = string.IsNullOrWhiteSpace(extracted.Value.Username) ? "token" : extracted.Value.Username;
+                    password = extracted.Value.Password;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(dockerConfigJson) && string.IsNullOrWhiteSpace(password))
+            {
+                return new HelmRegistryAuthContext(
+                    CacheScope: $"secret:{secretName}:invalid",
+                    ResolutionError: $"Registry secret '{secretName}' does not contain recognized authentication keys (.dockerconfigjson, username, password, token, or pat). Update this release's registry authentication.");
+            }
+
+            var material = !string.IsNullOrWhiteSpace(password) ? password : dockerConfigJson!;
+            return new HelmRegistryAuthContext(
+                CacheScope: $"secret:{secretName}:{ShortHash(material)}",
+                Username: username,
+                Password: password,
+                DockerConfigJson: dockerConfigJson);
+        }
+
+        // credentials
+        var decrypted = _helmRepoStore?.DecryptPassword(binding);
+        if (string.IsNullOrWhiteSpace(decrypted))
+        {
+            return new HelmRegistryAuthContext(
+                CacheScope: $"creds:{binding.Username}:unresolved",
+                ResolutionError: "Saved registry credentials for this release could not be decrypted (the encryption key may have changed). Re-enter the registry token in this release's registry authentication settings.");
+        }
+
+        return new HelmRegistryAuthContext(
+            CacheScope: $"creds:{binding.Username}:{ShortHash(decrypted)}",
+            Username: binding.Username,
+            Password: decrypted);
+    }
+
+    private async Task<K8sSecretDetailDto?> GetSecretWithCacheAsync(
+        string clusterId,
+        string namespaceName,
+        string secretName,
+        Dictionary<(string Namespace, string SecretName), K8sSecretDetailDto?> secretCache,
+        CancellationToken ct)
+    {
+        var cacheKey = (namespaceName, secretName);
+        if (secretCache.TryGetValue(cacheKey, out var cached)) return cached;
+
+        K8sSecretDetailDto? secret = null;
+        try
+        {
+            var k8sAdapter = await _clientFactory.CreateAdapterAsync(clusterId, ct);
+            secret = await k8sAdapter.GetSecretAsync(namespaceName, secretName, maskValues: false, ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex,
+                "Failed to read Kubernetes secret {Namespace}/{Name} in cluster {ClusterId} while resolving registry auth",
+                namespaceName, secretName, clusterId);
+        }
+
+        secretCache[cacheKey] = secret;
+        return secret;
+    }
+
+    /// <summary>
+    /// Resolves and merges registry credentials from an explicitly requested (or persisted) Cluster
+    /// Secret. Returns a descriptive <see cref="Error"/> when the secret cannot be found or read.
+    /// </summary>
+    private async Task<(string? Namespace, string? DockerConfigJson, string? Username, string? Password, string? Error)>
+        ResolveRegistrySecretCredentialsAsync(
+            string clusterId,
+            string releaseNamespace,
+            string secretName,
+            string? chartName,
+            string? repoUrl,
+            CancellationToken ct)
+    {
+        try
+        {
+            var k8sAdapter = await _clientFactory.CreateAdapterAsync(clusterId, ct);
+            var secret = await k8sAdapter.GetSecretAsync(releaseNamespace, secretName, maskValues: false, ct);
+            var resolvedNamespace = releaseNamespace;
+            if (secret == null && !releaseNamespace.Equals("default", StringComparison.OrdinalIgnoreCase))
+            {
+                secret = await k8sAdapter.GetSecretAsync("default", secretName, maskValues: false, ct);
+                resolvedNamespace = "default";
+            }
+
+            if (secret == null)
+            {
+                return (null, null, null, null,
+                    $"Registry secret '{secretName}' was not found in namespace '{releaseNamespace}' or 'default'. Create the secret or pick another one.");
+            }
+
+            string? dcfgJson = null;
+            if (secret.Data != null)
+            {
+                if (secret.Data.TryGetValue(".dockerconfigjson", out var d1) && !string.IsNullOrWhiteSpace(d1)) dcfgJson = d1;
+                else if (secret.Data.TryGetValue("config.json", out var d2) && !string.IsNullOrWhiteSpace(d2)) dcfgJson = d2;
+                else if (secret.Data.TryGetValue(".dockercfg", out var d3) && !string.IsNullOrWhiteSpace(d3)) dcfgJson = d3;
+            }
+
+            string? u = null, p = null;
+            if (secret.Data != null)
+            {
+                if (secret.Data.TryGetValue("username", out var u1)) u = u1;
+                if (secret.Data.TryGetValue("password", out var p1)) p = p1;
+                else if (secret.Data.TryGetValue("token", out var p2)) p = p2;
+                else if (secret.Data.TryGetValue("pat", out var p3)) p = p3;
+            }
+
+            if (string.IsNullOrWhiteSpace(u) && !string.IsNullOrWhiteSpace(p)) u = "token";
+
+            // Classic HTTP repos need plain --username/--password: extract the host-matching entry.
+            if (!string.IsNullOrWhiteSpace(dcfgJson) && string.IsNullOrWhiteSpace(p))
+            {
+                var host = ResolveRegistryAuthHost(repoUrl, chartName);
+                var extracted = RegistryCredentialStore.TryExtractCredentials(dcfgJson, host);
+                if (extracted != null)
+                {
+                    u = string.IsNullOrWhiteSpace(extracted.Value.Username) ? "token" : extracted.Value.Username;
+                    p = extracted.Value.Password;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(dcfgJson) && string.IsNullOrWhiteSpace(p) && string.IsNullOrWhiteSpace(u))
+            {
+                return (resolvedNamespace, null, null, null,
+                    $"Registry secret '{secretName}' does not contain recognized authentication keys (.dockerconfigjson, username, password, token, or pat).");
+            }
+
+            return (resolvedNamespace, dcfgJson, u, p, null);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to resolve Kubernetes registry secret '{Secret}' in cluster {ClusterId}", secretName, clusterId);
+            return (null, null, null, null, $"Failed to read registry secret '{secretName}': {ex.Message}");
+        }
+    }
+
+    private static string? ResolveRegistryAuthHost(string? repoUrl, string? chartName)
+    {
+        if (!string.IsNullOrWhiteSpace(repoUrl))
+        {
+            var host = RegistryCredentialStore.NormalizeHost(repoUrl);
+            if (!string.IsNullOrWhiteSpace(host)) return host;
+        }
+
+        if (!string.IsNullOrWhiteSpace(chartName) && chartName.StartsWith("oci://", StringComparison.OrdinalIgnoreCase))
+        {
+            var host = RegistryCredentialStore.NormalizeHost(chartName);
+            if (!string.IsNullOrWhiteSpace(host)) return host;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Short, non-reversible fingerprint of credential material used in update-cache scopes so
+    /// two releases with different credentials never share cached results, without ever placing
+    /// secrets in cache keys.
+    /// </summary>
+    private static string ShortHash(string value)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(value));
+        return Convert.ToHexString(hash, 0, 6).ToLowerInvariant();
+    }
+
     public async Task<List<HelmReleaseSummaryDto>> ListHelmReleasesAsync(
         string clusterId,
         string? namespaceName = null,
@@ -1090,15 +1395,29 @@ public class WorkloadService : IWorkloadService
             }
 
             var repoHints = await ResolveHelmRepoHintsAsync(clusterId, releases, ct);
+            var bindingsByRelease = await LoadAuthBindingsByReleaseAsync(clusterId, releases, ct);
+
+            var maskedAuthByRelease = new Dictionary<string, HelmReleaseAuthDto?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in releases)
+            {
+                var relKey = $"{r.Namespace}/{r.Name}";
+                maskedAuthByRelease[relKey] = bindingsByRelease.TryGetValue(relKey, out var b)
+                    ? HelmRepoStore.ToMaskedDto(b)
+                    : null;
+            }
 
             if (_helmUpdateService != null)
             {
+                var authContexts = await ResolveAuthContextsAsync(clusterId, repoHints, releases, bindingsByRelease, ct);
+
                 var uncachedReleases = new List<HelmReleaseSummaryDto>();
 
                 foreach (var rel in releases)
                 {
-                    var repoHint = repoHints.GetValueOrDefault($"{rel.Namespace}/{rel.Name}");
-                    var update = _helmUpdateService.GetCached(rel.ChartName, rel.ChartVersion, repoHint);
+                    var relKey = $"{rel.Namespace}/{rel.Name}";
+                    var repoHint = repoHints.GetValueOrDefault(relKey);
+                    authContexts.TryGetValue(relKey, out var auth);
+                    var update = _helmUpdateService.GetCached(rel.ChartName, rel.ChartVersion, repoHint, auth);
                     if (update == null)
                     {
                         uncachedReleases.Add(rel);
@@ -1111,7 +1430,7 @@ public class WorkloadService : IWorkloadService
                     {
                         try
                         {
-                            await _helmUpdateService.CheckReleasesAsync(uncachedReleases, repoHints, false, CancellationToken.None);
+                            await _helmUpdateService.CheckReleasesAsync(uncachedReleases, repoHints, authContexts, false, CancellationToken.None);
                         }
                         catch (Exception ex)
                         {
@@ -1133,16 +1452,27 @@ public class WorkloadService : IWorkloadService
                 var enriched = new List<HelmReleaseSummaryDto>(releases.Count);
                 foreach (var rel in releases)
                 {
-                    var repoHint = repoHints.GetValueOrDefault($"{rel.Namespace}/{rel.Name}");
-                    var update = _helmUpdateService.GetCached(rel.ChartName, rel.ChartVersion, repoHint);
-                    enriched.Add(rel with { RepoUrl = repoHint, UpdateInfo = update });
+                    var relKey = $"{rel.Namespace}/{rel.Name}";
+                    var repoHint = repoHints.GetValueOrDefault(relKey);
+                    authContexts.TryGetValue(relKey, out var auth);
+                    var update = _helmUpdateService.GetCached(rel.ChartName, rel.ChartVersion, repoHint, auth);
+                    enriched.Add(rel with
+                    {
+                        RepoUrl = repoHint,
+                        UpdateInfo = update,
+                        RegistryAuth = maskedAuthByRelease.GetValueOrDefault(relKey)
+                    });
                 }
 
                 return enriched;
             }
 
             return releases
-                .Select(rel => rel with { RepoUrl = repoHints.GetValueOrDefault($"{rel.Namespace}/{rel.Name}") })
+                .Select(rel => rel with
+                {
+                    RepoUrl = repoHints.GetValueOrDefault($"{rel.Namespace}/{rel.Name}"),
+                    RegistryAuth = maskedAuthByRelease.GetValueOrDefault($"{rel.Namespace}/{rel.Name}")
+                })
                 .ToList();
         }
         catch (Exception ex)
@@ -1176,7 +1506,9 @@ public class WorkloadService : IWorkloadService
             }
 
             var repoHints = await ResolveHelmRepoHintsAsync(clusterId, releases, ct);
-            return await _helmUpdateService.CheckReleasesAsync(releases, repoHints, force, ct);
+            var bindingsByRelease = await LoadAuthBindingsByReleaseAsync(clusterId, releases, ct);
+            var authContexts = await ResolveAuthContextsAsync(clusterId, repoHints, releases, bindingsByRelease, ct);
+            return await _helmUpdateService.CheckReleasesAsync(releases, repoHints, authContexts, force, ct);
         }
         catch (Exception ex)
         {
@@ -1228,10 +1560,31 @@ public class WorkloadService : IWorkloadService
                     detail.RepoUrl,
                     ct);
 
+                HelmReleaseAuthDto? maskedAuth = null;
+                HelmRegistryAuthContext? authContext = null;
+                if (_helmRepoStore != null)
+                {
+                    try
+                    {
+                        var savedBinding = await _helmRepoStore.GetReleaseAuthAsync(clusterId, namespaceName, releaseName, ct);
+                        maskedAuth = HelmRepoStore.ToMaskedDto(savedBinding);
+                        if (savedBinding != null)
+                        {
+                            var secretCache = new Dictionary<(string Namespace, string SecretName), K8sSecretDetailDto?>();
+                            authContext = await ResolveReleaseAuthContextAsync(
+                                clusterId, namespaceName, detail.ChartName, resolvedRepo, savedBinding, secretCache, ct);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(ex, "Failed to load registry auth binding for {Namespace}/{Release}", namespaceName, releaseName);
+                    }
+                }
+
                 HelmChartUpdateInfoDto? update = null;
                 if (_helmUpdateService != null)
                 {
-                    update = _helmUpdateService.GetCached(detail.ChartName, detail.ChartVersion, resolvedRepo);
+                    update = _helmUpdateService.GetCached(detail.ChartName, detail.ChartVersion, resolvedRepo, authContext);
                     if (update == null)
                     {
                         update = await _helmUpdateService.CheckChartUpdateAsync(
@@ -1240,6 +1593,7 @@ public class WorkloadService : IWorkloadService
                             detail.AppVersion,
                             resolvedRepo,
                             false,
+                            authContext,
                             ct);
                     }
                 }
@@ -1247,7 +1601,8 @@ public class WorkloadService : IWorkloadService
                 detail = detail with
                 {
                     RepoUrl = resolvedRepo,
-                    UpdateInfo = update
+                    UpdateInfo = update,
+                    RegistryAuth = maskedAuth
                 };
             }
 
@@ -1304,41 +1659,114 @@ public class WorkloadService : IWorkloadService
             var token = rawCluster?.EncryptedToken;
             var skipTls = rawCluster?.SkipTlsVerify ?? true;
 
-            if (!string.IsNullOrWhiteSpace(request.RegistrySecretName))
+            // --- Resolve per-release registry authentication ---
+            var explicitSecretName = string.IsNullOrWhiteSpace(request.RegistrySecretName) ? null : request.RegistrySecretName.Trim();
+            var explicitCredentials = !string.IsNullOrWhiteSpace(request.RegistryUsername)
+                                      || !string.IsNullOrWhiteSpace(request.RegistryPassword);
+            var hasExplicitAuth = explicitSecretName != null
+                                  || explicitCredentials
+                                  || !string.IsNullOrWhiteSpace(request.RegistryConfigJson);
+
+            HelmReleaseAuthBinding? savedBinding = null;
+            if (_helmRepoStore != null && !request.ClearRegistryAuth)
             {
                 try
                 {
-                    var k8sAdapter = await _clientFactory.CreateAdapterAsync(clusterId, ct);
-                    var secret = await k8sAdapter.GetSecretAsync(request.Namespace, request.RegistrySecretName, maskValues: false, ct)
-                              ?? await k8sAdapter.GetSecretAsync("default", request.RegistrySecretName, maskValues: false, ct);
-                    if (secret != null && secret.Data != null)
-                    {
-                        string? dcfgJson = null;
-                        if (secret.Data.TryGetValue(".dockerconfigjson", out var d1) && !string.IsNullOrWhiteSpace(d1))
-                            dcfgJson = d1;
-                        else if (secret.Data.TryGetValue("config.json", out var d2) && !string.IsNullOrWhiteSpace(d2))
-                            dcfgJson = d2;
-                        else if (secret.Data.TryGetValue(".dockercfg", out var d3) && !string.IsNullOrWhiteSpace(d3))
-                            dcfgJson = d3;
-
-                        string? u = null, p = null;
-                        if (secret.Data.TryGetValue("username", out var u1)) u = u1;
-                        if (secret.Data.TryGetValue("password", out var p1)) p = p1;
-                        else if (secret.Data.TryGetValue("token", out var p2)) p = p2;
-                        else if (secret.Data.TryGetValue("pat", out var p3)) p = p3;
-
-                        request = request with
-                        {
-                            RegistryConfigJson = request.RegistryConfigJson ?? dcfgJson,
-                            RegistryUsername = request.RegistryUsername ?? u,
-                            RegistryPassword = request.RegistryPassword ?? p
-                        };
-                    }
+                    savedBinding = await _helmRepoStore.GetReleaseAuthAsync(clusterId, request.Namespace, request.ReleaseName, ct);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "Failed to resolve Kubernetes registry secret '{Secret}' in cluster {ClusterId}",
-                        request.RegistrySecretName, clusterId);
+                    _logger.LogDebug(ex, "Failed to load saved registry auth binding for {Namespace}/{Release}",
+                        request.Namespace, request.ReleaseName);
+                }
+            }
+
+            string? usedSecretName = explicitSecretName;
+            string? usedSecretNamespace = null;
+            var secretResolved = false;
+
+            if (request.ClearRegistryAuth)
+            {
+                // Explicitly switching back to "None (Public)": ignore any saved binding for this operation.
+            }
+            else if (explicitSecretName != null)
+            {
+                // Explicit Cluster Secret: resolve live from Kubernetes so rotations apply immediately.
+                var resolved = await ResolveRegistrySecretCredentialsAsync(
+                    clusterId, request.Namespace, explicitSecretName, request.ChartName, request.RepoUrl, ct);
+
+                if (resolved.Error != null && string.IsNullOrWhiteSpace(request.RegistryConfigJson))
+                {
+                    // Surface a clear error instead of proceeding and failing later with a confusing 401.
+                    return new HelmOperationResultDto(false, resolved.Error, request.ReleaseName);
+                }
+                if (resolved.Error != null)
+                {
+                    _logger.LogWarning("Registry secret resolution failed but an explicit registry config was provided: {Error}", resolved.Error);
+                }
+
+                usedSecretNamespace = resolved.Namespace;
+                secretResolved = resolved.Error == null;
+                request = request with
+                {
+                    RegistryConfigJson = request.RegistryConfigJson ?? resolved.DockerConfigJson,
+                    RegistryUsername = request.RegistryUsername ?? resolved.Username,
+                    RegistryPassword = request.RegistryPassword ?? resolved.Password
+                };
+            }
+            else if (!hasExplicitAuth && savedBinding != null)
+            {
+                // No explicit auth in the request (e.g. a CLI/MCP version bump): reuse the saved binding
+                // so re-upgrading without re-selecting the secret/token works seamlessly.
+                var bindingType = (savedBinding.AuthType ?? "").Trim().ToLowerInvariant();
+                if (bindingType == "secret" && !string.IsNullOrWhiteSpace(savedBinding.SecretName))
+                {
+                    var secretName = savedBinding.SecretName.Trim();
+                    var resolved = await ResolveRegistrySecretCredentialsAsync(
+                        clusterId, request.Namespace, secretName, request.ChartName, request.RepoUrl, ct);
+
+                    if (resolved.Error != null)
+                    {
+                        return new HelmOperationResultDto(false,
+                            $"Saved registry authentication for release '{request.ReleaseName}' could not be used: {resolved.Error}",
+                            request.ReleaseName);
+                    }
+
+                    usedSecretName = secretName;
+                    usedSecretNamespace = resolved.Namespace;
+                    secretResolved = true;
+                    request = request with
+                    {
+                        RegistryConfigJson = request.RegistryConfigJson ?? resolved.DockerConfigJson,
+                        RegistryUsername = request.RegistryUsername ?? resolved.Username,
+                        RegistryPassword = request.RegistryPassword ?? resolved.Password
+                    };
+                }
+                else if (bindingType == "credentials")
+                {
+                    var savedPassword = _helmRepoStore?.DecryptPassword(savedBinding);
+                    if (string.IsNullOrWhiteSpace(savedPassword))
+                    {
+                        return new HelmOperationResultDto(false,
+                            $"Saved registry credentials for release '{request.ReleaseName}' could not be decrypted (the encryption key may have changed). Re-enter the registry token to continue.",
+                            request.ReleaseName);
+                    }
+
+                    request = request with
+                    {
+                        RegistryUsername = string.IsNullOrWhiteSpace(request.RegistryUsername) ? savedBinding.Username : request.RegistryUsername,
+                        RegistryPassword = savedPassword
+                    };
+                }
+            }
+            else if (explicitCredentials && string.IsNullOrWhiteSpace(request.RegistryPassword)
+                     && savedBinding != null && (savedBinding.AuthType ?? "").Trim().ToLowerInvariant() == "credentials")
+            {
+                // Username-only credentials update: keep the existing saved token.
+                var savedPassword = _helmRepoStore?.DecryptPassword(savedBinding);
+                if (!string.IsNullOrWhiteSpace(savedPassword))
+                {
+                    request = request with { RegistryPassword = savedPassword };
                 }
             }
 
@@ -1369,6 +1797,43 @@ public class WorkloadService : IWorkloadService
                         request.ReleaseName,
                         repoToPersist,
                         ct);
+                }
+
+                // --- Persist the per-release registry auth binding (only after a successful operation) ---
+                if (request.ClearRegistryAuth)
+                {
+                    await _helmRepoStore.RemoveReleaseAuthAsync(clusterId, request.Namespace, request.ReleaseName, ct);
+                }
+                else if (usedSecretName != null && secretResolved)
+                {
+                    await _helmRepoStore.SaveReleaseAuthAsync(
+                        clusterId,
+                        request.Namespace,
+                        request.ReleaseName,
+                        new HelmReleaseAuthBinding(
+                            AuthType: "secret",
+                            SecretName: usedSecretName,
+                            SecretNamespace: usedSecretNamespace ?? request.Namespace),
+                        ct);
+                }
+                else if (!string.IsNullOrWhiteSpace(request.RegistryUsername) && !string.IsNullOrWhiteSpace(request.RegistryPassword))
+                {
+                    await _helmRepoStore.SaveReleaseAuthAsync(
+                        clusterId,
+                        request.Namespace,
+                        request.ReleaseName,
+                        new HelmReleaseAuthBinding(
+                            AuthType: "credentials",
+                            Username: request.RegistryUsername.Trim(),
+                            Password: request.RegistryPassword),
+                        ct);
+                }
+
+                if (_helmUpdateService != null && !string.IsNullOrWhiteSpace(request.ChartName))
+                {
+                    // Auth (or repo pinning) changed — drop cached update results so the next
+                    // refresh checks upstream immediately with the new credentials.
+                    _helmUpdateService.Invalidate(request.ChartName);
                 }
             }
 
@@ -1441,6 +1906,7 @@ public class WorkloadService : IWorkloadService
             if (result.Success && _helmRepoStore != null)
             {
                 await _helmRepoStore.RemoveReleaseRepoAsync(clusterId, namespaceName, releaseName, ct);
+                await _helmRepoStore.RemoveReleaseAuthAsync(clusterId, namespaceName, releaseName, ct);
             }
 
             return result;
@@ -1506,12 +1972,16 @@ public class WorkloadService : IWorkloadService
 
                 if (_helmUpdateService != null)
                 {
+                    var authContext = await ResolveSavedReleaseAuthContextAsync(
+                        clusterId, namespaceName, releaseName, release.ChartName, effectiveRepo, ct);
+
                     updateInfo = await _helmUpdateService.CheckChartUpdateAsync(
                         release.ChartName,
                         release.ChartVersion,
                         release.AppVersion,
                         effectiveRepo,
                         forceRefresh: true,
+                        authContext,
                         ct);
                 }
             }
@@ -1527,6 +1997,228 @@ public class WorkloadService : IWorkloadService
             : "Repository URL cleared.";
 
         return new SetHelmReleaseRepositoryResultDto(true, message, effectiveRepo, updateInfo);
+    }
+
+    /// <summary>
+    /// Loads a release's saved auth binding (if any) and resolves it into an
+    /// <see cref="HelmRegistryAuthContext"/> for update checks. Best effort: returns null when no
+    /// binding exists or resolution infrastructure fails.
+    /// </summary>
+    private async Task<HelmRegistryAuthContext?> ResolveSavedReleaseAuthContextAsync(
+        string clusterId,
+        string namespaceName,
+        string releaseName,
+        string? chartName,
+        string? repoUrl,
+        CancellationToken ct)
+    {
+        if (_helmRepoStore == null) return null;
+
+        try
+        {
+            var savedBinding = await _helmRepoStore.GetReleaseAuthAsync(clusterId, namespaceName, releaseName, ct);
+            if (savedBinding == null) return null;
+
+            var secretCache = new Dictionary<(string Namespace, string SecretName), K8sSecretDetailDto?>();
+            return await ResolveReleaseAuthContextAsync(
+                clusterId, namespaceName, chartName, repoUrl, savedBinding, secretCache, ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to resolve registry auth context for {Namespace}/{Release}", namespaceName, releaseName);
+            return null;
+        }
+    }
+
+    public async Task<SetHelmReleaseAuthResultDto> SetHelmReleaseAuthAsync(
+        string clusterId,
+        string namespaceName,
+        string releaseName,
+        SetHelmReleaseAuthRequestDto request,
+        CancellationToken ct = default)
+    {
+        if (request == null)
+        {
+            return new SetHelmReleaseAuthResultDto(false, "A registry authentication request body is required.");
+        }
+
+        var authType = (request.AuthType ?? "").Trim().ToLowerInvariant();
+        if (authType is not ("none" or "secret" or "credentials"))
+        {
+            return new SetHelmReleaseAuthResultDto(false,
+                $"Unsupported registry authentication type '{request.AuthType}'. Supported values: none, secret, credentials.");
+        }
+
+        if (_helmRepoStore == null)
+        {
+            return new SetHelmReleaseAuthResultDto(false, "Helm repository store is not available.");
+        }
+
+        // Best-effort lookup of the live release for chart/repo info (immediate re-check + validation).
+        HelmReleaseSummaryDto? release = null;
+        try
+        {
+            var releases = await ListRawHelmReleasesAsync(clusterId, namespaceName, ct);
+            release = releases.FirstOrDefault(r =>
+                r.Name.Equals(releaseName, StringComparison.OrdinalIgnoreCase) &&
+                r.Namespace.Equals(namespaceName, StringComparison.OrdinalIgnoreCase));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not list Helm releases while saving registry auth for {Namespace}/{Release}",
+                namespaceName, releaseName);
+        }
+
+        string? chartName = release?.ChartName;
+        string? repoUrl = null;
+        if (release != null)
+        {
+            repoUrl = await ResolveSingleReleaseRepoUrlAsync(
+                clusterId, namespaceName, releaseName, release.ChartName, release.RepoUrl, ct);
+        }
+
+        HelmReleaseAuthDto? maskedAuth = null;
+        string message;
+
+        if (authType == "none")
+        {
+            await _helmRepoStore.RemoveReleaseAuthAsync(clusterId, namespaceName, releaseName, ct);
+            maskedAuth = null;
+            message = $"Registry authentication cleared for release '{releaseName}'.";
+        }
+        else if (authType == "secret")
+        {
+            var secretName = request.RegistrySecretName?.Trim();
+            if (string.IsNullOrWhiteSpace(secretName))
+            {
+                return new SetHelmReleaseAuthResultDto(false,
+                    "A Cluster Secret name is required when registry authentication type is 'secret'.");
+            }
+
+            // Verify the secret exists right away (release namespace, then "default") so the user
+            // gets instant feedback. A definitive "not found" answer fails the request; only an
+            // unreachable/erroring cluster (exception) lets the binding be saved anyway.
+            var secretNamespace = namespaceName;
+            var verified = false;
+            var found = false;
+            try
+            {
+                var k8sAdapter = await _clientFactory.CreateAdapterAsync(clusterId, ct);
+                var secret = await k8sAdapter.GetSecretAsync(namespaceName, secretName, maskValues: false, ct);
+                if (secret != null)
+                {
+                    found = true;
+                }
+                else if (!namespaceName.Equals("default", StringComparison.OrdinalIgnoreCase))
+                {
+                    var inDefault = await k8sAdapter.GetSecretAsync("default", secretName, maskValues: false, ct);
+                    if (inDefault != null)
+                    {
+                        found = true;
+                        secretNamespace = "default";
+                    }
+                }
+
+                // Both lookups completed without erroring: the answer is definitive.
+                verified = true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Could not verify Cluster Secret '{Secret}' in cluster {ClusterId} — saving binding anyway",
+                    secretName, clusterId);
+            }
+
+            if (verified && !found)
+            {
+                return new SetHelmReleaseAuthResultDto(false,
+                    $"Cluster Secret '{secretName}' was not found in namespace '{namespaceName}' or 'default'. Create it or pick another secret.");
+            }
+
+            var binding = new HelmReleaseAuthBinding(
+                AuthType: "secret",
+                SecretName: secretName,
+                SecretNamespace: secretNamespace);
+            await _helmRepoStore.SaveReleaseAuthAsync(clusterId, namespaceName, releaseName, binding, ct);
+            maskedAuth = HelmRepoStore.ToMaskedDto(
+                await _helmRepoStore.GetReleaseAuthAsync(clusterId, namespaceName, releaseName, ct) ?? binding);
+            message = $"Saved Cluster Secret '{secretName}' for release '{releaseName}'.";
+        }
+        else // credentials
+        {
+            var username = request.RegistryUsername?.Trim();
+            if (string.IsNullOrWhiteSpace(username))
+            {
+                return new SetHelmReleaseAuthResultDto(false,
+                    "A registry username is required when authentication type is 'credentials'.");
+            }
+
+            var existing = await _helmRepoStore.GetReleaseAuthAsync(clusterId, namespaceName, releaseName, ct);
+            var effectivePassword = request.RegistryPassword;
+            if (string.IsNullOrWhiteSpace(effectivePassword))
+            {
+                // Blank password: only allowed as a username-only update when a token is already saved.
+                var savedPassword = _helmRepoStore.DecryptPassword(existing);
+                if (string.IsNullOrWhiteSpace(savedPassword))
+                {
+                    return new SetHelmReleaseAuthResultDto(false,
+                        "A token or password is required when no registry credentials are saved for this release yet.");
+                }
+                effectivePassword = savedPassword;
+            }
+
+            var binding = new HelmReleaseAuthBinding(
+                AuthType: "credentials",
+                Username: username,
+                Password: effectivePassword);
+            await _helmRepoStore.SaveReleaseAuthAsync(clusterId, namespaceName, releaseName, binding, ct);
+            // Re-read the persisted (encrypted) binding so the masked DTO reflects what is actually stored.
+            maskedAuth = HelmRepoStore.ToMaskedDto(
+                await _helmRepoStore.GetReleaseAuthAsync(clusterId, namespaceName, releaseName, ct) ?? binding);
+            message = string.IsNullOrWhiteSpace(request.RegistryPassword)
+                ? $"Updated saved registry credentials for user '{username}'."
+                : $"Saved registry credentials for user '{username}'.";
+        }
+
+        // Invalidate cached update state and immediately re-check updates with the new auth.
+        HelmChartUpdateInfoDto? updateInfo = null;
+        try
+        {
+            if (_helmUpdateService != null && !string.IsNullOrWhiteSpace(chartName))
+            {
+                _helmUpdateService.Invalidate(chartName, repoUrl);
+
+                if (release != null)
+                {
+                    var savedBinding = authType == "none"
+                        ? null
+                        : await _helmRepoStore.GetReleaseAuthAsync(clusterId, namespaceName, releaseName, ct);
+
+                    HelmRegistryAuthContext? authContext = null;
+                    if (savedBinding != null)
+                    {
+                        var secretCache = new Dictionary<(string Namespace, string SecretName), K8sSecretDetailDto?>();
+                        authContext = await ResolveReleaseAuthContextAsync(
+                            clusterId, namespaceName, chartName, repoUrl, savedBinding, secretCache, ct);
+                    }
+
+                    updateInfo = await _helmUpdateService.CheckChartUpdateAsync(
+                        chartName,
+                        release.ChartVersion,
+                        release.AppVersion,
+                        repoUrl,
+                        forceRefresh: true,
+                        authContext,
+                        ct);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Saved registry auth for '{Namespace}/{Release}', but failed to re-check updates",
+                namespaceName, releaseName);
+        }
+
+        return new SetHelmReleaseAuthResultDto(true, message, maskedAuth, updateInfo);
     }
 
     public IReadOnlyList<HelmCatalogItemDto> GetHelmCatalog()

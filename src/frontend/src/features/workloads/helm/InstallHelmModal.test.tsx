@@ -397,4 +397,241 @@ describe('InstallHelmModal', () => {
     // The delete-all action still armed --reset-values; the late response must not undo that.
     expect(screen.getByText(RESET_NOTICE_PATTERN)).toBeInTheDocument()
   })
+
+  // --- Registry auth persistence (initialAuth pre-selection, clear, 401 auto-expand) ---
+
+  const upgradeInitialData = {
+    releaseName: 'resilience-reset',
+    namespace: 'apps',
+    chartName: 'resilience-reset',
+  }
+
+  it('pre-selects a persisted Cluster Secret binding from initialAuth', () => {
+    renderModal({
+      initialData: upgradeInitialData,
+      initialAuth: { authType: 'secret', registrySecretName: 'ghcr-pull-secret' },
+    })
+
+    // Auth section auto-expanded with the saved secret pre-selected.
+    expect(screen.getByRole('radio', { name: /Cluster Secret/i })).toBeChecked()
+    expect(screen.getByRole('radio', { name: /None \(Public\)/i })).not.toBeChecked()
+    const secretInput = screen.getByPlaceholderText('Or type secret name') as HTMLInputElement
+    expect(secretInput.value).toBe('ghcr-pull-secret')
+    // Collapsed header indicator reflects the saved binding.
+    expect(screen.getByText('(Secret: ghcr-pull-secret)')).toBeInTheDocument()
+  })
+
+  it('pre-selects persisted credentials and shows the keep-saved-token helper', () => {
+    renderModal({
+      initialData: upgradeInitialData,
+      initialAuth: {
+        authType: 'credentials',
+        registryUsername: 'ckchessmaster',
+        hasRegistryCredentials: true,
+      },
+    })
+
+    expect(screen.getByRole('radio', { name: /Username & Token \/ Password/i })).toBeChecked()
+    const usernameInput = screen.getByPlaceholderText('e.g. ckchessmaster or GitHub username') as HTMLInputElement
+    expect(usernameInput.value).toBe('ckchessmaster')
+    expect(
+      screen.getByText(/Saved token is active — leave blank to keep the existing token/)
+    ).toBeInTheDocument()
+    expect(screen.getByText('(Saved credentials: ckchessmaster)')).toBeInTheDocument()
+  })
+
+  it('omits registryPassword when left blank with a saved token so the backend keeps it', async () => {
+    vi.mocked(helmApi.installOrUpgradeHelmRelease).mockResolvedValue({
+      success: true,
+      message: 'Upgraded',
+      releaseName: 'resilience-reset',
+      revision: 2,
+    })
+
+    renderModal({
+      initialData: upgradeInitialData,
+      initialAuth: {
+        authType: 'credentials',
+        registryUsername: 'ckchessmaster',
+        hasRegistryCredentials: true,
+      },
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /Save & Upgrade Release/i }))
+
+    await waitFor(() => {
+      expect(helmApi.installOrUpgradeHelmRelease).toHaveBeenCalled()
+    })
+    const [, payload] = vi.mocked(helmApi.installOrUpgradeHelmRelease).mock.calls[0]
+    expect(payload.registryUsername).toBe('ckchessmaster')
+    expect(payload.registryPassword).toBeUndefined()
+    expect(payload.clearRegistryAuth).toBeUndefined()
+  })
+
+  it('sends clearRegistryAuth when switching a previously authenticated release back to None (Public)', async () => {
+    vi.mocked(helmApi.installOrUpgradeHelmRelease).mockResolvedValue({
+      success: true,
+      message: 'Upgraded',
+      releaseName: 'resilience-reset',
+      revision: 2,
+    })
+
+    renderModal({
+      initialData: upgradeInitialData,
+      initialAuth: { authType: 'secret', registrySecretName: 'ghcr-pull-secret' },
+    })
+
+    fireEvent.click(screen.getByRole('radio', { name: /None \(Public\)/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Save & Upgrade Release/i }))
+
+    await waitFor(() => {
+      expect(helmApi.installOrUpgradeHelmRelease).toHaveBeenCalled()
+    })
+    const [, payload] = vi.mocked(helmApi.installOrUpgradeHelmRelease).mock.calls[0]
+    expect(payload.clearRegistryAuth).toBe(true)
+    expect(payload.registrySecretName).toBeUndefined()
+  })
+
+  it('does not send clearRegistryAuth for a release that never had auth saved', async () => {
+    vi.mocked(helmApi.installOrUpgradeHelmRelease).mockResolvedValue({
+      success: true,
+      message: 'Upgraded',
+      releaseName: 'resilience-reset',
+      revision: 2,
+    })
+
+    renderModal({
+      initialData: upgradeInitialData,
+      initialAuth: null,
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /Save & Upgrade Release/i }))
+
+    await waitFor(() => {
+      expect(helmApi.installOrUpgradeHelmRelease).toHaveBeenCalled()
+    })
+    const [, payload] = vi.mocked(helmApi.installOrUpgradeHelmRelease).mock.calls[0]
+    expect(payload.clearRegistryAuth).toBeUndefined()
+  })
+
+  it('blocks submit when Cluster Secret mode is selected without a secret name', async () => {
+    renderModal({
+      initialData: upgradeInitialData,
+      initialAuth: null,
+    })
+
+    // Expand auth and pick Cluster Secret without typing a name.
+    fireEvent.click(screen.getByRole('button', { name: /^Configure$/i }))
+    fireEvent.click(screen.getByRole('radio', { name: /Cluster Secret/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Save & Upgrade Release/i }))
+
+    await waitFor(() => {
+      expect(screen.getByText(/Select or type a Cluster Secret name/i)).toBeInTheDocument()
+    })
+    expect(helmApi.installOrUpgradeHelmRelease).not.toHaveBeenCalled()
+  })
+
+  it('auto-expands the auth section with a prompt when the registry returns 401, keeping the error banner', async () => {
+    vi.mocked(helmApi.installOrUpgradeHelmRelease).mockRejectedValue(
+      new Error(
+        'Helm operation failed (exit code 1): GET https://ghcr.io/v2/ckchessmaster/charts/resilience-reset/blobs/sha256: 401 unauthorized: authentication required'
+      )
+    )
+
+    renderModal({
+      initialData: upgradeInitialData,
+      initialAuth: null,
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /Save & Upgrade Release/i }))
+
+    await waitFor(() => {
+      expect(screen.getByText(/401 unauthorized: authentication required/)).toBeInTheDocument()
+    })
+    // Error banner stays visible AND the auth section auto-expands with guidance.
+    expect(screen.getByText('Helm Deployment Failed')).toBeInTheDocument()
+    expect(screen.getByText(/The registry rejected this release/)).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: /Cluster Secret/i })).toBeInTheDocument()
+  })
+
+  it('visibly surfaces 500 and network errors instead of swallowing them', async () => {
+    vi.mocked(helmApi.installOrUpgradeHelmRelease).mockRejectedValue(
+      new Error('Failed to fetch: server responded 500')
+    )
+
+    renderModal({
+      initialData: upgradeInitialData,
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /Save & Upgrade Release/i }))
+
+    await waitFor(() => {
+      expect(screen.getByText(/server responded 500/)).toBeInTheDocument()
+    })
+  })
+
+  it('does not reset edits, auth selection, or banners when initialData/availableNamespaces references change', async () => {
+    const queryClient = createQueryClient()
+    const modal = (
+      <QueryClientProvider client={queryClient}>
+        <InstallHelmModal
+          open={true}
+          onClose={vi.fn()}
+          clusterId="cluster-1"
+          availableNamespaces={['monitoring']}
+          initialData={{ ...upgradeInitialData }}
+        />
+      </QueryClientProvider>
+    )
+    const { rerender } = render(modal)
+
+    // User edits values and expands+selects auth while the modal is open.
+    fireEvent.change(getValuesTextarea(), { target: { value: 'replicaCount: 3' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Configure$/i }))
+    fireEvent.click(screen.getByRole('radio', { name: /Cluster Secret/i }))
+
+    // Background list refetch produces NEW object references for the same entity identity.
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <InstallHelmModal
+          open={true}
+          onClose={vi.fn()}
+          clusterId="cluster-1"
+          availableNamespaces={['monitoring', 'apps', 'kube-system']}
+          initialData={{ ...upgradeInitialData }}
+        />
+      </QueryClientProvider>
+    )
+
+    // Nothing may be wiped: values, auth mode, and the expanded section all persist.
+    expect(getValuesTextarea().value).toBe('replicaCount: 3')
+    expect(screen.getByRole('radio', { name: /Cluster Secret/i })).toBeChecked()
+  })
+
+  it('hydrates auth state from a late detail response when the user has not touched auth', async () => {
+    vi.mocked(helmApi.getHelmReleaseDetail).mockResolvedValue({
+      name: 'resilience-reset',
+      namespace: 'apps',
+      revision: 1,
+      updated: '2026-10-03T00:00:00Z',
+      status: 'deployed',
+      chart: 'resilience-reset-1.2.0',
+      chartName: 'resilience-reset',
+      chartVersion: '1.2.0',
+      appVersion: '1.2.0',
+      valuesYaml: null,
+      registryAuth: { authType: 'secret', registrySecretName: 'ghcr-pull-secret' },
+    })
+
+    renderModal({
+      initialData: upgradeInitialData,
+      initialAuth: null,
+    })
+
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: /Cluster Secret/i })).toBeChecked()
+    })
+    const secretInput = screen.getByPlaceholderText('Or type secret name') as HTMLInputElement
+    expect(secretInput.value).toBe('ghcr-pull-secret')
+  })
 })

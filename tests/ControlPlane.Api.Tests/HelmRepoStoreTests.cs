@@ -1,0 +1,250 @@
+using System.Text;
+using System.Text.Json;
+using ControlPlane.Api.Features.Adapters.Kubernetes.Helm;
+using ControlPlane.Api.Features.Security;
+using ControlPlane.Api.Storage;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace ControlPlane.Api.Tests;
+
+/// <summary>
+/// Persistence tests for the per-release Helm registry auth bindings stored under
+/// SystemSettings key 'Helm:ChartAuthBindings'. Runs against SQLite to prove the contract is
+/// provider-portable (dual-topology invariant) and to verify AES-256-GCM encryption at rest:
+/// the raw database JSON must never contain plaintext passwords.
+/// </summary>
+public class HelmRepoStoreTests : IDisposable
+{
+    private readonly string _dbFile;
+    private readonly DbContextOptions<ControlPlaneDbContext> _dbOptions;
+
+    public HelmRepoStoreTests()
+    {
+        _dbFile = Path.Combine(Path.GetTempPath(), $"cp-helm-repo-store-{Guid.NewGuid():N}.db");
+        _dbOptions = new DbContextOptionsBuilder<ControlPlaneDbContext>()
+            .UseSqlite($"Data Source={_dbFile}")
+            .Options;
+
+        using var db = new ControlPlaneDbContext(_dbOptions);
+        db.Database.EnsureCreated();
+    }
+
+    public void Dispose()
+    {
+        if (File.Exists(_dbFile))
+        {
+            try { File.Delete(_dbFile); } catch { }
+        }
+    }
+
+    private sealed class TestKeyProvider : ISecurityKeyProvider
+    {
+        private readonly byte[] _key;
+
+        public TestKeyProvider(string seed)
+        {
+            _key = Encoding.UTF8.GetBytes(seed.PadRight(32, '0')[..32]);
+        }
+
+        public byte[] GetMasterKey() => (byte[])_key.Clone();
+        public string KeySource => "Test";
+        public string? KeyFilePath => null;
+    }
+
+    private static IServiceScopeFactory CreateScopeFactory(DbContextOptions<ControlPlaneDbContext> options)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddScoped<ControlPlaneDbContext>(_ => new ControlPlaneDbContext(options));
+        var provider = services.BuildServiceProvider();
+        return provider.GetRequiredService<IServiceScopeFactory>();
+    }
+
+    private HelmRepoStore CreateStore(ISecretEncryptionService? encryption = null) =>
+        new(
+            CreateScopeFactory(_dbOptions),
+            NullLogger<HelmRepoStore>.Instance,
+            encryption ?? new SecretEncryptionService(new TestKeyProvider("helm-store-test-key-0123456789abc")));
+
+    private string ReadRawSettingJson(string key)
+    {
+        using var db = new ControlPlaneDbContext(_dbOptions);
+        var setting = db.SystemSettings.AsNoTracking().FirstOrDefault(s => s.Key == key);
+        return setting?.ValueJson ?? "";
+    }
+
+    [Fact]
+    public void Constants_AreBackwardCompatible()
+    {
+        Assert.Equal("Helm:ChartRepositories", HelmRepoStore.SettingsKey);
+        Assert.Equal("Helm:ChartAuthBindings", HelmRepoStore.AuthSettingsKey);
+    }
+
+    [Fact]
+    public async Task SaveReleaseAuthAsync_CredentialsBinding_EncryptsAtRest_AndHydratesAcrossStoreInstances()
+    {
+        const string plainToken = "ghp_SuperSecretToken123";
+
+        var storeA = CreateStore();
+        await storeA.SaveReleaseAuthAsync("cluster-1", "apps", "resilience-reset", new HelmReleaseAuthBinding(
+            AuthType: "credentials",
+            Username: "ckchessmaster",
+            Password: plainToken));
+
+        // Raw database JSON must contain the encrypted envelope and NEVER the plaintext token.
+        var rawJson = ReadRawSettingJson(HelmRepoStore.AuthSettingsKey);
+        Assert.NotEmpty(rawJson);
+        Assert.Contains("enc:v1:", rawJson);
+        Assert.DoesNotContain(plainToken, rawJson);
+        Assert.DoesNotContain("\"Password\"", rawJson.Replace("\"Password\":null", ""));
+
+        // A brand-new store instance (simulating an API restart) hydrates from SystemSettings.
+        var storeB = CreateStore();
+        var hydrated = await storeB.GetReleaseAuthAsync("cluster-1", "apps", "resilience-reset");
+
+        Assert.NotNull(hydrated);
+        Assert.Equal("credentials", hydrated!.AuthType);
+        Assert.Equal("ckchessmaster", hydrated.Username);
+        Assert.Null(hydrated.Password);
+        Assert.StartsWith("enc:v1:", hydrated.EncryptedPassword);
+
+        // Decryption round-trips through the same key.
+        Assert.Equal(plainToken, storeB.DecryptPassword(hydrated));
+    }
+
+    [Fact]
+    public async Task SaveReleaseAuthAsync_SecretBinding_StoresReferenceOnly_NoSecretMaterial()
+    {
+        var store = CreateStore();
+        await store.SaveReleaseAuthAsync("cluster-1", "apps", "resilience-reset", new HelmReleaseAuthBinding(
+            AuthType: "secret",
+            SecretName: "ghcr-pull-secret",
+            SecretNamespace: "apps"));
+
+        var rawJson = ReadRawSettingJson(HelmRepoStore.AuthSettingsKey);
+        Assert.Contains("ghcr-pull-secret", rawJson);
+
+        var hydrated = await store.GetReleaseAuthAsync("cluster-1", "apps", "resilience-reset");
+        Assert.NotNull(hydrated);
+        Assert.Equal("secret", hydrated!.AuthType);
+        Assert.Equal("ghcr-pull-secret", hydrated.SecretName);
+        Assert.Equal("apps", hydrated.SecretNamespace);
+        Assert.Null(hydrated.EncryptedPassword);
+        Assert.Null(store.DecryptPassword(hydrated));
+    }
+
+    [Fact]
+    public async Task AuthBindings_CoexistWithRepositoryMappings_AndRemovalIsIndependent()
+    {
+        var store = CreateStore();
+        await store.SaveReleaseRepoAsync("cluster-1", "apps", "resilience-reset", "oci://ghcr.io/ckchessmaster/charts/resilience-reset");
+        await store.SaveReleaseAuthAsync("cluster-1", "apps", "resilience-reset", new HelmReleaseAuthBinding(
+            AuthType: "secret",
+            SecretName: "ghcr-pull-secret"));
+
+        var repoMappings = await store.GetAllMappingsAsync();
+        var authBindings = await store.GetAllAuthBindingsAsync();
+        Assert.Single(repoMappings);
+        Assert.Single(authBindings);
+
+        // Removing auth must not touch the pinned repository URL.
+        await store.RemoveReleaseAuthAsync("cluster-1", "apps", "resilience-reset");
+        Assert.Empty(await store.GetAllAuthBindingsAsync());
+        Assert.Single(await store.GetAllMappingsAsync());
+        Assert.Equal("oci://ghcr.io/ckchessmaster/charts/resilience-reset",
+            await store.GetReleaseRepoAsync("cluster-1", "apps", "resilience-reset"));
+    }
+
+    [Fact]
+    public async Task DecryptPassword_WhenKeyChanged_ReturnsNullInsteadOfThrowing()
+    {
+        var storeA = CreateStore(new SecretEncryptionService(new TestKeyProvider("original-key-0000000000000000")));
+        await storeA.SaveReleaseAuthAsync("cluster-1", "apps", "rel-a", new HelmReleaseAuthBinding(
+            AuthType: "credentials",
+            Username: "user",
+            Password: "token-value"));
+
+        // Simulate a rotated/changed master key: decryption must fail closed (null), not crash.
+        var storeB = CreateStore(new SecretEncryptionService(new TestKeyProvider("rotated-key--000000000000000")));
+        var binding = await storeB.GetReleaseAuthAsync("cluster-1", "apps", "rel-a");
+        Assert.NotNull(binding);
+        Assert.Null(storeB.DecryptPassword(binding));
+    }
+
+    [Fact]
+    public async Task SaveReleaseAuthAsync_WithoutEncryptionService_FailsClosedForCredentials()
+    {
+        // Construct directly with a null encryption service (CreateStore's ?? fallback would mask it).
+        var storeNoCrypto = new HelmRepoStore(
+            CreateScopeFactory(_dbOptions),
+            NullLogger<HelmRepoStore>.Instance,
+            encryptionService: null);
+        await storeNoCrypto.SaveReleaseAuthAsync("cluster-1", "apps", "rel-b", new HelmReleaseAuthBinding(
+            AuthType: "credentials",
+            Username: "user",
+            Password: "must-not-be-stored-plaintext"));
+
+        // Credentials binding is refused (fail closed) ...
+        Assert.Null(await storeNoCrypto.GetReleaseAuthAsync("cluster-1", "apps", "rel-b"));
+        Assert.DoesNotContain("must-not-be-stored-plaintext", ReadRawSettingJson(HelmRepoStore.AuthSettingsKey));
+
+        // ... while a secret reference binding (no secret material) still persists.
+        await storeNoCrypto.SaveReleaseAuthAsync("cluster-1", "apps", "rel-c", new HelmReleaseAuthBinding(
+            AuthType: "secret",
+            SecretName: "some-secret"));
+        Assert.NotNull(await storeNoCrypto.GetReleaseAuthAsync("cluster-1", "apps", "rel-c"));
+    }
+
+    [Fact]
+    public async Task ToMaskedDto_NeverExposesSecrets()
+    {
+        var store = CreateStore();
+        await store.SaveReleaseAuthAsync("cluster-1", "apps", "rel-cred", new HelmReleaseAuthBinding(
+            AuthType: "credentials",
+            Username: "ckchessmaster",
+            Password: "top-secret-token"));
+        await store.SaveReleaseAuthAsync("cluster-1", "apps", "rel-secret", new HelmReleaseAuthBinding(
+            AuthType: "secret",
+            SecretName: "ghcr-pull-secret"));
+
+        var credBinding = await store.GetReleaseAuthAsync("cluster-1", "apps", "rel-cred");
+        var secretBinding = await store.GetReleaseAuthAsync("cluster-1", "apps", "rel-secret");
+
+        var credDto = HelmRepoStore.ToMaskedDto(credBinding);
+        Assert.NotNull(credDto);
+        Assert.Equal("credentials", credDto!.AuthType);
+        Assert.Equal("ckchessmaster", credDto.RegistryUsername);
+        Assert.True(credDto.HasRegistryCredentials);
+        Assert.Null(credDto.RegistrySecretName);
+
+        var credJson = JsonSerializer.Serialize(credDto);
+        Assert.DoesNotContain("top-secret-token", credJson);
+        Assert.DoesNotContain("enc:v1:", credJson);
+
+        var secretDto = HelmRepoStore.ToMaskedDto(secretBinding);
+        Assert.NotNull(secretDto);
+        Assert.Equal("secret", secretDto!.AuthType);
+        Assert.Equal("ghcr-pull-secret", secretDto.RegistrySecretName);
+        Assert.False(secretDto.HasRegistryCredentials);
+
+        Assert.Null(HelmRepoStore.ToMaskedDto(null));
+    }
+
+    [Fact]
+    public async Task ToMaskedDto_FreshPlaintextBinding_ReportsHasCredentials()
+    {
+        // A just-constructed binding (before the store encrypts it) still reports the bool flag.
+        var dto = HelmRepoStore.ToMaskedDto(new HelmReleaseAuthBinding(
+            AuthType: "credentials",
+            Username: "user",
+            Password: "plaintext"));
+        Assert.NotNull(dto);
+        Assert.True(dto!.HasRegistryCredentials);
+
+        var noneDto = HelmRepoStore.ToMaskedDto(new HelmReleaseAuthBinding(AuthType: "none"));
+        Assert.Null(noneDto);
+    }
+}

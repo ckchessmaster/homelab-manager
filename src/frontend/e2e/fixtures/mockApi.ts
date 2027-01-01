@@ -1050,6 +1050,42 @@ export async function setupMockApi(page: Page, options?: {
     }
   )
 
+  // Per-release registry authentication (Cluster Secret / encrypted credentials).
+  // Registered after the generic helm/releases route so the specific path wins.
+  await page.route(
+    /^https?:\/\/[^/]+\/api\/v1\/kubernetes\/[^/]+\/helm\/releases\/[^/]+\/[^/]+\/auth/,
+    async (route) => {
+      if (route.request().method() === 'PUT') {
+        const body = route.request().postDataJSON() as {
+          authType?: string | null
+          registrySecretName?: string | null
+          registryUsername?: string | null
+        } | null
+        const authType = body?.authType?.trim() || 'none'
+
+        let registryAuth: unknown = null
+        let message = "Registry authentication cleared."
+        if (authType === 'secret') {
+          const secretName = body?.registrySecretName?.trim() || 'unknown'
+          registryAuth = { authType: 'secret', registrySecretName: secretName }
+          message = `Saved Cluster Secret '${secretName}'.`
+        } else if (authType === 'credentials') {
+          const username = body?.registryUsername?.trim() || 'user'
+          registryAuth = { authType: 'credentials', registryUsername: username, hasRegistryCredentials: true }
+          message = `Saved registry credentials for user '${username}'.`
+        }
+
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ success: true, message, registryAuth, updateInfo: null }),
+        })
+        return
+      }
+      await route.fallback()
+    }
+  )
+
   await page.route(/^https?:\/\/[^/]+\/api\/v1\/kubernetes\/[^/]+\/helm\/updates/, async (route) => {
     await route.fulfill({
       status: 200,
