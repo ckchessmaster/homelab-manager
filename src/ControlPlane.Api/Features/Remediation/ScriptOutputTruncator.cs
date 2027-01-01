@@ -74,8 +74,14 @@ public static class ScriptOutputTruncator
     /// True when the byte at <paramref name="index"/> is a UTF-8 continuation
     /// byte (0b10xxxxxx), i.e. the codepoint containing it started earlier.
     /// </summary>
+    /// <remarks>
+    /// Position-independent like <c>BoundedOutputAccumulator.IsContinuation</c>:
+    /// current call sites never probe index 0, but the predicate must not carry
+    /// a positional guard (that made the accumulator's tail trim dead code at
+    /// index 0 — the round-2 review blocker).
+    /// </remarks>
     private static bool IsUtf8Continuation(byte[] data, int index) =>
-        index > 0 && index < data.Length && (data[index] & 0xC0) == 0x80;
+        index >= 0 && index < data.Length && (data[index] & 0xC0) == 0x80;
 
     /// <summary>
     /// Returns the length of <paramref name="data"/> truncated so it ends on a
@@ -277,7 +283,15 @@ public sealed class BoundedOutputAccumulator
         }
     }
 
+    /// <summary>
+    /// True when the byte at <paramref name="index"/> is a UTF-8 continuation
+    /// byte (0b10xxxxxx). POSITION-INDEPENDENT by contract: the accumulator's
+    /// tail scan starts at index 0, and an `index > 0` guard there would make
+    /// the boundary trim dead code at the window start (split runes would then
+    /// decode as U+FFFD) — the exact twin of the head-boundary bug fixed in
+    /// round 1. Never re-introduce a positional guard in this predicate.
+    /// </summary>
     private static bool IsContinuation(byte[] data, int index) =>
-        index > 0 && index < data.Length && (data[index] & 0xC0) == 0x80;
+        index >= 0 && index < data.Length && (data[index] & 0xC0) == 0x80;
 
 }

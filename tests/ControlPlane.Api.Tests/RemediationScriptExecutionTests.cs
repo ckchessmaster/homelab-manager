@@ -816,6 +816,34 @@ public class RemediationScriptExecutionTests
     }
 
     [Fact]
+    public void Accumulator_TrimsIncompleteLeadingRuneAtTailBoundary()
+    {
+        // Review blocker (round-2 twin of the head-boundary bug): the tail
+        // window can START mid-codepoint — the rune's lead bytes were pushed
+        // out of the rolling tail queue. The pre-fix IsContinuation predicate
+        // carried an `index > 0` guard, so the forward trim never checked
+        // index 0 and the split rune decoded as U+FFFD at the tail start.
+        var acc = new BoundedOutputAccumulator(headBytes: 4, tailBytes: 4);
+        acc.Append(Encoding.UTF8.GetBytes("abcd"));         // fills the head exactly
+        acc.Append(new byte[] { 0xE2, 0x9C });              // lead + 1st continuation of U+2713 (✓)
+        acc.Append(new byte[] { 0x93, 0x41, 0x42, 0x43 });  // ✓'s last byte + "ABC" -> tail window = [93 41 42 43]
+
+        var result = acc.BuildPreview();
+
+        Assert.True(result.Truncated);
+        Assert.Equal(10, result.TotalBytes);
+
+        // No replacement characters: the tail trimmed FORWARD past the split
+        // rune's leading continuation byte (tail now starts at 'A').
+        Assert.DoesNotContain("\uFFFD", result.Preview!);
+        Assert.StartsWith("abcd", result.Preview!);
+        Assert.EndsWith("ABC", result.Preview!);
+
+        // omitted = 10 total - 4 head - 3 tail = 3 (E2 9C 93 region).
+        Assert.Contains("truncated 3 bytes", result.Preview!, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Accumulator_ProducesFullTextWhenWithinBudget_AndHeadTailWhenExceeded()
     {
         var acc = new BoundedOutputAccumulator(headBytes: 64, tailBytes: 64);
