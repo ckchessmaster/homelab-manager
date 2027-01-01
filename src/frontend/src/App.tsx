@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { Layout } from './components/layout/Layout'
 import type { NavTab } from './components/layout/AppSidebar'
 import { HostTable } from './features/hosts/HostTable'
@@ -8,6 +9,8 @@ import { hasActiveJob } from './features/orchestration/useJobs'
 import { usePendingApprovals } from './features/orchestration/usePendingApprovals'
 import { ApprovalToastNotification } from './features/orchestration/ApprovalToastNotification'
 import type { JobSummary } from './api/jobs'
+import { fetchPendingRemediationApprovalCount } from './api/remediations'
+import type { SecurityTab } from './features/security/SecurityAuditView'
 import {
   Server,
   ShieldCheck,
@@ -77,10 +80,20 @@ const VALID_SETTINGS_TABS: readonly SettingsSubTab[] = [
   'notifications',
 ]
 
+const VALID_SECURITY_TABS: readonly SecurityTab[] = [
+  'findings',
+  'rules',
+  'sboms',
+  'remediations',
+  'identity',
+]
+
 function parseDeepLink(searchOrUrl: string): {
   tab?: NavTab
   approvalsOpen?: boolean
   settingsTab?: SettingsSubTab
+  securityTab?: SecurityTab
+  remediationRunId?: string
 } {
   try {
     const parsed = searchOrUrl.startsWith('http') || searchOrUrl.startsWith('/')
@@ -89,7 +102,9 @@ function parseDeepLink(searchOrUrl: string): {
     const params = parsed.searchParams
     const rawTab = params.get('tab') as NavTab | null
     const rawSettingsTab = params.get('settingsTab') as SettingsSubTab | null
+    const rawSecurityTab = params.get('securityTab') as SecurityTab | null
     const approvalsOpen = params.get('approvals') === 'open'
+    const runId = params.get('runId')
     return {
       tab: rawTab && VALID_NAV_TABS.includes(rawTab) ? rawTab : undefined,
       approvalsOpen: approvalsOpen || undefined,
@@ -97,6 +112,11 @@ function parseDeepLink(searchOrUrl: string): {
         rawSettingsTab && VALID_SETTINGS_TABS.includes(rawSettingsTab)
           ? rawSettingsTab
           : undefined,
+      securityTab:
+        rawSecurityTab && VALID_SECURITY_TABS.includes(rawSecurityTab)
+          ? rawSecurityTab
+          : undefined,
+      remediationRunId: runId && runId.trim() ? runId.trim() : undefined,
     }
   } catch {
     return {}
@@ -110,6 +130,12 @@ function AuthenticatedApp() {
   const [activeTab, setActiveTab] = useState<NavTab>(initialLink.tab ?? 'hosts')
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab | undefined>(
     initialLink.settingsTab
+  )
+  const [securitySubTab, setSecuritySubTab] = useState<SecurityTab | undefined>(
+    initialLink.securityTab
+  )
+  const [remediationDeepLinkRunId, setRemediationDeepLinkRunId] = useState<string | undefined>(
+    initialLink.remediationRunId
   )
   const [addHostOpen, setAddHostOpen] = useState(false)
   const [quickApprovalOpen, setQuickApprovalOpen] = useState(
@@ -125,11 +151,15 @@ function AuthenticatedApp() {
       params.has('tab') ||
       params.has('approvals') ||
       params.has('settingsTab') ||
+      params.has('securityTab') ||
+      params.has('runId') ||
       params.has('source')
     ) {
       params.delete('tab')
       params.delete('approvals')
       params.delete('settingsTab')
+      params.delete('securityTab')
+      params.delete('runId')
       params.delete('source')
       const remaining = params.toString()
       const nextUrl = remaining
@@ -148,6 +178,12 @@ function AuthenticatedApp() {
       if (target.settingsTab) {
         setSettingsSubTab(target.settingsTab)
       }
+      if (target.securityTab) {
+        setSecuritySubTab(target.securityTab)
+      }
+      if (target.remediationRunId) {
+        setRemediationDeepLinkRunId(target.remediationRunId)
+      }
       if (target.approvalsOpen) {
         setQuickApprovalOpen(true)
       }
@@ -157,6 +193,16 @@ function AuthenticatedApp() {
   const { data: allHosts } = useHosts()
   const { pendingApprovals, pendingCount } = usePendingApprovals({
     refetchInterval: (jobs) => (activeTab === 'workflows' || hasActiveJob(jobs) ? 3000 : 15000),
+  })
+
+  // Pending remediation script runs awaiting human approval (Security sidebar badge).
+  // Viewer+ endpoints; failures are silent (the badge simply stays hidden).
+  const { data: remediationApprovalCount = 0 } = useQuery({
+    queryKey: ['security', 'remediations', 'pending-count'],
+    queryFn: ({ signal }) => fetchPendingRemediationApprovalCount(signal),
+    refetchInterval: 30_000,
+    retry: false,
+    staleTime: 15_000,
   })
   const totalHosts = allHosts?.length ?? 0
   const rebootPendingCount = allHosts?.filter((h) => h.agent?.pendingReboot).length ?? 0
@@ -169,6 +215,7 @@ function AuthenticatedApp() {
         totalHosts={totalHosts}
         rebootPendingCount={rebootPendingCount}
         pendingApprovalCount={pendingCount}
+        remediationApprovalCount={remediationApprovalCount}
         onOpenApprovals={() => setQuickApprovalOpen(true)}
       >
       {activeTab === 'hosts' && (
@@ -261,7 +308,12 @@ function AuthenticatedApp() {
       {activeTab === 'security' && (
         <ErrorBoundary fallbackTitle="Security Audit Encountered an Error">
           <Suspense fallback={<RouteLoadingFallback />}>
-            <SecurityAuditView onNavigateToTab={setActiveTab} />
+            <SecurityAuditView
+              onNavigateToTab={setActiveTab}
+              initialSecurityTab={securitySubTab}
+              initialRemediationRunId={remediationDeepLinkRunId}
+              onInitialRemediationRunHandled={() => setRemediationDeepLinkRunId(undefined)}
+            />
           </Suspense>
         </ErrorBoundary>
       )}

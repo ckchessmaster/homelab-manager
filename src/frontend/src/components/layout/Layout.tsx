@@ -17,6 +17,7 @@ interface LayoutProps {
   totalHosts?: number
   rebootPendingCount?: number
   pendingApprovalCount?: number
+  remediationApprovalCount?: number
   onOpenApprovals?: () => void
   children: React.ReactNode
 }
@@ -27,6 +28,7 @@ export function Layout({
   totalHosts = 0,
   rebootPendingCount = 0,
   pendingApprovalCount = 0,
+  remediationApprovalCount = 0,
   onOpenApprovals,
   children,
 }: LayoutProps) {
@@ -49,6 +51,7 @@ export function Layout({
         totalHosts={totalHosts}
         rebootPendingCount={rebootPendingCount}
         pendingApprovalCount={pendingApprovalCount}
+        remediationApprovalCount={remediationApprovalCount}
       />
 
       {/* Main Content Area */}

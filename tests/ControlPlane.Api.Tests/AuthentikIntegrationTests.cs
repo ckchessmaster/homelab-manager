@@ -242,7 +242,8 @@ public class AuthentikIntegrationTests
     private sealed class StubSecurityAuditService : ISecurityAuditService
     {
         public Task<SecuritySummaryDto> GetSummaryAsync(CancellationToken ct = default) => throw new NotImplementedException();
-        public Task<PagedSecurityFindingsDto> QueryFindingsAsync(string? assetType = null, string? severity = null, string? status = null, string? search = null, bool? fixAvailable = null, string? findingType = null, bool? isKev = null, bool? isInternetFacing = null, bool includeSuppressed = false, int page = 1, int pageSize = 50, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<PagedSecurityFindingsDto> QueryFindingsAsync(string? assetType = null, string? severity = null, string? status = null, string? search = null, bool? fixAvailable = null, string? findingType = null, bool? isKev = null, bool? isInternetFacing = null, bool includeSuppressed = false, int page = 1, int pageSize = 50, string? cveId = null, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<CveAffectedHostsDto> GetCveAffectedHostsAsync(string cveId, string? osType = null, string status = "Open", CancellationToken ct = default) => throw new NotImplementedException();
         public Task<List<SecurityAssetSummaryDto>> GetAssetSummariesAsync(string? assetType = null, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<List<SecurityScanRunDto>> GetRecentScansAsync(int take = 10, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<StartSecurityScanResponse?> StartScanAsync(string? scope = null, string triggeredBy = "Manual", CancellationToken ct = default) => Task.FromResult<StartSecurityScanResponse?>(null);

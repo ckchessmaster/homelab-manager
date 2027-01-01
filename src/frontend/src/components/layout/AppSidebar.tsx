@@ -19,6 +19,8 @@ interface AppSidebarProps {
   totalHosts?: number
   rebootPendingCount?: number
   pendingApprovalCount?: number
+  /** Pending remediation script runs awaiting human approval (Security badge). */
+  remediationApprovalCount?: number
 }
 
 export function AppSidebar({
@@ -27,6 +29,7 @@ export function AppSidebar({
   totalHosts = 0,
   rebootPendingCount = 0,
   pendingApprovalCount = 0,
+  remediationApprovalCount = 0,
 }: AppSidebarProps) {
   const appVersion = useAppVersion()
 
@@ -79,6 +82,9 @@ export function AppSidebar({
       id: 'security',
       label: 'Security Audit',
       icon: ShieldCheck,
+      badge: remediationApprovalCount > 0 ? `${remediationApprovalCount} awaiting` : undefined,
+      badgeVariant: remediationApprovalCount > 0 ? 'warning' : 'default',
+      badgeDot: remediationApprovalCount > 0,
     },
     {
       id: 'settings',

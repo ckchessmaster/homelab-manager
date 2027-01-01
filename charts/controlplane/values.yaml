@@ -305,6 +305,33 @@ securityAudit:
   # incremental progress instead of waiting for the reaper.
   staleRunTimeoutMinutes: 30
 
+remediationLogs:
+  # Full stdout/stderr log archiving for multi-host remediation script runs.
+  # The bounded 64 KiB head/tail preview always lives in PostgreSQL; this
+  # backend stores the gzipped FULL logs uploaded by agents after each run.
+  # provider: "Auto" (S3 when endpoint+credentials are set, else Local),
+  # "S3" (SeaweedFS S3-compatible gateway), or "Local" (disk PVC fallback).
+  provider: "Auto"
+  s3:
+    # SeaweedFS S3 gateway endpoint (e.g. https://seaweedfs.example.com:8333).
+    endpoint: ""
+    bucket: "controlplane-remediation-logs"
+    region: "us-east-1"
+    # Path-style addressing (SeaweedFS default).
+    usePathStyle: true
+    # Credentials: prefer existingSecret (keys accessKey/secretKey) or inject
+    # via environment; chart-managed values below are a convenience for labs.
+    accessKey: ""
+    secretKey: ""
+    existingSecret: ""
+  local:
+    # Disk fallback (also used when provider resolves to Local). Mount an RWX
+    # claim when running multiple API replicas.
+    enabled: true
+    existingClaim: ""
+    mountPath: /app/script-logs
+    sizeLimit: 2Gi
+
 mcp:
   # Model Context Protocol (MCP) Streamable HTTP Server for AI pair programmers
   # Disabled by default for production security
@@ -316,6 +343,10 @@ mcp:
   # rotate_host_auth_token (Admin) MCP tools. rotate never returns raw tokens.
   allowSbomWrites: false
   allowHostAuthWrites: false
+  # Multi-host remediation v1: stage_script_run / cancel_script_run /
+  # retry_failed_script_hosts MCP tools (Operator). Default-deny; staged runs
+  # still require human approval (SHA-256 verified; Admin when elevated).
+  allowRemediationScriptWrites: false
   # Optional explicit allowlist / denylist of MCP tool names
   allowedTools: []
   deniedTools: []
@@ -343,9 +374,11 @@ ingress:
     nginx.ingress.kubernetes.io/proxy-read-timeout: "86400"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "86400"
     # Allow gzipped SBOM uploads up to 32 MiB (headroom above
-    # SecurityAuditOptions.MaxSbomUploadBytes = 25 MiB). Without this, ingress-nginx
-    # applies its 1m default and rejects larger SBOM uploads with HTTP 413.
-    nginx.ingress.kubernetes.io/proxy-body-size: "32m"
+    # SecurityAuditOptions.MaxSbomUploadBytes = 25 MiB) AND remediation full-log
+    # uploads (two streams x RemediationOptions.MaxLogUploadBytes = 50 MiB each
+    # + multipart overhead). Without this, ingress-nginx applies its 1m default
+    # and rejects larger uploads with HTTP 413.
+    nginx.ingress.kubernetes.io/proxy-body-size: "128m"
   hosts:
     - host: controlplane.homelab.local
       paths:

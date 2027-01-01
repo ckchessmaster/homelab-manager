@@ -30,6 +30,14 @@ public class McpAuthorizationOptions
     public bool AllowHostAuthWrites { get; set; } = false;
 
     /// <summary>
+    /// Controls whether gated-write remediation script MCP tools (stage_script_run,
+    /// cancel_script_run, retry_failed_script_hosts) may mutate remediation runs.
+    /// Defaults to false (default-deny). Staged runs still require human approval
+    /// (PendingApproval + SHA-256 verification) before any execution.
+    /// </summary>
+    public bool AllowRemediationScriptWrites { get; set; } = false;
+
+    /// <summary>
     /// Optional explicit allowlist of MCP tool names. When null or empty, all tools
     /// allowed by role and write flags are permitted.
     /// </summary>

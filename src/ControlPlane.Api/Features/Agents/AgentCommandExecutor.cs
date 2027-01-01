@@ -254,6 +254,152 @@ public class AgentCommandExecutor : IAgentCommandExecutor, IDisposable
         return await SendDetachedRpcAsync(hostId, jobId, requestId, envelope, timeout, cancellationToken);
     }
 
+    public async Task<AgentDetachedCommandResponse> StartDetachedScriptAsync(
+        Guid hostId,
+        Guid jobId,
+        Guid runHostId,
+        string scriptContent,
+        string scriptSha256,
+        string osType,
+        string shell,
+        int timeoutSeconds,
+        CancellationToken cancellationToken = default)
+    {
+        var requestId = Guid.NewGuid().ToString("N");
+        var session = _connectionManager.GetSession(hostId);
+        if (session != null && session.IsSimulated)
+        {
+            // Simulated hosts (dev/demo) converge immediately with deterministic
+            // output so remediation flows stay end-to-end exercisable.
+            _simulatedDetachedOutputs.TryAdd(jobId, new List<string>
+            {
+                $"[INFO] Simulated remediation script execution finished ({osType}/{shell}, sha256={scriptSha256[..8]}…).",
+                "[SUCCESS] Remediation script exited with code 0.",
+            });
+            return new AgentDetachedCommandResponse
+            {
+                Type = "DETACHED_COMMAND_RESPONSE",
+                NodeId = session.NodeId,
+                RequestId = requestId,
+                JobId = jobId,
+                Accepted = true,
+                State = "completed",
+                ExitCode = 0,
+                NextStdoutOffset = 0,
+            };
+        }
+
+        if (!_connectionManager.IsOnline(hostId))
+        {
+            return new AgentDetachedCommandResponse
+            {
+                RequestId = requestId,
+                JobId = jobId,
+                Accepted = false,
+                Error = "Target host agent is offline.",
+            };
+        }
+
+        var envelope = new AgentCommandEnvelope
+        {
+            Type = "START_DETACHED_COMMAND",
+            JobId = jobId,
+            RequestId = requestId,
+            ScriptContent = scriptContent,
+            ScriptSha256 = scriptSha256,
+            OsType = osType,
+            Shell = shell,
+            TimeoutSeconds = timeoutSeconds,
+            SeparateStreams = true,
+            CleanupScriptOnExit = true,
+            RunHostId = runHostId.ToString("D"),
+            HostId = hostId.ToString("D"),
+        };
+
+        return await SendDetachedRpcAsync(hostId, jobId, requestId, envelope, timeout: null, cancellationToken);
+    }
+
+    public async Task<AgentDetachedCommandResponse> PollDetachedScriptAsync(
+        Guid hostId,
+        Guid jobId,
+        long stdoutOffset,
+        long stderrOffset,
+        int maxBytes = 4096,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        var requestId = Guid.NewGuid().ToString("N");
+        var session = _connectionManager.GetSession(hostId);
+        if (session != null && session.IsSimulated)
+        {
+            var lines = _simulatedDetachedOutputs.TryGetValue(jobId, out var stored)
+                ? stored
+                : new List<string> { "[SUCCESS] Simulated detached execution finished." };
+
+            return new AgentDetachedCommandResponse
+            {
+                Type = "DETACHED_COMMAND_RESPONSE",
+                NodeId = session.NodeId,
+                RequestId = requestId,
+                JobId = jobId,
+                Accepted = true,
+                State = "completed",
+                ExitCode = 0,
+                StdoutLines = stdoutOffset == 0 ? new List<string>(lines) : new List<string>(),
+                NextStdoutOffset = Math.Max(stdoutOffset, lines.Sum(l => (long)Encoding.UTF8.GetByteCount(l) + 1)),
+            };
+        }
+
+        if (!_connectionManager.IsOnline(hostId))
+        {
+            return new AgentDetachedCommandResponse
+            {
+                RequestId = requestId,
+                JobId = jobId,
+                Accepted = false,
+                Error = "Target host agent is offline.",
+            };
+        }
+
+        var effectiveMaxBytes = maxBytes > 0 ? maxBytes : 4096;
+        var envelope = new AgentCommandEnvelope
+        {
+            Type = "POLL_DETACHED_COMMAND",
+            JobId = jobId,
+            RequestId = requestId,
+            StdoutOffset = Math.Max(0, stdoutOffset),
+            StderrOffset = Math.Max(0, stderrOffset),
+            MaxBytes = effectiveMaxBytes,
+        };
+
+        return await SendDetachedRpcAsync(hostId, jobId, requestId, envelope, timeout, cancellationToken);
+    }
+
+    public async Task<bool> CancelCommandAsync(
+        Guid hostId,
+        Guid jobId,
+        string command,
+        CancellationToken cancellationToken = default)
+    {
+        // Routed through AgentConnectionManager, which forwards to the pod
+        // holding the WebSocket via the agent message bus (multi-replica safe).
+        var sent = await _connectionManager.SendCommandAsync(hostId, new AgentCommandEnvelope
+        {
+            Type = "CANCEL_COMMAND",
+            JobId = jobId,
+            Command = command,
+        }, cancellationToken);
+
+        if (!sent)
+        {
+            _logger.LogWarning(
+                "CANCEL_COMMAND for job {JobId} (command '{Command}') was not delivered to host {HostId} (agent offline on all pods).",
+                jobId, command, hostId);
+        }
+
+        return sent;
+    }
+
     public void NotifyDetachedResponse(Guid hostId, AgentDetachedCommandResponse response)
     {
         if (string.IsNullOrWhiteSpace(response.RequestId))

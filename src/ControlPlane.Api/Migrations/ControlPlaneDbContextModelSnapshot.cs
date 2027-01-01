@@ -1041,6 +1041,311 @@ namespace ControlPlane.Api.Migrations
                     b.ToTable("push_subscriptions", "controlplane");
                 });
 
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.ScriptRun", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<DateTimeOffset?>("ApprovedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("approved_at");
+
+                    b.Property<string>("ApprovedBy")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("approved_by");
+
+                    b.Property<bool>("CanaryFirst")
+                        .HasColumnType("boolean")
+                        .HasColumnName("canary_first");
+
+                    b.Property<Guid?>("CanaryHostId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("canary_host_id");
+
+                    b.Property<string>("CancelReason")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)")
+                        .HasColumnName("cancel_reason");
+
+                    b.Property<DateTimeOffset?>("CancelledAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("cancelled_at");
+
+                    b.Property<string>("CancelledBy")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("cancelled_by");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("completed_at");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("CreatedBy")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("created_by");
+
+                    b.Property<string>("Description")
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)")
+                        .HasColumnName("description");
+
+                    b.Property<string>("LinkedCveIdsJson")
+                        .HasColumnType("text")
+                        .HasColumnName("linked_cve_ids_json");
+
+                    b.Property<string>("LinkedFindingIdsJson")
+                        .HasColumnType("text")
+                        .HasColumnName("linked_finding_ids_json");
+
+                    b.Property<int>("MaxConcurrency")
+                        .HasColumnType("integer")
+                        .HasColumnName("max_concurrency");
+
+                    b.Property<string>("OsType")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("os_type");
+
+                    b.Property<Guid?>("ParentRunId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("parent_run_id");
+
+                    b.Property<bool>("RunElevated")
+                        .HasColumnType("boolean")
+                        .HasColumnName("run_elevated");
+
+                    b.Property<string>("ScriptBody")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("script_body");
+
+                    b.Property<string>("ScriptSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("script_sha256");
+
+                    b.Property<string>("Shell")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("shell");
+
+                    b.Property<DateTimeOffset?>("StartedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("started_at");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("status");
+
+                    b.Property<int>("StopOnFailureThreshold")
+                        .HasColumnType("integer")
+                        .HasColumnName("stop_on_failure_threshold");
+
+                    b.Property<int>("TimeoutSeconds")
+                        .HasColumnType("integer")
+                        .HasColumnName("timeout_seconds");
+
+                    b.Property<string>("Title")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("title");
+
+                    b.Property<bool>("TriggerPostScan")
+                        .HasColumnType("boolean")
+                        .HasColumnName("trigger_post_scan");
+
+                    b.HasKey("Id")
+                        .HasName("pk_script_runs");
+
+                    b.HasIndex("ParentRunId")
+                        .HasDatabaseName("ix_script_runs_parent_run_id");
+
+                    b.HasIndex("ScriptSha256")
+                        .HasDatabaseName("ix_script_runs_script_sha256");
+
+                    b.HasIndex("Status", "CreatedAt")
+                        .HasDatabaseName("ix_script_runs_status_created_at");
+
+                    b.ToTable("script_runs", "controlplane");
+                });
+
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.ScriptRunHost", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<Guid>("AgentJobId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("agent_job_id");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("completed_at");
+
+                    b.Property<long?>("DurationMs")
+                        .HasColumnType("bigint")
+                        .HasColumnName("duration_ms");
+
+                    b.Property<string>("ErrorMessage")
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)")
+                        .HasColumnName("error_message");
+
+                    b.Property<int>("ExecutionOrder")
+                        .HasColumnType("integer")
+                        .HasColumnName("execution_order");
+
+                    b.Property<int?>("ExitCode")
+                        .HasColumnType("integer")
+                        .HasColumnName("exit_code");
+
+                    b.Property<Guid>("HostId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("host_id");
+
+                    b.Property<string>("HostnameSnapshot")
+                        .IsRequired()
+                        .HasMaxLength(255)
+                        .HasColumnType("character varying(255)")
+                        .HasColumnName("hostname_snapshot");
+
+                    b.Property<bool>("IsCanary")
+                        .HasColumnType("boolean")
+                        .HasColumnName("is_canary");
+
+                    b.Property<DateTimeOffset?>("LastHeartbeatAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_heartbeat_at");
+
+                    b.Property<string>("LogArchiveError")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)")
+                        .HasColumnName("log_archive_error");
+
+                    b.Property<string>("LogArchiveProvider")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("log_archive_provider");
+
+                    b.Property<string>("LogArchiveStatus")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("log_archive_status");
+
+                    b.Property<string>("OsTypeSnapshot")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("os_type_snapshot");
+
+                    b.Property<Guid?>("PostScanRunId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("post_scan_run_id");
+
+                    b.Property<bool>("PostScanTriggered")
+                        .HasColumnType("boolean")
+                        .HasColumnName("post_scan_triggered");
+
+                    b.Property<Guid>("ScriptRunId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("script_run_id");
+
+                    b.Property<DateTimeOffset?>("StartedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("started_at");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("status");
+
+                    b.Property<string>("Stderr")
+                        .HasColumnType("text")
+                        .HasColumnName("stderr");
+
+                    b.Property<long>("StderrArchiveBytes")
+                        .HasColumnType("bigint")
+                        .HasColumnName("stderr_archive_bytes");
+
+                    b.Property<string>("StderrArchiveKey")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)")
+                        .HasColumnName("stderr_archive_key");
+
+                    b.Property<string>("StderrArchiveSha256")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("stderr_archive_sha256");
+
+                    b.Property<long>("StderrTotalBytes")
+                        .HasColumnType("bigint")
+                        .HasColumnName("stderr_total_bytes");
+
+                    b.Property<bool>("StderrTruncated")
+                        .HasColumnType("boolean")
+                        .HasColumnName("stderr_truncated");
+
+                    b.Property<string>("Stdout")
+                        .HasColumnType("text")
+                        .HasColumnName("stdout");
+
+                    b.Property<long>("StdoutArchiveBytes")
+                        .HasColumnType("bigint")
+                        .HasColumnName("stdout_archive_bytes");
+
+                    b.Property<string>("StdoutArchiveKey")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)")
+                        .HasColumnName("stdout_archive_key");
+
+                    b.Property<string>("StdoutArchiveSha256")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("stdout_archive_sha256");
+
+                    b.Property<long>("StdoutTotalBytes")
+                        .HasColumnType("bigint")
+                        .HasColumnName("stdout_total_bytes");
+
+                    b.Property<bool>("StdoutTruncated")
+                        .HasColumnType("boolean")
+                        .HasColumnName("stdout_truncated");
+
+                    b.HasKey("Id")
+                        .HasName("pk_script_run_hosts");
+
+                    b.HasIndex("HostId")
+                        .HasDatabaseName("ix_script_run_hosts_host_id");
+
+                    b.HasIndex("ScriptRunId", "HostId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_script_run_hosts_script_run_id_host_id");
+
+                    b.HasIndex("ScriptRunId", "Status")
+                        .HasDatabaseName("ix_script_run_hosts_script_run_id_status");
+
+                    b.ToTable("script_run_hosts", "controlplane");
+                });
+
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.SecurityFinding", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1844,6 +2149,34 @@ namespace ControlPlane.Api.Migrations
                     b.Navigation("Host");
                 });
 
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.ScriptRun", b =>
+                {
+                    b.HasOne("ControlPlane.Api.Storage.Entities.ScriptRun", null)
+                        .WithMany()
+                        .HasForeignKey("ParentRunId")
+                        .OnDelete(DeleteBehavior.SetNull)
+                        .HasConstraintName("fk_script_runs_script_runs_parent_run_id");
+                });
+
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.ScriptRunHost", b =>
+                {
+                    b.HasOne("ControlPlane.Api.Storage.Entities.Host", null)
+                        .WithMany()
+                        .HasForeignKey("HostId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_script_run_hosts_hosts_host_id");
+
+                    b.HasOne("ControlPlane.Api.Storage.Entities.ScriptRun", "ScriptRun")
+                        .WithMany("Hosts")
+                        .HasForeignKey("ScriptRunId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_script_run_hosts_script_runs_script_run_id");
+
+                    b.Navigation("ScriptRun");
+                });
+
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.StepLog", b =>
                 {
                     b.HasOne("ControlPlane.Api.Storage.Entities.UpdateJob", "Job")
@@ -1876,6 +2209,11 @@ namespace ControlPlane.Api.Migrations
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.Host", b =>
                 {
                     b.Navigation("UpdateJobs");
+                });
+
+            modelBuilder.Entity("ControlPlane.Api.Storage.Entities.ScriptRun", b =>
+                {
+                    b.Navigation("Hosts");
                 });
 
             modelBuilder.Entity("ControlPlane.Api.Storage.Entities.UpdateJob", b =>

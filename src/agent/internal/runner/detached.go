@@ -27,17 +27,61 @@ type DetachedJobMeta struct {
 	PID       int       `json:"pid"`
 	UnitName  string    `json:"unitName,omitempty"`
 	Launcher  string    `json:"launcher"`
+
+	// --- Remediation script execution (StartScript) ---
+
+	// ScriptPath is the on-disk location of the remediation script
+	// (jobDir/script.ps1 on Windows, jobDir/script.sh on Linux). Deleted
+	// immediately after exit when CleanupScriptOnExit is set.
+	ScriptPath string `json:"scriptPath,omitempty"`
+	// ScriptSha256 is the lowercase hex SHA-256 of the NORMALIZED script
+	// content verified before launch (fail-closed integrity check).
+	ScriptSha256 string `json:"scriptSha256,omitempty"`
+	// StdoutLog / StderrLog are the per-stream log file names inside jobDir
+	// (populated when SeparateStreams is true).
+	StdoutLog string `json:"stdoutLog,omitempty"`
+	StderrLog string `json:"stderrLog,omitempty"`
+	// SeparateStreams marks this job as writing stdout.log and stderr.log
+	// independently (remediation scripts) instead of the legacy merged
+	// output.log (update jobs keep the merged layout for compatibility).
+	SeparateStreams bool `json:"separateStreams,omitempty"`
+	// CleanupScriptOnExit deletes the script file as soon as the process exits.
+	CleanupScriptOnExit bool `json:"cleanupScriptOnExit,omitempty"`
+	// TimeoutSeconds is the agent-side watchdog budget for the script (0 = none;
+	// the backend dispatcher still enforces its own deadline + CANCEL_COMMAND).
+	TimeoutSeconds int `json:"timeoutSeconds,omitempty"`
+	// RunHostID / HostID correlate the job with the backend script_run_hosts row
+	// so the log uploader can POST to /api/v1/agents/{hostId}/script-runs/{runHostId}/logs.
+	RunHostID string `json:"runHostId,omitempty"`
+	HostID    string `json:"hostId,omitempty"`
+	// UploadLogURL overrides the derived log upload endpoint when set (absolute URL).
+	UploadLogURL string `json:"uploadLogUrl,omitempty"`
 }
 
 // DetachedResult represents the result of starting or polling a detached command.
 type DetachedResult struct {
 	Accepted       bool
 	AlreadyStarted bool
-	State          string // "running" | "completed" | "failed" | "not_found"
+	State          string // "running" | "completed" | "failed" | "cancelled" | "not_found"
 	ExitCode       *int
 	NextLogOffset  int64
 	Lines          []string
 	Error          string
+
+	// --- Separate stdout/stderr streams (remediation script jobs) ---
+
+	StdoutLines      []string
+	StderrLines      []string
+	NextStdoutOffset int64
+	NextStderrOffset int64
+	StdoutBytes      int64
+	StderrBytes      int64
+	// Canceled is true once the job directory carries the 'cancelled' marker
+	// (operator CANCEL_COMMAND); State converges to "cancelled" once the job
+	// is no longer alive.
+	Canceled bool
+	// TimedOut is true when the agent-side watchdog fired (exit code 124).
+	TimedOut bool
 }
 
 // DetachedRunner manages durable detached commands that survive WebSocket disconnects
@@ -151,7 +195,7 @@ func (r *DetachedRunner) Start(jobID, command string, args []string) DetachedRes
 
 	metaPath := filepath.Join(jobDir, "meta.json")
 	if _, err := os.Stat(metaPath); err == nil {
-		res := r.pollUnlocked(jobID, 0, 0)
+		res := r.pollUnlocked(jobID, 0, 0, nil)
 		res.Accepted = true
 		res.AlreadyStarted = true
 		return res
@@ -211,10 +255,21 @@ func (r *DetachedRunner) Start(jobID, command string, args []string) DetachedRes
 func (r *DetachedRunner) Poll(jobID string, logOffset int64, maxBytes int) DetachedResult {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.pollUnlocked(jobID, logOffset, maxBytes)
+	return r.pollUnlocked(jobID, logOffset, maxBytes, nil)
 }
 
-func (r *DetachedRunner) pollUnlocked(jobID string, logOffset int64, maxBytes int) DetachedResult {
+// PollWithOffsets inspects a detached job and reads new lines from BOTH
+// stdout.log and stderr.log when the job runs with separate streams
+// (remediation script jobs); legacy merged output.log jobs keep the single
+// logOffset path. sepOffsets carries {stdoutOffset, stderrOffset}; pass nil
+// for the legacy behavior.
+func (r *DetachedRunner) PollWithOffsets(jobID string, logOffset int64, stdoutOffset, stderrOffset int64, maxBytes int) DetachedResult {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.pollUnlocked(jobID, logOffset, maxBytes, &[2]int64{stdoutOffset, stderrOffset})
+}
+
+func (r *DetachedRunner) pollUnlocked(jobID string, logOffset int64, maxBytes int, sepOffsets *[2]int64) DetachedResult {
 	if logOffset < 0 {
 		logOffset = 0
 	}
@@ -263,6 +318,9 @@ func (r *DetachedRunner) pollUnlocked(jobID string, logOffset int64, maxBytes in
 		}
 	}
 
+	canceled := fileExists(filepath.Join(jobDir, "cancelled"))
+	timedOut := fileExists(filepath.Join(jobDir, "timed_out"))
+
 	exitCodePath := filepath.Join(jobDir, "exit_code")
 	var (
 		state    string
@@ -274,11 +332,7 @@ func (r *DetachedRunner) pollUnlocked(jobID string, logOffset int64, maxBytes in
 	if ec, ok := readExitCode(exitCodePath); ok {
 		exitCode = &ec
 		finished = true
-		if ec == 0 {
-			state = "completed"
-		} else {
-			state = "failed"
-		}
+		state = classifyExit(ec, canceled)
 	} else if isJobAlive(jobDir, meta) {
 		state = "running"
 		finished = false
@@ -288,11 +342,15 @@ func (r *DetachedRunner) pollUnlocked(jobID string, logOffset int64, maxBytes in
 		if ec, ok := readExitCode(exitCodePath); ok {
 			exitCode = &ec
 			finished = true
-			if ec == 0 {
-				state = "completed"
-			} else {
-				state = "failed"
-			}
+			state = classifyExit(ec, canceled)
+		} else if canceled {
+			// Operator CANCEL_COMMAND killed the process tree (e.g. Windows
+			// taskkill /T /F) before the wrapper could write exit_code: the
+			// cancelled marker is the authoritative verdict.
+			finished = true
+			state = "cancelled"
+			ec := 130
+			exitCode = &ec
 		} else {
 			finished = true
 			state = "failed"
@@ -300,16 +358,126 @@ func (r *DetachedRunner) pollUnlocked(jobID string, logOffset int64, maxBytes in
 		}
 	}
 
-	lines, nextOffset := readLogLines(filepath.Join(jobDir, "output.log"), logOffset, maxBytes, finished)
-
-	return DetachedResult{
-		Accepted:      true,
-		State:         state,
-		ExitCode:      exitCode,
-		NextLogOffset: nextOffset,
-		Lines:         lines,
-		Error:         errMsg,
+	if canceled && finished && state == "failed" {
+		// The wrapper wrote a non-zero exit_code (e.g. 130 from its SIGTERM
+		// trap) but the job was canceled: converge to 'cancelled', never 'failed'.
+		state = "cancelled"
 	}
+
+	var result DetachedResult
+	if sepOffsets != nil && meta.SeparateStreams {
+		stdoutPath := filepath.Join(jobDir, meta.StdoutLog)
+		stderrPath := filepath.Join(jobDir, meta.StderrLog)
+		if meta.StdoutLog == "" {
+			stdoutPath = filepath.Join(jobDir, "stdout.log")
+		}
+		if meta.StderrLog == "" {
+			stderrPath = filepath.Join(jobDir, "stderr.log")
+		}
+
+		stdoutLines, nextStdout, stdoutBytes := readLogLinesEx(stdoutPath, sepOffsets[0], maxBytes, finished)
+		stderrLines, nextStderr, stderrBytes := readLogLinesEx(stderrPath, sepOffsets[1], maxBytes, finished)
+
+		result = DetachedResult{
+			Accepted:         true,
+			State:            state,
+			ExitCode:         exitCode,
+			NextLogOffset:    nextStdout,
+			StdoutLines:      stdoutLines,
+			StderrLines:      stderrLines,
+			NextStdoutOffset: nextStdout,
+			NextStderrOffset: nextStderr,
+			StdoutBytes:      stdoutBytes,
+			StderrBytes:      stderrBytes,
+			Error:            errMsg,
+			Canceled:         canceled,
+			TimedOut:         timedOut,
+		}
+	} else {
+		lines, nextOffset := readLogLines(filepath.Join(jobDir, "output.log"), logOffset, maxBytes, finished)
+		result = DetachedResult{
+			Accepted:      true,
+			State:         state,
+			ExitCode:      exitCode,
+			NextLogOffset: nextOffset,
+			Lines:         lines,
+			Error:         errMsg,
+			Canceled:      canceled,
+			TimedOut:      timedOut,
+		}
+	}
+
+	return result
+}
+
+// classifyExit maps a written exit code to the job state, honoring the
+// operator-cancel marker (the wrapper's SIGTERM trap writes 130).
+func classifyExit(exitCode int, canceled bool) string {
+	if exitCode == 0 {
+		return "completed"
+	}
+	if canceled {
+		return "cancelled"
+	}
+	return "failed"
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// Cancel terminates a detached job's process tree (operator CANCEL_COMMAND):
+// it atomically writes the 'cancelled' marker so polls converge to state
+// "cancelled" (even when taskkill/SIGKILL prevents exit_code from being
+// written), then kills the tree — `systemctl stop <unit>` for systemd-run
+// jobs, a negative-PGID SIGTERM→SIGKILL on Unix, or `taskkill /PID <pid> /T /F`
+// on Windows. Returns false when the job does not exist.
+func (r *DetachedRunner) Cancel(jobID string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	sanitizedID, err := sanitizeJobID(jobID)
+	if err != nil {
+		return false, err
+	}
+
+	jobDir, err := resolveJobDir(r.baseDir(), sanitizedID)
+	if err != nil {
+		return false, err
+	}
+
+	metaPath := filepath.Join(jobDir, "meta.json")
+	meta, err := readMeta(metaPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to read meta.json: %w", err)
+	}
+
+	// Marker FIRST: the process tree may die before the wrapper's trap writes
+	// exit_code (Windows taskkill /F especially), and the marker is the
+	// authoritative 'this was an operator cancel, not a failure' signal.
+	markerPath := filepath.Join(jobDir, "cancelled")
+	tmpPath := markerPath + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte("cancelled\n"), 0o600); err != nil {
+		return false, fmt.Errorf("failed to write cancelled marker: %w", err)
+	}
+	if err := os.Rename(tmpPath, markerPath); err != nil {
+		return false, fmt.Errorf("failed to commit cancelled marker: %w", err)
+	}
+
+	pid := meta.PID
+	if p := readPIDFile(filepath.Join(jobDir, "pid")); p > 0 {
+		pid = p
+	}
+
+	canceled, err := killDetachedTree(pid, meta.UnitName)
+	if err != nil {
+		return canceled, err
+	}
+	return canceled, nil
 }
 
 // CleanupOldJobs removes finished or dead detached job directories older than maxAge.
@@ -430,29 +598,36 @@ func isJobAlive(jobDir string, meta *DetachedJobMeta) bool {
 }
 
 func readLogLines(logPath string, logOffset int64, maxBytes int, finished bool) ([]string, int64) {
+	lines, next, _ := readLogLinesEx(logPath, logOffset, maxBytes, finished)
+	return lines, next
+}
+
+// readLogLinesEx is readLogLines plus the current total file size, so the
+// backend can persist exact stdout/stderr byte counts for truncated previews.
+func readLogLinesEx(logPath string, logOffset int64, maxBytes int, finished bool) ([]string, int64, int64) {
 	f, err := os.Open(logPath)
 	if err != nil {
-		return nil, logOffset
+		return nil, logOffset, 0
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, logOffset
+		return nil, logOffset, 0
 	}
 	fileSize := info.Size()
 	if logOffset >= fileSize {
-		return nil, logOffset
+		return nil, logOffset, fileSize
 	}
 
 	if _, err := f.Seek(logOffset, io.SeekStart); err != nil {
-		return nil, logOffset
+		return nil, logOffset, fileSize
 	}
 
 	buf := make([]byte, maxBytes)
 	n, readErr := io.ReadFull(f, buf)
 	if n == 0 {
-		return nil, logOffset
+		return nil, logOffset, fileSize
 	}
 
 	chunk := buf[:n]
@@ -464,22 +639,22 @@ func readLogLines(logPath string, logOffset int64, maxBytes int, finished bool) 
 		if len(data) > 0 && data[len(data)-1] == '\n' {
 			data = data[:len(data)-1]
 		}
-		return splitLines(data), nextOffset
+		return splitLines(data), nextOffset, fileSize
 	}
 
 	lastNL := bytes.LastIndexByte(chunk, '\n')
 	if lastNL >= 0 {
 		nextOffset := logOffset + int64(lastNL+1)
-		return splitLines(chunk[:lastNL]), nextOffset
+		return splitLines(chunk[:lastNL]), nextOffset, fileSize
 	}
 
 	// No newline found in chunk: if chunk hit maxBytes, emit it so a single ultra-long line
 	// without newlines cannot stall log polling indefinitely.
 	if len(chunk) >= maxBytes {
-		return []string{strings.TrimRight(string(chunk), "\r")}, logOffset + int64(len(chunk))
+		return []string{strings.TrimRight(string(chunk), "\r")}, logOffset + int64(len(chunk)), fileSize
 	}
 
-	return nil, logOffset
+	return nil, logOffset, fileSize
 }
 
 func splitLines(data []byte) []string {

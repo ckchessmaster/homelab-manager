@@ -62,6 +62,7 @@ public class ControlPlaneMcpTools
     private readonly McpToolAuthorizationFilter? _mcpAuthFilter;
     private readonly Features.SecurityAudit.ISbomCollectionDispatcher? _sbomDispatcher;
     private readonly AgentTokenService? _agentTokenService;
+    private readonly Features.Remediation.IRemediationScriptService? _remediationService;
 
     public ControlPlaneMcpTools(
         ControlPlaneDbContext db,
@@ -93,7 +94,8 @@ public class ControlPlaneMcpTools
         Features.Security.ISecretEncryptionService? secretEncryption = null,
         McpToolAuthorizationFilter? mcpAuthFilter = null,
         Features.SecurityAudit.ISbomCollectionDispatcher? sbomDispatcher = null,
-        [FromKeyedServices(McpServiceCollectionExtensions.McpTokenServiceKey)] AgentTokenService? agentTokenService = null)
+        [FromKeyedServices(McpServiceCollectionExtensions.McpTokenServiceKey)] AgentTokenService? agentTokenService = null,
+        Features.Remediation.IRemediationScriptService? remediationService = null)
     {
         _db = db;
         _hostService = hostService;
@@ -125,6 +127,7 @@ public class ControlPlaneMcpTools
         _mcpAuthFilter = mcpAuthFilter;
         _sbomDispatcher = sbomDispatcher;
         _agentTokenService = agentTokenService;
+        _remediationService = remediationService;
     }
 
     /// <summary>
@@ -1897,6 +1900,7 @@ public class ControlPlaneMcpTools
         [Description("Only return findings on internet-facing assets (correlated with cached Cloudflare DNS / Ingress hostnames).")] bool? internetFacingOnly = null,
         [Description("Include findings ignored by suppression rules alongside the requested status.")] bool includeSuppressed = false,
         [Description("Maximum number of findings to return (default 25, max 200).")] int limit = 25,
+        [Description("Filter by exact CVE id (case-insensitive, e.g. 'CVE-2024-1234').")] string? cveId = null,
         CancellationToken ct = default)
     {
         if (_securityAuditService is null)
@@ -1914,6 +1918,7 @@ public class ControlPlaneMcpTools
             includeSuppressed: includeSuppressed,
             page: 1,
             pageSize: Math.Clamp(limit, 1, 200),
+            cveId: cveId,
             ct: ct);
 
         return new
@@ -2980,5 +2985,346 @@ public class ControlPlaneMcpTools
             return new { success = false, error = ex.Message };
         }
     }
-}
+    // ------------------------------------------------------------------
+    // Multi-host remediation script run tools
+    // ------------------------------------------------------------------
 
+    private object? GuardRemediationTool(string toolName, string requiredRole, McpWriteGate writeGate)
+    {
+        if (_mcpAuthFilter == null)
+        {
+            return null;
+        }
+
+        var decision = _mcpAuthFilter.CheckToolAccess(toolName, requiredRole, writeGate);
+        return decision.Allowed
+            ? null
+            : new { error = "forbidden", tool = toolName, reason = decision.Reason };
+    }
+
+    private static IReadOnlyList<Guid>? ParseIdList(string? csv)
+    {
+        if (string.IsNullOrWhiteSpace(csv))
+        {
+            return null;
+        }
+
+        var parsed = csv
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(entry => Guid.TryParse(entry, out var id) ? id : (Guid?)null)
+            .ToList();
+
+        if (parsed.Any(id => id is null))
+        {
+            throw new ArgumentException("All ids must be GUIDs (comma-separated).");
+        }
+
+        return parsed.Select(id => id!.Value).ToList();
+    }
+
+    [McpServerTool(Name = "list_script_runs")]
+    [Description("List remediation script runs with optional status ('PendingApproval', 'Approved', 'Running', 'Completed', 'CompletedWithErrors', 'Failed', 'Cancelled'), osType ('windows'/'linux'), hostId, cveId, and findingId filters. Returns paginated run summaries (per-host status counts, SHA-256 digest, rollout policy, creator) plus the fleet-wide pending-approval count.")]
+    public async Task<object> list_script_runs(
+        [Description("Filter by run status.")] string? status = null,
+        [Description("Filter by target OS: 'windows' or 'linux'.")] string? osType = null,
+        [Description("Filter to runs targeting this host id.")] Guid? hostId = null,
+        [Description("Filter to runs linked to this exact CVE id.")] string? cveId = null,
+        [Description("Filter to runs linked to this security finding id.")] Guid? findingId = null,
+        [Description("Page number (1-based, default 1).")] int page = 1,
+        [Description("Page size (default 25, max 100).")] int pageSize = 25,
+        CancellationToken ct = default)
+    {
+        if (GuardRemediationTool("list_script_runs", AuthConstants.RoleViewer, McpWriteGate.None) is { } denied) return denied;
+        if (_remediationService is null)
+        {
+            return new { error = "Remediation service is not available." };
+        }
+
+        try
+        {
+            var result = await _remediationService.ListRunsAsync(new Features.Remediation.ScriptRunListFilter
+            {
+                Status = status,
+                OsType = osType,
+                HostId = hostId,
+                CveId = cveId,
+                FindingId = findingId,
+                Page = Math.Max(1, page),
+                PageSize = Math.Clamp(pageSize, 1, 100),
+            }, ct);
+
+            return new
+            {
+                result.TotalCount,
+                result.Page,
+                result.PageSize,
+                result.PendingApprovalCount,
+                Runs = result.Items,
+            };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    [McpServerTool(Name = "get_script_run")]
+    [Description("Get full remediation script run detail: the immutable script body, its SHA-256 digest, rollout policy (canary-first, max concurrency, failure threshold), linked CVE/finding ids, audit actors, and per-host rows with status, exit code, duration, bounded 64 KiB stdout/stderr previews (truncation flags + exact total bytes), full-log archive state/download URLs, and post-scan run ids.")]
+    public async Task<object> get_script_run(
+        [Description("Unique GUID of the script run.")] Guid runId,
+        CancellationToken ct = default)
+    {
+        if (GuardRemediationTool("get_script_run", AuthConstants.RoleViewer, McpWriteGate.None) is { } denied) return denied;
+        if (_remediationService is null)
+        {
+            return new { error = "Remediation service is not available." };
+        }
+
+        var run = await _remediationService.GetRunAsync(runId, ct);
+        if (run is null)
+        {
+            return new { error = $"Script run '{runId}' not found." };
+        }
+
+        return new
+        {
+            run.Run,
+            run.ScriptBody,
+            Hosts = run.Hosts.Select(h => new
+            {
+                h.Id,
+                h.HostId,
+                h.HostnameSnapshot,
+                h.Status,
+                h.IsCanary,
+                h.ExitCode,
+                h.DurationMs,
+                h.Stdout,
+                h.Stderr,
+                h.StdoutTruncated,
+                h.StderrTruncated,
+                h.StdoutTotalBytes,
+                h.StderrTotalBytes,
+                h.LogArchiveStatus,
+                h.LogArchiveProvider,
+                stdoutDownloadUrl = $"/api/v1/security/remediations/{runId}/hosts/{h.HostId}/logs/stdout",
+                stderrDownloadUrl = $"/api/v1/security/remediations/{runId}/hosts/{h.HostId}/logs/stderr",
+                h.PostScanTriggered,
+                h.PostScanRunId,
+                h.ErrorMessage,
+                h.StartedAt,
+                h.CompletedAt,
+            }),
+        };
+    }
+
+    [McpServerTool(Name = "get_cve_affected_hosts")]
+    [Description("Resolve a CVE to its deduplicated affected hosts (host assets only) grouped by normalized OS, with agent online/auth-health signals and per-package findings — the direct input for staging a remediation script run without pagination guesswork.")]
+    public async Task<object> get_cve_affected_hosts(
+        [Description("Exact CVE id (case-insensitive, e.g. 'CVE-2024-1234').")] string cveId,
+        [Description("Optional OS filter: 'windows' or 'linux'.")] string? osType = null,
+        [Description("Finding lifecycle status to match (default 'Open').")] string status = "Open",
+        CancellationToken ct = default)
+    {
+        if (GuardRemediationTool("get_cve_affected_hosts", AuthConstants.RoleViewer, McpWriteGate.None) is { } denied) return denied;
+        if (_securityAuditService is null)
+        {
+            return new { error = "Security audit service is not available." };
+        }
+
+        try
+        {
+            var result = await _securityAuditService.GetCveAffectedHostsAsync(cveId, osType, status, ct);
+            return new
+            {
+                result.CveId,
+                result.Status,
+                result.TotalHosts,
+                result.WindowsHostCount,
+                result.LinuxHostCount,
+                Hosts = result.Hosts.Select(h => new
+                {
+                    h.HostId,
+                    h.Hostname,
+                    h.OsFamily,
+                    h.OsType,
+                    h.AgentOnline,
+                    h.AuthHealthy,
+                    h.Findings,
+                }),
+            };
+        }
+        catch (ArgumentException ex)
+        {
+            return new { success = false, error = ex.Message };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    [McpServerTool(Name = "stage_script_run")]
+    [Description("Stage an immutable PendingApproval remediation script run (NEVER executes directly): the exact script body, its SHA-256 digest, target OS/shell, resolved host snapshot, and rollout policy are persisted and require explicit human approval (Admin when runElevated=true, Operator otherwise) presenting the exact digest before any host executes. Gated by ControlPlane:Mcp:AllowRemediationScriptWrites (default-deny). Recorded as initiated by 'AI Agent via MCP'.")]
+    public async Task<object> stage_script_run(
+        [Description("Short run title (max 200 chars).")] string title,
+        [Description("Target OS: 'windows' or 'linux'.")] string osType,
+        [Description("Shell: 'powershell'/'pwsh' (windows) or 'bash'/'sh' (linux).")] string shell,
+        [Description("Script body (max 256 KiB); line endings are normalized before hashing.")] string scriptBody,
+        [Description("Optional comma-separated target host GUIDs. When no selector is given, every host matching osType is targeted.")] string? hostIds = null,
+        [Description("Optional comma-separated security finding GUIDs whose host assets join the target set.")] string? findingIds = null,
+        [Description("Optional comma-separated CVE ids whose affected hosts join the target set.")] string? cveIds = null,
+        [Description("Optional run description (max 2000 chars).")] string? description = null,
+        [Description("Audit/risk flag: true requires Admin approval (v1 executes under the agent service account regardless).")] bool runElevated = false,
+        [Description("Per-host execution budget in seconds (10..3600, default 300).")] int timeoutSeconds = 300,
+        [Description("Parallel hosts per rollout wave (1..10, default 1).")] int maxConcurrency = 1,
+        [Description("Dispatch the canary host first and require exit 0 before the remaining hosts (default true).")] bool canaryFirst = true,
+        [Description("Optional explicit canary host GUID (must be inside the resolved target set).")] string? canaryHostId = null,
+        [Description("Stop scheduling further hosts once this many hosts failed/timed out/offline/auth-failed (min 1, default 1).")] int stopOnFailureThreshold = 1,
+        [Description("Trigger a targeted post-run SBOM re-scan on hosts exiting 0 (default false).")] bool triggerPostScan = false,
+        CancellationToken ct = default)
+    {
+        if (GuardRemediationTool("stage_script_run", AuthConstants.RoleOperator, McpWriteGate.RemediationScripts) is { } denied) return denied;
+        if (_remediationService is null)
+        {
+            return new { error = "Remediation service is not available." };
+        }
+
+        try
+        {
+            Guid? parsedCanary = null;
+            if (!string.IsNullOrWhiteSpace(canaryHostId))
+            {
+                if (!Guid.TryParse(canaryHostId.Trim(), out var canary))
+                {
+                    return new { success = false, error = "canaryHostId must be a GUID." };
+                }
+
+                parsedCanary = canary;
+            }
+
+            var response = await _remediationService.StageRunAsync(new Features.Remediation.StageScriptRunRequest
+            {
+                Title = title,
+                Description = description,
+                OsType = osType,
+                Shell = shell,
+                ScriptBody = scriptBody,
+                HostIds = ParseIdList(hostIds),
+                FindingIds = ParseIdList(findingIds),
+                CveIds = string.IsNullOrWhiteSpace(cveIds)
+                    ? null
+                    : cveIds.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList(),
+                RunElevated = runElevated,
+                TimeoutSeconds = timeoutSeconds,
+                MaxConcurrency = maxConcurrency,
+                CanaryFirst = canaryFirst,
+                CanaryHostId = parsedCanary,
+                StopOnFailureThreshold = stopOnFailureThreshold,
+                TriggerPostScan = triggerPostScan,
+            }, McpToolAuthorizationFilter.McpAuditActor, ct);
+
+            return new
+            {
+                success = true,
+                stagedBy = McpToolAuthorizationFilter.McpAuditActor,
+                runId = response.Run.Run.Id,
+                status = response.Run.Run.Status,
+                scriptSha256 = response.Run.Run.ScriptSha256,
+                resolvedHosts = response.Run.Hosts.Select(h => new { h.HostId, h.HostnameSnapshot, h.IsCanary }),
+                secretWarnings = response.SecretWarnings,
+                approvalNotice = response.ApprovalNotice,
+                serviceIdentityNotice = response.ServiceIdentityNotice,
+            };
+        }
+        catch (ArgumentException ex)
+        {
+            return new { success = false, error = ex.Message };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    [McpServerTool(Name = "cancel_script_run")]
+    [Description("Cancel a PendingApproval, Approved, or Running remediation script run: pending hosts are marked Cancelled and every running host receives a CANCEL_COMMAND that kills its FULL process tree on the node (systemctl stop / process-group kill on Unix, taskkill /T /F on Windows). Terminal runs cannot be cancelled. Gated by ControlPlane:Mcp:AllowRemediationScriptWrites (default-deny). Recorded as initiated by 'AI Agent via MCP'.")]
+    public async Task<object> cancel_script_run(
+        [Description("Unique GUID of the script run to cancel.")] Guid runId,
+        [Description("Optional cancellation reason recorded on the run.")] string? reason = null,
+        CancellationToken ct = default)
+    {
+        if (GuardRemediationTool("cancel_script_run", AuthConstants.RoleOperator, McpWriteGate.RemediationScripts) is { } denied) return denied;
+        if (_remediationService is null)
+        {
+            return new { error = "Remediation service is not available." };
+        }
+
+        try
+        {
+            var run = await _remediationService.CancelRunAsync(runId, reason, McpToolAuthorizationFilter.McpAuditActor, ct);
+            return new
+            {
+                success = true,
+                cancelledBy = McpToolAuthorizationFilter.McpAuditActor,
+                runId = run.Run.Id,
+                status = run.Run.Status,
+                cancelReason = run.Run.CancelReason,
+            };
+        }
+        catch (Features.Remediation.RemediationConflictException ex)
+        {
+            return new { success = false, error = ex.Message };
+        }
+        catch (KeyNotFoundException)
+        {
+            return new { success = false, error = $"Script run '{runId}' not found." };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+
+    [McpServerTool(Name = "retry_failed_script_hosts")]
+    [Description("Stage a NEW PendingApproval child run (parentRunId linked) targeting only the failed/timed-out/offline/auth-failed hosts of an existing remediation run. The child preserves the approval gate: a human must approve it (with the same SHA-256 digest) before execution. Gated by ControlPlane:Mcp:AllowRemediationScriptWrites (default-deny).")]
+    public async Task<object> retry_failed_script_hosts(
+        [Description("Unique GUID of the source script run.")] Guid runId,
+        [Description("Optional title for the child run (defaults to '<source title> (retry)').")] string? title = null,
+        CancellationToken ct = default)
+    {
+        if (GuardRemediationTool("retry_failed_script_hosts", AuthConstants.RoleOperator, McpWriteGate.RemediationScripts) is { } denied) return denied;
+        if (_remediationService is null)
+        {
+            return new { error = "Remediation service is not available." };
+        }
+
+        try
+        {
+            var response = await _remediationService.StageRetryFailedHostsAsync(runId, title, McpToolAuthorizationFilter.McpAuditActor, ct);
+            return new
+            {
+                success = true,
+                stagedBy = McpToolAuthorizationFilter.McpAuditActor,
+                parentRunId = runId,
+                runId = response.Run.Run.Id,
+                status = response.Run.Run.Status,
+                scriptSha256 = response.Run.Run.ScriptSha256,
+                resolvedHosts = response.Run.Hosts.Select(h => new { h.HostId, h.HostnameSnapshot, h.IsCanary }),
+                approvalNotice = response.ApprovalNotice,
+            };
+        }
+        catch (Features.Remediation.RemediationConflictException ex)
+        {
+            return new { success = false, error = ex.Message };
+        }
+        catch (KeyNotFoundException)
+        {
+            return new { success = false, error = $"Script run '{runId}' not found." };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new { success = false, error = ex.Message };
+        }
+    }
+}

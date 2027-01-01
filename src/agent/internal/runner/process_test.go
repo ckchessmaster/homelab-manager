@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -44,5 +45,36 @@ func TestProcessRunner_ExecuteCommand(t *testing.T) {
 
 	if !foundStdout {
 		t.Errorf("did not find expected stdout frame 'hello world'")
+	}
+}
+
+// TestProcessRunner_FailsClosedOnUnavailableCommand guards the removal of the
+// silent sh/bash -> powershell.exe rewrite: a command that is not available on
+// this OS must produce an explicit OS/shell mismatch error (plus a system error
+// frame the backend frames as a failure), never a silent cross-shell execution.
+func TestProcessRunner_FailsClosedOnUnavailableCommand(t *testing.T) {
+	runner := NewProcessRunner()
+
+	var frames []Frame
+	err := runner.ExecuteCommand(context.Background(), "job-missing-cmd", "controlplane-definitely-not-a-real-command", nil, func(f Frame) {
+		frames = append(frames, f)
+	})
+
+	if err == nil {
+		t.Fatal("expected an error for an unavailable command, got nil")
+	}
+	if !strings.Contains(err.Error(), "OS/shell mismatch") {
+		t.Errorf("expected OS/shell mismatch error, got %q", err.Error())
+	}
+
+	foundErrorFrame := false
+	for _, f := range frames {
+		if f.StreamType == "system" && strings.Contains(f.LogLine, "OS/shell mismatch") {
+			foundErrorFrame = true
+			break
+		}
+	}
+	if !foundErrorFrame {
+		t.Errorf("expected a system error frame with the mismatch detail, got %+v", frames)
 	}
 }

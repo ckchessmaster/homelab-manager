@@ -61,6 +61,31 @@ type CommandEnvelope struct {
 	Args      []string `json:"args"`
 	LogOffset int64    `json:"logOffset,omitempty"`
 	MaxBytes  int      `json:"maxBytes,omitempty"`
+
+	// --- Remediation script execution (START_DETACHED_COMMAND with script) ---
+
+	// ScriptContent + ScriptSha256: the normalized script body and its
+	// lowercase hex SHA-256 (re-verified by the agent before launch; any
+	// mismatch fails closed). OsType/Shell are validated against runtime.GOOS
+	// (no silent cross-shell fallback).
+	ScriptContent  string `json:"scriptContent,omitempty"`
+	ScriptSha256   string `json:"scriptSha256,omitempty"`
+	OsType         string `json:"osType,omitempty"`
+	Shell          string `json:"shell,omitempty"`
+	TimeoutSeconds int    `json:"timeoutSeconds,omitempty"`
+	// SeparateStreams writes stdout.log + stderr.log independently (legacy
+	// update jobs keep the merged output.log).
+	SeparateStreams     bool `json:"separateStreams,omitempty"`
+	CleanupScriptOnExit bool `json:"cleanupScriptOnExit,omitempty"`
+	// LogUploadUrl overrides the derived log archive endpoint; HostId/RunHostId
+	// feed the deterministic derivation when it is absent.
+	LogUploadUrl string `json:"logUploadUrl,omitempty"`
+	HostId       string `json:"hostId,omitempty"`
+	RunHostId    string `json:"runHostId,omitempty"`
+	// StdoutOffset/StderrOffset are the per-stream poll cursors for
+	// POLL_DETACHED_COMMAND on separate-stream jobs.
+	StdoutOffset int64 `json:"stdoutOffset,omitempty"`
+	StderrOffset int64 `json:"stderrOffset,omitempty"`
 }
 
 type DetachedCommandResponse struct {
@@ -75,6 +100,17 @@ type DetachedCommandResponse struct {
 	NextLogOffset  int64    `json:"nextLogOffset"`
 	Lines          []string `json:"lines,omitempty"`
 	Error          string   `json:"error,omitempty"`
+
+	// --- Separate stdout/stderr streams (remediation script jobs) ---
+
+	StdoutLines      []string `json:"stdoutLines,omitempty"`
+	StderrLines      []string `json:"stderrLines,omitempty"`
+	NextStdoutOffset int64    `json:"nextStdoutOffset"`
+	NextStderrOffset int64    `json:"nextStderrOffset"`
+	StdoutBytes      int64    `json:"stdoutBytes"`
+	StderrBytes      int64    `json:"stderrBytes"`
+	Canceled         bool     `json:"canceled,omitempty"`
+	TimedOut         bool     `json:"timedOut,omitempty"`
 }
 
 type UpdateEnvelope struct {
@@ -372,6 +408,19 @@ func runAgentLoop(
 	sbomCancels := newSBOMCancelRegistry()
 	sessionWriter := newActiveSessionWriter()
 
+	// Remediation script log uploader: gzips + POSTs full stdout/stderr logs of
+	// finished script jobs to the backend archive endpoint. RecoverPending
+	// re-arms watchers for script jobs whose logs were never uploaded (e.g.
+	// the agent restarted mid-job).
+	scriptUploader := runner.NewScriptLogUploader(
+		detachedRunner,
+		resolveAPIBaseURL(cfg),
+		cfg.NodeID,
+		cfg.Token,
+		cfg.Insecure,
+	)
+	go scriptUploader.RecoverPending(ctx)
+
 	// Initial package inspection in background immediately
 	go func() {
 		inspectCtx, inspectCancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -507,7 +556,7 @@ func runAgentLoop(
 		}
 
 		sessionStart := time.Now()
-		err := runAgentSession(ctx, targetHubURL, cfg, hostname, collector, pkgCache, hwCache, licenseCache, hwInspector, licenseInspector, procRunner, detachedRunner, sbomCancels, sessionWriter, func() {
+		err := runAgentSession(ctx, targetHubURL, cfg, hostname, collector, pkgCache, hwCache, licenseCache, hwInspector, licenseInspector, procRunner, detachedRunner, sbomCancels, sessionWriter, scriptUploader, func() {
 			// Successfully connected & registered
 			backoff = 1 * time.Second
 			consecutiveFailures = 0
@@ -566,6 +615,7 @@ func runAgentSession(
 	detachedRunner *runner.DetachedRunner,
 	sbomCancels *sbomCancelRegistry,
 	sessionWriter *activeSessionWriter,
+	scriptUploader *runner.ScriptLogUploader,
 	onConnected func(),
 ) error {
 	sessionID := generateSessionID()
@@ -784,48 +834,66 @@ func runAgentSession(
 				var cmd CommandEnvelope
 				if err := json.Unmarshal(message, &cmd); err == nil {
 					canceled := sbomCancels.cancel(cmd.JobID, cmd.Command)
-					log.Printf("[Agent] Handling CANCEL_COMMAND (job=%s command=%s): canceled %d active SBOM collection(s)",
-						cmd.JobID, cmd.Command, canceled)
+
+					// Also cancel detached command / remediation script jobs: kills
+					// the FULL process tree (systemctl stop / negative PGID on Unix,
+					// taskkill /T /F on Windows) and marks the job 'cancelled'.
+					detachedCanceled, detachedErr := detachedRunner.Cancel(cmd.JobID)
+					if detachedErr != nil {
+						log.Printf("[Agent] CANCEL_COMMAND detached cancel failed (job=%s): %v", cmd.JobID, detachedErr)
+					}
+
+					log.Printf("[Agent] Handling CANCEL_COMMAND (job=%s command=%s): canceled %d active SBOM collection(s), detached job canceled=%t",
+						cmd.JobID, cmd.Command, canceled, detachedCanceled)
 				}
 			} else if base.Type == "START_DETACHED_COMMAND" {
 				var cmd CommandEnvelope
 				if err := json.Unmarshal(message, &cmd); err == nil {
 					go func(envelope CommandEnvelope) {
-						log.Printf("[Agent] Starting detached command for Job %s (req=%s): %s %v", envelope.JobID, envelope.RequestID, envelope.Command, envelope.Args)
-						res := detachedRunner.Start(envelope.JobID, envelope.Command, envelope.Args)
-						_ = writeJSON(DetachedCommandResponse{
-							Type:           "DETACHED_COMMAND_RESPONSE",
-							NodeID:         cfg.NodeID,
-							RequestID:      envelope.RequestID,
-							JobID:          envelope.JobID,
-							Accepted:       res.Accepted,
-							AlreadyStarted: res.AlreadyStarted,
-							State:          res.State,
-							ExitCode:       res.ExitCode,
-							NextLogOffset:  res.NextLogOffset,
-							Lines:          res.Lines,
-							Error:          res.Error,
-						})
+						var res runner.DetachedResult
+
+						if envelope.ScriptContent != "" || envelope.Shell != "" {
+							// Remediation script execution: OS/shell validation,
+							// SHA-256 re-verification, separate stdout/stderr logs,
+							// immediate script cleanup, and a post-exit log upload.
+							log.Printf("[Agent] Starting detached SCRIPT for Job %s (req=%s, os=%s shell=%s timeout=%ds): %s",
+								envelope.JobID, envelope.RequestID, envelope.OsType, envelope.Shell, envelope.TimeoutSeconds, resolveScriptShellBin(envelope.Shell))
+							res = detachedRunner.StartScript(runner.DetachedScriptRequest{
+								JobID:               envelope.JobID,
+								ScriptContent:       envelope.ScriptContent,
+								ExpectedSha256:      envelope.ScriptSha256,
+								OsType:              envelope.OsType,
+								Shell:               envelope.Shell,
+								TimeoutSeconds:      envelope.TimeoutSeconds,
+								SeparateStreams:     envelope.SeparateStreams,
+								CleanupScriptOnExit: envelope.CleanupScriptOnExit,
+								RunHostID:           envelope.RunHostId,
+								HostID:              envelope.HostId,
+								UploadLogURL:        envelope.LogUploadUrl,
+							})
+
+							if res.Accepted && !res.AlreadyStarted && scriptUploader != nil {
+								go scriptUploader.WatchAndUpload(ctx, envelope.JobID)
+							}
+						} else {
+							log.Printf("[Agent] Starting detached command for Job %s (req=%s): %s %v", envelope.JobID, envelope.RequestID, envelope.Command, envelope.Args)
+							res = detachedRunner.Start(envelope.JobID, envelope.Command, envelope.Args)
+						}
+
+						_ = writeJSON(newDetachedCommandResponse(cfg.NodeID, envelope, res))
 					}(cmd)
 				}
 			} else if base.Type == "POLL_DETACHED_COMMAND" {
 				var cmd CommandEnvelope
 				if err := json.Unmarshal(message, &cmd); err == nil {
 					go func(envelope CommandEnvelope) {
-						res := detachedRunner.Poll(envelope.JobID, envelope.LogOffset, envelope.MaxBytes)
-						_ = writeJSON(DetachedCommandResponse{
-							Type:           "DETACHED_COMMAND_RESPONSE",
-							NodeID:         cfg.NodeID,
-							RequestID:      envelope.RequestID,
-							JobID:          envelope.JobID,
-							Accepted:       res.Accepted,
-							AlreadyStarted: res.AlreadyStarted,
-							State:          res.State,
-							ExitCode:       res.ExitCode,
-							NextLogOffset:  res.NextLogOffset,
-							Lines:          res.Lines,
-							Error:          res.Error,
-						})
+						res := detachedRunner.PollWithOffsets(
+							envelope.JobID,
+							envelope.LogOffset,
+							envelope.StdoutOffset,
+							envelope.StderrOffset,
+							envelope.MaxBytes)
+						_ = writeJSON(newDetachedCommandResponse(cfg.NodeID, envelope, res))
 					}(cmd)
 				}
 			}
@@ -841,6 +909,48 @@ func runAgentSession(
 		return nil
 	case err := <-errChan:
 		return err
+	}
+}
+
+// newDetachedCommandResponse maps a DetachedResult onto the wire response for
+// both legacy and separate-stream (remediation script) jobs.
+func newDetachedCommandResponse(nodeID string, envelope CommandEnvelope, res runner.DetachedResult) DetachedCommandResponse {
+	return DetachedCommandResponse{
+		Type:             "DETACHED_COMMAND_RESPONSE",
+		NodeID:           nodeID,
+		RequestID:        envelope.RequestID,
+		JobID:            envelope.JobID,
+		Accepted:         res.Accepted,
+		AlreadyStarted:   res.AlreadyStarted,
+		State:            res.State,
+		ExitCode:         res.ExitCode,
+		NextLogOffset:    res.NextLogOffset,
+		Lines:            res.Lines,
+		Error:            res.Error,
+		StdoutLines:      res.StdoutLines,
+		StderrLines:      res.StderrLines,
+		NextStdoutOffset: res.NextStdoutOffset,
+		NextStderrOffset: res.NextStderrOffset,
+		StdoutBytes:      res.StdoutBytes,
+		StderrBytes:      res.StderrBytes,
+		Canceled:         res.Canceled,
+		TimedOut:         res.TimedOut,
+	}
+}
+
+// resolveScriptShellBin is a display-only label for the dispatch log line.
+func resolveScriptShellBin(shell string) string {
+	switch strings.ToLower(strings.TrimSpace(shell)) {
+	case "powershell":
+		return "powershell.exe"
+	case "pwsh":
+		return "pwsh.exe"
+	case "bash":
+		return "bash"
+	case "sh":
+		return "sh"
+	default:
+		return shell
 	}
 }
 

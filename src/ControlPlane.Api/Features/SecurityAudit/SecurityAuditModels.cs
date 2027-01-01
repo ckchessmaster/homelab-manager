@@ -579,3 +579,43 @@ public record SbomChunkUploadAcceptedResponse(
     bool Merged,
     int? PackageCount
 );
+// ---------------------------------------------------------------------------
+// CVE → affected-hosts projection (remediation staging helper)
+// ---------------------------------------------------------------------------
+
+/// <summary>
+/// One package finding for a host within a CVE projection.
+/// </summary>
+public record CveAffectedHostFindingDto(
+    Guid FindingId,
+    string PackageName,
+    string? InstalledVersion,
+    string? FixedVersion,
+    bool FixAvailable,
+    string Severity);
+
+/// <summary>
+/// A deduplicated host affected by a CVE, with the agent health signals
+/// remediation dispatch relies on (online + auth-healthy).
+/// </summary>
+public record CveAffectedHostDto(
+    Guid HostId,
+    string Hostname,
+    string OsFamily,
+    /// <summary>Normalized 'windows' | 'linux' | 'unknown'.</summary>
+    string OsType,
+    bool AgentOnline,
+    bool AuthHealthy,
+    IReadOnlyList<CveAffectedHostFindingDto> Findings);
+
+/// <summary>
+/// CVE → deduplicated affected hosts grouped by normalized OS, ready for
+/// remediation staging without pagination guesswork.
+/// </summary>
+public record CveAffectedHostsDto(
+    string CveId,
+    string Status,
+    int TotalHosts,
+    int WindowsHostCount,
+    int LinuxHostCount,
+    IReadOnlyList<CveAffectedHostDto> Hosts);
