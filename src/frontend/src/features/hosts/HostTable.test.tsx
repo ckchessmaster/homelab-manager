@@ -173,7 +173,10 @@ describe('HostTable — Proxmox details drawer freshness', () => {
     // reports the guest as running (e.g. ProxmoxPowerService cache invalidation
     // + useProxmoxTaskTracker invalidating ['hosts']).
     currentHosts = currentHosts.map((h) =>
-      h.id === stoppedGuest.id
+      // Narrow `h.proxmox` to non-null before spreading: spreading a nullable
+      // object makes every property optional (node?: string), which is not
+      // assignable back to Host['proxmox'] (node: string required).
+      h.id === stoppedGuest.id && h.proxmox
         ? { ...h, proxmox: { ...h.proxmox, status: 'running' } }
         : h
     )
