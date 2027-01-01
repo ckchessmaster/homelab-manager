@@ -34,10 +34,12 @@ public interface IHelmRepoStore
     /// <summary>
     /// Persists a per-release registry authentication binding. When the binding carries a plaintext
     /// <see cref="HelmReleaseAuthBinding.Password"/>, it is encrypted with AES-256-GCM before storage;
-    /// plaintext is never written to the database. If encryption is unavailable or fails, the
-    /// credentials binding is NOT persisted (fail closed).
+    /// plaintext is never written to the database. If encryption is unavailable, fails, or the binding
+    /// is invalid/empty, the binding is NOT persisted (fail closed) and <c>false</c> is returned —
+    /// callers MUST surface that failure instead of reporting success.
     /// </summary>
-    Task SaveReleaseAuthAsync(
+    /// <returns>true when the binding was stored; false when it was refused (nothing changed).</returns>
+    Task<bool> SaveReleaseAuthAsync(
         string clusterId,
         string namespaceName,
         string releaseName,
@@ -151,18 +153,29 @@ public class HelmRepoStore : IHelmRepoStore
         return new Dictionary<string, string>(_mappings, StringComparer.OrdinalIgnoreCase);
     }
 
-    public async Task SaveReleaseAuthAsync(
+    public Task<bool> SaveReleaseAuthAsync(
         string clusterId,
         string namespaceName,
         string releaseName,
         HelmReleaseAuthBinding binding,
         CancellationToken ct = default)
     {
-        if (binding == null || string.IsNullOrWhiteSpace(binding.AuthType)) return;
+        if (binding == null || string.IsNullOrWhiteSpace(binding.AuthType)) return Task.FromResult(false);
 
         var authType = binding.AuthType.Trim().ToLowerInvariant();
-        if (authType is not ("secret" or "credentials")) return;
+        if (authType is not ("secret" or "credentials")) return Task.FromResult(false);
 
+        return SaveReleaseAuthCoreAsync(clusterId, namespaceName, releaseName, binding, authType, ct);
+    }
+
+    private async Task<bool> SaveReleaseAuthCoreAsync(
+        string clusterId,
+        string namespaceName,
+        string releaseName,
+        HelmReleaseAuthBinding binding,
+        string authType,
+        CancellationToken ct)
+    {
         await EnsureHydratedAsync(ct);
 
         var relKey = BuildReleaseKey(clusterId, namespaceName, releaseName);
@@ -186,7 +199,7 @@ public class HelmRepoStore : IHelmRepoStore
                     _logger.LogError(
                         "Secret encryption service unavailable — refusing to persist registry credentials for {Namespace}/{Release}",
                         namespaceName, releaseName);
-                    return;
+                    return false;
                 }
 
                 try
@@ -199,7 +212,7 @@ public class HelmRepoStore : IHelmRepoStore
                     _logger.LogError(ex,
                         "Failed to encrypt registry credentials for {Namespace}/{Release} — auth binding NOT persisted",
                         namespaceName, releaseName);
-                    return;
+                    return false;
                 }
             }
             else if (string.IsNullOrWhiteSpace(binding.EncryptedPassword))
@@ -208,12 +221,13 @@ public class HelmRepoStore : IHelmRepoStore
                 _logger.LogDebug(
                     "Registry credentials binding for {Namespace}/{Release} has no password — nothing to persist",
                     namespaceName, releaseName);
-                return;
+                return false;
             }
         }
 
         _authBindings[relKey] = stored;
         await PersistAuthAsync(ct);
+        return true;
     }
 
     public async Task<HelmReleaseAuthBinding?> GetReleaseAuthAsync(
@@ -285,11 +299,10 @@ public class HelmRepoStore : IHelmRepoStore
             AuthType: authType,
             RegistrySecretName: authType == "secret" ? binding.SecretName : null,
             RegistryUsername: authType == "credentials" ? binding.Username : null,
-            // Accept either the persisted encrypted form or a just-supplied plaintext password so a
-            // freshly saved binding still reports HasRegistryCredentials = true. The bool itself
-            // never exposes secret material.
-            HasRegistryCredentials: authType == "credentials"
-                && (!string.IsNullOrWhiteSpace(binding.EncryptedPassword) || !string.IsNullOrWhiteSpace(binding.Password))
+            // Strict: only a binding that is actually persisted (encrypted form present) reports
+            // HasRegistryCredentials. A fresh plaintext-only binding was NOT saved, so it must not
+            // claim credentials exist. The bool itself never exposes secret material.
+            HasRegistryCredentials: authType == "credentials" && !string.IsNullOrWhiteSpace(binding.EncryptedPassword)
         );
     }
 

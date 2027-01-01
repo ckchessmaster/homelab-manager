@@ -1800,13 +1800,16 @@ public class WorkloadService : IWorkloadService
                 }
 
                 // --- Persist the per-release registry auth binding (only after a successful operation) ---
+                // The Helm operation itself already succeeded; a failed binding persistence is a
+                // degradation (auth must be re-entered later), not an install failure — so it is
+                // logged loudly instead of flipping the result.
                 if (request.ClearRegistryAuth)
                 {
                     await _helmRepoStore.RemoveReleaseAuthAsync(clusterId, request.Namespace, request.ReleaseName, ct);
                 }
                 else if (usedSecretName != null && secretResolved)
                 {
-                    await _helmRepoStore.SaveReleaseAuthAsync(
+                    var persisted = await _helmRepoStore.SaveReleaseAuthAsync(
                         clusterId,
                         request.Namespace,
                         request.ReleaseName,
@@ -1815,10 +1818,16 @@ public class WorkloadService : IWorkloadService
                             SecretName: usedSecretName,
                             SecretNamespace: usedSecretNamespace ?? request.Namespace),
                         ct);
+                    if (!persisted)
+                    {
+                        _logger.LogWarning(
+                            "Helm operation for '{Release}' succeeded but the Cluster Secret auth binding ({Secret}) could not be persisted — update checks will require re-configuring authentication.",
+                            request.ReleaseName, usedSecretName);
+                    }
                 }
                 else if (!string.IsNullOrWhiteSpace(request.RegistryUsername) && !string.IsNullOrWhiteSpace(request.RegistryPassword))
                 {
-                    await _helmRepoStore.SaveReleaseAuthAsync(
+                    var persisted = await _helmRepoStore.SaveReleaseAuthAsync(
                         clusterId,
                         request.Namespace,
                         request.ReleaseName,
@@ -1827,6 +1836,12 @@ public class WorkloadService : IWorkloadService
                             Username: request.RegistryUsername.Trim(),
                             Password: request.RegistryPassword),
                         ct);
+                    if (!persisted)
+                    {
+                        _logger.LogWarning(
+                            "Helm operation for '{Release}' succeeded but the registry credentials auth binding could not be persisted (encryption or storage failure) — update checks will require re-entering the token.",
+                            request.ReleaseName);
+                    }
                 }
 
                 if (_helmUpdateService != null && !string.IsNullOrWhiteSpace(request.ChartName))
@@ -2138,9 +2153,15 @@ public class WorkloadService : IWorkloadService
                 AuthType: "secret",
                 SecretName: secretName,
                 SecretNamespace: secretNamespace);
-            await _helmRepoStore.SaveReleaseAuthAsync(clusterId, namespaceName, releaseName, binding, ct);
+            var persisted = await _helmRepoStore.SaveReleaseAuthAsync(clusterId, namespaceName, releaseName, binding, ct);
+            if (!persisted)
+            {
+                return new SetHelmReleaseAuthResultDto(false,
+                    $"Failed to persist the Cluster Secret binding for release '{releaseName}'. No changes were made.");
+            }
+
             maskedAuth = HelmRepoStore.ToMaskedDto(
-                await _helmRepoStore.GetReleaseAuthAsync(clusterId, namespaceName, releaseName, ct) ?? binding);
+                await _helmRepoStore.GetReleaseAuthAsync(clusterId, namespaceName, releaseName, ct));
             message = $"Saved Cluster Secret '{secretName}' for release '{releaseName}'.";
         }
         else // credentials
@@ -2170,10 +2191,18 @@ public class WorkloadService : IWorkloadService
                 AuthType: "credentials",
                 Username: username,
                 Password: effectivePassword);
-            await _helmRepoStore.SaveReleaseAuthAsync(clusterId, namespaceName, releaseName, binding, ct);
+            var persisted = await _helmRepoStore.SaveReleaseAuthAsync(clusterId, namespaceName, releaseName, binding, ct);
+            if (!persisted)
+            {
+                // Fail closed: the store refused to persist (encryption unavailable/failed or empty
+                // credential). Never report success — a stale older binding may still be on file.
+                return new SetHelmReleaseAuthResultDto(false,
+                    $"Failed to save registry credentials for user '{username}': the token could not be encrypted or persisted (check the server encryption key configuration). Any previously saved authentication is unchanged.");
+            }
+
             // Re-read the persisted (encrypted) binding so the masked DTO reflects what is actually stored.
             maskedAuth = HelmRepoStore.ToMaskedDto(
-                await _helmRepoStore.GetReleaseAuthAsync(clusterId, namespaceName, releaseName, ct) ?? binding);
+                await _helmRepoStore.GetReleaseAuthAsync(clusterId, namespaceName, releaseName, ct));
             message = string.IsNullOrWhiteSpace(request.RegistryPassword)
                 ? $"Updated saved registry credentials for user '{username}'."
                 : $"Saved registry credentials for user '{username}'.";

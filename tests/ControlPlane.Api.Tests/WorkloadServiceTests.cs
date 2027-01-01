@@ -282,8 +282,23 @@ public class WorkloadServiceTests
         public Task<IReadOnlyDictionary<string, string>> GetAllMappingsAsync(CancellationToken ct = default)
             => Task.FromResult<IReadOnlyDictionary<string, string>>(_store);
 
-        public Task SaveReleaseAuthAsync(string clusterId, string namespaceName, string releaseName, HelmReleaseAuthBinding binding, CancellationToken ct = default)
+        /// <summary>When true, SaveReleaseAuthAsync refuses to persist (simulates encryption/storage failure).</summary>
+        public bool FailAuthSaves { get; set; }
+
+        public Task<bool> SaveReleaseAuthAsync(string clusterId, string namespaceName, string releaseName, HelmReleaseAuthBinding binding, CancellationToken ct = default)
         {
+            if (FailAuthSaves) return Task.FromResult(false);
+            if (binding == null || string.IsNullOrWhiteSpace(binding.AuthType)) return Task.FromResult(false);
+
+            var authType = binding.AuthType.Trim().ToLowerInvariant();
+            if (authType is not ("secret" or "credentials")) return Task.FromResult(false);
+            if (authType == "credentials"
+                && string.IsNullOrWhiteSpace(binding.Password)
+                && string.IsNullOrWhiteSpace(binding.EncryptedPassword))
+            {
+                return Task.FromResult(false);
+            }
+
             var key = HelmRepoStore.BuildReleaseKey(clusterId, namespaceName, releaseName);
             // Simulate the real store's encrypt-at-rest behavior with a reversible test prefix so
             // tests can assert plaintext passwords are never stored as-is.
@@ -296,7 +311,7 @@ public class WorkloadServiceTests
                 UpdatedAt = DateTimeOffset.UtcNow
             };
             _authStore[key] = stored;
-            return Task.CompletedTask;
+            return Task.FromResult(true);
         }
 
         public Task<HelmReleaseAuthBinding?> GetReleaseAuthAsync(string clusterId, string namespaceName, string releaseName, CancellationToken ct = default)
@@ -1187,5 +1202,56 @@ public class WorkloadServiceTests
 
         Assert.False(res.Success);
         Assert.Contains("Unsupported registry authentication type", res.Message);
+    }
+
+    [Fact]
+    public async Task SetHelmReleaseAuthAsync_CredentialsWhenSaveFails_ReturnsFailureNotSuccess()
+    {
+        // Regression: when the store refuses to persist (encryption/storage failure), the API must
+        // NOT report Success=true with HasRegistryCredentials=true from an unsaved plaintext binding.
+        var releases = new List<HelmReleaseSummaryDto>
+        {
+            new("rr", "apps", 1, DateTimeOffset.UtcNow, "deployed", "rr-chart-1.0.0", "rr-chart", "1.0.0", "1.0.0")
+        };
+        var (service, repoStore, _, _, _, _) = CreateHelmAuthTestService(releases);
+        repoStore.FailAuthSaves = true;
+
+        var res = await service.SetHelmReleaseAuthAsync("cluster-1", "apps", "rr",
+            new SetHelmReleaseAuthRequestDto("credentials", RegistryUsername: "user", RegistryPassword: "tok"));
+
+        Assert.False(res.Success);
+        Assert.Contains("Failed to save registry credentials", res.Message);
+        Assert.Null(res.RegistryAuth);
+        Assert.Null(await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "rr"));
+    }
+
+    [Fact]
+    public async Task SetHelmReleaseAuthAsync_SecretWhenSaveFails_ReturnsFailure()
+    {
+        var (service, repoStore, _, _, _, _) = CreateHelmAuthTestService();
+        repoStore.FailAuthSaves = true;
+
+        var res = await service.SetHelmReleaseAuthAsync("cluster-1", "apps", "rr",
+            new SetHelmReleaseAuthRequestDto("secret", RegistrySecretName: "ghcr-pull-secret"));
+
+        Assert.False(res.Success);
+        Assert.Contains("Failed to persist the Cluster Secret binding", res.Message);
+        Assert.Null(await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "rr"));
+    }
+
+    [Fact]
+    public async Task InstallOrUpgradeHelmReleaseAsync_AuthSaveFailure_StillSucceedsInstall()
+    {
+        // The Helm operation already succeeded — a failed binding persistence is a degradation
+        // (logged loudly), not an install failure. The binding must simply not be reported as saved.
+        var (service, repoStore, _, _, _, _) = CreateHelmAuthTestService();
+        repoStore.FailAuthSaves = true;
+
+        var res = await service.InstallOrUpgradeHelmReleaseAsync("cluster-1", new InstallHelmReleaseRequestDto(
+            "rr", "apps", "rr-chart", "oci://ghcr.io/ckchessmaster/charts/rr", "1.0.0",
+            RegistryUsername: "user", RegistryPassword: "tok"));
+
+        Assert.True(res.Success);
+        Assert.Null(await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "rr"));
     }
 }

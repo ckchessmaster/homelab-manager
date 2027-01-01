@@ -182,20 +182,79 @@ public class HelmRepoStoreTests : IDisposable
             CreateScopeFactory(_dbOptions),
             NullLogger<HelmRepoStore>.Instance,
             encryptionService: null);
-        await storeNoCrypto.SaveReleaseAuthAsync("cluster-1", "apps", "rel-b", new HelmReleaseAuthBinding(
+
+        // Credentials binding is refused (fail closed) AND signals the failure to the caller ...
+        var savedCredentials = await storeNoCrypto.SaveReleaseAuthAsync("cluster-1", "apps", "rel-b", new HelmReleaseAuthBinding(
             AuthType: "credentials",
             Username: "user",
             Password: "must-not-be-stored-plaintext"));
-
-        // Credentials binding is refused (fail closed) ...
+        Assert.False(savedCredentials);
         Assert.Null(await storeNoCrypto.GetReleaseAuthAsync("cluster-1", "apps", "rel-b"));
         Assert.DoesNotContain("must-not-be-stored-plaintext", ReadRawSettingJson(HelmRepoStore.AuthSettingsKey));
 
-        // ... while a secret reference binding (no secret material) still persists.
-        await storeNoCrypto.SaveReleaseAuthAsync("cluster-1", "apps", "rel-c", new HelmReleaseAuthBinding(
+        // ... while a secret reference binding (no secret material) still persists and reports success.
+        var savedSecret = await storeNoCrypto.SaveReleaseAuthAsync("cluster-1", "apps", "rel-c", new HelmReleaseAuthBinding(
             AuthType: "secret",
             SecretName: "some-secret"));
+        Assert.True(savedSecret);
         Assert.NotNull(await storeNoCrypto.GetReleaseAuthAsync("cluster-1", "apps", "rel-c"));
+    }
+
+    private sealed class ThrowingEncryptionService : ISecretEncryptionService
+    {
+        public string Encrypt(string? plainText) => throw new System.Security.Cryptography.CryptographicException("simulated key failure");
+        public string Decrypt(string? cipherTextOrPlain) => cipherTextOrPlain ?? string.Empty;
+        public bool IsEncrypted(string? value) => false;
+    }
+
+    [Fact]
+    public async Task SaveReleaseAuthAsync_WhenEncryptionThrows_ReturnsFalseAndKeepsPreviousBinding()
+    {
+        const string oldToken = "old-token-value";
+        const string newToken = "new-token-value";
+
+        // Seed an existing binding with a working encryption service.
+        var storeWorking = CreateStore();
+        var seeded = await storeWorking.SaveReleaseAuthAsync("cluster-1", "apps", "rel-x", new HelmReleaseAuthBinding(
+            AuthType: "credentials",
+            Username: "olduser",
+            Password: oldToken));
+        Assert.True(seeded);
+
+        // A store whose encryption service throws must refuse the new credentials ...
+        var storeBroken = CreateStore(new ThrowingEncryptionService());
+        var saved = await storeBroken.SaveReleaseAuthAsync("cluster-1", "apps", "rel-x", new HelmReleaseAuthBinding(
+            AuthType: "credentials",
+            Username: "newuser",
+            Password: newToken));
+        Assert.False(saved);
+
+        // ... and the previous binding must remain untouched (no partial/overwrite, no plaintext).
+        var current = await storeBroken.GetReleaseAuthAsync("cluster-1", "apps", "rel-x");
+        Assert.NotNull(current);
+        Assert.Equal("olduser", current!.Username);
+        // The old token is still recoverable with the original key.
+        Assert.Equal(oldToken, storeWorking.DecryptPassword(current));
+        Assert.DoesNotContain(newToken, ReadRawSettingJson(HelmRepoStore.AuthSettingsKey));
+        Assert.DoesNotContain("newuser", ReadRawSettingJson(HelmRepoStore.AuthSettingsKey));
+    }
+
+    [Fact]
+    public async Task SaveReleaseAuthAsync_InvalidInputs_ReturnFalseWithoutPersisting()
+    {
+        var store = CreateStore();
+
+        Assert.False(await store.SaveReleaseAuthAsync("cluster-1", "apps", "rel-1", null!));
+        Assert.False(await store.SaveReleaseAuthAsync("cluster-1", "apps", "rel-2",
+            new HelmReleaseAuthBinding(AuthType: "bogus")));
+        // Credentials binding without any password material is refused (nothing to persist).
+        Assert.False(await store.SaveReleaseAuthAsync("cluster-1", "apps", "rel-3",
+            new HelmReleaseAuthBinding(AuthType: "credentials", Username: "user")));
+
+        Assert.Null(await store.GetReleaseAuthAsync("cluster-1", "apps", "rel-1"));
+        Assert.Null(await store.GetReleaseAuthAsync("cluster-1", "apps", "rel-2"));
+        Assert.Null(await store.GetReleaseAuthAsync("cluster-1", "apps", "rel-3"));
+        Assert.Empty(ReadRawSettingJson(HelmRepoStore.AuthSettingsKey));
     }
 
     [Fact]
@@ -234,15 +293,16 @@ public class HelmRepoStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task ToMaskedDto_FreshPlaintextBinding_ReportsHasCredentials()
+    public async Task ToMaskedDto_PlaintextOnlyBinding_ReportsNoSavedCredentials()
     {
-        // A just-constructed binding (before the store encrypts it) still reports the bool flag.
+        // Strict: a fresh binding that was NOT persisted (plaintext only, no encrypted form) must
+        // never claim HasRegistryCredentials — only actually stored bindings report saved credentials.
         var dto = HelmRepoStore.ToMaskedDto(new HelmReleaseAuthBinding(
             AuthType: "credentials",
             Username: "user",
             Password: "plaintext"));
         Assert.NotNull(dto);
-        Assert.True(dto!.HasRegistryCredentials);
+        Assert.False(dto!.HasRegistryCredentials);
 
         var noneDto = HelmRepoStore.ToMaskedDto(new HelmReleaseAuthBinding(AuthType: "none"));
         Assert.Null(noneDto);
