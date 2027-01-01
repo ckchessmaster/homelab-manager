@@ -30,6 +30,13 @@ func redactSensitiveData(text string) string {
 	return text
 }
 
+// RedactSensitiveData exposes the cpat_ token / --token argument redaction for
+// callers (e.g. the agent's command dispatch logging) that must never log raw
+// secrets.
+func RedactSensitiveData(text string) string {
+	return redactSensitiveData(text)
+}
+
 func (r *ProcessRunner) ExecuteCommand(
 	ctx context.Context,
 	jobID string,
@@ -63,7 +70,9 @@ func (r *ProcessRunner) ExecuteCommandWithShell(
 		})
 	}
 
-	// Handle shell selection
+	// Handle shell selection (case-insensitive: older backends may forward
+	// un-lowercased values; the allowlist switch below is case-sensitive).
+	shell = strings.ToLower(strings.TrimSpace(shell))
 	if shell != "" && shell != "direct" {
 		command, args = resolveShellInvocation(shell, command, args)
 	} else {

@@ -786,8 +786,11 @@ func runAgentSession(
 						}(cmd)
 					} else {
 						go func(envelope CommandEnvelope) {
-							log.Printf("[Agent] Executing command for Job %s: %s %v", envelope.JobID, envelope.Command, envelope.Args)
-							_ = procRunner.ExecuteCommand(ctx, envelope.JobID, envelope.Command, envelope.Args, func(f runner.Frame) {
+							// Route through ExecuteCommandWithShell so the backend-selected
+							// shell (powershell/cmd/sh/bash) takes effect on the wire (review #7).
+							// The runner redacts cpat_ tokens from all log output and frames.
+							log.Printf("[Agent] Executing command for Job %s (shell=%q): %s", envelope.JobID, envelope.Shell, runner.RedactSensitiveData(fmt.Sprintf("%s %s", envelope.Command, strings.Join(envelope.Args, " "))))
+							_ = procRunner.ExecuteCommandWithShell(ctx, envelope.JobID, envelope.Shell, envelope.Command, envelope.Args, func(f runner.Frame) {
 								_ = writeJSON(FrameEnvelope{
 									Type:   "FRAME",
 									NodeID: cfg.NodeID,

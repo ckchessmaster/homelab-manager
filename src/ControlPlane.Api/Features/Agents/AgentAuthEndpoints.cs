@@ -26,7 +26,10 @@ public static class AgentAuthEndpoints
             .RequireAuthorization(AuthConstants.RequireViewer);
 
         // --- Viewer: fleet-wide auth health ---
-        viewerGroup.MapGet("/agents/auth-health", async (ControlPlaneDbContext db, CancellationToken ct) =>
+        viewerGroup.MapGet("/agents/auth-health", async (
+            ControlPlaneDbContext db,
+            AgentConnectionManager connectionManager,
+            CancellationToken ct) =>
         {
             var hosts = await db.Hosts
                 .AsNoTracking()
@@ -37,6 +40,9 @@ public static class AgentAuthEndpoints
                     h.Id,
                     h.Hostname,
                     h.FriendlyName,
+                    h.IpAddress,
+                    h.OsFamily,
+                    h.Agent.Version,
                     h.Agent.LastWsAuthMode,
                     h.Agent.LastHttpAuthMode,
                     h.Agent.AuthMismatchDetected,
@@ -50,21 +56,32 @@ public static class AgentAuthEndpoints
                 })
                 .ToListAsync(ct);
 
-            var dtos = hosts.Select(h => new HostAuthHealthDto(
-                HostId: h.Id,
-                Hostname: h.Hostname,
-                FriendlyName: h.FriendlyName,
-                WsAuthMode: h.LastWsAuthMode,
-                HttpAuthMode: h.LastHttpAuthMode,
-                AuthMismatchDetected: h.AuthMismatchDetected,
-                TokenPrefix: h.AgentTokenPrefix,
-                TokenIssuedAt: h.AgentTokenIssuedAt,
-                TokenRevokedAt: h.AgentTokenRevokedAt,
-                LastHttpUploadStatus: h.LastHttpUploadStatus,
-                LastHttpUploadAt: h.LastHttpUploadAt,
-                LastHttpUploadError: h.LastHttpUploadError,
-                DefenderTempExclusionStatus: h.DefenderTempExclusionStatus,
-                Remediation: BuildRemediation(h.LastWsAuthMode, h.LastHttpUploadStatus, h.AuthMismatchDetected)))
+            var dtos = hosts.Select(h =>
+            {
+                // Live connection state (review #5): the frontend gates the
+                // "Migrate via Agent" action on these fields.
+                var online = connectionManager.IsOnline(h.Id);
+                return new HostAuthHealthDto(
+                    HostId: h.Id,
+                    Hostname: h.Hostname,
+                    FriendlyName: h.FriendlyName,
+                    WsAuthMode: h.LastWsAuthMode,
+                    HttpAuthMode: h.LastHttpAuthMode,
+                    AuthMismatchDetected: h.AuthMismatchDetected,
+                    TokenPrefix: h.AgentTokenPrefix,
+                    TokenIssuedAt: h.AgentTokenIssuedAt,
+                    TokenRevokedAt: h.AgentTokenRevokedAt,
+                    LastHttpUploadStatus: h.LastHttpUploadStatus,
+                    LastHttpUploadAt: h.LastHttpUploadAt,
+                    LastHttpUploadError: h.LastHttpUploadError,
+                    DefenderTempExclusionStatus: h.DefenderTempExclusionStatus,
+                    Remediation: BuildRemediation(h.LastWsAuthMode, h.LastHttpUploadStatus, h.AuthMismatchDetected),
+                    AgentOnline: online,
+                    SupportsRemoteEnroll: online && connectionManager.HasCapability(h.Id, "enroll_token"),
+                    IpAddress: h.IpAddress,
+                    OsFamily: h.OsFamily,
+                    AgentVersion: h.Version);
+            })
                 .ToList();
 
             return Results.Ok(new HostAuthHealthListDto(dtos));
@@ -74,6 +91,7 @@ public static class AgentAuthEndpoints
         viewerGroup.MapGet("/hosts/{hostId:guid}/auth-health", async (
             Guid hostId,
             ControlPlaneDbContext db,
+            AgentConnectionManager connectionManager,
             CancellationToken ct) =>
         {
             var host = await db.Hosts
@@ -84,6 +102,9 @@ public static class AgentAuthEndpoints
                     h.Id,
                     h.Hostname,
                     h.FriendlyName,
+                    h.IpAddress,
+                    h.OsFamily,
+                    h.Agent.Version,
                     h.Agent.LastWsAuthMode,
                     h.Agent.LastHttpAuthMode,
                     h.Agent.AuthMismatchDetected,
@@ -102,6 +123,7 @@ public static class AgentAuthEndpoints
                 return Results.NotFound(new { message = $"Host '{hostId}' not found." });
             }
 
+            var online = connectionManager.IsOnline(host.Id);
             return Results.Ok(new HostAuthHealthDto(
                 HostId: host.Id,
                 Hostname: host.Hostname,
@@ -116,7 +138,12 @@ public static class AgentAuthEndpoints
                 LastHttpUploadAt: host.LastHttpUploadAt,
                 LastHttpUploadError: host.LastHttpUploadError,
                 DefenderTempExclusionStatus: host.DefenderTempExclusionStatus,
-                Remediation: BuildRemediation(host.LastWsAuthMode, host.LastHttpUploadStatus, host.AuthMismatchDetected)));
+                Remediation: BuildRemediation(host.LastWsAuthMode, host.LastHttpUploadStatus, host.AuthMismatchDetected),
+                AgentOnline: online,
+                SupportsRemoteEnroll: online && connectionManager.HasCapability(host.Id, "enroll_token"),
+                IpAddress: host.IpAddress,
+                OsFamily: host.OsFamily,
+                AgentVersion: host.Version));
         });
 
         var adminGroup = app.MapGroup("/api/v1/hosts")
@@ -216,7 +243,22 @@ public static class AgentAuthEndpoints
                 });
             }
 
-            // Precondition 3: Legacy GUID hosts must explicitly acknowledge the trust tradeoff
+            // Precondition 3: the WebSocket session must be held by THIS replica.
+            // IsOnline/HasCapability also count presence relayed from peer pods,
+            // but ENROLL_TOKEN frames can only be pushed over the local socket
+            // (review #9). Failing here — BEFORE any token is minted — avoids
+            // issuing state that cannot be delivered and then rolled back.
+            if (!connectionManager.IsLocallyConnected(hostId))
+            {
+                return Results.Conflict(new
+                {
+                    message = "The agent's WebSocket session is hosted by a different API replica. " +
+                              "Retry shortly (the load balancer may route to the replica holding the session), " +
+                              "or use manual token rotation / SSH re-adoption."
+                });
+            }
+
+            // Precondition 4: Legacy GUID hosts must explicitly acknowledge the trust tradeoff
             var isLegacyGuid = host.Agent.LastWsAuthMode == AgentAuthModes.HostGuidLegacy ||
                                (host.Agent.LastWsAuthMode is null && host.Agent.AgentTokenHash is null);
             if (isLegacyGuid && !(request?.AcknowledgeLegacyWsRisk ?? false))
@@ -262,9 +304,15 @@ public static class AgentAuthEndpoints
 
                 if (ack is null)
                 {
-                    // Timeout or send failure — rollback
+                    // Timeout or send failure (e.g. the session moved to another
+                    // replica between the precondition check and the send) —
+                    // restore the pre-rotation token state so the host is never
+                    // left with an undeliverable credential window.
                     await tokenService.RestoreAgentTokenStateAsync(hostId, snapshot, ct);
-                    return Results.StatusCode(StatusCodes.Status502BadGateway);
+                    return Results.Json(new
+                    {
+                        message = "Token staging could not be delivered to the agent (send timeout or connection lost). Token state restored — retry, or use manual rotation / SSH re-adoption."
+                    }, statusCode: StatusCodes.Status502BadGateway);
                 }
 
                 if (ack.Status != "staged")
@@ -291,9 +339,10 @@ public static class AgentAuthEndpoints
             {
                 return Results.NotFound(new { message = ex.Message });
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                // Note: Static class has no logger, but the exception is logged by the framework
+                // Static class has no logger; surface a generic 500. The
+                // framework-level exception handler records the failure.
                 return Results.StatusCode(StatusCodes.Status500InternalServerError);
             }
         });
@@ -352,7 +401,7 @@ public static class AgentAuthEndpoints
         if (lastHttpUploadStatus == 401)
         {
             return wsAuthMode == AgentAuthModes.HostGuidLegacy
-                ? "This host connects to the WebSocket hub with its legacy host GUID but its HTTP uploads are rejected with 401. Rotate a per-host token (Hosts → Agent Auth, or Settings → Agents & Auth → Manage Auth) and re-enroll the agent, or re-adopt the host over SSH (Linux or Windows with OpenSSH Server)."
+                ? "This host connects to the WebSocket hub with its legacy host GUID but its HTTP uploads are rejected with 401. Rotate a per-host token (Hosts → select host → Agent Auth, or Security → Host SBOMs → Agent Auth Token) and re-enroll the agent, or re-adopt the host over SSH (Linux or Windows with OpenSSH Server)."
                 : "The last agent HTTP upload was rejected with 401 (stale or invalid node token). Rotate the per-host token or re-run the agent installer with the current credential.";
         }
 
@@ -419,7 +468,15 @@ public record HostAuthHealthDto(
     DateTimeOffset? LastHttpUploadAt,
     string? LastHttpUploadError,
     string? DefenderTempExclusionStatus,
-    string? Remediation = null
+    string? Remediation = null,
+    // Live fields sourced from AgentConnectionManager / the Host entity at
+    // request time (no DB migration — review #5). The frontend gates the
+    // "Migrate via Agent" action on AgentOnline && SupportsRemoteEnroll.
+    bool AgentOnline = false,
+    bool SupportsRemoteEnroll = false,
+    string? IpAddress = null,
+    string? OsFamily = null,
+    string? AgentVersion = null
 );
 
 public record HostAuthHealthListDto(IReadOnlyList<HostAuthHealthDto> Hosts);

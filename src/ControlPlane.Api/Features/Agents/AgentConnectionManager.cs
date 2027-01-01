@@ -193,6 +193,27 @@ public class AgentConnectionManager
         return false;
     }
 
+    /// <summary>
+    /// True when the host's WebSocket session is held by THIS replica with an
+    /// open socket — i.e. frames can actually be pushed to it locally.
+    /// <see cref="IsOnline"/> also counts presence relayed from peer replicas
+    /// via the message bus, which cannot receive direct sends (review #9):
+    /// endpoints that must PUSH a frame (e.g. ENROLL_TOKEN) must gate on this
+    /// method so they fail fast with an actionable message instead of issuing
+    /// state (tokens) that cannot be delivered.
+    /// </summary>
+    public bool IsLocallyConnected(Guid hostId)
+    {
+        if (_sessions.TryGetValue(hostId, out var session))
+        {
+            // Simulated sessions have no socket to push frames through.
+            if (session.IsSimulated) return false;
+            return session.Socket != null && session.Socket.State == WebSocketState.Open;
+        }
+
+        return false;
+    }
+
     public IReadOnlyCollection<Guid> GetOnlineHostIds()
     {
         var localOnline = _sessions
@@ -805,18 +826,35 @@ public class AgentConnectionManager
 
         try
         {
-            // Send the envelope (never log the payload or token!)
+            // Send the envelope (never log the payload or token!) under the
+            // session's SendLock: WebSocket sockets do not support concurrent
+            // SendAsync calls (review #4) and other dispatch paths (commands,
+            // reboots, PoE) may be writing to the same socket concurrently.
             var json = JsonSerializer.Serialize(envelope, JsonOptions);
             var bytes = Encoding.UTF8.GetBytes(json);
 
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             linkedCts.CancelAfter(timeout);
 
-            await session.Socket.SendAsync(
-                bytes,
-                WebSocketMessageType.Text,
-                endOfMessage: true,
-                linkedCts.Token);
+            await session.SendLock.WaitAsync(linkedCts.Token);
+            try
+            {
+                if (session.Socket.State != WebSocketState.Open)
+                {
+                    _logger.LogWarning("Socket closed while acquiring SendLock for host {HostId}", hostId);
+                    return null;
+                }
+
+                await session.Socket.SendAsync(
+                    new ArraySegment<byte>(bytes),
+                    WebSocketMessageType.Text,
+                    endOfMessage: true,
+                    linkedCts.Token);
+            }
+            finally
+            {
+                session.SendLock.Release();
+            }
 
             _logger.LogInformation("Sent ENROLL_TOKEN to host {HostId} (requestId={RequestId})", hostId, envelope.RequestId);
 

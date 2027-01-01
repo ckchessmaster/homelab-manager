@@ -304,8 +304,8 @@ public sealed class UndeliverableTokenRotationException : Exception
     public UndeliverableTokenRotationException(string message) : base(message) { }
 
     public const string DeliveryGuidance =
-        "Deliver the replacement via the authenticated Admin UI rotation modal " +
-        "(Hosts → Host row/Details → Agent Auth, or Settings → Agents & Auth → Manage Auth, or Security → Host SBOMs → Auth) " +
+        "Deliver the replacement via the authenticated Admin rotation dialog " +
+        "(Hosts → select host → Agent Auth, or Security → Host SBOMs → Agent Auth Token) " +
         "or server-side re-adoption (POST /api/v1/hosts/{hostId}/re-adopt over SSH), which inject the token where the agent can read it.";
 }
 

@@ -8,15 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 )
 
-const (
-	serviceUnitPath = "/etc/systemd/system/controlplane-agent.service"
-	tempFilePattern = "/tmp/controlplane-agent.service.*"
-)
+const serviceUnitPath = "/etc/systemd/system/controlplane-agent.service"
 
 func stageTokenAndScheduleRestart(ctx context.Context, token, hubURL, nodeID string) error {
 	if err := validateToken(token); err != nil {
@@ -51,15 +47,45 @@ func stageTokenAndScheduleRestart(ctx context.Context, token, hubURL, nodeID str
 		return fmt.Errorf("no ExecStart line found in service unit")
 	}
 
-	// Write atomically: temp file + rename
-	tmpFile := filepath.Join("/tmp", fmt.Sprintf("controlplane-agent.service.%d", time.Now().Unix()))
-	if err := os.WriteFile(tmpFile, []byte(strings.Join(newLines, "\n")), 0644); err != nil {
-		return fmt.Errorf("failed to write temp file: %w", err)
+	// Write atomically: temp file in the SAME directory as the target unit.
+	// /tmp is frequently a separate filesystem (tmpfs), where os.Rename fails
+	// with EXDEV, and a world-readable 0644 temp file there would leak the raw
+	// token to every local user (review #3). os.CreateTemp creates the file
+	// 0600 owned by the agent; we then restore the unit's original mode before
+	// the atomic rename.
+	originalMode := os.FileMode(0o644)
+	if stat, err := os.Stat(serviceUnitPath); err == nil {
+		originalMode = stat.Mode().Perm()
 	}
 
-	if err := os.Rename(tmpFile, serviceUnitPath); err != nil {
-		os.Remove(tmpFile)
-		return fmt.Errorf("failed to rename temp file: %w", err)
+	tmpFile, err := os.CreateTemp(filepath.Dir(serviceUnitPath), ".controlplane-agent-unit-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temp unit file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	writeErr := func() error {
+		if _, err := tmpFile.WriteString(strings.Join(newLines, "\n")); err != nil {
+			return err
+		}
+		if err := tmpFile.Sync(); err != nil {
+			return err
+		}
+		return tmpFile.Close()
+	}()
+	if writeErr != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("failed to write temp unit file: %w", writeErr)
+	}
+
+	if err := os.Chmod(tmpPath, originalMode); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("failed to set unit file mode: %w", err)
+	}
+
+	if err := os.Rename(tmpPath, serviceUnitPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("failed to rename temp unit file: %w", err)
 	}
 
 	// Daemon reload
@@ -73,88 +99,100 @@ func stageTokenAndScheduleRestart(ctx context.Context, token, hubURL, nodeID str
 }
 
 func updateExecStart(line, token, hubURL, nodeID string) (string, bool, error) {
-	// Parse ExecStart= line and replace/append --token
-	// Use Go string manipulation instead of sed to avoid shell injection
+	// Parse ExecStart= line and replace/append --token.
+	// Use Go string manipulation instead of sed to avoid shell injection.
+	//
+	// --hub-url / --node-id updates are honored in place when provided, so
+	// re-enrollment against a moved hub keeps the unit consistent; unknown
+	// flags are preserved untouched.
 
-	// Find --token argument and replace value
-	tokenFlag := "--token "
-	tokenIndex := strings.Index(line, tokenFlag)
-	if tokenIndex >= 0 {
-		// Find the end of the token value (next space or end of line)
-		rest := line[tokenIndex+len(tokenFlag):]
-		valueEnd := strings.IndexAny(rest, " \t")
-		if valueEnd < 0 {
-			valueEnd = len(rest)
+	replaceFlagValue := func(src, flag, value string) (string, bool) {
+		flagSpace := flag + " "
+		idx := strings.Index(src, flagSpace)
+		if idx >= 0 {
+			rest := src[idx+len(flagSpace):]
+			valueEnd := strings.IndexAny(rest, " \t")
+			if valueEnd < 0 {
+				valueEnd = len(rest)
+			}
+			out := src[:idx+len(flagSpace)] + value
+			if valueEnd < len(rest) {
+				out += rest[valueEnd:]
+			}
+			return out, true
 		}
-
-		// Rebuild line with new token
-		newLine := line[:tokenIndex+len(tokenFlag)] + token
-		if valueEnd < len(rest) {
-			newLine += rest[valueEnd:]
+		flagEq := flag + "="
+		idx = strings.Index(src, flagEq)
+		if idx >= 0 {
+			rest := src[idx+len(flagEq):]
+			valueEnd := strings.IndexAny(rest, " \t")
+			if valueEnd < 0 {
+				valueEnd = len(rest)
+			}
+			out := src[:idx+len(flagEq)] + value
+			if valueEnd < len(rest) {
+				out += rest[valueEnd:]
+			}
+			return out, true
 		}
-		return newLine, true, nil
+		return src, false
 	}
 
-	// Token flag not found - append it before any trailing whitespace
-	trimmed := strings.TrimRight(line, " \t")
-	newLine := trimmed + " --token " + token
+	newLine := line
+	var tokenFound bool
+	newLine, tokenFound = replaceFlagValue(newLine, "--token", token)
+	if !tokenFound {
+		// Token flag not found - append it before any trailing whitespace.
+		trimmed := strings.TrimRight(newLine, " \t")
+		newLine = trimmed + " --token " + token
+	}
+	if hubURL != "" {
+		newLine, _ = replaceFlagValue(newLine, "--hub-url", hubURL)
+	}
+	if nodeID != "" {
+		newLine, _ = replaceFlagValue(newLine, "--node-id", nodeID)
+	}
 	return newLine, true, nil
 }
 
 func scheduleDelayedRestart(delay time.Duration) error {
-	// Use systemd-run to create a transient unit that survives parent exit
-	// This mirrors the pattern in runner/detached_unix.go
+	// Use systemd-run to create a transient unit that survives parent exit.
+	// This mirrors the pattern in runner/detached_unix.go. The script itself
+	// contains NO secrets (just sleep + restart) and removes itself on exit.
 
-	script := fmt.Sprintf(`#!/bin/sh
-sleep %d
-systemctl restart controlplane-agent
-`, int(delay.Seconds()))
+	script := fmt.Sprintf("#!/bin/sh\nsleep %d\nsystemctl restart controlplane-agent\nrm -f \"$0\"\n", int(delay.Seconds()))
 
-	tmpScript := filepath.Join("/tmp", fmt.Sprintf("controlplane-restart-%d.sh", time.Now().Unix()))
-	if err := os.WriteFile(tmpScript, []byte(script), 0755); err != nil {
+	tmpFile, err := os.CreateTemp("", "controlplane-restart-*.sh")
+	if err != nil {
+		return fmt.Errorf("failed to write restart script: %w", err)
+	}
+	scriptPath := tmpFile.Name()
+	if _, err := tmpFile.WriteString(script); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(scriptPath)
+		return fmt.Errorf("failed to write restart script: %w", err)
+	}
+	if err := tmpFile.Chmod(0o700); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(scriptPath)
+		return fmt.Errorf("failed to set restart script mode: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(scriptPath)
 		return fmt.Errorf("failed to write restart script: %w", err)
 	}
 
 	// Launch via systemd-run with --collect to clean up after completion
-	cmd := exec.Command("systemd-run", "--collect", "--property=KillMode=process", tmpScript)
+	cmd := exec.Command("systemd-run", "--collect", "--property=KillMode=process", scriptPath)
 	if err := cmd.Start(); err != nil {
 		// Fallback to setsid if systemd-run not available
-		cmd = exec.Command("setsid", tmpScript)
+		cmd = exec.Command("setsid", scriptPath)
 		if err := cmd.Start(); err != nil {
+			_ = os.Remove(scriptPath)
 			return fmt.Errorf("failed to schedule restart: %w", err)
 		}
 	}
 
-	// Don't wait - let it run detached
+	// Don't wait - let it run detached (the script self-removes)
 	return nil
 }
-
-func findServiceUnit() (string, error) {
-	// Try standard location first
-	if _, err := os.Stat(serviceUnitPath); err == nil {
-		return serviceUnitPath, nil
-	}
-
-	// Search in common systemd locations
-	patterns := []string{
-		"/etc/systemd/system/*.service",
-		"/usr/lib/systemd/system/*.service",
-	}
-
-	for _, pattern := range patterns {
-		matches, err := filepath.Glob(pattern)
-		if err != nil {
-			continue
-		}
-		for _, match := range matches {
-			if strings.Contains(match, "controlplane") {
-				return match, nil
-			}
-		}
-	}
-
-	return "", fmt.Errorf("controlplane-agent.service not found")
-}
-
-// compile-time check to ensure regexp is used (if needed later)
-var _ = regexp.MustCompile

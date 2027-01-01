@@ -60,9 +60,13 @@ public static class StepLogQueryEndpoints
                 return Results.BadRequest(new { message = "Command cannot be empty." });
             }
 
-            // Validate shell if provided (allowlist)
+            // Normalize (trim + lowercase) BEFORE validation AND before the
+            // envelope goes on the wire: the Go agent's shell switch is
+            // case-sensitive, so forwarding an un-lowercased value silently
+            // degraded to direct execution (review #7).
+            var shell = NormalizeShell(request.Shell);
             var validShells = new[] { "direct", "powershell", "cmd", "sh", "bash" };
-            if (!string.IsNullOrWhiteSpace(request.Shell) && !validShells.Contains(request.Shell.ToLowerInvariant()))
+            if (shell is not null && !validShells.Contains(shell))
             {
                 return Results.BadRequest(new { message = $"Invalid shell '{request.Shell}'. Valid shells: {string.Join(", ", validShells)}" });
             }
@@ -104,7 +108,7 @@ public static class StepLogQueryEndpoints
                 JobId = jobId,
                 Command = request.Command,
                 Args = request.Args ?? Array.Empty<string>(),
-                Shell = request.Shell
+                Shell = shell
             };
 
             var dispatched = await connectionManager.SendCommandAsync(host.Id, cmdEnvelope, cancellationToken);
@@ -123,7 +127,7 @@ public static class StepLogQueryEndpoints
                 hostId = host.Id,
                 command = request.Command,
                 args = request.Args ?? Array.Empty<string>(),
-                shell = request.Shell,
+                shell,
                 status = "Running"
             });
         })
@@ -134,11 +138,18 @@ public static class StepLogQueryEndpoints
         return routes;
     }
 
+    /// <summary>
+    /// Normalizes a requested shell to the canonical lowercase allowlist form
+    /// (null when absent/whitespace). Exposed internally for unit tests.
+    /// </summary>
+    internal static string? NormalizeShell(string? shell) =>
+        string.IsNullOrWhiteSpace(shell) ? null : shell.Trim().ToLowerInvariant();
+
     // Redact cpat_ tokens and --token arguments from log output
     private static readonly Regex TokenPattern = new(@"cpat_[A-Za-z0-9_-]{10,}", RegexOptions.Compiled);
     private static readonly Regex TokenFlagPattern = new(@"--token\s+[^\s]+", RegexOptions.Compiled);
 
-    private static string RedactSensitiveData(string text)
+    internal static string RedactSensitiveData(string text)
     {
         text = TokenPattern.Replace(text, "[REDACTED_TOKEN]");
         text = TokenFlagPattern.Replace(text, "--token [REDACTED]");

@@ -18,6 +18,7 @@ import {
 } from './useSecurityAudit'
 import { formatDateTime, formatRelativeTime } from './sbomFormat'
 import type { HostSbomStatusDto } from '../../api/security'
+import { enrollHostTokenViaAgent, fetchHostAuthHealth } from '../../api/hosts'
 import type { RotateHostAuthTokenResponse } from '../../api/hosts'
 import { Check, Copy, KeyRound, RefreshCcw, ShieldAlert, TriangleAlert, X } from 'lucide-react'
 
@@ -147,12 +148,13 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
   const [actionError, setActionError] = useState<string | null>(null)
   const [revokeMessage, setRevokeMessage] = useState<string | null>(null)
 
-  // "Migrate via Agent" flow state
+  // "Migrate via Agent" flow state (phase covers idle/enrolling/enrolled;
+  // enrollError surfaces failures in a dedicated banner — review #6).
   const [acknowledgeLegacyWsRisk, setAcknowledgeLegacyWsRisk] = useState(false)
-  // Write-only enroll state: the UI keys off `phase` (`enrolling`/`enrolled`);
-  // the setters retain failure context for future banner work.
-  const [, setEnrollError] = useState<string | null>(null)
-  const [, setEnrollStatus] = useState<'idle' | 'staged' | 'waiting' | 'verified' | 'failed'>('idle')
+  const [enrollError, setEnrollError] = useState<string | null>(null)
+  // Post-enrollment verification polling handle. Always cleared on close,
+  // unmount, and host switch so background refetches never leak intervals.
+  const enrollPollRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   // Uncopied-secret close guard
   const [hasCopiedRotationSecret, setHasCopiedRotationSecret] = useState(false)
@@ -183,10 +185,29 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
 
   // Auto-scroll to top when entering a new phase
   useEffect(() => {
-    if (phase === 'rotated' || phase === 'enrolled' || confirmingReAdopt) {
+    if (phase === 'rotated' || phase === 'enrolled' || phase === 'enrolling' || confirmingReAdopt) {
       dialogBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
     }
   }, [phase, confirmingReAdopt])
+
+  /** Stops the enroll-verification polling interval, if any. */
+  const stopEnrollPolling = () => {
+    if (enrollPollRef.current !== null) {
+      clearInterval(enrollPollRef.current)
+      enrollPollRef.current = null
+    }
+  }
+
+  // Clear enrollment polling on unmount AND when the dialog is re-keyed to a
+  // different host (review #6: leaked intervals kept polling the old host).
+  useEffect(() => {
+    return () => {
+      if (enrollPollRef.current !== null) {
+        clearInterval(enrollPollRef.current)
+        enrollPollRef.current = null
+      }
+    }
+  }, [host.hostId])
 
   /** Resets every re-adopt form field (including entered credentials). */
   const resetReAdoptForm = () => {
@@ -202,6 +223,7 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
 
   /** Clears the one-time secret, entered credentials, and transient state before closing. */
   const performClose = () => {
+    stopEnrollPolling()
     setRotationResult(null)
     setReAdoptResult(null)
     setPhase('idle')
@@ -210,7 +232,6 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
     setConfirmingClose(false)
     setActionError(null)
     setEnrollError(null)
-    setEnrollStatus('idle')
     setAcknowledgeLegacyWsRisk(false)
     setHasCopiedRotationSecret(false)
     resetReAdoptForm()
@@ -267,51 +288,54 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
   const handleEnrollViaAgent = async () => {
     setActionError(null)
     setEnrollError(null)
-    setEnrollStatus('staged')
+    setPhase('enrolling')
 
     try {
-      // Import the enroll-via-agent API function
-      const { enrollHostTokenViaAgent } = await import('../../api/hosts')
-
+      // enrollHostTokenViaAgent goes through apiClient, so the request carries
+      // the Authorization Bearer / X-ControlPlane-Key headers (review #6: a
+      // raw fetch() here would 401 against a protected deployment).
       await enrollHostTokenViaAgent(host.hostId, {
         revokeExisting: false, // Keep previous token during transition
         acknowledgeLegacyWsRisk,
       })
 
-      setEnrollStatus('waiting')
-      setPhase('enrolled')
-
-      // Poll auth-health with bounded deadline (2s intervals, max 45s)
-      const maxAttempts = 22 // 44 seconds
+      // Verify out-of-band: poll auth-health (also via apiClient) with a
+      // bounded deadline until the agent reconnects with the HostToken
+      // credential. The interval handle lives in a ref and is cleared on
+      // close/unmount/host-switch (review #6: no leaked intervals).
+      const maxAttempts = 22 // 2s interval => ~44s bounded deadline
       let attempts = 0
-
-      const pollInterval = setInterval(async () => {
+      stopEnrollPolling()
+      enrollPollRef.current = setInterval(async () => {
         attempts++
         if (attempts >= maxAttempts) {
-          clearInterval(pollInterval)
-          setEnrollStatus('failed')
-          setEnrollError('Agent did not reconnect within 45 seconds. Check agent logs or use manual rotation.')
+          stopEnrollPolling()
+          setPhase('idle')
+          setEnrollError(
+            'Agent did not reconnect within 45 seconds. Check agent logs or use manual rotation.'
+          )
           return
         }
 
         try {
-          const healthResponse = await fetch(`/api/v1/hosts/${host.hostId}/auth-health`)
-          if (healthResponse.ok) {
-            const data = await healthResponse.json()
-            if (data.wsAuthMode === 'HostToken') {
-              clearInterval(pollInterval)
-              setEnrollStatus('verified')
-              // Refresh the health query to update the UI
-              healthQuery.refetch()
-            }
+          const healthDetail = await fetchHostAuthHealth(host.hostId)
+          if (healthDetail.wsAuthMode === 'HostToken') {
+            stopEnrollPolling()
+            setPhase('enrolled')
+            // Refresh the health query so the banner/token rows update.
+            void healthQuery.refetch()
           }
         } catch {
-          // Ignore polling errors, will retry
+          // Transient polling errors are ignored; the next tick retries
+          // until the bounded deadline expires.
         }
       }, 2000)
     } catch (err) {
-      setEnrollStatus('failed')
-      setEnrollError(err instanceof Error ? err.message : 'Failed to enroll token via agent')
+      stopEnrollPolling()
+      setPhase('idle')
+      setEnrollError(
+        err instanceof Error ? err.message : 'Failed to enroll token via agent'
+      )
     }
   }
 
@@ -492,6 +516,50 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
             data-testid="auth-action-error"
           >
             {actionError}
+          </div>
+        )}
+
+        {/* Migrate-via-Agent status banners (review #6: the enrolling /
+            enrolled / failed states were previously rendered nowhere). */}
+        {phase === 'enrolling' && (
+          <div
+            className="p-3.5 bg-sky-950/40 border border-sky-800/60 rounded-xl"
+            data-testid="enroll-status-panel"
+            role="status"
+          >
+            <div className="flex items-center gap-2 text-sm text-sky-200">
+              <RefreshCcw className="h-4 w-4 animate-spin shrink-0" />
+              Token staged on the agent — waiting for it to restart and reconnect
+              with the new credential…
+            </div>
+            <p className="mt-1.5 text-xs text-sky-300/80">
+              This usually completes within 30 seconds. The dialog verifies
+              automatically and the previous token stays valid until then.
+            </p>
+          </div>
+        )}
+        {phase === 'enrolled' && (
+          <div
+            className="p-3.5 bg-emerald-950/40 border border-emerald-800/60 rounded-xl"
+            data-testid="enroll-success-panel"
+            role="status"
+          >
+            <div className="flex items-center gap-2 text-sm text-emerald-200">
+              <Check className="h-4 w-4 shrink-0" />
+              Agent reconnected with its per-host token. Migration complete.
+            </div>
+          </div>
+        )}
+        {enrollError && (
+          <div
+            className="p-3.5 bg-rose-950/40 border border-rose-800/60 rounded-xl"
+            data-testid="enroll-error-panel"
+            role="alert"
+          >
+            <div className="flex items-start gap-2 text-sm text-rose-200">
+              <TriangleAlert className="h-4 w-4 mt-0.5 shrink-0" />
+              <span>{enrollError}</span>
+            </div>
           </div>
         )}
         {revokeMessage && (

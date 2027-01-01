@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { AuthContext } from '../auth/AuthContext'
@@ -15,6 +15,7 @@ vi.mock('../../api/hosts', async () => {
     rotateHostAuthToken: vi.fn(),
     revokeHostAuthToken: vi.fn(),
     reAdoptHost: vi.fn(),
+    enrollHostTokenViaAgent: vi.fn(),
   }
 })
 
@@ -92,6 +93,27 @@ const HEALTH: hostsApi.HostAuthHealthDetailDto = {
   remediation: 'Rotate the agent token, then re-adopt the host.',
 }
 
+// A legacy-GUID host whose agent is online and advertises "enroll_token":
+// gates the "Migrate via Agent" action (review #5/#6 wiring).
+const HEALTH_REMOTE_LEGACY: hostsApi.HostAuthHealthDetailDto = {
+  ...HEALTH,
+  wsAuthMode: 'HostGuidLegacy',
+  agentOnline: true,
+  supportsRemoteEnroll: true,
+  ipAddress: '10.0.0.55',
+  osFamily: 'linux_ubuntu',
+  agentVersion: '1.4.0',
+}
+
+const ENROLL_STAGED = {
+  enrolled: true,
+  staged: true,
+  tokenPrefix: 'cpat_newprefix',
+  issuedAt: new Date().toISOString(),
+  previousTokenRetained: true,
+  message: 'Token staged on agent.',
+}
+
 const ROTATION = {
   token: 'one-time-secret-token-xyz',
   tokenPrefix: 'cp_ht_new456',
@@ -115,6 +137,7 @@ describe('HostAuthRotationDialog', () => {
       steps: ['Verified host identity', 'Reissued agent token', 'Agent reconnect pending'],
       message: 'Host re-adopted.',
     })
+    vi.mocked(hostsApi.enrollHostTokenViaAgent).mockResolvedValue(ENROLL_STAGED)
   })
 
   it('loads and displays the auth health snapshot with the mismatch banner', async () => {
@@ -332,5 +355,99 @@ describe('HostAuthRotationDialog', () => {
     expect(screen.queryByTestId('revoke-token-button')).not.toBeInTheDocument()
     // Read-only health info remains visible.
     expect(screen.getByTestId('auth-token-prefix')).toBeInTheDocument()
+  })
+
+  // --- Migrate via Agent flow (review #6: apiClient wiring, phases, banners,
+  //     interval hygiene) ---
+
+  it('migrates via agent: gates on the legacy-GUID acknowledgement, stages, and verifies reconnection', async () => {
+    vi.mocked(hostsApi.fetchHostAuthHealth).mockResolvedValue(HEALTH_REMOTE_LEGACY)
+    renderDialog()
+    await screen.findByTestId('auth-mismatch-banner')
+
+    fireEvent.click(screen.getByTestId('migrate-via-agent-button'))
+    const confirmPanel = await screen.findByTestId('enroll-confirm-panel')
+
+    // Legacy GUID host: confirm stays disabled until the risk is acknowledged.
+    expect(within(confirmPanel).getByTestId('enroll-confirm')).toBeDisabled()
+    fireEvent.click(within(confirmPanel).getByTestId('enroll-acknowledge-risk'))
+    expect(within(confirmPanel).getByTestId('enroll-confirm')).toBeEnabled()
+
+    fireEvent.click(within(confirmPanel).getByTestId('enroll-confirm'))
+
+    // The enroll call goes through the API client helper (not a raw fetch).
+    await waitFor(() =>
+      expect(hostsApi.enrollHostTokenViaAgent).toHaveBeenCalledWith('host-1', {
+        revokeExisting: false,
+        acknowledgeLegacyWsRisk: true,
+      })
+    )
+
+    // The enrolling status banner renders while polling for reconnection.
+    expect(screen.getByTestId('enroll-status-panel')).toBeInTheDocument()
+
+    // The agent reconnects with the new credential: the next health poll
+    // reports HostToken and the success banner replaces the spinner.
+    vi.mocked(hostsApi.fetchHostAuthHealth).mockResolvedValue({
+      ...HEALTH_REMOTE_LEGACY,
+      wsAuthMode: 'HostToken',
+    })
+    await waitFor(
+      () => expect(screen.getByTestId('enroll-success-panel')).toBeInTheDocument(),
+      { timeout: 8000 }
+    )
+  })
+
+  it('surfaces enroll failures in the error banner and never enters the enrolling phase', async () => {
+    vi.mocked(hostsApi.fetchHostAuthHealth).mockResolvedValue(HEALTH_REMOTE_LEGACY)
+    vi.mocked(hostsApi.enrollHostTokenViaAgent).mockRejectedValue(
+      new Error('Agent is not currently online. Use Upgrade Agent or wait for reconnection.')
+    )
+    renderDialog()
+    await screen.findByTestId('auth-mismatch-banner')
+
+    fireEvent.click(screen.getByTestId('migrate-via-agent-button'))
+    const confirmPanel = await screen.findByTestId('enroll-confirm-panel')
+    fireEvent.click(within(confirmPanel).getByTestId('enroll-acknowledge-risk'))
+    fireEvent.click(within(confirmPanel).getByTestId('enroll-confirm'))
+
+    const errorPanel = await screen.findByTestId('enroll-error-panel')
+    expect(errorPanel).toHaveTextContent('Agent is not currently online.')
+    expect(screen.queryByTestId('enroll-status-panel')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('enroll-success-panel')).not.toBeInTheDocument()
+  })
+
+  it('stops enrollment polling when the dialog unmounts', async () => {
+    vi.mocked(hostsApi.fetchHostAuthHealth).mockResolvedValue(HEALTH_REMOTE_LEGACY)
+    const { unmount } = renderDialog()
+    await screen.findByTestId('auth-mismatch-banner')
+
+    const clearIntervalSpy = vi.spyOn(global, 'clearInterval')
+    fireEvent.click(screen.getByTestId('migrate-via-agent-button'))
+    const confirmPanel = await screen.findByTestId('enroll-confirm-panel')
+    fireEvent.click(within(confirmPanel).getByTestId('enroll-acknowledge-risk'))
+    fireEvent.click(within(confirmPanel).getByTestId('enroll-confirm'))
+
+    await waitFor(() => expect(hostsApi.enrollHostTokenViaAgent).toHaveBeenCalled())
+    expect(screen.getByTestId('enroll-status-panel')).toBeInTheDocument()
+
+    // Let the post-enroll continuation (which installs the interval) run.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    // Unmounting mid-poll must clear the verification interval (no leaks).
+    clearIntervalSpy.mockClear()
+    unmount()
+    expect(clearIntervalSpy).toHaveBeenCalled()
+    clearIntervalSpy.mockRestore()
+  })
+
+  it('hides the Migrate via Agent action for Viewer even when remote enroll is supported', async () => {
+    vi.mocked(hostsApi.fetchHostAuthHealth).mockResolvedValue(HEALTH_REMOTE_LEGACY)
+    renderDialog(['Viewer'])
+    await screen.findByTestId('auth-mismatch-banner')
+
+    expect(screen.queryByTestId('migrate-via-agent-button')).not.toBeInTheDocument()
   })
 })
