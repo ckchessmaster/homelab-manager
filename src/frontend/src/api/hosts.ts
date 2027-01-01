@@ -646,10 +646,24 @@ export async function rearmWindowsLicense(hostId: string, rebootAfter = false): 
 export interface HostAuthHealthDetailDto extends HostAuthHealthDto {
   /** Server-suggested remediation when a mismatch/stale token is detected. */
   remediation: string | null
+  /**
+   * Live agent WebSocket session connect time (from AgentConnectionManager at
+   * request time). Strictly increases when the agent reconnects — used to
+   * verify reconnection for hosts already on HostToken before a re-migration.
+   */
+  agentConnectedAt?: string | null
+  /**
+   * Live agent WS session id — the agent generates a fresh one per session,
+   * so a change proves the agent actually reconnected after token staging.
+   */
+  agentSessionId?: string | null
 }
 
-export async function fetchHostAuthHealth(hostId: string): Promise<HostAuthHealthDetailDto> {
-  return apiClient<HostAuthHealthDetailDto>(`/api/v1/hosts/${hostId}/auth-health`)
+export async function fetchHostAuthHealth(
+  hostId: string,
+  signal?: AbortSignal
+): Promise<HostAuthHealthDetailDto> {
+  return apiClient<HostAuthHealthDetailDto>(`/api/v1/hosts/${hostId}/auth-health`, { signal })
 }
 
 export interface RotateHostAuthTokenRequest {

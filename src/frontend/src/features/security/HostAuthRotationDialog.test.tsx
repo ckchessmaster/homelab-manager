@@ -582,4 +582,110 @@ describe('HostAuthRotationDialog', () => {
     expect(screen.getByTestId('migrate-via-agent-button')).toBeInTheDocument()
     expect(screen.getByTestId('rotate-token-button')).toBeInTheDocument()
   })
+
+  it('demotes Rotate Token to outline when Migrate via Agent is the primary action', async () => {
+    vi.mocked(hostsApi.fetchHostAuthHealth).mockResolvedValue(HEALTH_REMOTE_LEGACY)
+    renderDialog()
+    await screen.findByTestId('auth-mismatch-banner')
+
+    const rotateBtn = screen.getByTestId('rotate-token-button')
+    // outline variant => border-zinc-700 + bg-transparent (not emerald primary).
+    expect(rotateBtn.className).toContain('border-zinc-700')
+    expect(rotateBtn.className).not.toContain('bg-emerald-600')
+    // Migrate via Agent remains the single primary action.
+    expect(screen.getByTestId('migrate-via-agent-button').className).toContain('bg-emerald-600')
+  })
+
+  it('passes an AbortSignal to health polling and aborts it on unmount', async () => {
+    vi.mocked(hostsApi.fetchHostAuthHealth).mockResolvedValue(HEALTH_REMOTE_LEGACY)
+    const { unmount } = renderDialog()
+    await screen.findByTestId('auth-mismatch-banner')
+
+    fireEvent.click(screen.getByTestId('migrate-via-agent-button'))
+    const confirmPanel = await screen.findByTestId('enroll-confirm-panel')
+    fireEvent.click(within(confirmPanel).getByTestId('enroll-acknowledge-risk'))
+    fireEvent.click(within(confirmPanel).getByTestId('enroll-confirm'))
+
+    await waitFor(() => expect(hostsApi.enrollHostTokenViaAgent).toHaveBeenCalled())
+    // Let the first poll tick fire so a signal-carrying call is recorded.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2100))
+    })
+
+    const pollCalls = vi
+      .mocked(hostsApi.fetchHostAuthHealth)
+      .mock.calls.filter(([, signal]) => signal !== undefined)
+    expect(pollCalls.length).toBeGreaterThan(0)
+    const signal = pollCalls[0][1] as AbortSignal
+    expect(signal).toBeInstanceOf(AbortSignal)
+    expect(signal.aborted).toBe(false)
+
+    // Unmounting must abort the in-flight poll request (no leaked fetch).
+    unmount()
+    expect(signal.aborted).toBe(true)
+  })
+
+  it('does not report success for an already-HostToken host until its session identity advances', async () => {
+    // Host is ALREADY on HostToken with a known session — a plain wsAuthMode
+    // check would false-positive success immediately. Success must require the
+    // agent's sessionId (or connectedAt) to advance, proving a real reconnect.
+    const PRE_CONNECTED_AT = new Date(Date.now() - 120_000).toISOString()
+    const HEALTH_ALREADY_TOKEN: hostsApi.HostAuthHealthDetailDto = {
+      ...HEALTH_REMOTE_LEGACY,
+      wsAuthMode: 'HostToken',
+      agentSessionId: 'sess-old',
+      agentConnectedAt: PRE_CONNECTED_AT,
+    }
+    vi.mocked(hostsApi.fetchHostAuthHealth).mockResolvedValue(HEALTH_ALREADY_TOKEN)
+    renderDialog()
+    await screen.findByTestId('auth-mismatch-banner')
+
+    fireEvent.click(screen.getByTestId('migrate-via-agent-button'))
+    const confirmPanel = await screen.findByTestId('enroll-confirm-panel')
+    fireEvent.click(within(confirmPanel).getByTestId('enroll-confirm'))
+
+    await waitFor(() => expect(hostsApi.enrollHostTokenViaAgent).toHaveBeenCalled())
+
+    // First ticks: still the same stale session identity => NO success yet.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2500))
+    })
+    expect(screen.queryByTestId('enroll-success-panel')).not.toBeInTheDocument()
+    expect(screen.getByTestId('enroll-status-panel')).toBeInTheDocument()
+
+    // The agent restarts and reconnects with a fresh session => success.
+    vi.mocked(hostsApi.fetchHostAuthHealth).mockResolvedValue({
+      ...HEALTH_ALREADY_TOKEN,
+      agentSessionId: 'sess-new',
+      agentConnectedAt: new Date().toISOString(),
+    })
+    await waitFor(
+      () => expect(screen.getByTestId('enroll-success-panel')).toBeInTheDocument(),
+      { timeout: 8000 }
+    )
+  })
+
+  it('surfaces a non-400 enroll failure (409 replica conflict) in the error banner', async () => {
+    vi.mocked(hostsApi.fetchHostAuthHealth).mockResolvedValue(HEALTH_REMOTE_LEGACY)
+    vi.mocked(hostsApi.enrollHostTokenViaAgent).mockRejectedValue(
+      Object.assign(
+        new Error(
+          "The agent's WebSocket session is hosted by a different API replica and cannot be reached via the encrypted inter-pod relay."
+        ),
+        { status: 409 }
+      )
+    )
+    renderDialog()
+    await screen.findByTestId('auth-mismatch-banner')
+
+    fireEvent.click(screen.getByTestId('migrate-via-agent-button'))
+    const confirmPanel = await screen.findByTestId('enroll-confirm-panel')
+    fireEvent.click(within(confirmPanel).getByTestId('enroll-acknowledge-risk'))
+    fireEvent.click(within(confirmPanel).getByTestId('enroll-confirm'))
+
+    // The 409 (non-400) error must be visibly rendered, not silently swallowed.
+    const errorPanel = await screen.findByTestId('enroll-error-panel')
+    expect(errorPanel).toHaveTextContent('different API replica')
+    expect(screen.queryByTestId('enroll-status-panel')).not.toBeInTheDocument()
+  })
 })

@@ -59,8 +59,11 @@ public static class AgentAuthEndpoints
             var dtos = hosts.Select(h =>
             {
                 // Live connection state (review #5): the frontend gates the
-                // "Migrate via Agent" action on these fields.
+                // "Migrate via Agent" action on these fields. The reboot
+                // snapshot also carries the live session identity used to
+                // verify reconnection after a re-migration.
                 var online = connectionManager.IsOnline(h.Id);
+                var snapshot = connectionManager.GetRebootSnapshot(h.Id);
                 return new HostAuthHealthDto(
                     HostId: h.Id,
                     Hostname: h.Hostname,
@@ -80,7 +83,9 @@ public static class AgentAuthEndpoints
                     SupportsRemoteEnroll: online && connectionManager.HasCapability(h.Id, "enroll_token"),
                     IpAddress: h.IpAddress,
                     OsFamily: h.OsFamily,
-                    AgentVersion: h.Version);
+                    AgentVersion: h.Version,
+                    AgentConnectedAt: snapshot.ConnectedAt,
+                    AgentSessionId: snapshot.SessionId);
             })
                 .ToList();
 
@@ -124,6 +129,7 @@ public static class AgentAuthEndpoints
             }
 
             var online = connectionManager.IsOnline(host.Id);
+            var snapshot = connectionManager.GetRebootSnapshot(host.Id);
             return Results.Ok(new HostAuthHealthDto(
                 HostId: host.Id,
                 Hostname: host.Hostname,
@@ -143,7 +149,9 @@ public static class AgentAuthEndpoints
                 SupportsRemoteEnroll: online && connectionManager.HasCapability(host.Id, "enroll_token"),
                 IpAddress: host.IpAddress,
                 OsFamily: host.OsFamily,
-                AgentVersion: host.Version));
+                AgentVersion: host.Version,
+                AgentConnectedAt: snapshot.ConnectedAt,
+                AgentSessionId: snapshot.SessionId));
         });
 
         var adminGroup = app.MapGroup("/api/v1/hosts")
@@ -244,16 +252,18 @@ public static class AgentAuthEndpoints
                 });
             }
 
-            // Precondition 3: the WebSocket session must be held by THIS replica.
-            // IsOnline/HasCapability also count presence relayed from peer pods,
-            // but ENROLL_TOKEN frames can only be pushed over the local socket
-            // (review #9). Failing here — BEFORE any token is minted — avoids
+            // Precondition 3: the ENROLL_TOKEN frame must be DELIVERABLE — either
+            // over this replica's local socket, or via the encrypted inter-pod
+            // relay to the replica holding the session (multi-replica deployment).
+            // CanDeliverEnrollToken fails closed when neither path exists
+            // (single-instance InMemory bus, or no AES-256-GCM encryption service
+            // configured). Failing here — BEFORE any token is minted — avoids
             // issuing state that cannot be delivered and then rolled back.
-            if (!connectionManager.IsLocallyConnected(hostId))
+            if (!connectionManager.CanDeliverEnrollToken(hostId))
             {
                 return Results.Conflict(new
                 {
-                    message = "The agent's WebSocket session is hosted by a different API replica. " +
+                    message = "The agent's WebSocket session is hosted by a different API replica and cannot be reached via the encrypted inter-pod relay. " +
                               "Retry shortly (the load balancer may route to the replica holding the session), " +
                               "or use manual token rotation / SSH re-adoption."
                 });
@@ -285,14 +295,18 @@ public static class AgentAuthEndpoints
                     revokeExisting: request?.RevokeExisting ?? false,
                     ct);
 
-                // Build the ENROLL_TOKEN envelope
-                var hubUrl = BuildHubUrl(http);
+                // Build the ENROLL_TOKEN envelope. HubUrl is intentionally NULL:
+                // the agent preserves its existing working --hub-url rather than
+                // overwriting it with the admin browser's request URL, whose
+                // scheme can be downgraded (wss->ws) by intermediate proxies
+                // (X-Forwarded-Proto). The rotate endpoint still embeds the
+                // request-derived hub URL in its one-time manual commands.
                 var requestId = Guid.NewGuid().ToString();
                 var envelope = new AgentEnrollTokenEnvelope
                 {
                     RequestId = requestId,
                     Token = issued.Token,
-                    HubUrl = hubUrl,
+                    HubUrl = null,
                     NodeId = hostId.ToString()
                 };
 
@@ -505,7 +519,14 @@ public record HostAuthHealthDto(
     bool SupportsRemoteEnroll = false,
     string? IpAddress = null,
     string? OsFamily = null,
-    string? AgentVersion = null
+    string? AgentVersion = null,
+    // Live agent session identity (AgentConnectionManager.GetRebootSnapshot at
+    // request time — no DB migration). The frontend uses agentSessionId /
+    // agentConnectedAt advancing to verify reconnection for hosts that were
+    // ALREADY on HostToken before a re-migration (wsAuthMode alone would be a
+    // false-positive immediate success).
+    DateTimeOffset? AgentConnectedAt = null,
+    string? AgentSessionId = null
 );
 
 public record HostAuthHealthListDto(IReadOnlyList<HostAuthHealthDto> Hosts);

@@ -25,6 +25,8 @@ public class PostgresAgentMessageBus : IAgentMessageBus, IHostedService
     public event Func<AgentRpcResponsePayload, Task>? OnRpcResponseReceived;
     public event Func<JobLogPayload, Task>? OnJobLogReceived;
     public event Func<JobStatusPayload, Task>? OnJobStatusReceived;
+    public event Func<AgentEnrollTokenRelayPayload, Task>? OnEnrollTokenRelayReceived;
+    public event Func<AgentEnrollTokenAckRelayPayload, Task>? OnEnrollTokenAckRelayReceived;
 
     public PostgresAgentMessageBus(
         string connectionString,
@@ -254,6 +256,58 @@ public class PostgresAgentMessageBus : IAgentMessageBus, IHostedService
         await SendNotifyAsync(envelope, ct);
     }
 
+    /// <summary>
+    /// Publishes an ENCRYPTED ENROLL_TOKEN relay for the replica holding the
+    /// agent's WebSocket. SECURITY: the payload carries only the
+    /// enc:v1:... envelope — never a plaintext token — and nothing from it is
+    /// ever logged. The envelope is far below MaxPgNotifyEnvelopeBytes
+    /// (encrypted cpat_ token ≈ 120 chars); the size guard fails closed
+    /// (skip publish => origin pod times out and rolls back) rather than
+    /// letting PostgreSQL reject an oversized notification.
+    /// </summary>
+    public async Task PublishEnrollTokenRelayAsync(AgentEnrollTokenRelayPayload payload, CancellationToken ct = default)
+    {
+        var envelope = new InterPodEnvelope("EnrollTokenRelay", PodId, JsonSerializer.Serialize(payload, _jsonOptions), DateTimeOffset.UtcNow);
+        if (!EnsureWithinNotifyLimit(envelope, "EnrollTokenRelay"))
+        {
+            return;
+        }
+        await SendNotifyAsync(envelope, ct);
+    }
+
+    /// <summary>
+    /// Publishes the agent's ENROLL_TOKEN_ACK staging outcome back to the
+    /// origin pod. Status/error only — no token material, nothing logged.
+    /// </summary>
+    public async Task PublishEnrollTokenAckRelayAsync(AgentEnrollTokenAckRelayPayload payload, CancellationToken ct = default)
+    {
+        var envelope = new InterPodEnvelope("EnrollTokenAckRelay", PodId, JsonSerializer.Serialize(payload, _jsonOptions), DateTimeOffset.UtcNow);
+        if (!EnsureWithinNotifyLimit(envelope, "EnrollTokenAckRelay"))
+        {
+            return;
+        }
+        await SendNotifyAsync(envelope, ct);
+    }
+
+    /// <summary>
+    /// Defensive pg_notify size guard: returns false (and logs a
+    /// payload-free warning) when the serialized envelope would exceed
+    /// PostgreSQL's 8000-byte notification limit.
+    /// </summary>
+    private bool EnsureWithinNotifyLimit(InterPodEnvelope envelope, string type)
+    {
+        var size = Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(envelope, _jsonOptions));
+        if (size > MaxPgNotifyEnvelopeBytes)
+        {
+            // Never log the envelope/payload contents (they may carry secrets).
+            _logger.LogWarning(
+                "Skipping inter-pod {Type} notification: envelope size {SizeBytes} bytes exceeds limit {LimitBytes}",
+                type, size, MaxPgNotifyEnvelopeBytes);
+            return false;
+        }
+        return true;
+    }
+
     private async Task SendNotifyAsync(InterPodEnvelope envelope, CancellationToken ct)
     {
         try
@@ -427,6 +481,25 @@ public class PostgresAgentMessageBus : IAgentMessageBus, IHostedService
                 if (status != null)
                 {
                     await InvokeAllAsync(OnJobStatusReceived, status);
+                }
+                break;
+
+            case "EnrollTokenRelay":
+                // Encrypted ENROLL_TOKEN relay: the payload itself carries an
+                // enc:v1: ciphertext — never log PayloadJson (it may hold a
+                // secret envelope) on any error path below.
+                var enrollRelay = JsonSerializer.Deserialize<AgentEnrollTokenRelayPayload>(envelope.PayloadJson, _jsonOptions);
+                if (enrollRelay != null)
+                {
+                    await InvokeAllAsync(OnEnrollTokenRelayReceived, enrollRelay);
+                }
+                break;
+
+            case "EnrollTokenAckRelay":
+                var enrollAck = JsonSerializer.Deserialize<AgentEnrollTokenAckRelayPayload>(envelope.PayloadJson, _jsonOptions);
+                if (enrollAck != null)
+                {
+                    await InvokeAllAsync(OnEnrollTokenAckRelayReceived, enrollAck);
                 }
                 break;
         }

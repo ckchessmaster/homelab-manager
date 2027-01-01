@@ -940,8 +940,13 @@ func runAgentSession(
 							return
 						}
 
-						// Stage the token and schedule restart
-						if err := enroll.StageTokenAndScheduleRestart(ctx, envelope.Token, envelope.HubURL, envelope.NodeID); err != nil {
+						// Stage the token and schedule restart. The envelope's
+						// hubUrl is empty for backend-issued remote enrollments
+						// (the admin browser's request URL must never overwrite a
+						// working --hub-url), so cfg.HubURL is passed as the
+						// fallback for the Windows localized `sc.exe qc` rebuild
+						// path only.
+						if err := enroll.StageTokenAndScheduleRestartWithFallback(ctx, envelope.Token, envelope.HubURL, envelope.NodeID, cfg.HubURL); err != nil {
 							log.Printf("[Agent] ENROLL_TOKEN staging failed: %v", err)
 							_ = writeJSON(EnrollTokenAckMessage{
 								Type:      "ENROLL_TOKEN_ACK",

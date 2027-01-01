@@ -38,6 +38,37 @@ public record AgentRpcResponsePayload(
     string OriginPodId
 );
 
+/// <summary>
+/// Cross-replica ENROLL_TOKEN relay request: the ORIGIN pod (holding the HTTP
+/// request) publishes an AES-256-GCM encrypted token envelope so the peer pod
+/// that owns the agent's WebSocket can stage it locally. SECURITY: the raw
+/// token NEVER travels on the bus — only <see cref="EncryptedToken"/>
+/// (enc:v1:...); the holding replica decrypts it in memory and pushes the
+/// ENROLL_TOKEN frame over its local socket.
+/// </summary>
+public record AgentEnrollTokenRelayPayload(
+    string RequestId,
+    Guid TargetHostId,
+    string EncryptedToken,
+    string? HubUrl,
+    string? NodeId,
+    int TimeoutMs,
+    string OriginPodId
+);
+
+/// <summary>
+/// Cross-replica ENROLL_TOKEN_ACK relay: the HOLDING replica publishes the
+/// agent's staging outcome back to the origin pod. Carries only the status
+/// (and a secret-free error string) — never the token.
+/// </summary>
+public record AgentEnrollTokenAckRelayPayload(
+    string RequestId,
+    Guid HostId,
+    string Status,
+    string? Error,
+    string OriginPodId
+);
+
 public record JobLogPayload(
     Guid JobId,
     long SequenceId,
