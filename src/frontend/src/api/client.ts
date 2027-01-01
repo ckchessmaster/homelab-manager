@@ -73,16 +73,73 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Performs an authenticated fetch applying the same auth headers as
+ * {@link apiClient} (OIDC `Authorization: Bearer` or API-key
+ * `X-ControlPlane-Key`). Returns the raw Response for non-JSON payloads
+ * (text logs, gzipped downloads) and throws {@link ApiError} on non-OK
+ * responses. Callers own the returned body stream.
+ *
+ * NOTE: plain `<a href>`/`window.open` navigations to API endpoints do NOT
+ * carry these headers and 401 whenever AUTH_BYPASS=false — always route
+ * API payloads through this helper.
+ */
+export async function apiFetchRaw(
+  endpoint: string,
+  options: RequestInit = {}
+): Promise<Response> {
+  const url = buildApiUrl(endpoint)
+  const headers = buildAuthHeaders(options)
+
+  const response = await fetch(url, {
+    ...options,
+    headers,
+  })
+
+  if (!response.ok) {
+    await throwApiError(response)
+  }
+
+  return response
+}
+
 export async function apiClient<T>(
   endpoint: string,
   options: RequestInit = {}
 ): Promise<T> {
+  const url = buildApiUrl(endpoint)
+
+  const headers = buildAuthHeaders(options)
+
+  if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {
+    headers.set('Content-Type', 'application/json')
+  }
+
+  const response = await fetch(url, {
+    ...options,
+    headers,
+  })
+
+  if (!response.ok) {
+    await throwApiError(response)
+  }
+
+  if (response.status === 204) {
+    return null as unknown as T
+  }
+
+  return response.json()
+}
+
+function buildApiUrl(endpoint: string): string {
   const baseUrl = import.meta.env.VITE_API_URL || ''
   const cleanEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`
-  const url = `${baseUrl}${cleanEndpoint}`
+  return `${baseUrl}${cleanEndpoint}`
+}
 
+function buildAuthHeaders(options: RequestInit): Headers {
   const headers = new Headers(options.headers || {})
-  
+
   const authMode = getActiveAuthMode()
 
   if (authMode === 'oidc') {
@@ -98,38 +155,25 @@ export async function apiClient<T>(
     }
   }
 
-  if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {
-    headers.set('Content-Type', 'application/json')
+  return headers
+}
+
+async function throwApiError(response: Response): Promise<never> {
+  let errorData: ApiErrorResponse = {}
+  try {
+    errorData = await response.json()
+  } catch {
+    errorData = { message: response.statusText }
   }
 
-  const response = await fetch(url, {
-    ...options,
-    headers,
-  })
+  const message =
+    errorData.errorMessage ||
+    errorData.message ||
+    errorData.detail ||
+    errorData.error ||
+    (errorData.errors
+      ? Object.values(errorData.errors).flat().join(' ')
+      : errorData.title || `HTTP error ${response.status}`)
 
-  if (!response.ok) {
-    let errorData: ApiErrorResponse = {}
-    try {
-      errorData = await response.json()
-    } catch {
-      errorData = { message: response.statusText }
-    }
-
-    const message =
-      errorData.errorMessage ||
-      errorData.message ||
-      errorData.detail ||
-      errorData.error ||
-      (errorData.errors
-        ? Object.values(errorData.errors).flat().join(' ')
-        : errorData.title || `HTTP error ${response.status}`)
-
-    throw new ApiError(message, response.status, errorData.errors, errorData)
-  }
-
-  if (response.status === 204) {
-    return null as unknown as T
-  }
-
-  return response.json()
+  throw new ApiError(message, response.status, errorData.errors, errorData)
 }

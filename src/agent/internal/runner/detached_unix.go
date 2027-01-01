@@ -4,6 +4,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -22,10 +23,6 @@ func defaultDetachedBaseDir() string {
 	fallback := filepath.Join(os.TempDir(), "controlplane-agent-jobs")
 	_ = os.MkdirAll(fallback, 0o700)
 	return fallback
-}
-
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func buildUnixWrapperScript(jobDir, command string, args []string) string {
@@ -107,6 +104,121 @@ func launchDetached(jobDir, sanitizedID, command string, args []string) (int, st
 	}()
 
 	return pid, "", "setsid", nil
+}
+
+// launchDetachedScript starts a remediation script detached from the agent
+// process (mirrors launchDetached, with script-specific wrapper semantics:
+// separate stdout/stderr logs, timeout watchdog, immediate script cleanup,
+// and a TERM trap that converges operator cancels to exit 130).
+func launchDetachedScript(jobDir, sanitizedID string, launch scriptLaunch) (int, string, string, error) {
+	runScriptPath := filepath.Join(jobDir, "run.sh")
+	script := buildUnixScriptWrapperScript(
+		jobDir, launch.ShellBin, launch.ScriptPath,
+		launch.TimeoutSeconds, launch.SeparateStreams, launch.CleanupScriptOnExit)
+	if err := os.WriteFile(runScriptPath, []byte(script), 0o700); err != nil {
+		return 0, "", "", fmt.Errorf("failed to write run.sh: %w", err)
+	}
+
+	// Prefer systemd-run on real systemd hosts so the job lives in its own
+	// transient unit and survives controlplane-agent.service restarts. Script
+	// units deliberately use KillMode=control-group (NOT the legacy jobs'
+	// KillMode=process): `systemctl stop` from DetachedRunner.Cancel must
+	// terminate the ENTIRE process tree (script + children), not just the
+	// wrapper shell.
+	if _, pathErr := exec.LookPath("systemd-run"); pathErr == nil {
+		if info, statErr := os.Stat("/run/systemd/system"); statErr == nil && info.IsDir() {
+			prefix := sanitizedID
+			if len(prefix) > 12 {
+				prefix = prefix[:12]
+			}
+			unitName := "cp-job-" + prefix
+
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			cmd := exec.CommandContext(
+				ctx,
+				"systemd-run",
+				"--unit="+unitName,
+				"--collect",
+				"--service-type=exec",
+				"--property=KillMode=control-group",
+				"--quiet",
+				"/bin/sh",
+				runScriptPath,
+			)
+			out, runErr := cmd.CombinedOutput()
+			cancel()
+			if runErr == nil {
+				pid := readPIDFile(filepath.Join(jobDir, "pid"))
+				return pid, unitName, "systemd-run", nil
+			}
+			log.Printf("[Agent] systemd-run failed for script job %s (%v: %s); falling back to setsid", sanitizedID, runErr, strings.TrimSpace(string(out)))
+		}
+	}
+
+	cmd := exec.Command("/bin/sh", runScriptPath)
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setsid: true,
+	}
+
+	if err := cmd.Start(); err != nil {
+		return 0, "", "", fmt.Errorf("failed to start detached script process via setsid: %w", err)
+	}
+
+	pid := cmd.Process.Pid
+	go func() {
+		_ = cmd.Wait()
+	}()
+
+	return pid, "", "setsid", nil
+}
+
+// killDetachedTree terminates a detached script's process tree (operator
+// CANCEL_COMMAND): `systemctl stop <unit>` for systemd-run jobs (KillMode=
+// control-group kills the whole cgroup), otherwise a negative-PGID SIGTERM
+// with a 5s grace period followed by SIGKILL (the setsid launcher makes the
+// wrapper the process-group leader, so -pid reaches script + watchdog).
+func killDetachedTree(pid int, unitName string) (bool, error) {
+	if unitName != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := exec.CommandContext(ctx, "systemctl", "stop", unitName).Run()
+		cancel()
+		if err == nil {
+			return true, nil
+		}
+		// The unit may already be inactive/gone; fall through to signals.
+		log.Printf("[Agent] systemctl stop %s failed (%v); falling back to process-group signals", unitName, err)
+	}
+
+	if pid <= 0 {
+		return false, nil
+	}
+
+	termErr := syscall.Kill(-pid, syscall.SIGTERM)
+	if termErr != nil {
+		directErr := syscall.Kill(pid, syscall.SIGTERM)
+		if directErr != nil {
+			if errors.Is(directErr, syscall.ESRCH) {
+				// Process already gone: cancellation succeeded vacuously.
+				return true, nil
+			}
+			return false, directErr
+		}
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !isProcessAlive(pid) && syscall.Kill(-pid, 0) != nil {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	_ = syscall.Kill(pid, syscall.SIGKILL)
+	return true, nil
 }
 
 func isSystemdUnitActive(unitName string) bool {

@@ -139,6 +139,10 @@ spec:
             - secretRef:
                 name: {{ .Values.push.existingSecret }}
             {{- end }}
+            {{- if and .Values.remediationLogs .Values.remediationLogs.s3 .Values.remediationLogs.s3.existingSecret }}
+            - secretRef:
+                name: {{ .Values.remediationLogs.s3.existingSecret }}
+            {{- end }}
             {{- with .Values.api.extraEnvFrom }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -167,6 +171,10 @@ spec:
             {{- if and .Values.securityAudit .Values.securityAudit.syftCache .Values.securityAudit.syftCache.enabled }}
             - name: syft-cache
               mountPath: {{ .Values.securityAudit.syftCache.mountPath | default "/app/syft-cache" }}
+            {{- end }}
+            {{- if and .Values.remediationLogs .Values.remediationLogs.local .Values.remediationLogs.local.enabled }}
+            - name: script-logs
+              mountPath: {{ .Values.remediationLogs.local.mountPath | default "/app/script-logs" }}
             {{- end }}
       volumes:
         - name: tmp
@@ -198,6 +206,16 @@ spec:
           {{- else }}
           emptyDir:
             sizeLimit: {{ .Values.securityAudit.syftCache.sizeLimit | default "512Mi" }}
+          {{- end }}
+        {{- end }}
+        {{- if and .Values.remediationLogs .Values.remediationLogs.local .Values.remediationLogs.local.enabled }}
+        - name: script-logs
+          {{- if .Values.remediationLogs.local.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.remediationLogs.local.existingClaim }}
+          {{- else }}
+          emptyDir:
+            sizeLimit: {{ .Values.remediationLogs.local.sizeLimit | default "2Gi" }}
           {{- end }}
         {{- end }}
       {{- with .Values.api.nodeSelector }}

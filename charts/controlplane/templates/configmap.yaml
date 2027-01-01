@@ -12,11 +12,26 @@ data:
   ControlPlane__Mcp__AllowAuthentikWrites: {{ .Values.mcp.allowAuthentikWrites | default false | quote }}
   ControlPlane__Mcp__AllowSbomWrites: {{ .Values.mcp.allowSbomWrites | default false | quote }}
   ControlPlane__Mcp__AllowHostAuthWrites: {{ .Values.mcp.allowHostAuthWrites | default false | quote }}
+  ControlPlane__Mcp__AllowRemediationScriptWrites: {{ .Values.mcp.allowRemediationScriptWrites | default false | quote }}
   {{- range $i, $tool := .Values.mcp.allowedTools }}
   ControlPlane__Mcp__AllowedTools__{{ $i }}: {{ $tool | quote }}
   {{- end }}
   {{- range $i, $tool := .Values.mcp.deniedTools }}
   ControlPlane__Mcp__DeniedTools__{{ $i }}: {{ $tool | quote }}
+  {{- end }}
+  {{- if .Values.remediationLogs }}
+  ControlPlane__RemediationLogs__Provider: {{ .Values.remediationLogs.provider | default "Auto" | quote }}
+  {{- with .Values.remediationLogs.s3 }}
+  {{- if .endpoint }}
+  ControlPlane__RemediationLogs__S3Endpoint: {{ .endpoint | quote }}
+  {{- end }}
+  ControlPlane__RemediationLogs__S3Bucket: {{ .bucket | default "controlplane-remediation-logs" | quote }}
+  ControlPlane__RemediationLogs__S3Region: {{ .region | default "us-east-1" | quote }}
+  ControlPlane__RemediationLogs__S3UsePathStyle: {{ .usePathStyle | default true | quote }}
+  {{- end }}
+  {{- with .Values.remediationLogs.local }}
+  ControlPlane__RemediationLogs__LocalPath: {{ .mountPath | default "/app/script-logs" | quote }}
+  {{- end }}
   {{- end }}
   {{- if .Values.push }}
   Push__Enabled: {{ .Values.push.enabled | quote }}

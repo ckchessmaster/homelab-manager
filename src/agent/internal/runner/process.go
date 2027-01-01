@@ -79,18 +79,15 @@ func (r *ProcessRunner) ExecuteCommandWithShell(
 	if shell != "" && shell != "direct" {
 		command, args = resolveShellInvocation(shell, command, args)
 	} else {
-		// Legacy behavior: auto-wrap sh/bash on Windows if not found
-		if runtime.GOOS == "windows" && (command == "sh" || command == "bash") {
-			if _, err := exec.LookPath(command); err != nil {
-				command = "powershell.exe"
-				script := ""
-				if len(args) >= 2 && args[0] == "-c" {
-					script = args[1]
-				} else if len(args) > 0 {
-					script = args[0]
-				}
-				args = []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script}
-			}
+		// Fail closed on OS/shell mismatch: never silently rewrite a POSIX shell
+		// command (sh/bash) to powershell.exe on Windows (the legacy auto-wrap
+		// is removed). Cross-shell execution is a safety hazard for remediation
+		// workflows — if the requested command is not available on this OS,
+		// report an explicit error instead of running something else under the
+		// caller's identity. All backend callers branch explicitly on OS.
+		if _, err := exec.LookPath(command); err != nil {
+			emitFrame("system", fmt.Sprintf("Process error: OS/shell mismatch: command %q is not available on %s (%v)", command, runtime.GOOS, err))
+			return fmt.Errorf("OS/shell mismatch: command %q is not available on %s: %w", command, runtime.GOOS, err)
 		}
 	}
 

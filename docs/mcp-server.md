@@ -112,7 +112,7 @@ The workspace is pre-configured via `.agents/mcp_config.json`:
 | Tool Name | Category | Description |
 | :--- | :--- | :--- |
 | `get_security_summary` | Security | Returns open Critical/High/Medium/Low vulnerability counts, CISA KEV-listed count, internet-facing count, Kubernetes misconfiguration count, rule-suppressed count, affected assets, fix-available counts, newly detected findings, and the latest scan run status. |
-| `list_vulnerabilities` | Security | Lists security findings (vulnerabilities and Kubernetes misconfigurations) with filters for asset type (`host`, `workload`, `helm_release`, `appliance`), severity, status (`Open`, `Resolved`, `Ignored`), finding type (`vulnerability`/`misconfiguration`), KEV-only, internet-facing-only, search, and fix availability. Findings carry enrichment fields (`isKev`, `epssScore`, `riskScore`, `cvssSource`, `isInternetFacing`, `exposedHostnames`) and sort KEV-first, then composite risk score, then severity. |
+| `list_vulnerabilities` | Security | Lists security findings (vulnerabilities and Kubernetes misconfigurations) with filters for asset type (`host`, `workload`, `helm_release`, `appliance`), severity, status (`Open`, `Resolved`, `Ignored`), finding type (`vulnerability`/`misconfiguration`), exact `cveId` (case-insensitive), KEV-only, internet-facing-only, search, and fix availability. Findings carry enrichment fields (`isKev`, `epssScore`, `riskScore`, `cvssSource`, `isInternetFacing`, `exposedHostnames`) and sort KEV-first, then composite risk score, then severity. |
 | `trigger_security_scan` | Security | Triggers an on-demand security audit scan across hosts, Kubernetes workloads/images, Helm releases, and OPNsense appliances (`scope`: `all`, `hosts`, `kubernetes`, `appliances`, `sbom`, `misconfigs`). |
 | `update_vulnerability_status` | Security | Updates a security finding's lifecycle status (`Ignored` with an optional recorded `reason`, `Resolved`, or `Open`) for triage and snoozing. |
 
@@ -126,6 +126,26 @@ Read tools require `Viewer` and the dedicated write gates default to **deny**: `
 | `get_host_os_inventory` | Security (read) | Tier 1 fast native OS installed-software inventory (Windows Registry + winget, Linux `dpkg`/`rpm`/`apk`): `lastInventoryAt`, sources, package count, OS distro/version, staleness (>24h), warnings, and an optional filtered/paginated package list (`search`, `source`, `limit`, `includePackages`). |
 | `trigger_host_sbom_collection` | Security (gated write) | Dispatches an agent-side chunked SBOM collection for one host with optional `roots[]`, `chunkIds[]` (targeted retries), `perChunkTimeoutMinutes` (`0` = unlimited, uncapped), `chunkConcurrency`, `splitUserDirs`, and `includeTier1Inventory`. Requires a live agent WebSocket session. Audited as `AI Agent via MCP`; gated by `ControlPlane:Mcp:AllowSbomWrites` (default `false`). |
 | `rotate_host_auth_token` | Security (gated write, Admin) | Mints a fresh per-host scoped agent token (`cpat_...`). **The raw token is NEVER returned over MCP** — only the non-secret `tokenPrefix`, `issuedAt`, and remediation steps pointing at the authenticated Admin UI rotation modal or server-side SSH/WinRM re-adoption. Audited as `AI Agent via MCP`; gated by `ControlPlane:Mcp:AllowHostAuthWrites` (default `false`). |
+
+### Multi-Host Remediation Script Execution (v1)
+Read tools (`list_script_runs`, `get_script_run`, `get_cve_affected_hosts`) require `Viewer`. The gated-write tools (`stage_script_run`, `cancel_script_run`, `retry_failed_script_hosts`) require `Operator` **and** `ControlPlane:Mcp:AllowRemediationScriptWrites=true` (default `false` — default-deny). All write actions are audited with `InitiatedBy = "AI Agent via MCP"`.
+
+**Approval contract (never bypassable):** `stage_script_run` persists an immutable `PendingApproval` run — exact script body, normalized SHA-256 digest, `osType`/`shell`, resolved host snapshot, and rollout policy. Nothing executes until a human approves the run (UI or `POST /api/v1/security/remediations/{runId}/approve`) presenting the **exact** `scriptSha256` (mismatch fails closed with 409). Approval requires `Admin` when `runElevated = true`, otherwise `Operator`. **Service identity:** v1 executes every script under the `controlplane-agent` service account (`LocalSystem` on Windows / `root` on Linux); `runElevated = false` does *not* drop OS privileges in v1 (sandboxing deferred to v2) — the UI approval modal and MCP responses state this explicitly.
+
+**Execution safety:** canary-first staged rollout (explicit `canaryHostId` or deterministic first healthy host), `maxConcurrency` waves, `stopOnFailureThreshold`, per-host DB leases (`REMEDIATION_HOST:{hostId}`), pre-dispatch `AuthFailed`/`Offline`/OS-mismatch checks (a revoked host is never downgraded to legacy GUID auth), in-flight process-tree cancellation via `CANCEL_COMMAND`, agent-side timeout watchdog, and optional post-run SBOM re-scans (`triggerPostScan`) on hosts exiting 0.
+
+**Logs:** a bounded UTF-8-safe 64 KiB preview (16 KiB head + 48 KiB tail, truncation flags + exact total byte counts) is stored in PostgreSQL for fast inspection; the gzipped FULL logs are archived by the agent to SeaweedFS (S3-compatible, `ControlPlane:RemediationLogs`) or the local disk PVC fallback and downloadable per host/stream.
+
+**Secret & Defender hygiene:** staged script bodies are scanned for obvious inline-secret patterns (`Bearer `, PEM private-key blocks, `Password=`, `cpat_`, `AKIA`) and returned as non-blocking `secretWarnings` (matches are never echoed); scripts must never embed credentials. On Windows hosts, keep the agent temp/job directory excluded from Microsoft Defender real-time scans per the existing host auth-health guidance (`defenderTempExclusionStatus`) — Defender itself always stays enabled.
+
+| Tool Name | Category | Description |
+| :--- | :--- | :--- |
+| `list_script_runs` | Remediation (read) | Lists remediation script runs with `status`, `osType`, `hostId`, `cveId`, and `findingId` filters plus pagination; returns per-run host status counts, digest, rollout policy, creator, and the fleet-wide pending-approval count. |
+| `get_script_run` | Remediation (read) | Full run detail: immutable script body, SHA-256 digest, rollout policy, linked CVE/finding ids, audit actors, and per-host rows (status, exit code, duration, bounded stdout/stderr previews with truncation flags + total bytes, full-log archive state + download URLs, post-scan run id). |
+| `get_cve_affected_hosts` | Remediation (read) | Resolves a CVE to its deduplicated affected hosts (host assets only) grouped by normalized OS (`windows`/`linux`) with agent online/auth-health signals and per-package findings — the direct input for staging a remediation run. |
+| `stage_script_run` | Remediation (gated write) | Stages a `PendingApproval` run (targets from `hostIds`/`findingIds`/`cveIds` or all hosts matching `osType`; mixed-OS sets rejected). Returns the run id, digest, resolved hosts, secret warnings, and the approval notice — **never executes directly**. Gated by `ControlPlane:Mcp:AllowRemediationScriptWrites` (default `false`). |
+| `cancel_script_run` | Remediation (gated write) | Cancels a `PendingApproval`/`Approved`/`Running` run: pending hosts converge to `Cancelled` and every running host receives a `CANCEL_COMMAND` that kills its full process tree on the node. Optional `reason` is recorded. |
+| `retry_failed_script_hosts` | Remediation (gated write) | Stages a new `PendingApproval` child run (`parentRunId` linked) targeting only the `Failed`/`TimedOut`/`Offline`/`AuthFailed` hosts of an existing run. The child requires fresh human approval. |
 
 ### Identity & SSO (Authentik)
 Read/audit tools require `Viewer`; `authentik_sync_now` requires `Operator`. The two gated-write tools additionally require `Operator` **and** `ControlPlane:Mcp:AllowAuthentikWrites=true` (separate from `AllowCloudflareWrites`, default `false`). All write actions are audited with `InitiatedBy = "AI Agent via MCP"`.
@@ -153,6 +173,8 @@ Read/audit tools require `Viewer`; `authentik_sync_now` requires `Operator`. The
    * For hardware power cycling, verify sensor health via `get_hardware_sensors` first.
 3. **Monotonic Sequence Log Tracking:**
    * After launching a job (`trigger_upgrade_job` or `execute_debug_command`), track execution by polling `query_job_logs` with `fromSequenceId` set to the last received sequence number to avoid duplicate processing.
-4. **Audit Trail:**
+4. **Remediation Scripts Require Human Approval:**
+   * `stage_script_run` only creates a `PendingApproval` run — it never executes anything. Resolve targets with `get_cve_affected_hosts`, stage with canary-first rollout, then hand the run id + SHA-256 digest to a human operator for approval (`Admin` when `runElevated`). Track progress with `list_script_runs`/`get_script_run` and stop damaged rollouts with `cancel_script_run`.
+5. **Audit Trail:**
    * All actions dispatched via MCP tools are recorded in `update_jobs` with `InitiatedBy = "AI Agent via MCP"`.
 

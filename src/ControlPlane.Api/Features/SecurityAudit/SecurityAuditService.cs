@@ -8,6 +8,7 @@ using ControlPlane.Api.Hubs;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using Microsoft.AspNetCore.SignalR;
+using HostEntity = ControlPlane.Api.Storage.Entities.Host;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
@@ -28,6 +29,18 @@ public interface ISecurityAuditService
         bool includeSuppressed = false,
         int page = 1,
         int pageSize = 50,
+        string? cveId = null,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// CVE → deduplicated affected hosts (host assets only), grouped by
+    /// normalized OS with agent online/auth-health signals — the direct
+    /// projection remediation staging uses instead of paginating findings.
+    /// </summary>
+    Task<CveAffectedHostsDto> GetCveAffectedHostsAsync(
+        string cveId,
+        string? osType = null,
+        string status = "Open",
         CancellationToken ct = default);
     Task<List<SecurityAssetSummaryDto>> GetAssetSummariesAsync(string? assetType = null, CancellationToken ct = default);
     Task<List<SecurityScanRunDto>> GetRecentScansAsync(int take = 10, CancellationToken ct = default);
@@ -67,17 +80,20 @@ public class SecurityAuditService : ISecurityAuditService
     private readonly SecurityAuditOptions _options;
     private readonly ITemporalScheduleService? _scheduleService;
     private readonly ILogger<SecurityAuditService> _logger;
+    private readonly Features.Agents.AgentConnectionManager? _connectionManager;
 
     public SecurityAuditService(
         IServiceScopeFactory scopeFactory,
         ILogger<SecurityAuditService> logger,
         IOptions<SecurityAuditOptions>? options = null,
-        ITemporalScheduleService? scheduleService = null)
+        ITemporalScheduleService? scheduleService = null,
+        Features.Agents.AgentConnectionManager? connectionManager = null)
     {
         _scopeFactory = scopeFactory;
         _logger = logger;
         _options = options?.Value ?? new SecurityAuditOptions();
         _scheduleService = scheduleService;
+        _connectionManager = connectionManager;
     }
 
     // ---------------------------------------------------------------------
@@ -133,6 +149,7 @@ public class SecurityAuditService : ISecurityAuditService
         bool includeSuppressed = false,
         int page = 1,
         int pageSize = 50,
+        string? cveId = null,
         CancellationToken ct = default)
     {
         page = Math.Max(1, page);
@@ -142,6 +159,14 @@ public class SecurityAuditService : ISecurityAuditService
         var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
 
         var query = db.SecurityFindings.AsNoTracking().AsQueryable();
+
+        // Exact CVE filter (case-insensitive via ToLower — portable across
+        // PostgreSQL and SQLite, unlike EF's provider-specific collations).
+        if (!string.IsNullOrWhiteSpace(cveId))
+        {
+            var normalizedCve = cveId.Trim().ToLowerInvariant();
+            query = query.Where(f => f.CveId != null && f.CveId.ToLower() == normalizedCve);
+        }
 
         if (!string.IsNullOrWhiteSpace(assetType))
         {
@@ -211,7 +236,10 @@ public class SecurityAuditService : ISecurityAuditService
 
         // Exploitability-first ordering (portable LINQ; translates to ORDER BY on
         // both PostgreSQL and SQLite): KEV first, then composite risk score, then
-        // severity band, then freshness.
+        // severity band, then fingerprint as a deterministic tiebreaker.
+        // (LastSeenAt freshness was REPLACED by Fingerprint: SQLite cannot
+        // ORDER BY DateTimeOffset columns — dual-topology invariant 1 — and a
+        // string tiebreaker also keeps SQL pagination deterministic.)
         query = query
             .OrderByDescending(f => f.IsKev)
             .ThenByDescending(f => f.RiskScore)
@@ -220,7 +248,7 @@ public class SecurityAuditService : ISecurityAuditService
                 : f.Severity == SecuritySeverity.Medium ? 2
                 : f.Severity == SecuritySeverity.Low ? 1
                 : 0)
-            .ThenByDescending(f => f.LastSeenAt);
+            .ThenBy(f => f.Fingerprint);
 
         var items = await query
             .Skip((page - 1) * pageSize)
@@ -232,6 +260,130 @@ public class SecurityAuditService : ISecurityAuditService
             TotalCount: totalCount,
             Page: page,
             PageSize: pageSize);
+    }
+
+    public async Task<CveAffectedHostsDto> GetCveAffectedHostsAsync(
+        string cveId,
+        string? osType = null,
+        string status = "Open",
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(cveId))
+        {
+            throw new ArgumentException("cveId is required.", nameof(cveId));
+        }
+
+        var normalizedCve = cveId.Trim();
+        var normalizedCveLower = normalizedCve.ToLowerInvariant();
+        var effectiveStatus = string.IsNullOrWhiteSpace(status) ? SecurityFindingStatuses.Open : status.Trim();
+
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+
+        // Host assets only, exact CVE match (case-insensitive, provider-portable).
+        var findings = await db.SecurityFindings
+            .AsNoTracking()
+            .Where(f => f.AssetType == SecurityAssetTypes.Host
+                        && f.Status == effectiveStatus
+                        && f.CveId != null
+                        && f.CveId.ToLower() == normalizedCveLower)
+            .ToListAsync(ct);
+
+        var hostFindingRows = findings
+            .Where(f => Guid.TryParse(f.AssetId, out _))
+            .ToList();
+
+        var hostIds = hostFindingRows
+            .Select(f => Guid.Parse(f.AssetId))
+            .Distinct()
+            .ToList();
+
+        var hosts = hostIds.Count == 0
+            ? new List<HostEntity>()
+            : await db.Hosts
+                .AsNoTracking()
+                .Where(h => hostIds.Contains(h.Id))
+                .Select(h => new HostEntity
+                {
+                    Id = h.Id,
+                    Hostname = h.Hostname,
+                    OsFamily = h.OsFamily,
+                    Agent = h.Agent,
+                })
+                .ToListAsync(ct);
+
+        var osFilter = string.IsNullOrWhiteSpace(osType) ? null : osType.Trim().ToLowerInvariant();
+        var hostById = hosts.ToDictionary(h => h.Id);
+
+        var now = DateTimeOffset.UtcNow;
+        var result = hostIds
+            .Where(id => hostById.TryGetValue(id, out _))
+            .Select(id =>
+            {
+                var host = hostById[id];
+                var hostFindings = hostFindingRows
+                    .Where(f => f.AssetId == id.ToString())
+                    .Select(f => new CveAffectedHostFindingDto(
+                        FindingId: f.Id,
+                        PackageName: f.PackageName,
+                        InstalledVersion: f.InstalledVersion,
+                        FixedVersion: f.FixedVersion,
+                        FixAvailable: f.FixAvailable,
+                        Severity: f.Severity))
+                    .OrderBy(f => f.PackageName, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                var normalizedOs = NormalizeOsType(host.OsFamily);
+                var online = _connectionManager?.IsOnline(host.Id)
+                             ?? (host.Agent.LastSeenAt is { } lastSeen && now - lastSeen < TimeSpan.FromMinutes(5));
+                var authHealthy = host.Agent.AgentTokenRevokedAt is null
+                                  && !host.Agent.AuthMismatchDetected
+                                  && host.Agent.LastHttpUploadStatus != 401;
+
+                return new CveAffectedHostDto(
+                    HostId: host.Id,
+                    Hostname: host.Hostname,
+                    OsFamily: host.OsFamily,
+                    OsType: normalizedOs,
+                    AgentOnline: online,
+                    AuthHealthy: authHealthy,
+                    Findings: hostFindings);
+            })
+            .Where(h => osFilter is null || h.OsType == osFilter)
+            .OrderBy(h => h.Hostname, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        return new CveAffectedHostsDto(
+            CveId: normalizedCve,
+            Status: effectiveStatus,
+            TotalHosts: result.Count,
+            WindowsHostCount: result.Count(h => h.OsType == "windows"),
+            LinuxHostCount: result.Count(h => h.OsType == "linux"),
+            Hosts: result);
+    }
+
+    /// <summary>
+    /// Normalizes a Host.OsFamily value ('linux_debian', 'windows', ...) to the
+    /// remediation osType vocabulary ('windows' | 'linux' | 'unknown').
+    /// </summary>
+    internal static string NormalizeOsType(string? osFamily)
+    {
+        if (string.IsNullOrWhiteSpace(osFamily))
+        {
+            return "unknown";
+        }
+
+        if (osFamily.StartsWith("windows", StringComparison.OrdinalIgnoreCase))
+        {
+            return "windows";
+        }
+
+        if (osFamily.StartsWith("linux", StringComparison.OrdinalIgnoreCase))
+        {
+            return "linux";
+        }
+
+        return "unknown";
     }
 
     public async Task<List<SecurityAssetSummaryDto>> GetAssetSummariesAsync(string? assetType = null, CancellationToken ct = default)

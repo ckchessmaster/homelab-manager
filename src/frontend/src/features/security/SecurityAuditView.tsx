@@ -48,6 +48,7 @@ import { VulnerabilityInspectorSheet } from './VulnerabilityInspectorSheet'
 import { SuppressionRulesPanel } from './SuppressionRulesPanel'
 import { HostSbomStatusPanel } from './HostSbomStatusPanel'
 import { AuthentikIdentityPanel } from './AuthentikIdentityPanel'
+import { RemediationsPanel } from './RemediationsPanel'
 import {
   SECURITY_ASSET_SUMMARIES_QUERY_KEY,
   SECURITY_QUERY_KEY,
@@ -72,6 +73,12 @@ import type { NavTab } from '../../components/layout/AppSidebar'
 export interface SecurityAuditViewProps {
   /** Switches the top-level nav tab (existing deep-link tab pattern). */
   onNavigateToTab?: (tab: NavTab) => void
+  /** Deep-link: initial remediations sub-tab (?securityTab=remediations). */
+  initialSecurityTab?: SecurityTab | null
+  /** Deep-link: auto-open a remediation run detail sheet (?runId=...). */
+  initialRemediationRunId?: string | null
+  /** Called once the deep-linked run id has been consumed. */
+  onInitialRemediationRunHandled?: () => void
 }
 
 const ASSET_TYPE_ICONS: Record<SecurityAssetType, typeof Server> = {
@@ -94,7 +101,7 @@ const STATUS_BADGE_VARIANT: Record<FindingStatus, 'destructive' | 'success' | 'd
   Ignored: 'default',
 }
 
-type SecurityTab = 'findings' | 'rules' | 'sboms' | 'identity'
+export type SecurityTab = 'findings' | 'rules' | 'sboms' | 'remediations' | 'identity'
 
 const SCAN_SCOPES: { value: ScanScope; label: string }[] = [
   { value: 'all', label: 'All' },
@@ -141,9 +148,23 @@ function RiskPill({ score }: { score?: number }) {
   )
 }
 
-export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
-  // Sub-view tabs
-  const [activeTab, setActiveTab] = useState<SecurityTab>('findings')
+export function SecurityAuditView({
+  onNavigateToTab,
+  initialSecurityTab,
+  initialRemediationRunId,
+  onInitialRemediationRunHandled,
+}: SecurityAuditViewProps) {
+  // Sub-view tabs (deep-link: ?securityTab=... mounts the tab on first render).
+  const [activeTab, setActiveTab] = useState<SecurityTab>(initialSecurityTab ?? 'findings')
+
+  // Consume the deep-linked remediation run id exactly once.
+  const [deepLinkRunId, setDeepLinkRunId] = useState<string | null>(initialRemediationRunId ?? null)
+  useEffect(() => {
+    if (initialRemediationRunId) {
+      setDeepLinkRunId(initialRemediationRunId)
+      setActiveTab('remediations')
+    }
+  }, [initialRemediationRunId])
 
   // Filters
   const [searchTerm, setSearchTerm] = useState('')
@@ -331,6 +352,7 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
         { id: 'findings' as const, label: 'Findings', icon: ShieldAlert },
         { id: 'rules' as const, label: 'Suppression Rules', icon: Ban },
         { id: 'sboms' as const, label: 'Host SBOMs', icon: FileArchive },
+        { id: 'remediations' as const, label: 'Remediations', icon: Wrench },
         { id: 'identity' as const, label: 'Identity (Authentik)', icon: FingerprintPattern },
       ],
     []
@@ -451,6 +473,16 @@ export function SecurityAuditView({ onNavigateToTab }: SecurityAuditViewProps) {
       {activeTab === 'rules' && <SuppressionRulesPanel />}
 
       {activeTab === 'sboms' && <HostSbomStatusPanel />}
+
+      {activeTab === 'remediations' && (
+        <RemediationsPanel
+          initialRunId={deepLinkRunId}
+          onInitialRunHandled={() => {
+            setDeepLinkRunId(null)
+            onInitialRemediationRunHandled?.()
+          }}
+        />
+      )}
 
       {activeTab === 'identity' && <AuthentikIdentityPanel />}
 

@@ -23,7 +23,15 @@ public enum McpWriteGate
     /// ControlPlane:Mcp:AllowHostAuthWrites=false. MCP output NEVER contains the
     /// raw token — only the prefix hint and remediation guidance.
     /// </summary>
-    HostAuth
+    HostAuth,
+
+    /// <summary>
+    /// Gated-write remediation script tools (stage_script_run, cancel_script_run,
+    /// retry_failed_script_hosts). Default-deny via
+    /// ControlPlane:Mcp:AllowRemediationScriptWrites=false. Staged runs still
+    /// require human approval (SHA-256 verified) before any execution.
+    /// </summary>
+    RemediationScripts
 }
 
 public record McpAuthorizationDecision(bool Allowed, string? Reason = null);
@@ -154,6 +162,12 @@ public class McpToolAuthorizationFilter
         {
             return new McpAuthorizationDecision(false,
                 "Host auth write MCP tools are disabled (set ControlPlane:Mcp:AllowHostAuthWrites=true to enable).");
+        }
+
+        if (writeGate == McpWriteGate.RemediationScripts && !opts.AllowRemediationScriptWrites)
+        {
+            return new McpAuthorizationDecision(false,
+                "Remediation script write MCP tools are disabled (set ControlPlane:Mcp:AllowRemediationScriptWrites=true to enable).");
         }
 
         return new McpAuthorizationDecision(true);

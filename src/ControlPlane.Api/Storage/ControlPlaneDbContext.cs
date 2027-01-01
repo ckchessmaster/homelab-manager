@@ -53,6 +53,10 @@ public class ControlPlaneDbContext : DbContext
 
     public DbSet<NetworkDriftFinding> NetworkDriftFindings => Set<NetworkDriftFinding>();
 
+    public DbSet<ScriptRun> ScriptRuns => Set<ScriptRun>();
+
+    public DbSet<ScriptRunHost> ScriptRunHosts => Set<ScriptRunHost>();
+
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
     {
         base.OnConfiguring(optionsBuilder);

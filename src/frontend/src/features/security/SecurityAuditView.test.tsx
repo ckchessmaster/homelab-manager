@@ -13,6 +13,21 @@ import type {
   SecuritySummaryDto,
 } from '../../api/security'
 
+vi.mock('../../api/remediations', async () => {
+  const actual = await vi.importActual<typeof import('../../api/remediations')>('../../api/remediations')
+  return {
+    ...actual,
+    fetchScriptRuns: vi.fn().mockResolvedValue({
+      items: [],
+      totalCount: 0,
+      page: 1,
+      pageSize: 25,
+      pendingApprovalCount: 0,
+    }),
+    fetchScriptRun: vi.fn(),
+  }
+})
+
 vi.mock('../../api/security', async () => {
   const actual = await vi.importActual<typeof import('../../api/security')>('../../api/security')
   return {
@@ -538,14 +553,21 @@ describe('SecurityAuditView', () => {
     expect(within(sbomPanel).getByText('812')).toBeInTheDocument()
   })
 
-  it('exposes the Identity (Authentik) sub-tab alongside the other sections', async () => {
+  it('exposes the Remediations and Identity (Authentik) sub-tabs alongside the other sections', async () => {
     renderWithProviders(<SecurityAuditView />)
     await waitFor(() => expect(screen.getByText('Critical:')).toBeInTheDocument())
 
-    // Findings | Suppression Rules | Host SBOMs | Identity (Authentik)
-    expect(screen.getAllByRole('tab')).toHaveLength(4)
+    // Findings | Suppression Rules | Host SBOMs | Remediations | Identity (Authentik)
+    expect(screen.getAllByRole('tab')).toHaveLength(5)
     const identityTab = screen.getByTestId('security-tab-identity')
     expect(identityTab).toHaveTextContent('Identity (Authentik)')
+
+    const remediationsTab = screen.getByTestId('security-tab-remediations')
+    expect(remediationsTab).toHaveTextContent('Remediations')
+
+    // Programmatic navigation mounts the lazy Remediations panel.
+    fireEvent.click(remediationsTab)
+    expect(await screen.findByTestId('remediations-panel')).toBeInTheDocument()
   })
 
   it('renders the Collecting badge and a Cancel action while an SBOM collection is in flight', async () => {
