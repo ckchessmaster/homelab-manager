@@ -444,6 +444,10 @@ public class RemediationExecutionDispatcher : IRemediationExecutionDispatcher, I
         // lease instead of silently sharing it (see HostLeaseHolder).
         var hostLeaseHolder = HostLeaseHolder(run.Id);
 
+        // Fresh per-execution agent job id (dispatch + CANCEL_COMMAND targeting).
+        // Hoisted above the try so EVERY cancel path below can reach it.
+        var agentJobId = Guid.NewGuid();
+
         try
         {
             // 1) Per-host lease: mutual exclusion across concurrent runs/pods.
@@ -503,16 +507,21 @@ public class RemediationExecutionDispatcher : IRemediationExecutionDispatcher, I
                 return;
             }
 
-            // 3) Mark Running + dispatch the detached script.
-            var agentJobId = Guid.NewGuid();
-            await db.ScriptRunHosts
-                .Where(h => h.Id == slot.Id)
-                .ExecuteUpdateAsync(s => s
-                    .SetProperty(h => h.Status, ScriptRunHostStatuses.Running)
-                    .SetProperty(h => h.AgentJobId, agentJobId)
-                    .SetProperty(h => h.StartedAt, startedAt)
-                    .SetProperty(h => h.LastHeartbeatAt, startedAt), entry.Cts.Token);
+            // 3) Mark Running — GUARDED on Pending (review blocker #3): a
+            // concurrent CancelRunAsync (any pod) committing between the guard
+            // above and this update converges the row to Cancelled, and the
+            // conditional update then affects 0 rows. An unguarded overwrite
+            // would resurrect the cancelled row AND dispatch a script for an
+            // already-cancelled run.
+            if (!await TryMarkHostRunningAsync(db, slot.Id, agentJobId, startedAt, entry.Cts.Token))
+            {
+                _logger.LogInformation(
+                    "Remediation host row {RunHostId} (run {RunId}) is no longer Pending (concurrent cancel converged it); aborting dispatch.",
+                    slot.Id, run.Id);
+                return;
+            }
 
+            // Dispatch the detached script.
             AgentDetachedCommandResponse dispatch;
             try
             {
@@ -521,7 +530,18 @@ public class RemediationExecutionDispatcher : IRemediationExecutionDispatcher, I
                     run.ScriptBody, run.ScriptSha256, run.OsType, run.Shell, run.TimeoutSeconds,
                     entry.Cts.Token);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (OperationCanceledException)
+            {
+                // Cancel landed WHILE dispatching: the script may or may not
+                // have started on the agent. Re-issue CANCEL_COMMAND (idempotent
+                // — the agent no-ops when the job does not exist) so the process
+                // tree never outlives the run, then converge.
+                await TryCancelOnAgentAsync(host.Id, agentJobId);
+                await SafeSetHostStatusAsync(db, slot.Id, ScriptRunHostStatuses.Cancelled, startedAt,
+                    errorMessage: "Cancelled during dispatch.", durationFrom: startedAt);
+                return;
+            }
+            catch (Exception ex)
             {
                 await SetHostTerminalAsync(db, slot.Id, ScriptRunHostStatuses.Failed, startedAt,
                     errorMessage: $"Detached script dispatch failed: {ex.Message}", durationFrom: startedAt);
@@ -536,13 +556,30 @@ public class RemediationExecutionDispatcher : IRemediationExecutionDispatcher, I
                 return;
             }
 
+            // Post-dispatch cancel re-check: a cancel that committed between the
+            // pre-dispatch guard and the dispatch would have sent CANCEL_COMMAND
+            // for a job the agent did not have YET (lost on arrival — the agent
+            // no-ops cancels for unknown jobs). The script exists now, so
+            // re-issue the cancel to actually kill the tree.
+            if (entry.CancelRequested || await GetRunStatusAsync(db, run.Id) == ScriptRunStatuses.Cancelled)
+            {
+                await TryCancelOnAgentAsync(host.Id, agentJobId);
+                await SafeSetHostStatusAsync(db, slot.Id, ScriptRunHostStatuses.Cancelled, startedAt,
+                    errorMessage: "Cancelled before completion.", durationFrom: startedAt);
+                return;
+            }
+
             // 4) Poll loop with bounded preview accumulation.
             await PollAndConvergeAsync(db, run, slot, host.Id, agentJobId, startedAt, entry);
         }
         catch (OperationCanceledException)
         {
-            // Cancel/shutdown mid-execution: converge the host to Cancelled
-            // (the guarded write never overwrites a peer's terminal verdict).
+            // Cancel/shutdown mid-execution: the script may already be running
+            // on the agent (dispatch or a poll cycle in flight). Re-issue
+            // CANCEL_COMMAND (idempotent — the agent no-ops when the job does
+            // not exist) so the process tree never outlives the run, then
+            // converge (the guarded write never overwrites a peer's terminal verdict).
+            await TryCancelOnAgentAsync(slot.HostId, agentJobId);
             await SafeSetHostStatusAsync(db, slot.Id, ScriptRunHostStatuses.Cancelled, startedAt,
                 errorMessage: "Cancelled before completion.", durationFrom: startedAt);
         }
@@ -1114,6 +1151,32 @@ public class RemediationExecutionDispatcher : IRemediationExecutionDispatcher, I
     // ------------------------------------------------------------------
     // Lease helpers (dual-topology portable; own scope per acquisition)
     // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Conditionally marks a host row Running — Pending -> Running ONLY
+    /// (review blocker #3). Returns false when the row is no longer Pending,
+    /// i.e. a concurrent CancelRunAsync (any pod) converged it to Cancelled
+    /// while this task was passing its pre-dispatch checks: the caller MUST
+    /// then NOT dispatch the script. An unguarded Pending -> Running overwrite
+    /// would resurrect the cancelled row and orphan the script on the agent.
+    /// </summary>
+    internal static async Task<bool> TryMarkHostRunningAsync(
+        ControlPlaneDbContext db,
+        Guid runHostId,
+        Guid agentJobId,
+        DateTimeOffset startedAt,
+        CancellationToken ct)
+    {
+        var marked = await db.ScriptRunHosts
+            .Where(h => h.Id == runHostId && h.Status == ScriptRunHostStatuses.Pending)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(h => h.Status, ScriptRunHostStatuses.Running)
+                .SetProperty(h => h.AgentJobId, agentJobId)
+                .SetProperty(h => h.StartedAt, startedAt)
+                .SetProperty(h => h.LastHeartbeatAt, startedAt), ct);
+
+        return marked > 0;
+    }
 
     /// <summary>
     /// Claims <paramref name="leaseKey"/> when free/expired or renews it when

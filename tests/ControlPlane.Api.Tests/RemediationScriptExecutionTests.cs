@@ -1107,6 +1107,192 @@ public class RemediationScriptExecutionTests
     // -----------------------------------------------------------------
 
     [Fact]
+    public async Task TryMarkHostRunningAsync_GuardsOnPendingStatus()
+    {
+        // Review blocker #3: the Pending -> Running mark must be conditional.
+        // A row converged by a concurrent CancelRunAsync (any pod) must never
+        // be resurrected — the dispatcher aborts dispatch when the guard fails.
+        using var fixture = new RemediationFixture();
+        var host = fixture.AddHost("guard-host", "linux_debian");
+
+        Guid runHostId;
+        using (var seedDb = fixture.CreateDb())
+        {
+            var run = new ScriptRun
+            {
+                Title = "guard", OsType = "linux", Shell = "sh", ScriptBody = "echo x",
+                ScriptSha256 = new string('g', 64), Status = ScriptRunStatuses.Approved, CreatedBy = "agent",
+            };
+            var row = new ScriptRunHost
+            {
+                HostId = host.Id, HostnameSnapshot = "guard-host", OsTypeSnapshot = "linux",
+                Status = ScriptRunHostStatuses.Pending,
+            };
+            run.Hosts.Add(row);
+            seedDb.ScriptRuns.Add(run);
+            await seedDb.SaveChangesAsync();
+            runHostId = row.Id;
+        }
+
+        using var db = fixture.CreateDb();
+        var startedAt = DateTimeOffset.UtcNow;
+
+        // Pending row: the guarded transition succeeds...
+        Assert.True(await RemediationExecutionDispatcher.TryMarkHostRunningAsync(
+            db, runHostId, Guid.NewGuid(), startedAt, CancellationToken.None));
+
+        // ...and a second mark (row now Running) affects nothing.
+        Assert.False(await RemediationExecutionDispatcher.TryMarkHostRunningAsync(
+            db, runHostId, Guid.NewGuid(), startedAt, CancellationToken.None));
+
+        // A Cancelled row (CancelRunAsync's verdict) is never resurrected.
+        await db.ScriptRunHosts.Where(h => h.Id == runHostId)
+            .ExecuteUpdateAsync(s => s.SetProperty(h => h.Status, ScriptRunHostStatuses.Cancelled));
+        Assert.False(await RemediationExecutionDispatcher.TryMarkHostRunningAsync(
+            db, runHostId, Guid.NewGuid(), startedAt, CancellationToken.None));
+
+        var final = await db.ScriptRunHosts.AsNoTracking().SingleAsync(h => h.Id == runHostId);
+        Assert.Equal(ScriptRunHostStatuses.Cancelled, final.Status);
+    }
+
+    [Fact]
+    public async Task Dispatcher_RunCancelledMidExecution_RoutesCancelCommandAndConverges()
+    {
+        // Review blocker #3 (end-to-end): a run cancelled externally while its
+        // script is in flight must (a) route CANCEL_COMMAND for the agent job
+        // (the service's own command may have raced ahead of the agent's job
+        // creation and been lost), (b) never resurrect the Cancelled row, and
+        // (c) converge the run to Cancelled.
+        using var fixture = new RemediationFixture();
+        var host = fixture.AddHost("cancel-mid-host", "linux_debian");
+
+        Guid runId;
+        using (var seedDb = fixture.CreateDb())
+        {
+            var run = new ScriptRun
+            {
+                Title = "cancel-mid", OsType = "linux", Shell = "sh", ScriptBody = "echo hi",
+                ScriptSha256 = new string('c', 64), Status = ScriptRunStatuses.Approved, CreatedBy = "agent",
+            };
+            run.Hosts.Add(new ScriptRunHost
+            {
+                HostId = host.Id, HostnameSnapshot = "cancel-mid-host", OsTypeSnapshot = "linux",
+            });
+            seedDb.ScriptRuns.Add(run);
+            await seedDb.SaveChangesAsync();
+            runId = run.Id;
+        }
+
+        var dispatcher = new RemediationExecutionDispatcher(
+            fixture.Provider.GetRequiredService<IServiceScopeFactory>(),
+            fixture.CommandExecutor,
+            NullLogger<RemediationExecutionDispatcher>.Instance);
+
+        // The script dispatches and keeps "running" until the test flips the
+        // run to Cancelled externally.
+        fixture.CommandExecutor.StartResponder = _ => new AgentDetachedCommandResponse
+        {
+            Accepted = true,
+            State = "running",
+        };
+        fixture.CommandExecutor.PollResponder = (_, _) => new AgentDetachedCommandResponse
+        {
+            Accepted = true,
+            State = "running",
+        };
+
+        dispatcher.Enqueue(runId);
+
+        using var verifyDb = fixture.CreateDb();
+
+        // Wait for dispatch (host Running) and capture the agent job id.
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        ScriptRunHost? runningRow = null;
+        while (DateTime.UtcNow < deadline)
+        {
+            runningRow = await verifyDb.ScriptRunHosts.AsNoTracking()
+                .FirstOrDefaultAsync(h => h.ScriptRunId == runId);
+            if (runningRow is { Status: ScriptRunHostStatuses.Running })
+            {
+                break;
+            }
+
+            await Task.Delay(100);
+        }
+
+        Assert.NotNull(runningRow);
+        Assert.Equal(ScriptRunHostStatuses.Running, runningRow!.Status);
+        Assert.Single(fixture.CommandExecutor.StartResponses);
+        var agentJobId = runningRow.AgentJobId;
+
+        // Simulate CancelRunAsync committing on any pod: run -> Cancelled and
+        // host -> Cancelled (its own CANCEL_COMMAND delivery is not assumed —
+        // the dispatcher's per-cycle guard must cover it).
+        using (var cancelDb = fixture.CreateDb())
+        {
+            var runRow = await cancelDb.ScriptRuns.SingleAsync(r => r.Id == runId);
+            runRow.Status = ScriptRunStatuses.Cancelled;
+            var hostRow = await cancelDb.ScriptRunHosts.SingleAsync(h => h.ScriptRunId == runId);
+            hostRow.Status = ScriptRunHostStatuses.Cancelled;
+            await cancelDb.SaveChangesAsync();
+        }
+
+        // The dispatcher's per-cycle run-status guard must detect the cancel
+        // and route CANCEL_COMMAND for the in-flight job...
+        var cancelDeadline = DateTime.UtcNow.AddSeconds(15);
+        while (DateTime.UtcNow < cancelDeadline && fixture.CommandExecutor.CancelledCommands.Count == 0)
+        {
+            await Task.Delay(100);
+        }
+
+        Assert.Contains(fixture.CommandExecutor.CancelledCommands,
+            c => c.HostId == host.Id && c.JobId == agentJobId && c.Command == "remediation_script");
+
+        // ...and converge: the host row stays Cancelled (never resurrected).
+        var finalRow = await verifyDb.ScriptRunHosts.AsNoTracking()
+            .FirstAsync(h => h.ScriptRunId == runId);
+        Assert.Equal(ScriptRunHostStatuses.Cancelled, finalRow.Status);
+
+        // The run converges to Cancelled (the guarded run write never downgrades).
+        var finalRun = await verifyDb.ScriptRuns.AsNoTracking().SingleAsync(r => r.Id == runId);
+        Assert.Equal(ScriptRunStatuses.Cancelled, finalRun.Status);
+    }
+
+    [Fact]
+    public void ResolveLogDelivery_ServesArchivedStreamEvenWhenSiblingFailed()
+    {
+        // Review blocker #2: a failed sibling stream (aggregate status
+        // 'Failed') must never block a validly archived stream — the requested
+        // stream's OWN archive key is the source of truth.
+        var runHost = new ScriptRunHost
+        {
+            ScriptRunId = Guid.NewGuid(),
+            HostId = Guid.NewGuid(),
+            HostnameSnapshot = "h",
+            OsTypeSnapshot = "linux",
+            LogArchiveStatus = ScriptLogArchiveStatuses.Failed,
+            LogArchiveError = "stderr: archive store unreachable",
+            StdoutArchiveKey = "run/host/stdout.log.gz",
+            // StderrArchiveKey stays null (stderr's upload failed).
+        };
+
+        var stdout = RemediationEndpoints.ResolveLogDelivery(runHost, "stdout");
+        Assert.Equal("run/host/stdout.log.gz", stdout.Key);
+        Assert.Null(stdout.ConflictMessage);
+
+        var stderr = RemediationEndpoints.ResolveLogDelivery(runHost, "stderr");
+        Assert.Null(stderr.Key);
+        Assert.NotNull(stderr.ConflictMessage);
+
+        // No key + non-Failed status -> plain NotFound (nothing archived yet).
+        runHost.LogArchiveStatus = ScriptLogArchiveStatuses.Pending;
+        runHost.LogArchiveError = null;
+        var missing = RemediationEndpoints.ResolveLogDelivery(runHost, "stderr");
+        Assert.Null(missing.Key);
+        Assert.Null(missing.ConflictMessage);
+    }
+
+    [Fact]
     public async Task Dispatcher_StopAsync_IsIdempotentAndDisposalSafe()
     {
         // CI regression (PR #44 backend job): WebApplicationFactory test

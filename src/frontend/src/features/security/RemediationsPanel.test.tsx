@@ -245,6 +245,20 @@ describe('RemediationsPanel detail sheet', () => {
     expect(screen.getByTestId('detail-title')).toHaveTextContent('Patch openssl on Linux fleet')
   })
 
+  it('surfaces the load error banner instead of "Run not found" when the detail fetch fails', async () => {
+    // Review blocker #1: the error banner used to live inside the truthy
+    // `detail && run` branch, so a 403/500/network failure on first load fell
+    // through to the misleading "Run not found." placeholder.
+    fetchScriptRun.mockRejectedValue(new ApiError('forbidden', 403))
+
+    renderPanel()
+    fireEvent.click(await screen.findByTestId(`remediation-row-${RUN_ID}`))
+
+    const banner = await screen.findByTestId('detail-load-error')
+    expect(banner).toHaveTextContent('Forbidden (403)')
+    expect(screen.queryByText('Run not found.')).not.toBeInTheDocument()
+  })
+
   it('auto-opens the deep-linked run exactly once', async () => {
     const onHandled = vi.fn()
     renderPanel(['Admin'], { initialRunId: RUN_ID, onInitialRunHandled: onHandled })
@@ -299,6 +313,7 @@ describe('RemediationsPanel detail sheet', () => {
           exitCode: 0,
           logArchiveStatus: 'Uploaded',
           logArchiveProvider: 'S3',
+          stdoutArchiveKey: `${RUN_ID}/11111111-1111-1111-1111-111111111111/stdout.log.gz`,
         },
       ],
     })

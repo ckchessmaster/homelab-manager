@@ -586,8 +586,12 @@ function RunDetailSheet({ runId, onClose, onOpenRun }: RunDetailSheetProps) {
                 </div>
               )}
 
-              {error && !detail && (
-                <div role="alert" className="rounded-lg border border-rose-800/60 bg-rose-950/50 px-3 py-2 text-xs text-rose-200">
+              {error && (
+                <div
+                  role="alert"
+                  data-testid="detail-refresh-error"
+                  className="rounded-lg border border-rose-800/60 bg-rose-950/50 px-3 py-2 text-xs text-rose-200"
+                >
                   {errorBannerMessage(error)}
                 </div>
               )}
@@ -736,7 +740,18 @@ function RunDetailSheet({ runId, onClose, onOpenRun }: RunDetailSheetProps) {
           </>
         ) : (
           <SheetBody>
-            {isLoading ? (
+            {error ? (
+              /* Load failed (403/500/network): surface the REAL error — never
+                 fall through to "Run not found." (the query has no data). */
+              <div
+                role="alert"
+                data-testid="detail-load-error"
+                className="flex items-start gap-2 rounded-lg border border-rose-800/60 bg-rose-950/50 px-3 py-2 text-xs text-rose-200"
+              >
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{errorBannerMessage(error)}</span>
+              </div>
+            ) : isLoading ? (
               <div className="flex items-center justify-center py-20 text-zinc-400 text-xs gap-2">
                 <div className="h-4 w-4 border-2 border-sky-500 border-t-transparent rounded-full animate-spin" />
                 Loading run detail…
@@ -909,8 +924,13 @@ function HostExecutionCard({ host, runId }: { host: ScriptRunHostDto; runId: str
   const preview = tab === 'stdout' ? host.stdout : host.stderr
   const truncated = tab === 'stdout' ? host.stdoutTruncated : host.stderrTruncated
   const totalBytes = tab === 'stdout' ? host.stdoutTotalBytes : host.stderrTotalBytes
-  const archiveAvailable =
-    host.logArchiveStatus === 'Uploaded' || host.logArchiveStatus === 'LocalOnly'
+
+  // Per-stream archive availability: the CURRENT tab's archive key is the
+  // source of truth. A sibling stream's archive failure (LogArchiveStatus
+  // 'Failed') must never hide a validly archived stream — the backend serves
+  // per-stream by key regardless of the aggregate status.
+  const streamArchiveKey = tab === 'stdout' ? host.stdoutArchiveKey : host.stderrArchiveKey
+  const archiveAvailable = Boolean(streamArchiveKey)
 
   // Stream/tab switched while the full-log viewer is open: drop the stale view.
   useEffect(() => {
@@ -995,9 +1015,9 @@ function HostExecutionCard({ host, runId }: { host: ScriptRunHostDto; runId: str
             </p>
           )}
 
-          {host.logArchiveStatus === 'Failed' && host.logArchiveError && (
+          {host.logArchiveError && !streamArchiveKey && (
             <p className="text-[10px] text-rose-300/80" data-testid="archive-error">
-              Log archive failed: {host.logArchiveError}
+              Log archive issue for this stream: {host.logArchiveError}
             </p>
           )}
 

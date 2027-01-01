@@ -117,17 +117,21 @@ public static class RemediationEndpoints
                 return Results.NotFound(new { message = $"Host '{hostId}' is not part of script run '{runId}'." });
             }
 
-            if (string.Equals(runHost.LogArchiveStatus, ScriptLogArchiveStatuses.Failed, StringComparison.Ordinal))
+            // Per-stream resolution FIRST: a failed sibling stream must never
+            // block a validly archived stream (a partial upload failure marks
+            // the aggregate status Failed, but the archived stream stays
+            // servable by its own key).
+            var decision = ResolveLogDelivery(runHost, stream);
+            if (decision.ConflictMessage is not null)
             {
                 return Results.Conflict(new
                 {
-                    message = "Full-log archiving failed for this host.",
+                    message = decision.ConflictMessage,
                     detail = runHost.LogArchiveError,
                 });
             }
 
-            var key = stream == "stdout" ? runHost.StdoutArchiveKey : runHost.StderrArchiveKey;
-            if (string.IsNullOrWhiteSpace(key))
+            if (decision.Key is null)
             {
                 return Results.NotFound(new
                 {
@@ -138,7 +142,7 @@ public static class RemediationEndpoints
             Stream? archived;
             try
             {
-                archived = await archiveStore.OpenAsync(key, ct);
+                archived = await archiveStore.OpenAsync(decision.Key, ct);
             }
             catch
             {
@@ -147,7 +151,7 @@ public static class RemediationEndpoints
 
             if (archived is null)
             {
-                return Results.NotFound(new { message = $"Archived {stream} log '{key}' was not found." });
+                return Results.NotFound(new { message = $"Archived {stream} log '{decision.Key}' was not found." });
             }
 
             var download = http.Request.Query["download"].ToString();
@@ -345,7 +349,8 @@ public static class RemediationEndpoints
             }
 
             var results = new List<object>();
-            var anySuccess = false;
+            var archivedCount = 0;
+            var failureMessages = new List<string>();
 
             foreach (var stream in new[] { "stdout", "stderr" })
             {
@@ -357,7 +362,9 @@ public static class RemediationEndpoints
 
                 if (file.Length > maxCompressed)
                 {
-                    results.Add(new { stream, accepted = false, error = $"Exceeds the {maxCompressed} byte compressed cap." });
+                    var msg = $"Exceeds the {maxCompressed} byte compressed cap.";
+                    results.Add(new { stream, accepted = false, error = msg });
+                    failureMessages.Add($"{stream}: {msg}");
                     continue;
                 }
 
@@ -370,7 +377,9 @@ public static class RemediationEndpoints
                         var read = await FillAsync(magicStream, magic, ct);
                         if (read < 2 || magic[0] != 0x1f || magic[1] != 0x8b)
                         {
-                            results.Add(new { stream, accepted = false, error = "Payload is not gzip-compressed (expected magic bytes 0x1f 0x8b)." });
+                            var msg = "Payload is not gzip-compressed (expected magic bytes 0x1f 0x8b).";
+                            results.Add(new { stream, accepted = false, error = msg });
+                            failureMessages.Add($"{stream}: {msg}");
                             continue;
                         }
                     }
@@ -409,7 +418,9 @@ public static class RemediationEndpoints
                     if (!string.IsNullOrWhiteSpace(reportedSha) &&
                         !string.Equals(reportedSha.Trim(), uncompressedSha, StringComparison.OrdinalIgnoreCase))
                     {
-                        results.Add(new { stream, accepted = false, error = "SHA-256 of the decompressed log does not match the agent-reported digest." });
+                        var msg = "SHA-256 of the decompressed log does not match the agent-reported digest.";
+                        results.Add(new { stream, accepted = false, error = msg });
+                        failureMessages.Add($"{stream}: {msg}");
                         continue;
                     }
 
@@ -418,8 +429,7 @@ public static class RemediationEndpoints
                     var key = ScriptLogArchiveKeys.Build(runHost.ScriptRunId, runHost.HostId, stream);
                     var artifact = await archiveStore.PutAsync(key, archiveStream, file.Length, uncompressedSha, ct);
 
-                    // 4) Persist archive metadata + backfill the preview when missing.
-                    var isS3 = string.Equals(archiveStore.ProviderName, "S3", StringComparison.Ordinal);
+                    // 4) Persist per-stream archive metadata + backfill the preview when missing.
                     if (stream == "stdout")
                     {
                         runHost.LogArchiveProvider = archiveStore.ProviderName;
@@ -453,9 +463,7 @@ public static class RemediationEndpoints
                         runHost.StderrTotalBytes = Math.Max(runHost.StderrTotalBytes, uncompressedBytes);
                     }
 
-                    runHost.LogArchiveStatus = isS3 ? ScriptLogArchiveStatuses.Uploaded : ScriptLogArchiveStatuses.LocalOnly;
-                    runHost.LogArchiveError = null;
-                    anySuccess = true;
+                    archivedCount++;
 
                     results.Add(new
                     {
@@ -470,17 +478,37 @@ public static class RemediationEndpoints
                 catch (InvalidDataException ex)
                 {
                     results.Add(new { stream, accepted = false, error = ex.Message });
-                    runHost.LogArchiveStatus = ScriptLogArchiveStatuses.Failed;
-                    runHost.LogArchiveError = Truncate(ex.Message, 512);
+                    failureMessages.Add($"{stream}: {ex.Message}");
                 }
                 catch (Exception ex)
                 {
                     logger.LogWarning(ex, "Remediation log upload failed for stream {Stream} (host {HostId}).", stream, hostId);
                     results.Add(new { stream, accepted = false, error = "Archiving failed; the raw logs remain on the agent for retry." });
-                    runHost.LogArchiveStatus = ScriptLogArchiveStatuses.Failed;
-                    runHost.LogArchiveError = Truncate(ex.Message, 512);
+                    failureMessages.Add($"{stream}: {ex.Message}");
                 }
             }
+
+            // Aggregate outcome (review blocker #2): the overall status reflects
+            // whether ANY stream archived — a failed sibling stream must never
+            // mask a valid archive. The GET endpoint serves per-stream by the
+            // requested stream's OWN key regardless of this aggregate, so a
+            // failed stderr no longer blocks a validly archived stdout. The
+            // per-stream diagnostics (stream-prefixed) live in LogArchiveError
+            // for the UI/MCP to surface.
+            if (archivedCount > 0)
+            {
+                runHost.LogArchiveStatus = string.Equals(archiveStore.ProviderName, "S3", StringComparison.Ordinal)
+                    ? ScriptLogArchiveStatuses.Uploaded
+                    : ScriptLogArchiveStatuses.LocalOnly;
+            }
+            else if (failureMessages.Count > 0)
+            {
+                runHost.LogArchiveStatus = ScriptLogArchiveStatuses.Failed;
+            }
+
+            runHost.LogArchiveError = failureMessages.Count > 0
+                ? Truncate(string.Join("; ", failureMessages), 512)
+                : null;
 
             if (form.Files.Count == 0)
             {
@@ -489,7 +517,7 @@ public static class RemediationEndpoints
 
             await db.SaveChangesAsync(ct);
 
-            return anySuccess
+            return archivedCount > 0
                 ? Results.Ok(new { received = true, streams = results })
                 : Results.Json(new { received = false, streams = results }, statusCode: StatusCodes.Status422UnprocessableEntity);
         }
@@ -502,6 +530,38 @@ public static class RemediationEndpoints
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Per-stream full-log delivery decision (review blocker: a failed sibling
+    /// stream must never block a validly archived stream). The REQUESTED
+    /// stream's own archive key is the source of truth:
+    ///  - key present  -> Serve (even when the aggregate status is 'Failed',
+    ///    e.g. stdout archived while stderr's upload failed);
+    ///  - key absent + aggregate status 'Failed' -> Conflict (this stream's
+    ///    archiving genuinely failed; LogArchiveError carries the diagnostic);
+    ///  - otherwise -> NotFound (nothing archived for this stream).
+    /// </summary>
+    internal static LogDeliveryDecision ResolveLogDelivery(ScriptRunHost runHost, string stream)
+    {
+        ArgumentNullException.ThrowIfNull(runHost);
+
+        var key = stream == "stdout" ? runHost.StdoutArchiveKey : runHost.StderrArchiveKey;
+        if (!string.IsNullOrWhiteSpace(key))
+        {
+            return new LogDeliveryDecision(Key: key, ConflictMessage: null);
+        }
+
+        if (string.Equals(runHost.LogArchiveStatus, ScriptLogArchiveStatuses.Failed, StringComparison.Ordinal))
+        {
+            return new LogDeliveryDecision(
+                Key: null,
+                ConflictMessage: $"Full-log archiving failed for this host's {stream} stream.");
+        }
+
+        return new LogDeliveryDecision(Key: null, ConflictMessage: null);
+    }
+
+    internal readonly record struct LogDeliveryDecision(string? Key, string? ConflictMessage);
 
     /// <summary>
     /// Best-effort actor identity for audit trails: OIDC claim when present,
