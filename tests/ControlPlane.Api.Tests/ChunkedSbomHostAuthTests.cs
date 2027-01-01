@@ -918,6 +918,81 @@ public class ChunkedSbomHostAuthTests : IDisposable
     }
 
     // -----------------------------------------------------------------
+    // UTC timestamp normalization (Windows SBOM 500 regressions)
+    // -----------------------------------------------------------------
+
+    [Fact]
+    public async Task PersistChunkUpload_NormalizesNonUtcOffsetsToUtc()
+    {
+        // Regression (Windows chunk-upload HTTP 500s): agents on non-UTC
+        // machines sent StartedAt/CompletedAt with local offsets (-05:00 on
+        // CHLOES-LAPTOP/CHRIS-DESKTOP, -08:00 on WIN-TITA-SERVER); Npgsql
+        // rejects non-zero offsets on 'timestamp with time zone' columns, so
+        // EVERY chunk upload threw ArgumentException. PersistChunkUploadLockedAsync
+        // must normalize agent-supplied timestamps to UTC before saving.
+        var host = await SeedHostAsync("utc-normalize-host");
+        var runId = Guid.NewGuid();
+        var gzip = Gzip(ChunkADocument);
+
+        // Distinct non-UTC offsets so a missed normalization on EITHER field
+        // would store the wrong instant/offset.
+        var startedAt = new DateTimeOffset(2026, 12, 31, 20, 10, 0, TimeSpan.FromHours(-5));
+        var completedAt = new DateTimeOffset(2026, 12, 31, 12, 5, 0, TimeSpan.FromHours(-8));
+        var metadata = new SbomChunkUploadMetadata
+        {
+            RunId = runId,
+            ChunkId = "win-c-users",
+            RootPath = @"C:\Users",
+            Status = SbomChunkStatuses.Completed,
+            StartedAt = startedAt,
+            CompletedAt = completedAt,
+            DurationMs = 1000,
+            SyftVersion = "1.58.0",
+        };
+
+        using (var db = CreateDb())
+        {
+            var tracked = await db.Hosts.FirstAsync(h => h.Id == host.Id);
+            await HostSbomEndpoints.PersistChunkUploadLockedAsync(
+                db, tracked, runId, metadata, @"C:\Users", gzip, componentCount: 1, uncompressedBytes: 256,
+                DateTimeOffset.UtcNow, CancellationToken.None);
+        }
+
+        using var verify = CreateDb();
+        var chunk = await verify.HostSbomChunks
+            .AsNoTracking()
+            .SingleAsync(c => c.HostId == host.Id && c.RunId == runId && c.ChunkId == "win-c-users");
+
+        Assert.NotNull(chunk.StartedAt);
+        Assert.NotNull(chunk.CompletedAt);
+        // Stored as UTC (offset 0) ...
+        Assert.Equal(TimeSpan.Zero, chunk.StartedAt!.Value.Offset);
+        Assert.Equal(TimeSpan.Zero, chunk.CompletedAt!.Value.Offset);
+        // ... representing the exact same instants the agent reported.
+        Assert.Equal(startedAt.ToUniversalTime(), chunk.StartedAt!.Value.ToUniversalTime());
+        Assert.Equal(completedAt.ToUniversalTime(), chunk.CompletedAt!.Value.ToUniversalTime());
+    }
+
+    [Fact]
+    public void InventoryUpload_NormalizesNonUtcCollectedAtToUtc()
+    {
+        // Defensive counterpart for the inventory upload path: the agent
+        // currently sends UTC (inventory_windows.go), but a non-UTC stamp must
+        // never reach the 'timestamp with time zone' column either.
+        var fallback = DateTimeOffset.UtcNow;
+        var nonUtc = new DateTimeOffset(2026, 12, 31, 20, 10, 0, TimeSpan.FromHours(-8));
+
+        var normalized = HostInventoryEndpoints.NormalizeCollectedAt(nonUtc, fallback);
+        Assert.Equal(TimeSpan.Zero, normalized.Offset);
+        Assert.Equal(nonUtc.ToUniversalTime(), normalized.ToUniversalTime());
+
+        // Null agent stamp falls back to the server receive time (also UTC).
+        var fallbackNormalized = HostInventoryEndpoints.NormalizeCollectedAt(null, fallback);
+        Assert.Equal(TimeSpan.Zero, fallbackNormalized.Offset);
+        Assert.Equal(fallback.ToUniversalTime(), fallbackNormalized.ToUniversalTime());
+    }
+
+    // -----------------------------------------------------------------
     // Tier 1 inventory parsing (HostInventoryEndpoints)
     // -----------------------------------------------------------------
 

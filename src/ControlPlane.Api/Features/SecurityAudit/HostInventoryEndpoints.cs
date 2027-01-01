@@ -104,7 +104,10 @@ public static class HostInventoryEndpoints
                 db.HostOsInventories.Add(inventory);
             }
 
-            inventory.CollectedAt = metadata.CollectedAt ?? now;
+            // Normalize the agent-supplied collection timestamp to UTC before
+            // persisting (PostgreSQL 'timestamp with time zone' rejects non-zero
+            // DateTimeOffset offsets; see HostSbomEndpoints.PersistChunkUploadLockedAsync).
+            inventory.CollectedAt = NormalizeCollectedAt(metadata.CollectedAt, now);
             inventory.ReceivedAt = now;
             var sourcesForStorage = metadata.Sources.Count > 0 ? metadata.Sources : new List<string> { "unknown" };
             inventory.SourcesJson = JsonSerializer.Serialize(sourcesForStorage);
@@ -333,6 +336,17 @@ public static class HostInventoryEndpoints
 
         return app;
     }
+
+    /// <summary>
+    /// Normalizes an agent-supplied collection timestamp to UTC before it is
+    /// persisted: PostgreSQL 'timestamp with time zone' rejects non-zero
+    /// DateTimeOffset offsets (Npgsql throws ArgumentException "only offset 0
+    /// (UTC) is supported"), so every agent-supplied timestamp goes through
+    /// ToUniversalTime() (portable on SQLite as well). Falls back to the
+    /// server receive time when the agent omitted the stamp.
+    /// </summary>
+    internal static DateTimeOffset NormalizeCollectedAt(DateTimeOffset? collectedAt, DateTimeOffset fallback) =>
+        (collectedAt ?? fallback).ToUniversalTime();
 
     /// <summary>
     /// Metadata extracted from an uploaded inventory snapshot with a streaming

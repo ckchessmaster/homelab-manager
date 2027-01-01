@@ -1497,6 +1497,221 @@ func TestCollectChunkedServerFailedRollupPropagatesError(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// UTC timestamp normalization + chunk-upload failure accounting
+// (Windows SBOM 500 regressions)
+// ---------------------------------------------------------------------------
+
+// TestCollectChunkedSendsUtcTimestampsFromNonUtcLocalZone is the regression
+// test for the Windows chunk-upload HTTP 500s: chunkStart used time.Now() in
+// the HOST's local zone, so agents on -05:00/-08:00 machines sent startedAt
+// with a non-UTC offset and PostgreSQL rejected every chunk upload
+// ("Cannot write DateTimeOffset with Offset=-05:00:00 ... only offset 0 (UTC)
+// is supported"). Every wire timestamp must be UTC regardless of the host's
+// local zone.
+func TestCollectChunkedSendsUtcTimestampsFromNonUtcLocalZone(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("chunk roots are Linux paths in this test")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+
+	// Force a non-UTC local zone for the duration of the run (restored below).
+	origLocal := time.Local
+	time.Local = time.FixedZone("EST", -5*3600)
+	t.Cleanup(func() { time.Local = origLocal })
+
+	sbom := `{"bomFormat":"CycloneDX","components":[{"name":"pkg","version":"1.0"}]}`
+	syftPath := fakeSyftScript(t, sbom)
+
+	rec := &chunkUploadRecorder{}
+	server := httptest.NewServer(http.HandlerFunc(rec.handler))
+	defer server.Close()
+
+	roots := existingLinuxRoots(2)
+	if len(roots) == 0 {
+		t.Skip("no existing chunk roots in this environment")
+	}
+	c := chunkTestCollector(t, server.URL, syftPath, roots...)
+
+	summary, err := c.CollectChunked(context.Background(), func(string, string) {})
+	if err != nil {
+		t.Fatalf("CollectChunked failed: %v", err)
+	}
+	if summary.Overall != ChunkStatusCompleted {
+		t.Fatalf("expected a fully successful run, got %+v", summary)
+	}
+
+	chunkUploads := 0
+	for _, u := range rec.snapshot() {
+		if u.isFinalizeOnly {
+			continue
+		}
+		chunkUploads++
+		for _, field := range []string{"startedAt", "completedAt"} {
+			raw, _ := u.metadata[field].(string)
+			if raw == "" {
+				t.Errorf("chunk upload %v: missing %s", u.metadata["chunkId"], field)
+				continue
+			}
+			// RFC3339 UTC renders with a trailing 'Z'; a non-UTC local
+			// timestamp would render '-05:00' here instead.
+			if !strings.HasSuffix(raw, "Z") {
+				t.Errorf("chunk upload %v: %s %q is not UTC (expected trailing 'Z')", u.metadata["chunkId"], field, raw)
+				continue
+			}
+			if _, parseErr := time.Parse(time.RFC3339, raw); parseErr != nil {
+				t.Errorf("chunk upload %v: %s %q does not parse as RFC3339: %v", u.metadata["chunkId"], field, raw, parseErr)
+			}
+		}
+	}
+	if chunkUploads != len(roots) {
+		t.Errorf("expected %d chunk uploads, got %d", len(roots), chunkUploads)
+	}
+}
+
+// TestCollectChunkedUploadFailureReportedInSummaryAndFinalize is the
+// regression test for the silent-upload-failure masking: when every chunk
+// upload is rejected (HTTP 500 — the exact failure mode observed on
+// WIN-TITA-SERVER before the UTC fix), the run summary must NOT roll up to
+// 'Completed'. UploadFailedChunks must count the lost reports, Overall must
+// be 'Failed', and the finalize-only report's errorSummary must carry the
+// real upload failure count and HTTP error instead of leaving the server with
+// the generic "SBOM collection rollup marked 'Failed'." fallback.
+func TestCollectChunkedUploadFailureReportedInSummaryAndFinalize(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("chunk roots are Linux paths in this test")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+
+	// Keep any retry backoff tiny so the test never sleeps seconds.
+	origBackoffs := retryBackoffs
+	retryBackoffs = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
+	t.Cleanup(func() { retryBackoffs = origBackoffs })
+
+	sbom := `{"bomFormat":"CycloneDX","components":[{"name":"pkg","version":"1.0"}]}`
+	syftPath := fakeSyftScript(t, sbom)
+
+	roots := existingLinuxRoots(2)
+	if len(roots) == 0 {
+		t.Skip("no existing chunk roots in this environment")
+	}
+
+	var mu sync.Mutex
+	chunkAttempts := 0
+	finalizeAttempts := 0
+	var finalizeMetadata map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/sbom/chunks") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var metadata map[string]any
+		reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+		for {
+			part, partErr := reader.NextPart()
+			if partErr == io.EOF {
+				break
+			}
+			if partErr != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			data, _ := io.ReadAll(part)
+			part.Close()
+			if part.FormName() == "metadata" {
+				_ = json.Unmarshal(data, &metadata)
+			}
+		}
+		if metadata == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		finalize, _ := metadata["finalize"].(bool)
+		mu.Lock()
+		if finalize {
+			finalizeAttempts++
+			finalizeMetadata = metadata
+		} else {
+			chunkAttempts++
+		}
+		mu.Unlock()
+
+		if finalize {
+			// The finalize-only report is accepted; the server's rollup is
+			// Failed (zero chunks persisted).
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"received":true,"chunkId":"","runId":"run-test","overallStatus":"Failed","merged":false,"packageCount":null}`))
+			return
+		}
+		// Chunk uploads are rejected — the exact failure mode observed live.
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	c := chunkTestCollector(t, server.URL, syftPath, roots...)
+
+	summary, err := c.CollectChunked(context.Background(), func(string, string) {})
+	// The server's Failed rollup propagates as a run error by contract; the
+	// summary is still returned and is what this test asserts on.
+	if err == nil {
+		t.Error("expected a run error from the server Failed rollup, got nil")
+	}
+	if summary == nil {
+		t.Fatal("CollectChunked returned a nil summary")
+	}
+
+	if summary.UploadFailedChunks != len(roots) {
+		t.Errorf("expected %d upload-failed chunks, got %+v", len(roots), summary)
+	}
+	if summary.SucceededChunks != 0 {
+		t.Errorf("no chunk persisted; expected 0 succeeded chunks, got %+v", summary)
+	}
+	if summary.Overall != ChunkStatusFailed {
+		t.Errorf("expected a Failed rollup (never a false Completed), got %+v", summary)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if chunkAttempts != len(roots) {
+		t.Errorf("expected %d chunk upload attempts (HTTP 500 is not retryable), got %d", len(roots), chunkAttempts)
+	}
+	if finalizeAttempts != 1 {
+		t.Fatalf("expected exactly 1 finalize-only report, got %d", finalizeAttempts)
+	}
+
+	// The finalize-only report must carry the REAL upload failure: the count
+	// and the HTTP error — not an empty summary that leaves the server with
+	// the generic rollup fallback.
+	es, _ := finalizeMetadata["errorSummary"].(string)
+	if es == "" {
+		t.Fatal("finalize-only report carried no errorSummary despite total upload failure")
+	}
+	if !strings.Contains(es, "upload failed") {
+		t.Errorf("errorSummary %q is missing the upload-failure count", es)
+	}
+	if !strings.Contains(es, "HTTP 500") {
+		t.Errorf("errorSummary %q is missing the HTTP 500 upload error", es)
+	}
+	if len(es) > maxChunkErrorSummaryLen {
+		t.Errorf("errorSummary %q exceeds the %d byte bound", es, maxChunkErrorSummaryLen)
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Timeout process-group kill (issue: grandchild pipe wait blocks past timeout)
 // ---------------------------------------------------------------------------
 

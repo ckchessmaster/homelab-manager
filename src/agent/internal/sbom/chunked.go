@@ -92,6 +92,15 @@ type ChunkRunSummary struct {
 	SkippedChunks     int
 	SkippedPathsCount int
 	WarningCount      int
+	// UploadFailedChunks counts chunks whose report NEVER reached the server
+	// (transport error, non-retryable rejection, or exhausted retries). They
+	// are excluded from SucceededChunks even when syft exited 0 — a chunk that
+	// did not persist did not succeed.
+	UploadFailedChunks int
+	// LastUploadError is the first chunk upload error observed (carried into
+	// the finalize-only report's errorSummary so the server surfaces the real
+	// HTTP/transport failure instead of a generic rollup fallback).
+	LastUploadError string
 	// Overall is 'Completed' (all chunks succeeded), 'Partial' (some
 	// succeeded), or 'Failed' (none succeeded).
 	Overall string
@@ -164,6 +173,13 @@ type chunkReport struct {
 	SampleWarnings    []string
 	DynamicExcludes   []string
 	Err               error
+	// UploadFailed is true when the chunk report never reached the server
+	// (upload transport error, rejection, or exhausted retries), regardless of
+	// the syft scan outcome.
+	UploadFailed bool
+	// UploadError is the descriptive upload failure (empty when UploadFailed
+	// is false).
+	UploadError string
 }
 
 // CollectChunked runs the chunked SBOM collection for the options carried on
@@ -314,9 +330,24 @@ func summarizeChunkRun(runID string, plan []Chunk, reports []chunkReport) *Chunk
 	for _, report := range reports {
 		summary.SkippedPathsCount += report.SkippedPathsCount
 		summary.WarningCount += report.WarningCount
+
+		if report.UploadFailed {
+			// The chunk report never reached the server (transport error,
+			// rejection, or exhausted retries): it did not persist, so even
+			// when syft exited 0 it must NOT count as a succeeded chunk —
+			// otherwise the run rolls up to a false 'Completed' while zero
+			// chunks were stored.
+			summary.UploadFailedChunks++
+			if summary.LastUploadError == "" {
+				summary.LastUploadError = report.UploadError
+			}
+		}
+
 		switch report.Status {
 		case ChunkStatusCompleted, ChunkStatusPartial:
-			summary.SucceededChunks++
+			if !report.UploadFailed {
+				summary.SucceededChunks++
+			}
 		case ChunkStatusTimedOut:
 			summary.TimedOutChunks++
 		case ChunkStatusSkipped:
@@ -357,12 +388,19 @@ func (c *Collector) runChunk(
 	if err := ctx.Err(); err != nil {
 		report.Status = ChunkStatusSkipped
 		report.Err = err
-		c.uploadChunkResult(ctx, opts, chunk, expectedChunks, syftVersion, defenderStatus,
-			startedAt, startedAt, "", report, onFrame)
+		if uploadErr := c.uploadChunkResult(ctx, opts, chunk, expectedChunks, syftVersion, defenderStatus,
+			startedAt, startedAt, "", report, onFrame); uploadErr != nil {
+			report.UploadFailed = true
+			report.UploadError = uploadErr.Error()
+		}
 		return report
 	}
 
-	chunkStart := time.Now()
+	// UTC is REQUIRED here (not the host's local zone): the backend persists
+	// StartedAt/CompletedAt into PostgreSQL 'timestamp with time zone', which
+	// rejects non-zero DateTimeOffset offsets (Npgsql ArgumentException — every
+	// chunk upload 500'd on -05:00/-08:00 Windows hosts before this fix).
+	chunkStart := time.Now().UTC()
 
 	// Per-chunk scratch dir (TMP/TEMP/TMPDIR pin syft's scratch files here);
 	// cleaned in defer regardless of outcome/cancellation.
@@ -424,9 +462,11 @@ func (c *Collector) runChunk(
 	report.UncompressedBytes = rawBytes
 	report.DynamicExcludes = dynamicExcludes
 
-	c.uploadChunkResult(ctx, opts, chunk, expectedChunks, syftVersion, defenderStatus,
-		chunkStart, completedAt, tmpPath, report, onFrame,
-	)
+	if uploadErr := c.uploadChunkResult(ctx, opts, chunk, expectedChunks, syftVersion, defenderStatus,
+		chunkStart, completedAt, tmpPath, report, onFrame); uploadErr != nil {
+		report.UploadFailed = true
+		report.UploadError = uploadErr.Error()
+	}
 
 	return report
 }
@@ -651,6 +691,13 @@ func (c *Collector) scanChunkToTempFile(
 // Chunk uploads NEVER carry finalize=true (the wire contract pins Finalize to
 // false): the run merge is triggered exclusively by the post-drain
 // finalize-only report (uploadFinalizeReport).
+//
+// The returned error reports whether the chunk report REACHED the server:
+// nil on HTTP 200/201/202; a descriptive error on body/request build failure,
+// non-retryable rejection, or exhausted retries. Callers fold it into the
+// chunk report's UploadFailed/UploadError fields so the run summary and the
+// finalize-only report's errorSummary carry the real upload failure instead
+// of a false 'Completed' rollup.
 func (c *Collector) uploadChunkResult(
 	ctx context.Context,
 	opts *ChunkRunOptions,
@@ -661,7 +708,7 @@ func (c *Collector) uploadChunkResult(
 	tmpPath string,
 	report chunkReport,
 	onFrame func(streamType, line string),
-) {
+) error {
 	endpoint := fmt.Sprintf("%s/api/v1/agents/%s/sbom/chunks",
 		strings.TrimRight(c.APIBaseURL, "/"),
 		url.PathEscape(c.NodeID))
@@ -717,7 +764,7 @@ func (c *Collector) uploadChunkResult(
 	body, contentType, err := buildChunkMultipartBody(metadata, sbomBytes)
 	if err != nil {
 		onFrame("stderr", fmt.Sprintf("[SBOM] [chunk %s] failed to build chunk upload: %v", chunk.ID, err))
-		return
+		return fmt.Errorf("failed to build chunk upload: %w", err)
 	}
 
 	client := c.httpClient()
@@ -739,7 +786,7 @@ func (c *Collector) uploadChunkResult(
 		if reqErr != nil {
 			cancelAttempt()
 			onFrame("stderr", fmt.Sprintf("[SBOM] [chunk %s] failed to build chunk upload request: %v", chunk.ID, reqErr))
-			return
+			return fmt.Errorf("failed to build chunk upload request: %w", reqErr)
 		}
 		req.ContentLength = int64(len(body))
 		req.GetBody = func() (io.ReadCloser, error) {
@@ -757,7 +804,7 @@ func (c *Collector) uploadChunkResult(
 				continue
 			}
 			onFrame("stderr", fmt.Sprintf("[SBOM] [chunk %s] chunk upload failed after %d attempts: %v", chunk.ID, maxAttempts, err))
-			return
+			return fmt.Errorf("chunk upload failed after %d attempts: %w", maxAttempts, err)
 		}
 
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -767,13 +814,13 @@ func (c *Collector) uploadChunkResult(
 
 		if status == http.StatusOK || status == http.StatusAccepted || status == http.StatusCreated {
 			onFrame("stdout", fmt.Sprintf("[SBOM] [chunk %s] uploaded (%s, %d compressed bytes)", chunk.ID, report.Status, len(sbomBytes)))
-			return
+			return nil
 		}
 
 		lastErr := fmt.Errorf("API returned HTTP %d: %s", status, strings.TrimSpace(string(respBody)))
 		if !isRetryableStatus(status) {
 			onFrame("stderr", fmt.Sprintf("[SBOM] [chunk %s] chunk upload rejected: %v", chunk.ID, lastErr))
-			return
+			return fmt.Errorf("chunk upload rejected: %w", lastErr)
 		}
 		if attempt < maxAttempts {
 			noteRunCancellationOnce(ctx, chunk.ID, &cancelNoted, onFrame)
@@ -781,7 +828,12 @@ func (c *Collector) uploadChunkResult(
 			continue
 		}
 		onFrame("stderr", fmt.Sprintf("[SBOM] [chunk %s] chunk upload failed after %d attempts: %v", chunk.ID, maxAttempts, lastErr))
+		return fmt.Errorf("chunk upload failed after %d attempts: %w", maxAttempts, lastErr)
 	}
+
+	// Unreachable (the loop always returns within maxAttempts >= 1), but keep
+	// the compiler happy.
+	return fmt.Errorf("chunk upload delivery failed")
 }
 
 // uploadFinalizeReport sends the SINGLE finalize-only report for a chunked
@@ -972,7 +1024,9 @@ func boolWord(b bool) string {
 
 // runErrorSummary builds the bounded errorSummary for the finalize-only
 // report: empty when every chunk succeeded, otherwise a short run-level
-// summary (e.g. "2/3 chunks failed (1 timed out)").
+// summary (e.g. "2/3 chunks failed (1 timed out)"). Chunk-upload failures are
+// counted and their first error appended, so the server receives the real
+// HTTP/transport failure instead of falling back to a generic rollup message.
 func runErrorSummary(summary *ChunkRunSummary) string {
 	if summary == nil || summary.Overall == ChunkStatusCompleted {
 		return ""
@@ -989,8 +1043,14 @@ func runErrorSummary(summary *ChunkRunSummary) string {
 	if summary.SkippedChunks > 0 {
 		details = append(details, fmt.Sprintf("%d skipped", summary.SkippedChunks))
 	}
+	if summary.UploadFailedChunks > 0 {
+		details = append(details, fmt.Sprintf("%d upload failed", summary.UploadFailedChunks))
+	}
 	if len(details) > 0 {
 		summaryText += " (" + strings.Join(details, ", ") + ")"
+	}
+	if summary.LastUploadError != "" {
+		summaryText += ": " + summary.LastUploadError
 	}
 	return truncateForError(summaryText, maxChunkErrorSummaryLen)
 }

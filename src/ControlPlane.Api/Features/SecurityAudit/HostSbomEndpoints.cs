@@ -1323,8 +1323,15 @@ public static class HostSbomEndpoints
 
             chunk.RootPath = rootPath;
             chunk.Status = metadata.Status!;
-            chunk.StartedAt = metadata.StartedAt;
-            chunk.CompletedAt = metadata.CompletedAt;
+            // Normalize agent-supplied timestamps to UTC before persisting:
+            // PostgreSQL 'timestamp with time zone' rejects non-zero
+            // DateTimeOffset offsets (Npgsql throws ArgumentException "only
+            // offset 0 (UTC) is supported"), which 500'd every chunk upload
+            // from agents whose host clock ran on a local zone (e.g. -05:00 /
+            // -08:00 Windows machines). ToUniversalTime() is portable on
+            // SQLite as well, so both providers store the same UTC instant.
+            chunk.StartedAt = metadata.StartedAt?.ToUniversalTime();
+            chunk.CompletedAt = metadata.CompletedAt?.ToUniversalTime();
             chunk.DurationMs = Math.Max(0, metadata.DurationMs);
             chunk.CompressedBytes = gzip?.Length ?? Math.Max(0, metadata.CompressedBytes);
             chunk.UncompressedBytes = gzip is not null ? uncompressedBytes : Math.Max(0, metadata.UncompressedBytes);
