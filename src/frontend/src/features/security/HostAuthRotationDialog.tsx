@@ -54,16 +54,19 @@ function CommandBlock({
   label,
   command,
   testId,
+  onCopied,
 }: {
   label: string
   command: string
   testId: string
+  onCopied?: () => void
 }) {
   const [copied, setCopied] = useState(false)
 
   const handleCopy = () => {
     copyToClipboard(command)
     setCopied(true)
+    onCopied?.()
     setTimeout(() => setCopied(false), 2000)
   }
 
@@ -146,8 +149,10 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
 
   // "Migrate via Agent" flow state
   const [acknowledgeLegacyWsRisk, setAcknowledgeLegacyWsRisk] = useState(false)
-  const [enrollError, setEnrollError] = useState<string | null>(null)
-  const [enrollStatus, setEnrollStatus] = useState<'idle' | 'staged' | 'waiting' | 'verified' | 'failed'>('idle')
+  // Write-only enroll state: the UI keys off `phase` (`enrolling`/`enrolled`);
+  // the setters retain failure context for future banner work.
+  const [, setEnrollError] = useState<string | null>(null)
+  const [, setEnrollStatus] = useState<'idle' | 'staged' | 'waiting' | 'verified' | 'failed'>('idle')
 
   // Uncopied-secret close guard
   const [hasCopiedRotationSecret, setHasCopiedRotationSecret] = useState(false)
@@ -196,12 +201,7 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
   }
 
   /** Clears the one-time secret, entered credentials, and transient state before closing. */
-  const handleClose = () => {
-    // If rotation result is active and user hasn't copied the secret, show confirmation
-    if (phase === 'rotated' && !hasCopiedRotationSecret) {
-      setConfirmingClose(true)
-      return
-    }
+  const performClose = () => {
     setRotationResult(null)
     setReAdoptResult(null)
     setPhase('idle')
@@ -215,6 +215,15 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
     setHasCopiedRotationSecret(false)
     resetReAdoptForm()
     onClose()
+  }
+
+  /** Close with the uncopied-secret guard: warn once before discarding. */
+  const handleClose = () => {
+    if (phase === 'rotated' && !hasCopiedRotationSecret) {
+      setConfirmingClose(true)
+      return
+    }
+    performClose()
   }
 
   const handleRotate = () => {
@@ -264,7 +273,7 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
       // Import the enroll-via-agent API function
       const { enrollHostTokenViaAgent } = await import('../../api/hosts')
 
-      const response = await enrollHostTokenViaAgent(host.hostId, {
+      await enrollHostTokenViaAgent(host.hostId, {
         revokeExisting: false, // Keep previous token during transition
         acknowledgeLegacyWsRisk,
       })
@@ -518,11 +527,13 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
               label="Windows command"
               command={rotationResult.windowsCommand}
               testId="rotation-windows-command"
+              onCopied={() => setHasCopiedRotationSecret(true)}
             />
             <CommandBlock
               label="Linux command"
               command={rotationResult.linuxCommand}
               testId="rotation-linux-command"
+              onCopied={() => setHasCopiedRotationSecret(true)}
             />
           </div>
         )}
@@ -893,6 +904,41 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
         <Button variant="ghost" size="sm" className="min-h-[44px]" onClick={handleClose} data-testid="auth-dialog-close">
           Close
         </Button>
+
+        {/* Uncopied-secret close guard */}
+        {confirmingClose && (
+          <div
+            className="flex w-full items-center justify-between gap-2 p-2 bg-amber-950/40 border border-amber-800/60 rounded-lg"
+            data-testid="close-confirm-bar"
+          >
+            <span className="text-[11px] text-amber-200">
+              You haven't copied the token yet — it won't be shown again. Close anyway?
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="min-h-[36px]"
+                onClick={() => setConfirmingClose(false)}
+                data-testid="close-stay"
+              >
+                Stay
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                className="min-h-[36px]"
+                // performClose (not handleClose): the guard state setter above
+                // wouldn't be visible in handleClose's closure within the same
+                // tick, which would re-trigger the confirmation instead.
+                onClick={performClose}
+                data-testid="close-discard"
+              >
+                Close &amp; Discard
+              </Button>
+            </div>
+          </div>
+        )}
       </DialogFooter>
     </Dialog>
   )

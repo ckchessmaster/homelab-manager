@@ -182,9 +182,12 @@ describe('HostAuthRotationDialog', () => {
     fireEvent.click(within(confirmPanel).getByTestId('rotation-confirm'))
     await screen.findByTestId('rotation-result')
 
-    // Closing clears the one-time secret (the component stays mounted in this
-    // test; production unmounts it via the parent).
+    // Closing without copying the secret first triggers the uncopied-secret
+    // guard; confirming "Close & Discard" clears the one-time secret (the
+    // component stays mounted in this test; production unmounts via parent).
     fireEvent.click(screen.getByTestId('auth-dialog-close'))
+    const discardBar = await screen.findByTestId('close-confirm-bar')
+    fireEvent.click(within(discardBar).getByTestId('close-discard'))
     await waitFor(() =>
       expect(screen.queryByTestId('rotation-result')).not.toBeInTheDocument()
     )

@@ -1378,7 +1378,10 @@ public class ChunkedSbomHostAuthTests : IDisposable
     {
         var remediation = AgentAuthEndpoints.BuildRemediation(AgentAuthModes.HostGuidLegacy, 401, true);
         Assert.NotNull(remediation);
-        Assert.Contains("Rotate Token", remediation!, StringComparison.OrdinalIgnoreCase);
+        // Guidance points at the real UI paths (Hosts → Agent Auth / Settings →
+        // Agents & Auth) and the token rotation action — never secrets.
+        Assert.Contains("Rotate a per-host token", remediation!, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Agents & Auth", remediation!, StringComparison.Ordinal);
 
         Assert.Null(AgentAuthEndpoints.BuildRemediation(AgentAuthModes.HostToken, 200, false));
     }
