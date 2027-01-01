@@ -12,6 +12,19 @@ export interface HelmChartUpdateInfo {
   message?: string | null
   checkedAt?: string | null
   availableVersions?: string[] | null
+  /** True when the registry/repository rejected or demanded authentication (HTTP 401/403). */
+  authRequired?: boolean | null
+}
+
+/**
+ * Masked, API-safe view of a release's persisted registry authentication.
+ * Never contains secret material (tokens, passwords, dockerconfigjson).
+ */
+export interface HelmReleaseAuth {
+  authType: 'none' | 'secret' | 'credentials'
+  registrySecretName?: string | null
+  registryUsername?: string | null
+  hasRegistryCredentials?: boolean
 }
 
 export interface HelmReleaseSummary {
@@ -28,6 +41,7 @@ export interface HelmReleaseSummary {
   notes?: string | null
   updateInfo?: HelmChartUpdateInfo | null
   repoUrl?: string | null
+  registryAuth?: HelmReleaseAuth | null
 }
 
 export interface HelmReleaseDetail {
@@ -47,6 +61,7 @@ export interface HelmReleaseDetail {
   manifest?: string | null
   repoUrl?: string | null
   updateInfo?: HelmChartUpdateInfo | null
+  registryAuth?: HelmReleaseAuth | null
 }
 
 export interface HelmReleaseRevision {
@@ -73,6 +88,8 @@ export interface InstallHelmReleasePayload {
   registryUsername?: string | null
   registryPassword?: string | null
   registrySecretName?: string | null
+  /** Explicitly removes any previously persisted registry auth (switch back to None/Public). */
+  clearRegistryAuth?: boolean
 }
 
 export interface RollbackHelmReleasePayload {
@@ -225,6 +242,44 @@ export async function setHelmReleaseRepository(
     {
       method: 'PUT',
       body: JSON.stringify({ repoUrl: repoUrl ?? null }),
+    }
+  )
+}
+
+export interface SetHelmReleaseAuthPayload {
+  authType: 'none' | 'secret' | 'credentials'
+  registrySecretName?: string | null
+  registryUsername?: string | null
+  /**
+   * Leave blank when `hasRegistryCredentials` is true on the release to keep the
+   * existing encrypted token (username-only update).
+   */
+  registryPassword?: string | null
+}
+
+export interface SetHelmReleaseAuthResult {
+  success: boolean
+  message: string
+  registryAuth?: HelmReleaseAuth | null
+  updateInfo?: HelmChartUpdateInfo | null
+}
+
+export async function setHelmReleaseAuth(
+  clusterId: string,
+  namespaceName: string,
+  name: string,
+  payload: SetHelmReleaseAuthPayload
+): Promise<SetHelmReleaseAuthResult> {
+  return apiClient<SetHelmReleaseAuthResult>(
+    `/api/v1/kubernetes/${encodeURIComponent(clusterId)}/helm/releases/${encodeURIComponent(namespaceName)}/${encodeURIComponent(name)}/auth`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        authType: payload.authType,
+        registrySecretName: payload.registrySecretName ?? null,
+        registryUsername: payload.registryUsername ?? null,
+        registryPassword: payload.registryPassword ?? null,
+      }),
     }
   )
 }

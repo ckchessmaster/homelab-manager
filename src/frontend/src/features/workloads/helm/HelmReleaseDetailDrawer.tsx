@@ -13,6 +13,9 @@ import {
   Sparkles,
   Loader2,
   Globe,
+  Lock,
+  Eye,
+  EyeOff,
 } from 'lucide-react'
 import { Button } from '../../../components/ui/button'
 import { Input } from '../../../components/ui/input'
@@ -20,11 +23,14 @@ import {
   useHelmReleaseDetail,
   useHelmReleaseHistory,
   useSetHelmReleaseRepository,
+  useSetHelmReleaseAuth,
 } from './useHelm'
+import { useSecrets } from '../useKubernetesResources'
 import {
   getHelmReleaseDetail,
   type HelmReleaseSummary,
   type HelmReleaseDetail,
+  type SetHelmReleaseAuthPayload,
 } from '../../../api/helm'
 import { useAuthUser } from '../../auth/useAuthUser'
 
@@ -57,6 +63,15 @@ export function HelmReleaseDetailDrawer({
   const [repoInput, setRepoInput] = useState('')
   const [repoFeedback, setRepoFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
 
+  // Registry auth editor state
+  const [isEditingAuth, setIsEditingAuth] = useState(false)
+  const [authType, setAuthType] = useState<'none' | 'secret' | 'credentials'>('none')
+  const [authSecretName, setAuthSecretName] = useState('')
+  const [authUsername, setAuthUsername] = useState('')
+  const [authPassword, setAuthPassword] = useState('')
+  const [showAuthPassword, setShowAuthPassword] = useState(false)
+  const [authFeedback, setAuthFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
+
   const { isOperator } = useAuthUser()
 
   const { data: detail, isLoading: isDetailLoading } = useHelmReleaseDetail(
@@ -72,13 +87,52 @@ export function HelmReleaseDetailDrawer({
   )
 
   const setRepoMutation = useSetHelmReleaseRepository(clusterId)
+  const setAuthMutation = useSetHelmReleaseAuth(clusterId)
   const effectiveRepoUrl = detail?.repoUrl ?? release?.repoUrl ?? null
 
+  const effectiveAuth = detail?.registryAuth ?? release?.registryAuth ?? null
+  const effectiveAuthType = effectiveAuth?.authType ?? 'none'
+  const effectiveSecretName = effectiveAuth?.registrySecretName ?? ''
+  const effectiveUsername = effectiveAuth?.registryUsername ?? ''
+  const effectiveHasCreds = Boolean(effectiveAuth?.hasRegistryCredentials)
+
+  // Secret list is only fetched while the auth editor is open (or secret mode is active).
+  const { data: clusterSecrets = [] } = useSecrets(
+    clusterId,
+    release?.namespace || '',
+    isEditingAuth || authType === 'secret'
+  )
+
+  // Full reset when the drawer target release identity changes (keyed on primitives,
+  // never on object references, so background refetches cannot wipe editor state).
   useEffect(() => {
     setIsEditingRepo(false)
-    setRepoInput(effectiveRepoUrl || '')
+    setRepoInput('')
     setRepoFeedback(null)
-  }, [open, release?.namespace, release?.name, effectiveRepoUrl])
+    setIsEditingAuth(false)
+    setAuthFeedback(null)
+    setAuthPassword('')
+    setShowAuthPassword(false)
+  }, [open, release?.namespace, release?.name])
+
+  // Keep editor inputs in sync with the latest primitive values — but never close
+  // or stomp on an editor the user already has open (e.g. a late detail response
+  // arriving after the user started editing).
+  useEffect(() => {
+    if (!isEditingRepo) setRepoInput(effectiveRepoUrl || '')
+    if (!isEditingAuth) {
+      setAuthType(effectiveAuthType)
+      setAuthSecretName(effectiveSecretName)
+      setAuthUsername(effectiveUsername)
+    }
+  }, [
+    isEditingRepo,
+    isEditingAuth,
+    effectiveRepoUrl,
+    effectiveAuthType,
+    effectiveSecretName,
+    effectiveUsername,
+  ])
 
   if (!open || !release) return null
 
@@ -145,6 +199,78 @@ export function HelmReleaseDetailDrawer({
     }
   }
 
+  const persistAuth = async (payload: SetHelmReleaseAuthPayload) => {
+    if (setAuthMutation.isPending) return
+    setAuthFeedback(null)
+    try {
+      // Surface 400/403/500/network errors inline without wiping editor inputs.
+      const result = await setAuthMutation.mutateAsync({
+        namespaceName: release.namespace,
+        name: release.name,
+        payload,
+      })
+      if (result.success) {
+        setIsEditingAuth(false)
+        setAuthPassword('')
+        setShowAuthPassword(false)
+        setAuthFeedback({
+          type: 'success',
+          message: result.updateInfo?.message || result.message,
+        })
+      } else {
+        setAuthFeedback({
+          type: 'error',
+          message: result.message || 'Failed to save registry authentication.',
+        })
+      }
+    } catch (err: any) {
+      setAuthFeedback({
+        type: 'error',
+        message: err?.message || 'Failed to save registry authentication.',
+      })
+    }
+  }
+
+  const handleSaveAuth = () => {
+    const trimmedSecret = authSecretName.trim()
+    const trimmedUser = authUsername.trim()
+    const trimmedPass = authPassword.trim()
+
+    if (authType === 'secret' && !trimmedSecret) {
+      setAuthFeedback({ type: 'error', message: 'Select or type a Cluster Secret name.' })
+      return
+    }
+    if (authType === 'credentials' && !trimmedUser) {
+      setAuthFeedback({ type: 'error', message: 'A registry username is required.' })
+      return
+    }
+    if (authType === 'credentials' && !trimmedPass && !effectiveHasCreds) {
+      setAuthFeedback({
+        type: 'error',
+        message: 'A token or password is required — nothing is saved for this release yet.',
+      })
+      return
+    }
+
+    const payload: SetHelmReleaseAuthPayload =
+      authType === 'none'
+        ? { authType: 'none' }
+        : authType === 'secret'
+        ? { authType: 'secret', registrySecretName: trimmedSecret }
+        : {
+            authType: 'credentials',
+            registryUsername: trimmedUser,
+            // Blank password keeps the existing saved token (username-only update).
+            registryPassword: trimmedPass || undefined,
+          }
+
+    void persistAuth(payload)
+  }
+
+  const handleClearAuth = () => {
+    void persistAuth({ authType: 'none' })
+  }
+
   return (
     <div className="fixed inset-y-0 right-0 z-50 w-full max-w-2xl bg-zinc-950 border-l border-zinc-800 shadow-2xl flex flex-col animate-in slide-in-from-right duration-200">
       {/* Drawer Header */}
@@ -187,6 +313,14 @@ export function HelmReleaseDetailDrawer({
                 >
                   <Check className="w-3 h-3 text-emerald-400" />
                   Up to date
+                </span>
+              ) : updateInfo?.authRequired ? (
+                <span
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-400 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded-full"
+                  title={updateInfo.message || 'Authentication required — configure registry auth to check for updates'}
+                >
+                  <Lock className="w-3 h-3 text-amber-400" />
+                  Auth required
                 </span>
               ) : updateInfo && !updateInfo.latestVersion ? (
                 <span
@@ -318,6 +452,216 @@ export function HelmReleaseDetailDrawer({
             }`}
           >
             {repoFeedback.message}
+          </div>
+        )}
+
+        {/* Registry Authentication Row */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-zinc-800/60">
+          <div className="flex items-center gap-2 min-w-0 text-xs">
+            <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span className="text-zinc-400 shrink-0">Registry Authentication:</span>
+            {effectiveAuthType === 'secret' ? (
+              <span className="font-mono text-zinc-200 truncate" title={`Cluster Secret: ${effectiveSecretName}`}>
+                Secret: {effectiveSecretName}
+              </span>
+            ) : effectiveAuthType === 'credentials' ? (
+              <span className="font-mono text-zinc-200 truncate">
+                Credentials: {effectiveUsername || 'token'}{effectiveHasCreds ? ' (saved)' : ''}
+              </span>
+            ) : (
+              <span className="text-zinc-500 italic">None (Public)</span>
+            )}
+          </div>
+
+          {isOperator && !isEditingAuth && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setAuthFeedback(null)
+                setAuthPassword('')
+                setShowAuthPassword(false)
+                setAuthType(effectiveAuthType)
+                setAuthSecretName(effectiveSecretName)
+                setAuthUsername(effectiveUsername)
+                setIsEditingAuth(true)
+              }}
+              className="min-h-11 sm:min-h-7 sm:h-7 px-3 text-xs border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-zinc-200 shrink-0 self-start sm:self-auto"
+            >
+              {effectiveAuthType !== 'none' ? 'Edit Auth' : 'Configure Auth'}
+            </Button>
+          )}
+        </div>
+
+        {isOperator && isEditingAuth && (
+          <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
+            <div className="flex flex-wrap items-center gap-4 text-xs">
+              <label className="flex items-center gap-1.5 cursor-pointer text-zinc-300">
+                <input
+                  type="radio"
+                  name="helm-drawer-auth-type"
+                  checked={authType === 'none'}
+                  onChange={() => setAuthType('none')}
+                  className="text-indigo-600 focus:ring-indigo-500 bg-zinc-900 border-zinc-700"
+                />
+                <span>None (Public)</span>
+              </label>
+
+              <label className="flex items-center gap-1.5 cursor-pointer text-zinc-300">
+                <input
+                  type="radio"
+                  name="helm-drawer-auth-type"
+                  checked={authType === 'secret'}
+                  onChange={() => setAuthType('secret')}
+                  className="text-indigo-600 focus:ring-indigo-500 bg-zinc-900 border-zinc-700"
+                />
+                <span>Cluster Secret</span>
+              </label>
+
+              <label className="flex items-center gap-1.5 cursor-pointer text-zinc-300">
+                <input
+                  type="radio"
+                  name="helm-drawer-auth-type"
+                  checked={authType === 'credentials'}
+                  onChange={() => setAuthType('credentials')}
+                  className="text-indigo-600 focus:ring-indigo-500 bg-zinc-900 border-zinc-700"
+                />
+                <span>Username & Token / Password</span>
+              </label>
+            </div>
+
+            {authType === 'secret' && (
+              <div className="space-y-2">
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <select
+                    value={clusterSecrets.some((s: any) => s.name === authSecretName) ? authSecretName : ''}
+                    onChange={(e) => setAuthSecretName(e.target.value)}
+                    aria-label="Registry Cluster Secret"
+                    className="min-h-11 sm:min-h-8 flex-1 bg-zinc-900 border border-zinc-700 rounded-md px-3 py-1.5 text-xs text-zinc-100 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                  >
+                    <option value="">-- Select an existing Secret --</option>
+                    {clusterSecrets.map((s: any) => (
+                      <option key={s.name} value={s.name}>
+                        {s.name} ({s.type || 'Secret'})
+                      </option>
+                    ))}
+                  </select>
+                  <Input
+                    value={authSecretName}
+                    onChange={(e) => setAuthSecretName(e.target.value)}
+                    placeholder="Or type secret name"
+                    aria-label="Registry Cluster Secret name"
+                    className="min-h-11 sm:min-h-8 sm:h-8 w-full sm:w-48 text-xs font-mono bg-zinc-900 border-zinc-700 text-zinc-100 focus-visible:ring-sky-500"
+                  />
+                </div>
+                <p className="text-[10px] text-zinc-400">
+                  Resolved live from Kubernetes on every update check and upgrade — secret rotations apply automatically.
+                </p>
+              </div>
+            )}
+
+            {authType === 'credentials' && (
+              <div className="space-y-2">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  <Input
+                    value={authUsername}
+                    onChange={(e) => setAuthUsername(e.target.value)}
+                    placeholder="Registry username"
+                    aria-label="Registry username"
+                    className="min-h-11 sm:min-h-8 sm:h-8 text-xs bg-zinc-900 border-zinc-700 text-zinc-100 focus-visible:ring-sky-500"
+                  />
+                  <div className="relative">
+                    <Input
+                      type={showAuthPassword ? 'text' : 'password'}
+                      value={authPassword}
+                      onChange={(e) => setAuthPassword(e.target.value)}
+                      placeholder={effectiveHasCreds ? 'Leave blank to keep saved token' : 'Token or password'}
+                      aria-label="Registry token or password"
+                      className="min-h-11 sm:min-h-8 sm:h-8 text-xs font-mono bg-zinc-900 border-zinc-700 text-zinc-100 pr-9 focus-visible:ring-sky-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowAuthPassword(!showAuthPassword)}
+                      aria-label={showAuthPassword ? 'Hide token' : 'Show token'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-zinc-200"
+                    >
+                      {showAuthPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </div>
+                {effectiveHasCreds && (
+                  <p className="text-[10px] text-emerald-400/90">
+                    🔓 Saved token is active — leave blank to keep the existing token, or enter a new one to replace it.
+                  </p>
+                )}
+                <p className="text-[10px] text-zinc-400">
+                  Stored encrypted at rest (AES-256-GCM) and never returned in plaintext.
+                </p>
+              </div>
+            )}
+
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                disabled={setAuthMutation.isPending}
+                onClick={handleSaveAuth}
+                className="min-h-11 sm:min-h-8 sm:h-8 px-3 text-xs bg-sky-600 hover:bg-sky-500 text-white"
+              >
+                {setAuthMutation.isPending ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" />
+                    Saving...
+                  </>
+                ) : (
+                  'Save'
+                )}
+              </Button>
+              {effectiveAuthType !== 'none' && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={setAuthMutation.isPending}
+                  onClick={handleClearAuth}
+                  className="min-h-11 sm:min-h-8 sm:h-8 px-3 text-xs border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                >
+                  Clear
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={setAuthMutation.isPending}
+                onClick={() => {
+                  setIsEditingAuth(false)
+                  setAuthFeedback(null)
+                  setAuthPassword('')
+                  setShowAuthPassword(false)
+                  setAuthType(effectiveAuthType)
+                  setAuthSecretName(effectiveSecretName)
+                  setAuthUsername(effectiveUsername)
+                }}
+                className="min-h-11 sm:min-h-8 sm:h-8 px-3 text-xs text-zinc-400 hover:text-zinc-200"
+              >
+                Cancel
+              </Button>
+            </div>
+
+          </div>
+        )}
+
+        {authFeedback && (
+          <div
+            className={`text-[11px] px-2.5 py-1.5 rounded border ${
+              authFeedback.type === 'error'
+                ? 'bg-red-950/40 border-red-800/60 text-red-300'
+                : 'bg-emerald-950/30 border-emerald-800/50 text-emerald-300'
+            }`}
+          >
+            {authFeedback.message}
           </div>
         )}
       </div>

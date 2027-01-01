@@ -1304,6 +1304,33 @@ public class ControlPlaneMcpTools
     }
 
     [McpServerTool]
+    [Description("Set, update, or clear the persisted registry authentication used for a Helm release's private repository update checks and upgrades. Persists a Cluster Secret reference (resolved live from Kubernetes) or encrypted username/token credentials (AES-256-GCM at rest, never returned in plaintext). Triggers an immediate update re-check with the new authentication.")]
+    public async Task<object> set_helm_release_auth(
+        [Description("Namespace of the Helm release")] string namespaceName,
+        [Description("Helm release name")] string releaseName,
+        [Description("Authentication type: 'none' (clear saved auth), 'secret' (Kubernetes dockerconfigjson Secret), or 'credentials' (username + token/password)")] string authType,
+        [Description("Target cluster ID (or null/empty for first active cluster)")] string? clusterId = null,
+        [Description("Name of the Kubernetes Secret containing registry credentials (required when authType is 'secret')")] string? registrySecretName = null,
+        [Description("Registry username (required when authType is 'credentials')")] string? registryUsername = null,
+        [Description("Registry token or password (required when authType is 'credentials' unless a token is already saved for this release)")] string? registryPassword = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (_workloadService == null)
+        {
+            return new { error = "Workload service is not available." };
+        }
+
+        var req = new SetHelmReleaseAuthRequestDto(
+            AuthType: authType,
+            RegistrySecretName: registrySecretName,
+            RegistryUsername: registryUsername,
+            RegistryPassword: registryPassword);
+
+        var resolvedClusterId = await ResolveClusterIdAsync(clusterId, cancellationToken);
+        return await _workloadService.SetHelmReleaseAuthAsync(resolvedClusterId, namespaceName, releaseName, req, cancellationToken);
+    }
+
+    [McpServerTool]
     [Description("Uninstall a Helm release from a Kubernetes cluster.")]
     public async Task<object> uninstall_helm_release(
         [Description("Namespace where release is installed")] string namespaceName,

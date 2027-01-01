@@ -11,7 +11,50 @@ public record HelmChartUpdateInfoDto(
     string? RepoUrl = null,
     string? Message = null,
     DateTimeOffset? CheckedAt = null,
-    List<string>? AvailableVersions = null
+    List<string>? AvailableVersions = null,
+    bool AuthRequired = false
+);
+
+/// <summary>
+/// Masked, API-safe view of a release's persisted registry authentication binding.
+/// Never contains secrets, tokens, or dockerconfigjson payloads.
+/// </summary>
+public record HelmReleaseAuthDto(
+    string AuthType, // "secret" | "credentials"
+    string? RegistrySecretName = null,
+    string? RegistryUsername = null,
+    bool HasRegistryCredentials = false
+);
+
+/// <summary>
+/// Per-release registry authentication binding persisted in SystemSettings under
+/// <see cref="HelmRepoStore.AuthSettingsKey"/>. Passwords are supplied as plaintext to
+/// <see cref="IHelmRepoStore.SaveReleaseAuthAsync"/> and encrypted (AES-256-GCM) by the store
+/// before persistence; the persisted/in-memory form carries <see cref="EncryptedPassword"/> only.
+/// </summary>
+public record HelmReleaseAuthBinding(
+    string AuthType, // "secret" | "credentials"
+    string? SecretName = null,
+    string? SecretNamespace = null,
+    string? Username = null,
+    string? Password = null, // plaintext input for SaveReleaseAuthAsync only; never persisted
+    string? EncryptedPassword = null,
+    DateTimeOffset? UpdatedAt = null
+);
+
+/// <summary>
+/// Resolved per-release registry credentials passed to <see cref="IHelmUpdateService"/> so update
+/// checks use a release's own secret/credentials without mutating the global host-keyed
+/// <see cref="IRegistryCredentialStore"/> cache. <see cref="CacheScope"/> is included in update
+/// cache keys so two releases sharing a chart/repository but different credentials never share
+/// each other's cached result. Never serialized to API responses.
+/// </summary>
+public record HelmRegistryAuthContext(
+    string CacheScope,
+    string? Username = null,
+    string? Password = null,
+    string? DockerConfigJson = null,
+    string? ResolutionError = null
 );
 
 public record HelmCheckUpdatesRequestDto(
@@ -32,7 +75,8 @@ public record HelmReleaseSummaryDto(
     string? Description = null,
     string? Notes = null,
     HelmChartUpdateInfoDto? UpdateInfo = null,
-    string? RepoUrl = null
+    string? RepoUrl = null,
+    HelmReleaseAuthDto? RegistryAuth = null
 );
 
 public record HelmReleaseDetailDto(
@@ -51,7 +95,8 @@ public record HelmReleaseDetailDto(
     string? Manifest = null,
     string? RepoUrl = null,
     HelmChartUpdateInfoDto? UpdateInfo = null,
-    string? ComputedValuesYaml = null
+    string? ComputedValuesYaml = null,
+    HelmReleaseAuthDto? RegistryAuth = null
 );
 
 public record HelmReleaseRevisionDto(
@@ -78,7 +123,8 @@ public record InstallHelmReleaseRequestDto(
     string? RegistryUsername = null,
     string? RegistryPassword = null,
     string? RegistrySecretName = null,
-    string? RegistryConfigJson = null
+    string? RegistryConfigJson = null,
+    bool ClearRegistryAuth = false
 );
 
 public record UpgradeHelmReleaseRequestDto(
@@ -135,5 +181,19 @@ public record SetHelmReleaseRepositoryResultDto(
     bool Success,
     string Message,
     string? RepoUrl = null,
+    HelmChartUpdateInfoDto? UpdateInfo = null
+);
+
+public record SetHelmReleaseAuthRequestDto(
+    string AuthType, // "none" | "secret" | "credentials"
+    string? RegistrySecretName = null,
+    string? RegistryUsername = null,
+    string? RegistryPassword = null
+);
+
+public record SetHelmReleaseAuthResultDto(
+    bool Success,
+    string Message,
+    HelmReleaseAuthDto? RegistryAuth = null,
     HelmChartUpdateInfoDto? UpdateInfo = null
 );

@@ -935,6 +935,22 @@ public static class WorkloadEndpoints
         .RequireAuthorization(AuthConstants.RequireOperator)
         .WithName("SetHelmReleaseRepository");
 
+        helmGroup.MapPut("/{clusterId}/helm/releases/{namespaceName}/{name}/auth", async (
+            string clusterId,
+            string namespaceName,
+            string name,
+            [FromBody] SetHelmReleaseAuthRequestDto request,
+            IWorkloadService workloadService,
+            CancellationToken ct) =>
+        {
+            var result = await workloadService.SetHelmReleaseAuthAsync(clusterId, namespaceName, name, request, ct);
+            return result.Success
+                ? Results.Ok(result)
+                : Results.BadRequest(result);
+        })
+        .RequireAuthorization(AuthConstants.RequireOperator)
+        .WithName("SetHelmReleaseAuth");
+
         helmGroup.MapDelete("/{clusterId}/helm/releases/{namespaceName}/{name}", async (
             string clusterId,
             string namespaceName,

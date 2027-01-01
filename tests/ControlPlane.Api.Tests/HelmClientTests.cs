@@ -31,6 +31,52 @@ public class HelmClientTests
     }
 
     [Fact]
+    public void SanitizeHelmOutput_MasksMultiplePasswords()
+    {
+        var raw = "Error: UNAUTHORIZED to ghcr.io while using ghp_primaryToken123 and fallback ghp_secondaryToken456";
+        var sanitized = HelmClient.SanitizeHelmOutput(raw, new[] { "ghp_primaryToken123", "ghp_secondaryToken456" });
+
+        Assert.DoesNotContain("ghp_primaryToken123", sanitized);
+        Assert.DoesNotContain("ghp_secondaryToken456", sanitized);
+        Assert.Contains("********", sanitized);
+        Assert.Contains("UNAUTHORIZED", sanitized);
+    }
+
+    [Fact]
+    public void CollectSecretsToMask_IncludesExplicitPasswordAndDockerConfigPasswords()
+    {
+        var dockerConfig = """
+        {
+          "auths": {
+            "ghcr.io": { "username": "user", "password": "ghp_fromSecretJson", "auth": "dXNlcjpnaHBfZnJvbVNlY3JldEpzb24=" },
+            "https://registry.example.com": { "username": "u2", "auth": "dTI6cmVnLXBhc3MtMg==" }
+          }
+        }
+        """;
+
+        var request = new InstallHelmReleaseRequestDto(
+            "rr", "apps", "rr-chart", "oci://ghcr.io/org/charts",
+            RegistryUsername: "user",
+            RegistryPassword: "ghp_explicitPass",
+            RegistryConfigJson: dockerConfig);
+
+        var secrets = HelmClient.CollectSecretsToMask(request);
+
+        Assert.Contains("ghp_explicitPass", secrets);
+        Assert.Contains("ghp_fromSecretJson", secrets);
+        Assert.Contains("reg-pass-2", secrets);
+    }
+
+    [Fact]
+    public void CollectSecretsToMask_HandlesRequestWithoutSecrets()
+    {
+        var request = new InstallHelmReleaseRequestDto("rr", "apps", "rr-chart");
+        var secrets = HelmClient.CollectSecretsToMask(request);
+        Assert.DoesNotContain((string?)null, secrets);
+        Assert.All(secrets, s => Assert.False(string.IsNullOrWhiteSpace(s)));
+    }
+
+    [Fact]
     public void FindKubectlPath_ExecutesWithoutException()
     {
         // Should not throw, returns null or valid path string

@@ -166,6 +166,153 @@ public class RegistryCredentialStore : IRegistryCredentialStore
         return raw.Trim().ToLowerInvariant();
     }
 
+    /// <summary>
+    /// Extracts (username, password) for any of the given hosts from a raw Docker config JSON string.
+    /// Supports both explicit <c>username</c>/<c>password</c> fields and base64 <c>auth</c> fields,
+    /// including Docker Hub host aliases. Pure lookup: never registers into the in-memory cache.
+    /// </summary>
+    public static (string Username, string Password)? TryExtractCredentials(string dockerConfigJson, params string?[] hosts)
+    {
+        if (string.IsNullOrWhiteSpace(dockerConfigJson)) return null;
+
+        var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var host in hosts)
+        {
+            AddHostCandidates(candidates, host);
+        }
+        if (candidates.Count == 0) return null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(dockerConfigJson);
+            if (!doc.RootElement.TryGetProperty("auths", out var authsProp) || authsProp.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            foreach (var prop in authsProp.EnumerateObject())
+            {
+                var normalizedKey = NormalizeHost(prop.Name);
+                if (string.IsNullOrWhiteSpace(normalizedKey) || !candidates.Contains(normalizedKey)) continue;
+
+                var elem = prop.Value;
+                string? user = null;
+                string? pass = null;
+
+                if (elem.TryGetProperty("username", out var u) && elem.TryGetProperty("password", out var p))
+                {
+                    user = u.GetString();
+                    pass = p.GetString();
+                }
+
+                if (string.IsNullOrWhiteSpace(pass) && elem.TryGetProperty("auth", out var a))
+                {
+                    var authStr = a.GetString();
+                    if (!string.IsNullOrWhiteSpace(authStr))
+                    {
+                        try
+                        {
+                            var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(authStr));
+                            var colonIdx = decoded.IndexOf(':');
+                            if (colonIdx >= 0)
+                            {
+                                user = decoded.Substring(0, colonIdx);
+                                pass = decoded.Substring(colonIdx + 1);
+                            }
+                        }
+                        catch
+                        {
+                            // Ignore invalid base64 in auth property
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(pass))
+                {
+                    return (user ?? "", pass);
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Invalid docker config JSON — treat as no credentials
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Collects every password (explicit <c>password</c> fields plus decoded base64 <c>auth</c> fields)
+    /// from a Docker config JSON string, for masking secrets in Helm CLI output.
+    /// </summary>
+    public static List<string> ExtractAllPasswords(string dockerConfigJson)
+    {
+        var passwords = new List<string>();
+        if (string.IsNullOrWhiteSpace(dockerConfigJson)) return passwords;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(dockerConfigJson);
+            if (!doc.RootElement.TryGetProperty("auths", out var authsProp) || authsProp.ValueKind != JsonValueKind.Object)
+            {
+                return passwords;
+            }
+
+            foreach (var prop in authsProp.EnumerateObject())
+            {
+                var elem = prop.Value;
+                if (elem.TryGetProperty("password", out var p))
+                {
+                    var pv = p.GetString();
+                    if (!string.IsNullOrWhiteSpace(pv)) passwords.Add(pv);
+                }
+
+                if (elem.TryGetProperty("auth", out var a))
+                {
+                    var authStr = a.GetString();
+                    if (!string.IsNullOrWhiteSpace(authStr))
+                    {
+                        try
+                        {
+                            var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(authStr));
+                            var colonIdx = decoded.IndexOf(':');
+                            if (colonIdx >= 0)
+                            {
+                                var pw = decoded.Substring(colonIdx + 1);
+                                if (!string.IsNullOrWhiteSpace(pw)) passwords.Add(pw);
+                            }
+                        }
+                        catch
+                        {
+                            // Ignore invalid base64 in auth property
+                        }
+                    }
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Invalid docker config JSON — nothing to mask
+        }
+
+        return passwords.Distinct().ToList();
+    }
+
+    private static void AddHostCandidates(HashSet<string> set, string? hostOrUrl)
+    {
+        if (string.IsNullOrWhiteSpace(hostOrUrl)) return;
+        var normalized = NormalizeHost(hostOrUrl);
+        if (string.IsNullOrWhiteSpace(normalized)) return;
+        set.Add(normalized);
+
+        if (normalized is "docker.io" or "index.docker.io" or "registry-1.docker.io")
+        {
+            set.Add("docker.io");
+            set.Add("index.docker.io");
+            set.Add("registry-1.docker.io");
+        }
+    }
+
     private static bool IsDockerHub(string host) =>
         host.Equals("docker.io", StringComparison.OrdinalIgnoreCase) ||
         host.Equals("registry-1.docker.io", StringComparison.OrdinalIgnoreCase) ||

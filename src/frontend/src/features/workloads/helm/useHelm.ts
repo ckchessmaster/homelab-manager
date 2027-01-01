@@ -11,6 +11,7 @@ import {
   rollbackHelmRelease,
   uninstallHelmRelease,
   setHelmReleaseRepository,
+  setHelmReleaseAuth,
   getChartVersions,
   type InstallHelmReleasePayload,
   type HelmReleaseSummary,
@@ -18,6 +19,7 @@ import {
   type HelmReleaseRevision,
   type HelmCatalogItem,
   type HelmChartUpdateInfo,
+  type SetHelmReleaseAuthPayload,
 } from '../../../api/helm'
 
 export function useHelmCatalog() {
@@ -168,6 +170,27 @@ export function useSetHelmReleaseRepository(clusterId: string) {
       name: string
       repoUrl?: string | null
     }) => setHelmReleaseRepository(clusterId, namespaceName, name, repoUrl),
+    onSuccess: (_data, variables) => {
+      queryClient.invalidateQueries({ queryKey: ['helm-releases', clusterId] })
+      queryClient.invalidateQueries({
+        queryKey: ['helm-release-detail', clusterId, variables.namespaceName, variables.name],
+      })
+    },
+  })
+}
+
+export function useSetHelmReleaseAuth(clusterId: string) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({
+      namespaceName,
+      name,
+      payload,
+    }: {
+      namespaceName: string
+      name: string
+      payload: SetHelmReleaseAuthPayload
+    }) => setHelmReleaseAuth(clusterId, namespaceName, name, payload),
     onSuccess: (_data, variables) => {
       queryClient.invalidateQueries({ queryKey: ['helm-releases', clusterId] })
       queryClient.invalidateQueries({

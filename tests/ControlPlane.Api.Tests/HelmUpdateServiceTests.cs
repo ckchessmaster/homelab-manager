@@ -933,4 +933,412 @@ public class HelmUpdateServiceTests
         Assert.Equal(new[] { "6.16.6", "6.15.0" }, pinned);
         Assert.Equal(1, networkCalls);
     }
+
+    // --- Per-release registry authentication (HelmRegistryAuthContext) ---
+
+    private const string OciRepoUrl = "oci://ghcr.io/ckchessmaster/charts/resilience-reset";
+
+    private static string BasicHeader(string username, string password) =>
+        Convert.ToBase64String(Encoding.UTF8.GetBytes($"{username}:{password}"));
+
+    private static HttpResponseMessage BearerChallenge()
+    {
+        var unauthorized = new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        unauthorized.Headers.Add("Www-Authenticate",
+            "Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\",scope=\"repository:ckchessmaster/charts/resilience-reset:pull\"");
+        return unauthorized;
+    }
+
+    [Fact]
+    public async Task CheckChartUpdateAsync_OciPerReleaseCredentials_SendsBasicOnTokenExchange_AndDetectsNewerTag()
+    {
+        string? capturedTokenAuth = null;
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+
+            if (uri.Contains("ghcr.io/token"))
+            {
+                capturedTokenAuth = req.Headers.Authorization?.ToString();
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"token\":\"fake-oci-token\"}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (uri.Contains("tags/list") && req.Headers.Authorization == null)
+            {
+                return BearerChallenge();
+            }
+
+            if (uri.Contains("tags/list") && req.Headers.Authorization?.Parameter == "fake-oci-token")
+            {
+                var tagsJson = JsonSerializer.Serialize(new
+                {
+                    name = "ckchessmaster/charts/resilience-reset",
+                    tags = new[] { "1.0.0", "1.2.0", "1.2.3" }
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(tagsJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var service = new HelmUpdateService(new FakeHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<HelmUpdateService>.Instance);
+
+        var result = await service.CheckChartUpdateAsync(
+            "resilience-reset", "1.2.0", "1.2.0", OciRepoUrl,
+            auth: new HelmRegistryAuthContext("creds:user:abc123", "user", "ghp_token"));
+
+        Assert.True(result.IsOutdated);
+        Assert.Equal("1.2.3", result.LatestVersion);
+        Assert.False(result.AuthRequired);
+
+        // The token exchange must carry the per-release Basic credentials.
+        Assert.NotNull(capturedTokenAuth);
+        Assert.Contains(BasicHeader("user", "ghp_token"), capturedTokenAuth);
+    }
+
+    [Fact]
+    public async Task CheckChartUpdateAsync_OciDockerConfigJson_ExtractsHostCredentialsForTokenExchange()
+    {
+        string? capturedTokenAuth = null;
+        var dockerConfigJson = JsonSerializer.Serialize(new
+        {
+            auths = new Dictionary<string, object>
+            {
+                ["ghcr.io"] = new { username = "dockeruser", password = "dockerpass" }
+            }
+        });
+
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+
+            if (uri.Contains("ghcr.io/token"))
+            {
+                capturedTokenAuth = req.Headers.Authorization?.ToString();
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"token\":\"fake-oci-token\"}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (uri.Contains("tags/list") && req.Headers.Authorization == null)
+            {
+                return BearerChallenge();
+            }
+
+            if (uri.Contains("tags/list") && req.Headers.Authorization?.Parameter == "fake-oci-token")
+            {
+                var tagsJson = JsonSerializer.Serialize(new
+                {
+                    tags = new[] { "1.2.0", "1.3.0" }
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(tagsJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var service = new HelmUpdateService(new FakeHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<HelmUpdateService>.Instance);
+
+        var result = await service.CheckChartUpdateAsync(
+            "resilience-reset", "1.2.0", "1.2.0", OciRepoUrl,
+            auth: new HelmRegistryAuthContext("secret:ghcr-pull-secret:def456", DockerConfigJson: dockerConfigJson));
+
+        Assert.True(result.IsOutdated);
+        Assert.Equal("1.3.0", result.LatestVersion);
+        Assert.NotNull(capturedTokenAuth);
+        Assert.Contains(BasicHeader("dockeruser", "dockerpass"), capturedTokenAuth);
+    }
+
+    [Fact]
+    public async Task CheckChartUpdateAsync_Oci401WithoutCredentials_ReportsAuthRequired_NotNotFound_NoHubFallback()
+    {
+        int artifactHubCalls = 0;
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+            if (uri.Contains("artifacthub.io"))
+            {
+                Interlocked.Increment(ref artifactHubCalls);
+            }
+
+            if (uri.Contains("ghcr.io/token"))
+            {
+                // Private repository: anonymous token issuance is rejected.
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            if (uri.Contains("tags/list"))
+            {
+                return BearerChallenge();
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var service = new HelmUpdateService(new FakeHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<HelmUpdateService>.Instance);
+
+        var result = await service.CheckChartUpdateAsync("resilience-reset", "1.2.0", "1.2.0", OciRepoUrl);
+
+        Assert.True(result.AuthRequired);
+        Assert.Null(result.LatestVersion);
+        Assert.False(result.IsOutdated);
+        Assert.Contains("Authentication required for", result.Message);
+        Assert.Contains(OciRepoUrl, result.Message);
+        Assert.DoesNotContain("not found in repository", result.Message);
+        Assert.Equal(0, artifactHubCalls);
+    }
+
+    [Fact]
+    public async Task CheckChartUpdateAsync_Oci401WithRejectedCredentials_ReportsAuthRequiredWithHttpStatus()
+    {
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+
+            if (uri.Contains("ghcr.io/token"))
+            {
+                // Credentials presented but rejected (expired PAT / wrong token).
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            if (uri.Contains("tags/list"))
+            {
+                return BearerChallenge();
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var service = new HelmUpdateService(new FakeHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<HelmUpdateService>.Instance);
+
+        var result = await service.CheckChartUpdateAsync(
+            "resilience-reset", "1.2.0", "1.2.0", OciRepoUrl,
+            auth: new HelmRegistryAuthContext("creds:user:bad123", "user", "wrong-token"));
+
+        Assert.True(result.AuthRequired);
+        Assert.Contains("Authentication failed (HTTP 401)", result.Message);
+        Assert.Contains("pull access", result.Message);
+    }
+
+    [Fact]
+    public async Task CheckChartUpdateAsync_IndexYaml401_ReportsAuthRequired_NotFound()
+    {
+        int artifactHubCalls = 0;
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+            if (uri.Contains("artifacthub.io"))
+            {
+                Interlocked.Increment(ref artifactHubCalls);
+            }
+
+            if (uri.Contains("index.yaml"))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var service = new HelmUpdateService(new FakeHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<HelmUpdateService>.Instance);
+
+        var result = await service.CheckChartUpdateAsync("private-chart", "1.0.0", "1.0.0", "https://charts.homelab.local/private");
+
+        Assert.True(result.AuthRequired);
+        Assert.Null(result.LatestVersion);
+        Assert.Contains("Authentication required for", result.Message);
+        Assert.DoesNotContain("not found in repository", result.Message);
+        Assert.Equal(0, artifactHubCalls);
+    }
+
+    [Fact]
+    public async Task CheckChartUpdateAsync_ResolutionError_ShortCircuitAuthRequired_ZeroNetworkCalls()
+    {
+        int networkCalls = 0;
+        var handler = new MockHttpMessageHandler(_ =>
+        {
+            Interlocked.Increment(ref networkCalls);
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var service = new HelmUpdateService(new FakeHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<HelmUpdateService>.Instance);
+
+        var result = await service.CheckChartUpdateAsync(
+            "resilience-reset", "1.2.0", "1.2.0", OciRepoUrl,
+            auth: new HelmRegistryAuthContext(
+                "secret:ghcr-pull-secret:missing",
+                ResolutionError: "Registry secret 'ghcr-pull-secret' was not found in namespace 'apps' (or 'default')."));
+
+        Assert.True(result.AuthRequired);
+        Assert.Equal("Registry secret 'ghcr-pull-secret' was not found in namespace 'apps' (or 'default').", result.Message);
+        Assert.Equal(0, networkCalls);
+    }
+
+    [Fact]
+    public async Task CheckChartUpdateAsync_DifferentAuthScopes_DoNotShareCacheEntries()
+    {
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+
+            if (uri.Contains("ghcr.io/token"))
+            {
+                // Only succeed when valid per-release credentials ride the token exchange.
+                var auth = req.Headers.Authorization?.Parameter;
+                if (auth == BasicHeader("gooduser", "goodtoken"))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("{\"token\":\"fake-oci-token\"}", Encoding.UTF8, "application/json")
+                    };
+                }
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            if (uri.Contains("tags/list") && req.Headers.Authorization == null)
+            {
+                return BearerChallenge();
+            }
+
+            if (uri.Contains("tags/list") && req.Headers.Authorization?.Parameter == "fake-oci-token")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new { tags = new[] { "1.0.0", "1.9.0" } }), Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var service = new HelmUpdateService(new FakeHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<HelmUpdateService>.Instance);
+
+        // Scope A: no credentials -> AuthRequired (negative-cached for scope A only).
+        var scopeA = await service.CheckChartUpdateAsync("resilience-reset", "1.2.0", "1.2.0", OciRepoUrl);
+        Assert.True(scopeA.AuthRequired);
+
+        // Scope B: valid credentials -> real update info. Must NOT read scope A's cached 401.
+        var scopeB = await service.CheckChartUpdateAsync(
+            "resilience-reset", "1.2.0", "1.2.0", OciRepoUrl,
+            auth: new HelmRegistryAuthContext("creds:gooduser:xyz789", "gooduser", "goodtoken"));
+        Assert.True(scopeB.IsOutdated);
+        Assert.Equal("1.9.0", scopeB.LatestVersion);
+        Assert.False(scopeB.AuthRequired);
+
+        // Scope A again: still AuthRequired from its own cache entry (not poisoned by scope B).
+        var scopeAAgain = await service.CheckChartUpdateAsync("resilience-reset", "1.2.0", "1.2.0", OciRepoUrl);
+        Assert.True(scopeAAgain.AuthRequired);
+
+        // And the cached values are retrievable per scope.
+        Assert.True(service.GetCached("resilience-reset", "1.2.0", OciRepoUrl)!.AuthRequired);
+        Assert.False(service.GetCached("resilience-reset", "1.2.0", OciRepoUrl,
+            new HelmRegistryAuthContext("creds:gooduser:xyz789"))!.AuthRequired);
+    }
+
+    [Fact]
+    public async Task Invalidate_ClearsCachedResults_SoNextCheckHitsUpstreamAgain()
+    {
+        int networkCalls = 0;
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            Interlocked.Increment(ref networkCalls);
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+            if (uri.Contains("grafana.github.io/helm-charts/index.yaml"))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""
+                        entries:
+                          promtail:
+                          - version: 6.16.6
+                        """, Encoding.UTF8, "text/yaml")
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var service = new HelmUpdateService(new FakeHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<HelmUpdateService>.Instance);
+
+        var first = await service.CheckChartUpdateAsync("promtail", "6.15.0", "2.9.2", "https://grafana.github.io/helm-charts");
+        Assert.True(first.IsOutdated);
+        var callsAfterFirst = networkCalls;
+
+        // Cached without a network hit.
+        var cached = await service.CheckChartUpdateAsync("promtail", "6.15.0", "2.9.2", "https://grafana.github.io/helm-charts");
+        Assert.Equal(callsAfterFirst, networkCalls);
+        Assert.NotNull(service.GetCached("promtail", "6.15.0", "https://grafana.github.io/helm-charts"));
+
+        service.Invalidate("promtail");
+
+        Assert.Null(service.GetCached("promtail", "6.15.0", "https://grafana.github.io/helm-charts"));
+
+        var afterInvalidate = await service.CheckChartUpdateAsync("promtail", "6.15.0", "2.9.2", "https://grafana.github.io/helm-charts");
+        Assert.True(afterInvalidate.IsOutdated);
+        Assert.True(networkCalls > callsAfterFirst);
+    }
+
+    [Fact]
+    public async Task CheckReleasesAsync_PerReleaseAuthContexts_AppliedByNamespaceNameKey()
+    {
+        string? capturedTokenAuth = null;
+        var handler = new MockHttpMessageHandler(req =>
+        {
+            var uri = req.RequestUri?.AbsoluteUri ?? "";
+
+            if (uri.Contains("ghcr.io/token"))
+            {
+                capturedTokenAuth = req.Headers.Authorization?.Parameter;
+                return capturedTokenAuth == BasicHeader("batchuser", "batchtoken")
+                    ? new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("{\"token\":\"fake-oci-token\"}", Encoding.UTF8, "application/json")
+                    }
+                    : new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            if (uri.Contains("tags/list") && req.Headers.Authorization == null)
+            {
+                return BearerChallenge();
+            }
+
+            if (uri.Contains("tags/list") && req.Headers.Authorization?.Parameter == "fake-oci-token")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new { tags = new[] { "2.0.0" } }), Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var service = new HelmUpdateService(new FakeHttpClientFactory(handler), new MemoryCache(new MemoryCacheOptions()), NullLogger<HelmUpdateService>.Instance);
+
+        var releases = new[]
+        {
+            new HelmReleaseSummaryDto("rr", "apps", 1, DateTimeOffset.UtcNow, "deployed",
+                "resilience-reset-1.2.0", "resilience-reset", "1.2.0", "1.2.0")
+        };
+        var hints = new Dictionary<string, string> { ["apps/rr"] = OciRepoUrl };
+        var authContexts = new Dictionary<string, HelmRegistryAuthContext>
+        {
+            ["apps/rr"] = new HelmRegistryAuthContext("creds:batchuser:q1", "batchuser", "batchtoken")
+        };
+
+        var results = await service.CheckReleasesAsync(releases, hints, authContexts, false, default);
+
+        Assert.True(results["apps/rr"].IsOutdated);
+        Assert.Equal("2.0.0", results["apps/rr"].LatestVersion);
+        Assert.Equal(BasicHeader("batchuser", "batchtoken"), capturedTokenAuth);
+    }
 }

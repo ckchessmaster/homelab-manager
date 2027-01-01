@@ -10,6 +10,7 @@ import {
   Trash2,
   Check,
   Loader2,
+  Lock,
 } from 'lucide-react'
 import { Button } from '../../../components/ui/button'
 import { Input } from '../../../components/ui/input'
@@ -25,6 +26,7 @@ import {
   type HelmReleaseSummary,
   type HelmReleaseDetail,
   type HelmCatalogItem,
+  type HelmReleaseAuth,
   type InstallHelmReleasePayload,
 } from '../../../api/helm'
 import { useAuthUser } from '../../auth/useAuthUser'
@@ -61,6 +63,8 @@ export function HelmReleasesView({
   const [isCatalogOpen, setIsCatalogOpen] = useState(false)
   const [isInstallOpen, setIsInstallOpen] = useState(false)
   const [installInitialData, setInstallInitialData] = useState<Partial<InstallHelmReleasePayload> | null>(null)
+  // Persisted registry auth of the release being upgraded, pre-selected in InstallHelmModal.
+  const [installInitialAuth, setInstallInitialAuth] = useState<HelmReleaseAuth | null>(null)
 
   const [detailRelease, setDetailRelease] = useState<HelmReleaseSummary | null>(null)
   const [rollbackRelease, setRollbackRelease] = useState<HelmReleaseSummary | null>(null)
@@ -143,6 +147,7 @@ export function HelmReleasesView({
       repoUrl: item.repoUrl,
       valuesYaml: item.defaultValuesYaml,
     })
+    setInstallInitialAuth(null)
     setIsInstallOpen(true)
   }
 
@@ -194,6 +199,9 @@ export function HelmReleasesView({
         valuesYaml: resolvedValues,
         reuseValues: !resolvedValues && overrideValuesYaml === undefined,
       })
+      // Pre-select the release's persisted registry auth so the modal never
+      // resets to "None (Public)" for a release that already has auth saved.
+      setInstallInitialAuth(detail?.registryAuth ?? rel.registryAuth ?? null)
       setIsInstallOpen(true)
       setDetailRelease(null)
     } finally {
@@ -331,6 +339,7 @@ export function HelmReleasesView({
                 size="sm"
                 onClick={() => {
                   setInstallInitialData(null)
+                  setInstallInitialAuth(null)
                   setIsInstallOpen(true)
                 }}
                 className="h-8 text-xs bg-indigo-600 hover:bg-indigo-500 text-white flex items-center gap-1.5 font-medium"
@@ -377,6 +386,7 @@ export function HelmReleasesView({
                 variant="outline"
                 onClick={() => {
                   setInstallInitialData(null)
+                  setInstallInitialAuth(null)
                   setIsInstallOpen(true)
                 }}
                 className="text-xs text-zinc-300 border-zinc-700 hover:bg-zinc-800"
@@ -458,6 +468,18 @@ export function HelmReleasesView({
                         <div className="space-y-1">
                           <div className="flex items-center gap-2">
                             <span>{r.chart}</span>
+                            {r.registryAuth && r.registryAuth.authType !== 'none' && (
+                              <span
+                                title={
+                                  r.registryAuth.authType === 'secret'
+                                    ? `Auth: Secret ${r.registryAuth.registrySecretName || '(configured)'}`
+                                    : `Auth: Saved credentials (${r.registryAuth.registryUsername || 'token'})`
+                                }
+                                className="inline-flex items-center"
+                              >
+                                <Lock className="w-3 h-3 text-amber-400/80 shrink-0" />
+                              </span>
+                            )}
                           </div>
                           {r.updateInfo?.isOutdated ? (
                             <div className="flex items-center gap-1.5">
@@ -481,6 +503,14 @@ export function HelmReleasesView({
                             >
                               <Check className="w-3 h-3 text-emerald-400" />
                               <span>Up to date</span>
+                            </div>
+                          ) : r.updateInfo?.authRequired ? (
+                            <div
+                              className="flex items-center gap-1 text-[10px] text-amber-400"
+                              title={r.updateInfo.message || 'Authentication required — configure registry auth to check for updates'}
+                            >
+                              <Lock className="w-2.5 h-2.5 shrink-0" />
+                              <span>Auth required</span>
                             </div>
                           ) : r.updateInfo && !r.updateInfo.latestVersion ? (
                             <div
@@ -590,6 +620,7 @@ export function HelmReleasesView({
         clusterId={activeClusterId}
         availableNamespaces={availableNamespaces}
         initialData={installInitialData}
+        initialAuth={installInitialAuth}
       />
 
       {/* Release Detail Drawer */}
