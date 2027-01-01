@@ -101,6 +101,7 @@ builder.Services.AddScoped<IProxmoxClientFactory, ProxmoxClientFactory>();
 builder.Services.AddSingleton<ProxmoxVitalsCache>();
 builder.Services.AddScoped<IProxmoxClient, ProxmoxClient>();
 builder.Services.AddScoped<ISnapshotRetentionService, SnapshotRetentionService>();
+builder.Services.AddScoped<ProxmoxPowerService>();
 builder.Services.AddScoped<IRedfishClient, RedfishClient>();
 builder.Services.AddScoped<AgentIpmiExecutor>();
 builder.Services.AddScoped<IIdracClient, IdracClient>();

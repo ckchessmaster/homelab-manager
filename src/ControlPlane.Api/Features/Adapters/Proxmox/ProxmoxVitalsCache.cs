@@ -70,4 +70,16 @@ public class ProxmoxVitalsCache
             gate.Release();
         }
     }
+
+    /// <summary>
+    /// Removes the cached resource snapshot for an instance so the next listing/vitals fetch
+    /// re-queries Proxmox VE and reflects freshly dispatched power actions. Locks are intentionally
+    /// kept so concurrent readers remain serialized against in-flight fetches.
+    /// </summary>
+    public void Invalidate(string? instanceId)
+    {
+        var key = string.IsNullOrWhiteSpace(instanceId) ? "__default__" : instanceId.Trim();
+        _cache.TryRemove(key, out _);
+        _logger.LogDebug("Invalidated Proxmox vitals cache entry for instance '{InstanceKey}'", key);
+    }
 }

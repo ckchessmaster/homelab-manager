@@ -15,10 +15,14 @@ import {
   UpdatesBadge,
   HardwareHealthBadge,
   WindowsLicenseBadge,
+  ProxmoxPowerStateBadge,
 } from './HostStatusBadge'
 import { HostVitalsBadge } from './HostVitalsBadge'
 import { useHostVitals } from './useHosts'
 import { HardwareInventoryTab } from './HardwareInventoryTab'
+import { ConfirmProxmoxPowerModal } from './ConfirmProxmoxPowerModal'
+import { ProxmoxTaskBanner } from './ProxmoxTaskBanner'
+import { useProxmoxTaskTracker } from './useProxmoxTaskTracker'
 import { useSecurityAssetSummaries } from '../security/useSecurityAudit'
 import { buildSecurityAssetIndex } from '../../api/security'
 import { RearmLicenseModal } from './RearmLicenseModal'
@@ -45,6 +49,7 @@ import {
 } from 'lucide-react'
 import { useState } from 'react'
 import type { Host } from '../../api/hosts'
+import { isProxmoxGuest, isProxmoxLxc, type ProxmoxPowerAction } from '../../api/hosts'
 import {
   useIdracPowerActionByIp,
   useIdracInstances,
@@ -87,6 +92,10 @@ export function HostDetailsModal({
   // Agent auth token lifecycle dialog (Hosts → host details → Agent Auth).
   const [authDialogOpen, setAuthDialogOpen] = useState(false)
   const [activeTab, setActiveTab] = useState<'overview' | 'hardware'>('overview')
+  // Proxmox guest power action awaiting confirmation + bounded task tracker
+  // (scoped to the host ID string so 10s list refetches never wipe the banner).
+  const [proxmoxPowerAction, setProxmoxPowerAction] = useState<ProxmoxPowerAction | null>(null)
+  const proxmoxTracker = useProxmoxTaskTracker(host?.id)
 
   const bmcPowerMutation = useIdracPowerActionByIp()
   const bmcIdentifyMutation = useIdracIdentifyByIp()
@@ -591,6 +600,78 @@ export function HostDetailsModal({
                   </div>
                 </div>
               )}
+
+              {/* Proxmox Guest Power Controls (managed VM/LXC guests only — physical
+                  hypervisor nodes are powered through the BMC controls above). */}
+              {isProxmoxGuest(host) && (
+                <div className="pt-2 border-t border-zinc-800/80 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-zinc-400 font-medium">Proxmox Guest Power Controls:</span>
+                    <ProxmoxPowerStateBadge status={host.proxmox?.status || liveVitals?.powerState} />
+                  </div>
+
+                  {proxmoxTracker.taskState && (
+                    <ProxmoxTaskBanner
+                      state={proxmoxTracker.taskState}
+                      onDismiss={proxmoxTracker.clearTask}
+                      compact
+                    />
+                  )}
+
+                  <RoleGate requiredRole="Operator" mode="hide">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setProxmoxPowerAction('start')}
+                        disabled={proxmoxTracker.isPolling}
+                        className="px-2 py-1 rounded text-[11px] font-semibold bg-emerald-950/40 text-emerald-400 border border-emerald-800/50 hover:bg-emerald-900/60 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                        title="Start this Proxmox guest"
+                        data-testid="proxmox-power-start"
+                      >
+                        Start
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setProxmoxPowerAction('shutdown')}
+                        disabled={proxmoxTracker.isPolling}
+                        className="px-2 py-1 rounded text-[11px] font-semibold bg-amber-950/30 text-amber-300 border border-amber-800/40 hover:bg-amber-900/50 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                        title="Graceful ACPI shutdown"
+                      >
+                        Shutdown
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setProxmoxPowerAction('reboot')}
+                        disabled={proxmoxTracker.isPolling}
+                        className="px-2 py-1 rounded text-[11px] font-semibold bg-sky-950/30 text-sky-300 border border-sky-800/40 hover:bg-sky-900/50 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                        title="Graceful guest reboot"
+                      >
+                        Reboot
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setProxmoxPowerAction('stop')}
+                        disabled={proxmoxTracker.isPolling}
+                        className="px-2 py-1 rounded text-[11px] font-semibold bg-rose-950/40 text-rose-400 border border-rose-800/50 hover:bg-rose-900/60 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                        title="Force power off (hard stop)"
+                      >
+                        Force Stop
+                      </button>
+                      {!isProxmoxLxc(host) && (
+                        <button
+                          type="button"
+                          onClick={() => setProxmoxPowerAction('reset')}
+                          disabled={proxmoxTracker.isPolling}
+                          className="px-2 py-1 rounded text-[11px] font-semibold bg-rose-950/40 text-rose-400 border border-rose-800/50 hover:bg-rose-900/60 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                          title="Hard reset (QEMU VMs only)"
+                        >
+                          Hard Reset
+                        </button>
+                      )}
+                    </div>
+                  </RoleGate>
+                </div>
+              )}
             </div>
           </div>
 
@@ -783,6 +864,24 @@ export function HostDetailsModal({
                 undefined,
               resetType: powerModalConfig.action,
             })
+          }}
+        />
+      )}
+
+      {/* Proxmox Guest Power Confirmation Modal */}
+      {proxmoxPowerAction && (
+        <ConfirmProxmoxPowerModal
+          open={Boolean(proxmoxPowerAction)}
+          onClose={() => setProxmoxPowerAction(null)}
+          hostId={host.id}
+          hostname={host.hostname}
+          node={host.proxmox?.node}
+          vmid={host.proxmox?.vmid ?? 0}
+          isLxc={isProxmoxLxc(host)}
+          action={proxmoxPowerAction}
+          onConfirmed={(response) => {
+            setProxmoxPowerAction(null)
+            proxmoxTracker.trackTask(response)
           }}
         />
       )}

@@ -11,6 +11,7 @@ import {
   UpdatesBadge,
   HardwareHealthBadge,
   WindowsLicenseBadge,
+  ProxmoxPowerStateBadge,
 } from './HostStatusBadge'
 import { HostVitalsBadge } from './HostVitalsBadge'
 import {
@@ -26,6 +27,10 @@ import {
   GitFork,
   Camera,
   ShieldAlert,
+  Power,
+  PowerOff,
+  Square,
+  RefreshCw,
 } from 'lucide-react'
 import { isJobAwaitingApproval } from '../orchestration/usePendingApprovals'
 import {
@@ -36,7 +41,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuLabel,
 } from '../../components/ui/dropdown-menu'
-import { isProxmoxHost } from '../../api/hosts'
+import { isProxmoxHost, isProxmoxGuest, isProxmoxLxc, type ProxmoxPowerAction } from '../../api/hosts'
 
 interface HostMobileCardListProps {
   hosts: Host[]
@@ -57,6 +62,8 @@ interface HostMobileCardListProps {
   isOperator: boolean
   /** Optional shared security asset summaries index (keyed by host id). */
   securityByHost?: Map<string, SecurityAssetSummaryDto>
+  /** Opens the shared Proxmox guest power confirmation flow (HostTable-owned). */
+  onProxmoxPower?: (host: Host, action: ProxmoxPowerAction) => void
 }
 
 export function HostMobileCardList({
@@ -77,12 +84,17 @@ export function HostMobileCardList({
   isAdmin,
   isOperator,
   securityByHost,
+  onProxmoxPower,
 }: HostMobileCardListProps) {
   return (
     <div className="space-y-3 md:hidden" data-testid="host-mobile-cards">
       {hosts.map((host) => {
         const activeJob = activeJobsByHost.get(host.id)
         const isSelected = selectedHostIds.has(host.id)
+        const proxmoxPowerStatus = isProxmoxGuest(host) ? host.proxmox?.status ?? null : null
+        const hasProxmoxPowerBadge =
+          Boolean(proxmoxPowerStatus) &&
+          !['running', 'on'].includes(proxmoxPowerStatus!.toLowerCase())
 
         return (
           <div
@@ -180,6 +192,57 @@ export function HostMobileCardList({
                       </DropdownMenuItem>
                     )}
 
+                    {isProxmoxGuest(host) && onProxmoxPower && (
+                      <>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuLabel className="text-xs text-zinc-400">
+                          Proxmox Power
+                        </DropdownMenuLabel>
+                        <DropdownMenuItem
+                          disabled={!isOperator}
+                          onClick={() => onProxmoxPower(host, 'start')}
+                          className="gap-2 text-xs min-h-[44px] text-emerald-400"
+                        >
+                          <Power className="w-3.5 h-3.5" />
+                          Start Guest
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          disabled={!isOperator}
+                          onClick={() => onProxmoxPower(host, 'shutdown')}
+                          className="gap-2 text-xs min-h-[44px] text-amber-400"
+                        >
+                          <PowerOff className="w-3.5 h-3.5" />
+                          Graceful Shutdown
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          disabled={!isOperator}
+                          onClick={() => onProxmoxPower(host, 'reboot')}
+                          className="gap-2 text-xs min-h-[44px] text-sky-400"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          Graceful Reboot
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          disabled={!isOperator}
+                          onClick={() => onProxmoxPower(host, 'stop')}
+                          className="gap-2 text-xs min-h-[44px] text-rose-400"
+                        >
+                          <Square className="w-3.5 h-3.5" />
+                          Force Stop
+                        </DropdownMenuItem>
+                        {!isProxmoxLxc(host) && (
+                          <DropdownMenuItem
+                            disabled={!isOperator}
+                            onClick={() => onProxmoxPower(host, 'reset')}
+                            className="gap-2 text-xs min-h-[44px] text-rose-400"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            Hard Reset (QEMU)
+                          </DropdownMenuItem>
+                        )}
+                      </>
+                    )}
+
                     {isAdmin && (
                       <>
                         <DropdownMenuSeparator />
@@ -230,10 +293,27 @@ export function HostMobileCardList({
               <AgentStatusBadge agent={host.agent} />
             </div>
 
+            {/* Prominent power-on for stopped/paused Proxmox guests (Operator+, ≥44px touch target) */}
+            {hasProxmoxPowerBadge && isOperator && onProxmoxPower && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onProxmoxPower(host, 'start')
+                }}
+                className="w-full min-h-[44px] flex items-center justify-center gap-2 rounded-lg border border-emerald-700/60 bg-emerald-950/50 text-emerald-300 text-xs font-semibold hover:bg-emerald-900/60 transition-colors cursor-pointer"
+                data-testid={`start-proxmox-${host.id}`}
+              >
+                <Power className="h-4 w-4" />
+                Start {isProxmoxLxc(host) ? 'LXC' : 'VM'}
+              </button>
+            )}
+
             {/* Vitals, Flags & Active DAG */}
             <div className="flex items-center justify-between gap-2 pt-1">
               <div className="flex items-center gap-1.5 flex-wrap">
                 <HostVitalsBadge vitals={host.vitals} />
+                <ProxmoxPowerStateBadge status={proxmoxPowerStatus} hideRunning />
                 <HardwareHealthBadge
                   status={host.hardwareHealth || host.vitals?.hardwareHealth}
                   alerts={host.hardwareAlerts || host.vitals?.hardwareAlerts}

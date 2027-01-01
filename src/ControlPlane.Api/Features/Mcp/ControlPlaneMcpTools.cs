@@ -63,6 +63,7 @@ public class ControlPlaneMcpTools
     private readonly Features.SecurityAudit.ISbomCollectionDispatcher? _sbomDispatcher;
     private readonly AgentTokenService? _agentTokenService;
     private readonly Features.Remediation.IRemediationScriptService? _remediationService;
+    private readonly Features.Adapters.Proxmox.ProxmoxPowerService? _proxmoxPowerService;
 
     public ControlPlaneMcpTools(
         ControlPlaneDbContext db,
@@ -95,7 +96,8 @@ public class ControlPlaneMcpTools
         McpToolAuthorizationFilter? mcpAuthFilter = null,
         Features.SecurityAudit.ISbomCollectionDispatcher? sbomDispatcher = null,
         [FromKeyedServices(McpServiceCollectionExtensions.McpTokenServiceKey)] AgentTokenService? agentTokenService = null,
-        Features.Remediation.IRemediationScriptService? remediationService = null)
+        Features.Remediation.IRemediationScriptService? remediationService = null,
+        Features.Adapters.Proxmox.ProxmoxPowerService? proxmoxPowerService = null)
     {
         _db = db;
         _hostService = hostService;
@@ -128,6 +130,7 @@ public class ControlPlaneMcpTools
         _sbomDispatcher = sbomDispatcher;
         _agentTokenService = agentTokenService;
         _remediationService = remediationService;
+        _proxmoxPowerService = proxmoxPowerService;
     }
 
     /// <summary>
@@ -570,6 +573,49 @@ public class ControlPlaneMcpTools
             targetHostname = host.Hostname,
             targetIp = host.IpAddress,
             message = $"Safe reboot DAG pipeline '{job.PipelineId}' initiated for {host.Hostname}"
+        };
+    }
+
+    [McpServerTool(Name = "execute_proxmox_power_action")]
+    [Description("Dispatch a power lifecycle action to a managed Proxmox VE guest (QEMU VM or LXC container): 'start' an offline guest, 'shutdown' (graceful ACPI), 'reboot' (graceful), 'stop' (force power off), or 'reset' (hard reset, QEMU VMs only — not supported for LXC). Returns the Proxmox task UPID; physical hypervisor nodes are managed via BMC hardware power tools.")]
+    public async Task<object> ExecuteProxmoxPowerAction(
+        [Description("Unique GUID of the managed Proxmox VM/LXC guest host.")] Guid hostId,
+        [Description("Power action: 'start', 'shutdown', 'reboot', 'stop', or 'reset' (QEMU only).")] string action,
+        CancellationToken ct = default)
+    {
+        if (_mcpAuthFilter != null)
+        {
+            var decision = _mcpAuthFilter.CheckToolAccess("execute_proxmox_power_action", AuthConstants.RoleOperator);
+            if (!decision.Allowed)
+            {
+                return new { success = false, error = "forbidden", reason = decision.Reason };
+            }
+        }
+
+        if (_proxmoxPowerService == null)
+        {
+            return new { success = false, error = "Proxmox power service is unavailable." };
+        }
+
+        var result = await _proxmoxPowerService.ExecuteAsync(hostId, action, McpToolAuthorizationFilter.McpAuditActor, ct);
+        if (!result.Success || result.Response == null)
+        {
+            return new { success = false, error = result.Error, errorCode = result.Kind.ToString().ToLowerInvariant() };
+        }
+
+        var response = result.Response;
+        return new
+        {
+            success = true,
+            initiatedBy = response.InitiatedBy,
+            hostId = response.HostId,
+            hostname = response.Hostname,
+            node = response.Node,
+            vmid = response.Vmid,
+            vmType = response.VmType,
+            action = response.Action,
+            upid = response.Upid,
+            message = response.Message
         };
     }
 

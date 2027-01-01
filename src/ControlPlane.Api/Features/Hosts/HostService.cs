@@ -130,6 +130,22 @@ public class HostService
             return null;
         }
 
+        string? ResolveProxmoxStatus(HostEntity host)
+        {
+            if (host.Proxmox == null || host.Proxmox.Vmid <= 0)
+            {
+                return null;
+            }
+
+            var key = string.IsNullOrWhiteSpace(host.Proxmox.InstanceId) ? string.Empty : host.Proxmox.InstanceId.Trim();
+            if (proxmoxResourcesByInstance.TryGetValue(key, out var resources))
+            {
+                return FindProxmoxVmResource(resources, host.Proxmox)?.Status;
+            }
+
+            return null;
+        }
+
         return list.Select(h =>
         {
             var isOnline = _connectionManager?.IsOnline(h.Id) ?? false;
@@ -170,7 +186,7 @@ public class HostService
                 if (hostedList.Count > 0) hosted = hostedList;
             }
 
-            return MapToResponse(h, isOnline, hyp, hosted, ResolveListVitals(h));
+            return MapToResponse(h, isOnline, hyp, hosted, ResolveListVitals(h), null, ResolveProxmoxStatus(h));
         }).ToList();
     }
 
@@ -252,6 +268,7 @@ public class HostService
         }
 
         HostVitalsDto? hostVitals = null;
+        string? proxmoxStatus = null;
         var metrics = _connectionManager?.GetLatestMetrics(host.Id);
         if (metrics != null)
         {
@@ -264,10 +281,11 @@ public class HostService
             if (match != null)
             {
                 hostVitals = BuildProxmoxVmVitals(match, includeStoppedPowerState: false);
+                proxmoxStatus = match.Status;
             }
         }
 
-        return MapToResponse(host, isOnline, hyp, hosted, hostVitals);
+        return MapToResponse(host, isOnline, hyp, hosted, hostVitals, null, proxmoxStatus);
     }
 
     public async Task<(HostResponse? Host, IDictionary<string, string[]>? Errors, bool Conflict)> CreateHostAsync(
@@ -825,7 +843,8 @@ public class HostService
         HypervisorHostSummaryDto? hypervisor = null,
         List<HostedVmSummaryDto>? hostedVms = null,
         HostVitalsDto? vitals = null,
-        List<string>? detectedIps = null)
+        List<string>? detectedIps = null,
+        string? proxmoxStatus = null)
     {
         var ips = detectedIps ?? (!string.IsNullOrWhiteSpace(host.IpAddress) ? new List<string> { host.IpAddress } : new List<string>());
 
@@ -885,7 +904,7 @@ public class HostService
             IpAddress: host.IpAddress,
             OsFamily: host.OsFamily,
             TargetType: host.TargetType,
-            Proxmox: host.Proxmox == null ? null : new ProxmoxTargetDto(host.Proxmox.Node, host.Proxmox.Vmid, host.Proxmox.InstanceId),
+            Proxmox: host.Proxmox == null ? null : new ProxmoxTargetDto(host.Proxmox.Node, host.Proxmox.Vmid, host.Proxmox.InstanceId, proxmoxStatus),
             Kubernetes: host.Kubernetes == null ? null : new KubernetesTargetDto(host.Kubernetes.ClusterId, host.Kubernetes.NodeName),
             Idrac: host.Idrac == null ? null : new IdracTargetDto(host.Idrac.IpAddress),
             NetworkPort: host.NetworkPort == null ? null : new UnifiPortTargetDto(host.NetworkPort.SwitchMac, host.NetworkPort.PortNumber),

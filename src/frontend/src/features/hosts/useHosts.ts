@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   createHost,
   deleteHost,
+  executeProxmoxPowerAction,
   fetchHostById,
   fetchHosts,
   fetchHostCorrelation,
@@ -20,6 +21,7 @@ import {
   type CreateHostPayload,
   type HostFilterParams,
   type ProxmoxProbePayload,
+  type ProxmoxPowerAction,
   type UpdateHostPayload,
   type HardwareThresholds,
 } from '../../api/hosts'
@@ -119,6 +121,22 @@ export function useRebootHost() {
 export function useProxmoxProbe() {
   return useMutation({
     mutationFn: (payload: ProxmoxProbePayload) => probeProxmox(payload),
+  })
+}
+
+/**
+ * Dispatches a Proxmox VE guest power action (start/shutdown/reboot/stop/reset).
+ * Invalidates the hosts inventory so the refreshed `proxmox.status` lands in the
+ * list views once the hypervisor accepts the action.
+ */
+export function useProxmoxPowerAction() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ hostId, action }: { hostId: string; action: ProxmoxPowerAction }) =>
+      executeProxmoxPowerAction(hostId, action),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: HOSTS_QUERY_KEY })
+    },
   })
 }
 

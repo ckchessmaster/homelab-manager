@@ -148,3 +148,106 @@ public record ProxmoxZfsPoolItem(
 public record ProxmoxZfsListResponse(
     [property: JsonPropertyName("data")] List<ProxmoxZfsPoolItem> Data
 );
+
+/// <summary>
+/// Power lifecycle actions supported for Proxmox VE guests (QEMU VMs and LXC containers).
+/// </summary>
+public enum ProxmoxPowerAction
+{
+    Start,
+    Shutdown,
+    Reboot,
+    Stop,
+    Reset
+}
+
+/// <summary>
+/// Helpers for parsing and validating Proxmox power actions.
+/// </summary>
+public static class ProxmoxPowerActionExtensions
+{
+    /// <summary>
+    /// Parses a user-supplied power action name case-insensitively.
+    /// </summary>
+    public static bool TryParse(string? action, out ProxmoxPowerAction parsed)
+    {
+        switch (action?.Trim().ToLowerInvariant())
+        {
+            case "start":
+                parsed = ProxmoxPowerAction.Start;
+                return true;
+            case "shutdown":
+                parsed = ProxmoxPowerAction.Shutdown;
+                return true;
+            case "reboot":
+                parsed = ProxmoxPowerAction.Reboot;
+                return true;
+            case "stop":
+                parsed = ProxmoxPowerAction.Stop;
+                return true;
+            case "reset":
+                parsed = ProxmoxPowerAction.Reset;
+                return true;
+            default:
+                parsed = ProxmoxPowerAction.Start;
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// Maps an action to its Proxmox VE REST API path segment
+    /// (POST /nodes/{node}/{qemu|lxc}/{vmid}/status/{segment}).
+    /// </summary>
+    public static string ToApiSegment(this ProxmoxPowerAction action) => action switch
+    {
+        ProxmoxPowerAction.Start => "start",
+        ProxmoxPowerAction.Shutdown => "shutdown",
+        ProxmoxPowerAction.Reboot => "reboot",
+        ProxmoxPowerAction.Stop => "stop",
+        ProxmoxPowerAction.Reset => "reset",
+        _ => throw new ArgumentOutOfRangeException(nameof(action), action, "Unknown Proxmox power action.")
+    };
+
+    /// <summary>
+    /// Hard reset is only exposed by Proxmox VE for QEMU virtual machines; LXC containers do not support status/reset.
+    /// </summary>
+    public static bool RequiresQemu(this ProxmoxPowerAction action) => action == ProxmoxPowerAction.Reset;
+}
+
+/// <summary>
+/// Request payload for triggering a power action on a Proxmox guest.
+/// </summary>
+public record ProxmoxPowerActionRequest(
+    [property: JsonPropertyName("action")] string Action
+);
+
+/// <summary>
+/// Response returned after a Proxmox power action was accepted by the hypervisor.
+/// </summary>
+public record ProxmoxPowerActionResponse(
+    Guid HostId,
+    string Hostname,
+    string Node,
+    int Vmid,
+    string VmType,
+    string Action,
+    string Upid,
+    string InitiatedBy,
+    string Message
+);
+
+/// <summary>
+/// Normalized status descriptor for a Proxmox asynchronous task, returned by the task-tracking endpoint.
+/// </summary>
+public record ProxmoxTaskStatusDto(
+    string Upid,
+    string Node,
+    string Status,
+    string? ExitStatus,
+    bool IsStopped,
+    bool IsSuccess,
+    bool HasWarnings,
+    string? Type,
+    string? User,
+    long? StartTime
+);

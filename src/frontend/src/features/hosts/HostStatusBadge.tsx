@@ -1,4 +1,4 @@
-import { Server, Box, Layers, AlertTriangle, ArrowUpCircle, Cpu, Network, Shield, Router, Wifi, CheckCircle, AlertCircle, Clock } from 'lucide-react'
+import { Server, Box, Layers, AlertTriangle, ArrowUpCircle, Cpu, Network, Shield, Router, Wifi, CheckCircle, AlertCircle, Clock, PowerOff } from 'lucide-react'
 import { Badge } from '../../components/ui/badge'
 import { isNewerVersion } from '../../lib/semver'
 import type { AgentState, HardwareHealthStatus, WindowsLicenseSummary } from '../../api/hosts'
@@ -222,6 +222,63 @@ export function HardwareHealthBadge({
     >
       <AlertTriangle className="h-3 w-3 text-amber-400 shrink-0" />
       Hardware Warning {alerts && alerts.length > 0 ? `(${alerts.length})` : ''}
+    </span>
+  )
+}
+
+/**
+ * Compact semantic pill for a Proxmox VE guest's live power status
+ * ('running' | 'stopped' | 'paused' | ...). Renders nothing when the status
+ * is unknown so list views stay uncluttered for hosts without Proxmox vitals.
+ *
+ * `hideRunning` suppresses the emerald "Running" pill in dense list views —
+ * running guests already carry telemetry badges there; the details drawer
+ * shows the full state.
+ */
+export function ProxmoxPowerStateBadge({
+  status,
+  hideRunning = false,
+}: {
+  status?: string | null
+  hideRunning?: boolean
+}) {
+  if (!status) return null
+  const normalized = status.toLowerCase()
+
+  if (normalized === 'running' || normalized === 'on') {
+    if (hideRunning) return null
+    return (
+      <span
+        className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-300 bg-emerald-950/40 px-2 py-0.5 rounded-full border border-emerald-800/40"
+        title="Proxmox guest power state: running"
+      >
+        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+        Running
+      </span>
+    )
+  }
+
+  if (normalized === 'stopped' || normalized === 'off') {
+    return (
+      <span
+        className="inline-flex items-center gap-1 text-[11px] font-semibold text-zinc-300 bg-zinc-800 px-2 py-0.5 rounded-full border border-zinc-600/60"
+        title="Proxmox guest is powered off — start it from the power controls"
+      >
+        <PowerOff className="h-3 w-3 text-zinc-400 shrink-0" />
+        Stopped
+      </span>
+    )
+  }
+
+  // Paused / suspended / any other non-running state
+  const label = status.charAt(0).toUpperCase() + status.slice(1)
+  return (
+    <span
+      className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-300 bg-amber-950/60 px-2 py-0.5 rounded-full border border-amber-600/50"
+      title={`Proxmox guest power state: ${status}`}
+    >
+      <AlertTriangle className="h-3 w-3 text-amber-400 shrink-0" />
+      {label}
     </span>
   )
 }

@@ -1,5 +1,9 @@
 import { test, expect } from '@playwright/test'
-import { setupMockApi } from './fixtures/mockApi'
+import {
+  setupMockApi,
+  INITIAL_MOCK_HOSTS,
+  MOCK_STOPPED_PROXMOX_VM,
+} from './fixtures/mockApi'
 
 test.describe('Host Inventory & Management', () => {
   test.beforeEach(async ({ page }) => {
@@ -99,6 +103,38 @@ test.describe('Host Inventory & Management', () => {
     // Close modal
     await page.getByRole('button', { name: /Done/i }).click()
     await expect(page.getByText('Mass Adopt Hosts & Install Agent')).not.toBeVisible()
+  })
+
+  test('starts a stopped Proxmox guest VM with confirmation and task tracking', async ({ page }) => {
+    // Re-register the mock API with the stopped guest appended (routes registered
+    // later take precedence) and reload so the inventory includes it.
+    await setupMockApi(page, { hosts: [...INITIAL_MOCK_HOSTS, MOCK_STOPPED_PROXMOX_VM] })
+    await page.reload()
+
+    // 1. Stopped guest is spotted in the list with a semantic "Stopped" badge
+    //    even though it has no vitals/telemetry.
+    const stoppedRow = page.locator('tr', { hasText: 'lab-worker-offline' })
+    await expect(stoppedRow).toBeVisible()
+    await expect(stoppedRow.getByText('Stopped')).toBeVisible()
+
+    // 2. Inline quick power-on action is available (Admin role via auth bypass).
+    await page.getByTestId(`start-proxmox-${MOCK_STOPPED_PROXMOX_VM.id}`).click()
+
+    // 3. Confirmation modal shows target guest, VMID, type badge and warning copy.
+    await expect(page.getByText('Confirm Proxmox Power Action')).toBeVisible()
+    await expect(page.getByText('QEMU VM')).toBeVisible()
+    await expect(page.getByText('Power On Guest')).toBeVisible()
+
+    // 4. Confirm -> 202 Accepted -> modal closes -> task banner polls the UPID.
+    await page.getByTestId('confirm-proxmox-power-submit').click()
+    await expect(page.getByText('Confirm Proxmox Power Action')).not.toBeVisible()
+
+    const banner = page.getByTestId('proxmox-task-banner')
+    await expect(banner).toBeVisible()
+    await expect(banner).toContainText('lab-worker-offline started successfully', { timeout: 15_000 })
+
+    // 5. Inventory invalidated & refetched -> guest flips to running, Stopped badge clears.
+    await expect(stoppedRow.getByText('Stopped')).toBeHidden({ timeout: 15_000 })
   })
 
   test('inspects host hardware inventory and triggers telemetry scan', async ({ page }) => {

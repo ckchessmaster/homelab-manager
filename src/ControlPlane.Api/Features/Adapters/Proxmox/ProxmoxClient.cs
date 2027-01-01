@@ -119,19 +119,52 @@ public class ProxmoxClient : IProxmoxClient
         return await ExtractTaskUpidAsync(response, ct);
     }
 
-    public async Task<string> StartVmAsync(
+    public Task<string> StartVmAsync(
         string node,
         int vmid,
         bool isLxc = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        SendPowerActionAsync(node, vmid, "start", isLxc, ct);
+
+    public Task<string> ShutdownVmAsync(
+        string node,
+        int vmid,
+        bool isLxc = false,
+        CancellationToken ct = default) =>
+        SendPowerActionAsync(node, vmid, "shutdown", isLxc, ct);
+
+    public Task<string> StopVmAsync(
+        string node,
+        int vmid,
+        bool isLxc = false,
+        CancellationToken ct = default) =>
+        SendPowerActionAsync(node, vmid, "stop", isLxc, ct);
+
+    public Task<string> RebootVmAsync(
+        string node,
+        int vmid,
+        bool isLxc = false,
+        CancellationToken ct = default) =>
+        SendPowerActionAsync(node, vmid, "reboot", isLxc, ct);
+
+    public Task<string> ResetVmAsync(
+        string node,
+        int vmid,
+        CancellationToken ct = default) =>
+        SendPowerActionAsync(node, vmid, "reset", isLxc: false, ct);
+
+    /// <summary>
+    /// Shared implementation for VM/LXC power actions: POST /nodes/{node}/{qemu|lxc}/{vmid}/status/{action}.
+    /// </summary>
+    private async Task<string> SendPowerActionAsync(string node, int vmid, string actionSegment, bool isLxc, CancellationToken ct)
     {
         var options = await GetOptionsAsync(ct);
         ValidateConfiguration(options);
 
         var vmType = isLxc ? "lxc" : "qemu";
-        var endpoint = $"/nodes/{Uri.EscapeDataString(node)}/{vmType}/{vmid}/status/start";
+        var endpoint = $"/nodes/{Uri.EscapeDataString(node)}/{vmType}/{vmid}/status/{actionSegment}";
 
-        _logger.LogInformation("Requesting start for {VmType} {Vmid} on node '{Node}'", vmType, vmid, node);
+        _logger.LogInformation("Requesting {Action} for {VmType} {Vmid} on node '{Node}'", actionSegment, vmType, vmid, node);
 
         using var request = CreateRequest(options, HttpMethod.Post, endpoint);
         using var response = await SendAsync(options, request, ct);

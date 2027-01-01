@@ -153,11 +153,57 @@ export const INITIAL_MOCK_CANDIDATES: DiscoveredCandidate[] = [
   },
 ]
 
+export const MOCK_STOPPED_PROXMOX_VM: Host = {
+  id: '44444444-4444-4444-4444-444444444444',
+  hostname: 'lab-worker-offline',
+  friendlyName: 'Offline Lab Worker VM',
+  ipAddress: '192.168.1.109',
+  osFamily: 'linux_debian',
+  targetType: 'proxmox_qemu',
+  proxmox: {
+    node: 'proxmox',
+    vmid: 109,
+    status: 'stopped',
+  },
+  agent: {
+    installed: false,
+    pendingReboot: false,
+    upgradablePackagesCount: 0,
+  },
+  createdAt: '2026-01-01T00:00:00Z',
+  updatedAt: '2026-01-01T00:00:00Z',
+}
+
+export const MOCK_RUNNING_PROXMOX_LXC: Host = {
+  id: '55555555-5555-5555-5555-555555555555',
+  hostname: 'pihole-dns',
+  friendlyName: 'Pi-hole DNS Container',
+  ipAddress: '192.168.1.201',
+  osFamily: 'linux_alpine',
+  targetType: 'proxmox_lxc',
+  proxmox: {
+    node: 'proxmox',
+    vmid: 201,
+    status: 'running',
+  },
+  agent: {
+    installed: true,
+    version: '1.2.0',
+    lastSeenAt: new Date().toISOString(),
+    pendingReboot: false,
+    upgradablePackagesCount: 0,
+  },
+  createdAt: '2026-01-01T00:00:00Z',
+  updatedAt: '2026-01-01T00:00:00Z',
+}
+
 export async function setupMockApi(page: Page, options?: {
   hosts?: Host[]
   candidates?: DiscoveredCandidate[]
 }) {
-  let hosts = [...(options?.hosts || INITIAL_MOCK_HOSTS)]
+  // Deep-clone so power-action status flips mutate only this test's copy,
+  // never the shared INITIAL_MOCK_HOSTS fixture objects.
+  let hosts = structuredClone(options?.hosts || INITIAL_MOCK_HOSTS)
   const candidates = [...(options?.candidates || INITIAL_MOCK_CANDIDATES)]
 
   // Set default Admin role and auth bypass for test predictability
@@ -337,6 +383,76 @@ export async function setupMockApi(page: Page, options?: {
       await route.continue()
     }
   })
+
+  // 8b-i. POST /api/v1/hosts/:id/proxmox/power → 202 Accepted (+ flip guest status
+  // so the post-invalidation list refetch reflects the new power state).
+  await page.route(
+    /^https?:\/\/[^/]+\/api\/v1\/hosts\/([a-zA-Z0-9-]+)\/proxmox\/power$/,
+    async (route) => {
+      if (route.request().method() !== 'POST') {
+        await route.continue()
+        return
+      }
+      const hostId =
+        route.request().url().match(/\/hosts\/([^/]+)\/proxmox\/power$/)?.[1] ?? ''
+      const payload = route.request().postDataJSON() as { action?: string } | null
+      const action = payload?.action || 'start'
+      const host = hosts.find((h) => h.id === hostId)
+      const node = host?.proxmox?.node || 'proxmox'
+      const vmid = host?.proxmox?.vmid || 0
+      const vmType = host?.targetType?.toLowerCase() === 'proxmox_lxc' ? 'lxc' : 'qemu'
+      const taskType =
+        action === 'start' ? (vmType === 'lxc' ? 'vzstart' : 'qmstart') : `qm${action}`
+      const upid = `UPID:${node}:00000001:00000001:00000001:${taskType}:${vmid}:root@pam:`
+
+      if (host?.proxmox) {
+        const nextStatus = ['start', 'reboot', 'reset'].includes(action) ? 'running' : 'stopped'
+        host.proxmox = { ...host.proxmox, status: nextStatus }
+      }
+
+      await route.fulfill({
+        status: 202,
+        contentType: 'application/json',
+        headers: {
+          location: `/api/v1/hosts/${hostId}/proxmox/tasks/${encodeURIComponent(upid)}`,
+        },
+        body: JSON.stringify({
+          hostId,
+          hostname: host?.hostname || hostId,
+          node,
+          vmid,
+          vmType,
+          action,
+          upid,
+          initiatedBy: 'e2e-test',
+          message: `Proxmox ${action} action accepted for '${host?.hostname || hostId}' (${vmType}/${vmid}).`,
+        }),
+      })
+    }
+  )
+
+  // 8b-ii. GET /api/v1/hosts/:id/proxmox/tasks/:upid → terminal stopped/OK
+  await page.route(
+    /^https?:\/\/[^/]+\/api\/v1\/hosts\/[a-zA-Z0-9-]+\/proxmox\/tasks\/.+$/,
+    async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          upid: 'UPID:proxmox:00000001:00000001:00000001:qmstart:109:root@pam:',
+          node: 'proxmox',
+          status: 'stopped',
+          exitStatus: 'OK',
+          isStopped: true,
+          isSuccess: true,
+          hasWarnings: false,
+          type: 'qmstart',
+          user: 'root@pam',
+          startTime: Math.floor(Date.now() / 1000),
+        }),
+      })
+    }
+  )
 
   // 8c. GET & POST /api/v1/hosts/:id/hardware
   await page.route(/^https?:\/\/[^/]+\/api\/v1\/hosts\/[a-zA-Z0-9-]+\/hardware(\/scan)?(\?.*)?$/, async (route) => {
