@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import {
   Dialog,
   DialogBody,
@@ -21,12 +21,21 @@ import type { HostSbomStatusDto } from '../../api/security'
 import type { RotateHostAuthTokenResponse } from '../../api/hosts'
 import { Check, Copy, KeyRound, RefreshCcw, ShieldAlert, TriangleAlert, X } from 'lucide-react'
 
+export interface HostAuthTarget {
+  hostId: string
+  hostname: string
+  friendlyName?: string | null
+  ipAddress?: string | null
+  osFamily?: string | null
+  agentInstalled?: boolean
+}
+
 export interface HostAuthRotationDialogProps {
-  host: HostSbomStatusDto
+  host: HostAuthTarget | HostSbomStatusDto
   onClose: () => void
 }
 
-type DialogPhase = 'idle' | 'confirm-rotate' | 'rotated'
+type DialogPhase = 'idle' | 'confirm-rotate' | 'rotated' | 'confirm-enroll' | 'enrolling' | 'enrolled'
 
 /** Shared input styling: >=44px touch targets, zinc-950 field on zinc-800 border. */
 const FIELD_CLASS =
@@ -135,9 +144,20 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
   const [actionError, setActionError] = useState<string | null>(null)
   const [revokeMessage, setRevokeMessage] = useState<string | null>(null)
 
+  // "Migrate via Agent" flow state
+  const [acknowledgeLegacyWsRisk, setAcknowledgeLegacyWsRisk] = useState(false)
+  const [enrollError, setEnrollError] = useState<string | null>(null)
+  const [enrollStatus, setEnrollStatus] = useState<'idle' | 'staged' | 'waiting' | 'verified' | 'failed'>('idle')
+
+  // Uncopied-secret close guard
+  const [hasCopiedRotationSecret, setHasCopiedRotationSecret] = useState(false)
+  const [confirmingClose, setConfirmingClose] = useState(false)
+
+  // Scroll-to-top ref for mobile
+  const dialogBodyRef = useRef<HTMLDivElement>(null)
+
   // Re-adopt credentials form (the backend AdoptNodeRequest requires a
-  // reachable target host + SSH/WinRM credentials; neither the auth-health
-  // DTO nor the SBOM host row carries the host IP, so the operator supplies it).
+  // reachable target host + SSH credentials; prefill from ipAddress when available).
   const [reAdoptTarget, setReAdoptTarget] = useState('')
   const [reAdoptPort, setReAdoptPort] = useState('22')
   const [reAdoptUsername, setReAdoptUsername] = useState('root')
@@ -148,6 +168,20 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
   const [reAdoptValidationErrors, setReAdoptValidationErrors] = useState<string[]>([])
 
   const health = healthQuery.data
+
+  // Prefill re-adopt target from ipAddress when blank (keyed on host.hostId)
+  useEffect(() => {
+    if (!reAdoptTarget && health?.ipAddress) {
+      setReAdoptTarget(health.ipAddress)
+    }
+  }, [health?.ipAddress, reAdoptTarget])
+
+  // Auto-scroll to top when entering a new phase
+  useEffect(() => {
+    if (phase === 'rotated' || phase === 'enrolled' || confirmingReAdopt) {
+      dialogBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+    }
+  }, [phase, confirmingReAdopt])
 
   /** Resets every re-adopt form field (including entered credentials). */
   const resetReAdoptForm = () => {
@@ -163,12 +197,22 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
 
   /** Clears the one-time secret, entered credentials, and transient state before closing. */
   const handleClose = () => {
+    // If rotation result is active and user hasn't copied the secret, show confirmation
+    if (phase === 'rotated' && !hasCopiedRotationSecret) {
+      setConfirmingClose(true)
+      return
+    }
     setRotationResult(null)
     setReAdoptResult(null)
     setPhase('idle')
     setConfirmingRevoke(false)
     setConfirmingReAdopt(false)
+    setConfirmingClose(false)
     setActionError(null)
+    setEnrollError(null)
+    setEnrollStatus('idle')
+    setAcknowledgeLegacyWsRisk(false)
+    setHasCopiedRotationSecret(false)
     resetReAdoptForm()
     onClose()
   }
@@ -209,6 +253,57 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
         )
       },
     })
+  }
+
+  const handleEnrollViaAgent = async () => {
+    setActionError(null)
+    setEnrollError(null)
+    setEnrollStatus('staged')
+
+    try {
+      // Import the enroll-via-agent API function
+      const { enrollHostTokenViaAgent } = await import('../../api/hosts')
+
+      const response = await enrollHostTokenViaAgent(host.hostId, {
+        revokeExisting: false, // Keep previous token during transition
+        acknowledgeLegacyWsRisk,
+      })
+
+      setEnrollStatus('waiting')
+      setPhase('enrolled')
+
+      // Poll auth-health with bounded deadline (2s intervals, max 45s)
+      const maxAttempts = 22 // 44 seconds
+      let attempts = 0
+
+      const pollInterval = setInterval(async () => {
+        attempts++
+        if (attempts >= maxAttempts) {
+          clearInterval(pollInterval)
+          setEnrollStatus('failed')
+          setEnrollError('Agent did not reconnect within 45 seconds. Check agent logs or use manual rotation.')
+          return
+        }
+
+        try {
+          const healthResponse = await fetch(`/api/v1/hosts/${host.hostId}/auth-health`)
+          if (healthResponse.ok) {
+            const data = await healthResponse.json()
+            if (data.wsAuthMode === 'HostToken') {
+              clearInterval(pollInterval)
+              setEnrollStatus('verified')
+              // Refresh the health query to update the UI
+              healthQuery.refetch()
+            }
+          }
+        } catch {
+          // Ignore polling errors, will retry
+        }
+      }, 2000)
+    } catch (err) {
+      setEnrollStatus('failed')
+      setEnrollError(err instanceof Error ? err.message : 'Failed to enroll token via agent')
+    }
   }
 
   const handleReAdopt = () => {
@@ -593,10 +688,71 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
         )}
       </DialogBody>
 
-      <DialogFooter className="flex-wrap">
+      <DialogFooter className="flex flex-col sm:flex-row gap-2 sm:gap-0 sm:flex-wrap">
         <RoleGate requiredRole="Admin" mode="hide">
+          {/* Migrate via Agent - Primary action when agent supports remote enrollment */}
+          {health?.supportsRemoteEnroll && phase === 'idle' && (
+            <Button
+              variant="primary"
+              size="sm"
+              className="min-h-[44px] gap-1.5 w-full sm:w-auto"
+              onClick={() => {
+                setActionError(null)
+                setRevokeMessage(null)
+                setPhase('confirm-enroll')
+              }}
+              data-testid="migrate-via-agent-button"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              Migrate via Agent
+            </Button>
+          )}
+
+          {/* Legacy GUID risk acknowledgment for enroll flow */}
+          {phase === 'confirm-enroll' && (
+            <div className="flex flex-col sm:flex-row items-start sm:items-center gap-2 mr-auto" data-testid="enroll-confirm-panel">
+              <div className="flex-1">
+                {health?.wsAuthMode === 'HostGuidLegacy' && (
+                  <label className="flex items-start gap-2 text-xs text-amber-300 cursor-pointer min-h-[44px]">
+                    <input
+                      type="checkbox"
+                      checked={acknowledgeLegacyWsRisk}
+                      onChange={(e) => setAcknowledgeLegacyWsRisk(e.target.checked)}
+                      className="h-4 w-4 accent-amber-500 mt-0.5"
+                      data-testid="enroll-acknowledge-risk"
+                    />
+                    <span>
+                      I understand this host currently uses legacy GUID auth over WebSocket and want to
+                      enroll a per-host token remotely (raw token will be sent over this session).
+                    </span>
+                  </label>
+                )}
+              </div>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="min-h-[44px] w-full sm:w-auto"
+                onClick={() => setPhase('idle')}
+                data-testid="enroll-cancel"
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                className="min-h-[44px] w-full sm:w-auto"
+                disabled={health?.wsAuthMode === 'HostGuidLegacy' && !acknowledgeLegacyWsRisk}
+                onClick={handleEnrollViaAgent}
+                data-testid="enroll-confirm"
+              >
+                Confirm Remote Enroll
+              </Button>
+            </div>
+          )}
+
+          {/* Rotation confirm panel */}
           {phase === 'confirm-rotate' ? (
-            <div className="flex flex-wrap items-center gap-2 mr-auto" data-testid="rotation-confirm-panel">
+            <div className="flex flex-col sm:flex-row flex-wrap items-start sm:items-center gap-2 mr-auto" data-testid="rotation-confirm-panel">
               <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer min-h-[44px]">
                 <input
                   type="checkbox"
@@ -607,42 +763,45 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
                 />
                 Revoke previous token immediately
               </label>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="min-h-[44px]"
-                onClick={() => setPhase('idle')}
-                data-testid="rotation-cancel"
-              >
-                Cancel
-              </Button>
+              <div className="flex gap-2 w-full sm:w-auto">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="min-h-[44px] flex-1 sm:flex-none"
+                  onClick={() => setPhase('idle')}
+                  data-testid="rotation-cancel"
+                >
+                  Cancel
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="min-h-[44px] flex-1 sm:flex-none"
+                  isLoading={rotateMutation.isPending}
+                  onClick={handleRotate}
+                  data-testid="rotation-confirm"
+                >
+                  Confirm Rotation
+                </Button>
+              </div>
+            </div>
+          ) : (
+            phase === 'idle' && !health?.supportsRemoteEnroll && (
               <Button
                 variant="primary"
                 size="sm"
-                className="min-h-[44px]"
-                isLoading={rotateMutation.isPending}
-                onClick={handleRotate}
-                data-testid="rotation-confirm"
+                className="min-h-[44px] gap-1.5 w-full sm:w-auto"
+                onClick={() => {
+                  setActionError(null)
+                  setRevokeMessage(null)
+                  setPhase('confirm-rotate')
+                }}
+                data-testid="rotate-token-button"
               >
-                Confirm Rotation
+                <KeyRound className="h-3.5 w-3.5" />
+                Rotate Token
               </Button>
-            </div>
-          ) : (
-            <Button
-              variant="primary"
-              size="sm"
-              className="min-h-[44px] gap-1.5"
-              disabled={phase === 'rotated'}
-              onClick={() => {
-                setActionError(null)
-                setRevokeMessage(null)
-                setPhase('confirm-rotate')
-              }}
-              data-testid="rotate-token-button"
-            >
-              <KeyRound className="h-3.5 w-3.5" />
-              {phase === 'rotated' ? 'Token Rotated' : 'Rotate Token'}
-            </Button>
+            )
           )}
 
           <div className="flex items-center gap-2">
