@@ -133,7 +133,27 @@ public class RemediationExecutionDispatcher : IRemediationExecutionDispatcher, I
 
     public Task StopAsync(CancellationToken cancellationToken)
     {
-        _sweepCts?.Cancel();
+        // Idempotent + disposal-safe: WebApplicationFactory test teardown (and
+        // any re-entered Host.StopAsync) can invoke StopAsync more than once —
+        // or concurrently — and a second Cancel()/Dispose() on the already-
+        // disposed sweep CTS throws ObjectDisposedException (CI failure in
+        // OidcAuthAndRbacTests). Interlocked.Exchange takes ownership of the
+        // CTS exactly once; later callers observe null and no-op.
+        var cts = Interlocked.Exchange(ref _sweepCts, null);
+        if (cts is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed by a racing stop: treat as stopped.
+        }
+
         try
         {
             _sweepTask?.Wait(TimeSpan.FromSeconds(5));
@@ -143,7 +163,7 @@ public class RemediationExecutionDispatcher : IRemediationExecutionDispatcher, I
             // Best-effort shutdown.
         }
 
-        _sweepCts?.Dispose();
+        cts.Dispose();
         return Task.CompletedTask;
     }
 
@@ -918,6 +938,12 @@ public class RemediationExecutionDispatcher : IRemediationExecutionDispatcher, I
             }
             catch (OperationCanceledException)
             {
+                return;
+            }
+            catch (ObjectDisposedException)
+            {
+                // The owning StopAsync already disposed the CTS (sweep stuck
+                // past the 5s shutdown grace): stop sweeping quietly.
                 return;
             }
             catch (Exception ex)

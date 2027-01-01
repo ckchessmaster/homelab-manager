@@ -1059,6 +1059,37 @@ public class RemediationScriptExecutionTests
     // -----------------------------------------------------------------
 
     [Fact]
+    public async Task Dispatcher_StopAsync_IsIdempotentAndDisposalSafe()
+    {
+        // CI regression (PR #44 backend job): WebApplicationFactory test
+        // teardown re-entered Host.StopAsync, and the second StopAsync called
+        // Cancel() on the already-disposed sweep CTS -> ObjectDisposedException
+        // (OidcAuthAndRbacTests.GetAuthConfig_...). StopAsync must be
+        // idempotent: the first call owns and disposes the CTS; later (or
+        // concurrent) calls observe null and no-op.
+        using var fixture = new RemediationFixture();
+        var dispatcher = new RemediationExecutionDispatcher(
+            fixture.Provider.GetRequiredService<IServiceScopeFactory>(),
+            fixture.CommandExecutor,
+            NullLogger<RemediationExecutionDispatcher>.Instance);
+
+        await dispatcher.StartAsync(CancellationToken.None);
+        await dispatcher.StopAsync(CancellationToken.None);
+
+        // Repeated stops must not throw (the pre-fix code threw
+        // ObjectDisposedException on the second call).
+        await dispatcher.StopAsync(CancellationToken.None);
+        await dispatcher.StopAsync(CancellationToken.None);
+
+        // The dispatcher still tolerates a stop without a preceding start.
+        var fresh = new RemediationExecutionDispatcher(
+            fixture.Provider.GetRequiredService<IServiceScopeFactory>(),
+            fixture.CommandExecutor,
+            NullLogger<RemediationExecutionDispatcher>.Instance);
+        await fresh.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
     public async Task LeaseHelpers_AcquireRenewReleasePerHostKey()
     {
         using var fixture = new RemediationFixture();
