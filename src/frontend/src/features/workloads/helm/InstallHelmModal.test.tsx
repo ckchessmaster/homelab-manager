@@ -608,6 +608,102 @@ describe('InstallHelmModal', () => {
     expect(screen.getByRole('radio', { name: /Cluster Secret/i })).toBeChecked()
   })
 
+  it('syncs a changed initialAuth while open without wiping values when auth is untouched', async () => {
+    const queryClient = createQueryClient()
+    const renderWith = (initialAuth: helmApi.HelmReleaseAuth | null) => (
+      <QueryClientProvider client={queryClient}>
+        <InstallHelmModal
+          open={true}
+          onClose={vi.fn()}
+          clusterId="cluster-1"
+          initialData={{ ...upgradeInitialData }}
+          initialAuth={initialAuth}
+        />
+      </QueryClientProvider>
+    )
+
+    const { rerender } = render(renderWith({ authType: 'secret', registrySecretName: 'old-secret' }))
+    expect((screen.getByPlaceholderText('Or type secret name') as HTMLInputElement).value).toBe('old-secret')
+
+    // User edits values but does NOT touch any auth input.
+    fireEvent.change(getValuesTextarea(), { target: { value: 'replicaCount: 5' } })
+
+    // Parent updates the persisted binding while the modal stays open.
+    rerender(renderWith({ authType: 'secret', registrySecretName: 'new-secret' }))
+
+    // The new binding is synced into the auth section ...
+    await waitFor(() => {
+      expect((screen.getByPlaceholderText('Or type secret name') as HTMLInputElement).value).toBe('new-secret')
+    })
+    // ... and nothing else was reset by a full-modal re-initialization.
+    expect(getValuesTextarea().value).toBe('replicaCount: 5')
+    expect(screen.getByRole('radio', { name: /Cluster Secret/i })).toBeChecked()
+  })
+
+  it('preserves the error banner and auth prompt when initialAuth changes while open', async () => {
+    vi.mocked(helmApi.installOrUpgradeHelmRelease).mockRejectedValue(
+      new Error('401 unauthorized: authentication required')
+    )
+
+    const queryClient = createQueryClient()
+    const renderWith = (initialAuth: helmApi.HelmReleaseAuth | null) => (
+      <QueryClientProvider client={queryClient}>
+        <InstallHelmModal
+          open={true}
+          onClose={vi.fn()}
+          clusterId="cluster-1"
+          initialData={{ ...upgradeInitialData }}
+          initialAuth={initialAuth}
+        />
+      </QueryClientProvider>
+    )
+
+    const { rerender } = render(renderWith(null))
+
+    fireEvent.click(screen.getByRole('button', { name: /Save & Upgrade Release/i }))
+    await waitFor(() => {
+      expect(screen.getByText(/401 unauthorized: authentication required/)).toBeInTheDocument()
+    })
+    expect(screen.getByText(/The registry rejected this release/)).toBeInTheDocument()
+
+    // Parent updates the binding while the modal is open and the user has not touched auth.
+    rerender(renderWith({ authType: 'secret', registrySecretName: 'ghcr-pull-secret' }))
+
+    // Error banner + prompt survive; the synced secret is applied without a full reset.
+    expect(screen.getByText(/401 unauthorized: authentication required/)).toBeInTheDocument()
+    expect(screen.getByText(/The registry rejected this release/)).toBeInTheDocument()
+    await waitFor(() => {
+      expect((screen.getByPlaceholderText('Or type secret name') as HTMLInputElement).value).toBe('ghcr-pull-secret')
+    })
+  })
+
+  it('does not overwrite user auth edits when initialAuth changes while open', async () => {
+    const queryClient = createQueryClient()
+    const renderWith = (initialAuth: helmApi.HelmReleaseAuth | null) => (
+      <QueryClientProvider client={queryClient}>
+        <InstallHelmModal
+          open={true}
+          onClose={vi.fn()}
+          clusterId="cluster-1"
+          initialData={{ ...upgradeInitialData }}
+          initialAuth={initialAuth}
+        />
+      </QueryClientProvider>
+    )
+
+    const { rerender } = render(renderWith({ authType: 'secret', registrySecretName: 'old-secret' }))
+
+    // User switches to credentials mode (auth edited → sync must back off).
+    fireEvent.click(screen.getByRole('radio', { name: /Username & Token \/ Password/i }))
+
+    rerender(renderWith({ authType: 'credentials', registryUsername: 'serveruser', hasRegistryCredentials: true }))
+
+    // The user's selection and empty username input are preserved — not stomped by the parent.
+    expect(screen.getByRole('radio', { name: /Username & Token \/ Password/i })).toBeChecked()
+    expect(screen.getByRole('radio', { name: /Cluster Secret/i })).not.toBeChecked()
+    expect((screen.getByPlaceholderText('e.g. ckchessmaster or GitHub username') as HTMLInputElement).value).toBe('')
+  })
+
   it('hydrates auth state from a late detail response when the user has not touched auth', async () => {
     vi.mocked(helmApi.getHelmReleaseDetail).mockResolvedValue({
       name: 'resilience-reset',

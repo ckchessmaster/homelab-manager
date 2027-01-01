@@ -257,6 +257,97 @@ public class HelmRepoStoreTests : IDisposable
         Assert.Empty(ReadRawSettingJson(HelmRepoStore.AuthSettingsKey));
     }
 
+    /// <summary>
+    /// DbContext whose writes always fail — simulates a database commit failure so tests can verify
+    /// the store never reports (or re-reads) a binding that was not committed to the database.
+    /// </summary>
+    private sealed class ThrowingSaveChangesDbContext : ControlPlaneDbContext
+    {
+        public ThrowingSaveChangesDbContext(DbContextOptions<ControlPlaneDbContext> options) : base(options)
+        {
+        }
+
+        public override int SaveChanges() => throw new InvalidOperationException("simulated DB failure");
+        public override int SaveChanges(bool acceptAllChangesOnSuccess) => throw new InvalidOperationException("simulated DB failure");
+        public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
+            => throw new InvalidOperationException("simulated DB failure");
+        public override Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
+            => throw new InvalidOperationException("simulated DB failure");
+    }
+
+    private HelmRepoStore CreateStoreWithFailingDb()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddScoped<ControlPlaneDbContext>(_ => new ThrowingSaveChangesDbContext(_dbOptions));
+        var provider = services.BuildServiceProvider();
+
+        return new HelmRepoStore(
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<HelmRepoStore>.Instance,
+            new SecretEncryptionService(new TestKeyProvider("helm-store-test-key-0123456789abc")));
+    }
+
+    [Fact]
+    public async Task SaveReleaseAuthAsync_WhenDbCommitFails_ReturnsFalseAndRollsBackInMemoryState()
+    {
+        // Seed an existing binding through a working store.
+        var storeOk = CreateStore();
+        var seeded = await storeOk.SaveReleaseAuthAsync("cluster-1", "apps", "rel-db", new HelmReleaseAuthBinding(
+            AuthType: "credentials",
+            Username: "user",
+            Password: "tok"));
+        Assert.True(seeded);
+
+        // A store whose DbContext fails on commit must refuse the change ...
+        var storeBroken = CreateStoreWithFailingDb();
+        var saved = await storeBroken.SaveReleaseAuthAsync("cluster-1", "apps", "rel-db", new HelmReleaseAuthBinding(
+            AuthType: "credentials",
+            Username: "user2",
+            Password: "tok2"));
+        Assert.False(saved);
+
+        // ... and its in-memory state must roll back to the last committed binding (never a phantom
+        // binding that vanishes on restart), while the database keeps the original.
+        var current = await storeBroken.GetReleaseAuthAsync("cluster-1", "apps", "rel-db");
+        Assert.NotNull(current);
+        Assert.Equal("user", current!.Username);
+        Assert.Equal("tok", storeOk.DecryptPassword(current));
+
+        // A failed save for a NEW release must not leave an entry behind either.
+        var savedNew = await storeBroken.SaveReleaseAuthAsync("cluster-1", "apps", "rel-new", new HelmReleaseAuthBinding(
+            AuthType: "secret",
+            SecretName: "ghcr-pull-secret"));
+        Assert.False(savedNew);
+        Assert.Null(await storeBroken.GetReleaseAuthAsync("cluster-1", "apps", "rel-new"));
+
+        var rawJson = ReadRawSettingJson(HelmRepoStore.AuthSettingsKey);
+        Assert.DoesNotContain("user2", rawJson);
+        Assert.DoesNotContain("ghcr-pull-secret", rawJson);
+    }
+
+    [Fact]
+    public async Task RemoveReleaseAuthAsync_WhenDbCommitFails_RestoresBindingAndReturnsFalse()
+    {
+        var storeOk = CreateStore();
+        Assert.True(await storeOk.SaveReleaseAuthAsync("cluster-1", "apps", "rel-rm", new HelmReleaseAuthBinding(
+            AuthType: "secret",
+            SecretName: "ghcr-pull-secret")));
+
+        // Removal whose commit fails must restore the binding and report the failure ...
+        var storeBroken = CreateStoreWithFailingDb();
+        var removed = await storeBroken.RemoveReleaseAuthAsync("cluster-1", "apps", "rel-rm");
+        Assert.False(removed);
+        Assert.NotNull(await storeBroken.GetReleaseAuthAsync("cluster-1", "apps", "rel-rm"));
+
+        // ... while removing a non-existent binding is an idempotent success.
+        Assert.True(await storeBroken.RemoveReleaseAuthAsync("cluster-1", "apps", "rel-missing"));
+
+        // A working store still commits the removal.
+        Assert.True(await storeOk.RemoveReleaseAuthAsync("cluster-1", "apps", "rel-rm"));
+        Assert.Null(await storeOk.GetReleaseAuthAsync("cluster-1", "apps", "rel-rm"));
+    }
+
     [Fact]
     public async Task ToMaskedDto_NeverExposesSecrets()
     {

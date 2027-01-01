@@ -285,6 +285,9 @@ public class WorkloadServiceTests
         /// <summary>When true, SaveReleaseAuthAsync refuses to persist (simulates encryption/storage failure).</summary>
         public bool FailAuthSaves { get; set; }
 
+        /// <summary>When true, RemoveReleaseAuthAsync refuses to commit (simulates DB write failure).</summary>
+        public bool FailAuthRemoves { get; set; }
+
         public Task<bool> SaveReleaseAuthAsync(string clusterId, string namespaceName, string releaseName, HelmReleaseAuthBinding binding, CancellationToken ct = default)
         {
             if (FailAuthSaves) return Task.FromResult(false);
@@ -317,10 +320,11 @@ public class WorkloadServiceTests
         public Task<HelmReleaseAuthBinding?> GetReleaseAuthAsync(string clusterId, string namespaceName, string releaseName, CancellationToken ct = default)
             => Task.FromResult(_authStore.TryGetValue(HelmRepoStore.BuildReleaseKey(clusterId, namespaceName, releaseName), out var b) ? b : null);
 
-        public Task RemoveReleaseAuthAsync(string clusterId, string namespaceName, string releaseName, CancellationToken ct = default)
+        public Task<bool> RemoveReleaseAuthAsync(string clusterId, string namespaceName, string releaseName, CancellationToken ct = default)
         {
+            if (FailAuthRemoves) return Task.FromResult(false);
             _authStore.Remove(HelmRepoStore.BuildReleaseKey(clusterId, namespaceName, releaseName));
-            return Task.CompletedTask;
+            return Task.FromResult(true);
         }
 
         public Task<IReadOnlyDictionary<string, HelmReleaseAuthBinding>> GetAllAuthBindingsAsync(CancellationToken ct = default)
@@ -1237,6 +1241,23 @@ public class WorkloadServiceTests
         Assert.False(res.Success);
         Assert.Contains("Failed to persist the Cluster Secret binding", res.Message);
         Assert.Null(await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "rr"));
+    }
+
+    [Fact]
+    public async Task SetHelmReleaseAuthAsync_NoneWhenRemoveFails_ReturnsFailureAndKeepsBinding()
+    {
+        // Regression: when the removal cannot be committed, the API must not report the auth as cleared.
+        var (service, repoStore, _, _, _, _) = CreateHelmAuthTestService();
+        await repoStore.SaveReleaseAuthAsync("cluster-1", "apps", "rr", new HelmReleaseAuthBinding(
+            AuthType: "secret", SecretName: "ghcr-pull-secret", SecretNamespace: "apps"));
+        repoStore.FailAuthRemoves = true;
+
+        var res = await service.SetHelmReleaseAuthAsync("cluster-1", "apps", "rr",
+            new SetHelmReleaseAuthRequestDto("none"));
+
+        Assert.False(res.Success);
+        Assert.Contains("Failed to clear registry authentication", res.Message);
+        Assert.NotNull(await repoStore.GetReleaseAuthAsync("cluster-1", "apps", "rr"));
     }
 
     [Fact]

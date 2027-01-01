@@ -2097,7 +2097,14 @@ public class WorkloadService : IWorkloadService
 
         if (authType == "none")
         {
-            await _helmRepoStore.RemoveReleaseAuthAsync(clusterId, namespaceName, releaseName, ct);
+            var removed = await _helmRepoStore.RemoveReleaseAuthAsync(clusterId, namespaceName, releaseName, ct);
+            if (!removed)
+            {
+                // The removal could not be committed to the database; the binding is still in place.
+                return new SetHelmReleaseAuthResultDto(false,
+                    $"Failed to clear registry authentication for release '{releaseName}': the change could not be persisted. Please retry.");
+            }
+
             maskedAuth = null;
             message = $"Registry authentication cleared for release '{releaseName}'.";
         }

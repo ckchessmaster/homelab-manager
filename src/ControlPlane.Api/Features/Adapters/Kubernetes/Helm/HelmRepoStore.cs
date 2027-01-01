@@ -36,9 +36,10 @@ public interface IHelmRepoStore
     /// <see cref="HelmReleaseAuthBinding.Password"/>, it is encrypted with AES-256-GCM before storage;
     /// plaintext is never written to the database. If encryption is unavailable, fails, or the binding
     /// is invalid/empty, the binding is NOT persisted (fail closed) and <c>false</c> is returned —
-    /// callers MUST surface that failure instead of reporting success.
+    /// callers MUST surface that failure instead of reporting success. A failed database commit also
+    /// returns <c>false</c> after rolling the in-memory state back to the previously committed binding.
     /// </summary>
-    /// <returns>true when the binding was stored; false when it was refused (nothing changed).</returns>
+    /// <returns>true when the binding was committed to the database; false when refused or the commit failed (nothing changed).</returns>
     Task<bool> SaveReleaseAuthAsync(
         string clusterId,
         string namespaceName,
@@ -55,7 +56,12 @@ public interface IHelmRepoStore
         string releaseName,
         CancellationToken ct = default);
 
-    Task RemoveReleaseAuthAsync(
+    /// <summary>
+    /// Removes a release's auth binding from memory and the database atomically. Returns true when
+    /// the removal is committed (or no binding existed); false when the DB commit failed and the
+    /// binding was restored in memory — callers MUST surface that failure instead of reporting success.
+    /// </summary>
+    Task<bool> RemoveReleaseAuthAsync(
         string clusterId,
         string namespaceName,
         string releaseName,
@@ -225,9 +231,34 @@ public class HelmRepoStore : IHelmRepoStore
             }
         }
 
-        _authBindings[relKey] = stored;
-        await PersistAuthAsync(ct);
-        return true;
+        // Swap the in-memory binding and persist atomically under the write lock. If the DB commit
+        // fails, restore the previous in-memory state so the store never reports (or re-reads) a
+        // binding that was not committed to the database.
+        await _writeLock.WaitAsync(ct);
+        try
+        {
+            _authBindings.TryGetValue(relKey, out var previous);
+            _authBindings[relKey] = stored;
+
+            if (!await WriteAuthSnapshotAsync(ct))
+            {
+                if (previous != null)
+                {
+                    _authBindings[relKey] = previous;
+                }
+                else
+                {
+                    _authBindings.TryRemove(relKey, out _);
+                }
+                return false;
+            }
+
+            return true;
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
     }
 
     public async Task<HelmReleaseAuthBinding?> GetReleaseAuthAsync(
@@ -242,7 +273,7 @@ public class HelmRepoStore : IHelmRepoStore
         return _authBindings.TryGetValue(relKey, out var binding) ? binding : null;
     }
 
-    public async Task RemoveReleaseAuthAsync(
+    public async Task<bool> RemoveReleaseAuthAsync(
         string clusterId,
         string namespaceName,
         string releaseName,
@@ -251,9 +282,30 @@ public class HelmRepoStore : IHelmRepoStore
         await EnsureHydratedAsync(ct);
 
         var relKey = BuildReleaseKey(clusterId, namespaceName, releaseName);
-        if (_authBindings.TryRemove(relKey, out _))
+
+        await _writeLock.WaitAsync(ct);
+        try
         {
-            await PersistAuthAsync(ct);
+            if (!_authBindings.TryGetValue(relKey, out var previous))
+            {
+                // Nothing bound — the desired state already holds (idempotent success).
+                return true;
+            }
+
+            _authBindings.TryRemove(relKey, out _);
+
+            if (!await WriteAuthSnapshotAsync(ct))
+            {
+                // DB commit failed — restore the binding so in-memory state matches the database.
+                _authBindings[relKey] = previous;
+                return false;
+            }
+
+            return true;
+        }
+        finally
+        {
+            _writeLock.Release();
         }
     }
 
@@ -423,14 +475,20 @@ public class HelmRepoStore : IHelmRepoStore
         }
     }
 
-    private async Task PersistAuthAsync(CancellationToken ct)
+    /// <summary>
+    /// Writes the current auth binding snapshot to SystemSettings. MUST be called while holding
+    /// <see cref="_writeLock"/> (callers mutate + persist atomically and restore the previous
+    /// in-memory state when this returns false). Returns true only when the DB commit succeeded;
+    /// failures are logged AND surfaced so callers never report a phantom success for a binding
+    /// that vanishes on restart.
+    /// </summary>
+    private async Task<bool> WriteAuthSnapshotAsync(CancellationToken ct)
     {
-        await _writeLock.WaitAsync(ct);
         try
         {
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetService<ControlPlaneDbContext>();
-            if (db == null) return;
+            if (db == null) return false;
 
             var snapshot = new Dictionary<string, HelmReleaseAuthBinding>(_authBindings, StringComparer.OrdinalIgnoreCase);
             var json = JsonSerializer.Serialize(snapshot);
@@ -452,14 +510,12 @@ public class HelmRepoStore : IHelmRepoStore
             }
 
             await db.SaveChangesAsync(ct);
+            return true;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to persist Helm registry auth bindings to SystemSettings");
-        }
-        finally
-        {
-            _writeLock.Release();
+            return false;
         }
     }
 }

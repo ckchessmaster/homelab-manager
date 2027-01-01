@@ -107,12 +107,9 @@ export function InstallHelmModal({
   const initRelKey = initialData?.releaseName || ''
   const initNsKey = initialData?.namespace || ''
   const initChartKey = initialData?.chartName || ''
-  const authInitKey = [
-    initialAuth?.authType ?? '',
-    initialAuth?.registrySecretName ?? '',
-    initialAuth?.registryUsername ?? '',
-    initialAuth?.hasRegistryCredentials ? '1' : '0',
-  ].join('')
+  // NOTE: initialAuth is deliberately NOT part of the full-reset identity keys below — a
+  // changed binding while the modal is open is applied by the separate auth-sync effect
+  // (which never wipes values, banners, or the auth prompt).
 
   const markAuthEdited = () => {
     hasEditedAuthRef.current = true
@@ -240,7 +237,29 @@ export function InstallHelmModal({
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, clusterId, initRelKey, initNsKey, initChartKey, authInitKey])
+  }, [open, clusterId, initRelKey, initNsKey, initChartKey])
+
+  // Sync persisted-auth changes coming from the parent (e.g. a background refetch updating
+  // the release's binding) into the auth section — only while the user has not touched any
+  // auth input. This must NEVER go through the full modal reset above, which would wipe
+  // valuesYaml, repoUrl, version, the error/info banners, and the auth prompt.
+  useEffect(() => {
+    if (!open || hasEditedAuthRef.current) return
+    if (initialAuth?.authType === 'secret' && initialAuth.registrySecretName) {
+      setAuthType('secret')
+      setRegistrySecretName(initialAuth.registrySecretName)
+      setHasSavedCredentials(false)
+      setShowAuthSection(true)
+    } else if (initialAuth?.authType === 'credentials') {
+      setAuthType('credentials')
+      setRegistryUsername(initialAuth.registryUsername || '')
+      setHasSavedCredentials(Boolean(initialAuth.hasRegistryCredentials))
+      setShowAuthSection(true)
+    }
+    // 'none'/null: leave the current auth state alone — the reset effect already initialized
+    // from initialAuth when the modal opened, and legacy initialData fields may carry explicit
+    // credentials the user expects to see.
+  }, [open, initialAuth])
 
   const trimmedRelease = releaseName.trim()
   const trimmedChart = chartName.trim()
