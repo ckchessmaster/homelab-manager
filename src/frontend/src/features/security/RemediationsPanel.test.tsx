@@ -23,6 +23,8 @@ vi.mock('../../api/remediations', async () => {
     approveScriptRun: vi.fn(),
     cancelScriptRun: vi.fn(),
     retryFailedScriptHosts: vi.fn(),
+    fetchScriptHostFullLog: vi.fn(),
+    downloadScriptHostFullLog: vi.fn(),
   }
 })
 
@@ -32,6 +34,8 @@ const stageScriptRun = vi.mocked(remediationsApi.stageScriptRun)
 const approveScriptRun = vi.mocked(remediationsApi.approveScriptRun)
 const cancelScriptRun = vi.mocked(remediationsApi.cancelScriptRun)
 const retryFailedScriptHosts = vi.mocked(remediationsApi.retryFailedScriptHosts)
+const fetchScriptHostFullLog = vi.mocked(remediationsApi.fetchScriptHostFullLog)
+const downloadScriptHostFullLog = vi.mocked(remediationsApi.downloadScriptHostFullLog)
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -283,6 +287,52 @@ describe('RemediationsPanel detail sheet', () => {
     // stderr tab switch.
     fireEvent.click(screen.getByRole('tab', { name: 'stderr' }))
     expect(screen.getByTestId('host-preview-11111111-1111-1111-1111-111111111111-stderr')).toBeInTheDocument()
+  })
+
+  it('fetches the full log through the authenticated client and downloads the archive', async () => {
+    const detail = makeDetail({
+      run: { status: 'Completed', succeededHosts: 1, failedHosts: 0, pendingHosts: 0 },
+      hosts: [
+        {
+          ...makeDetail().hosts[0],
+          status: 'Succeeded',
+          exitCode: 0,
+          logArchiveStatus: 'Uploaded',
+          logArchiveProvider: 'S3',
+        },
+      ],
+    })
+    fetchScriptRun.mockResolvedValue(detail)
+    fetchScriptHostFullLog.mockResolvedValue('FULL LOG CONTENT\nline two\n')
+    downloadScriptHostFullLog.mockResolvedValue(undefined)
+
+    renderPanel()
+    fireEvent.click(await screen.findByTestId(`remediation-row-${RUN_ID}`))
+    fireEvent.click(await screen.findByTestId('host-row-11111111-1111-1111-1111-111111111111'))
+
+    // View Full Log: authenticated fetch -> dialog with the decompressed content.
+    fireEvent.click(screen.getByTestId('view-full-log-11111111-1111-1111-1111-111111111111'))
+    expect(await screen.findByTestId('full-log-content')).toHaveTextContent('FULL LOG CONTENT')
+    expect(fetchScriptHostFullLog).toHaveBeenCalledWith(
+      RUN_ID,
+      '11111111-1111-1111-1111-111111111111',
+      'stdout'
+    )
+
+    // Close the viewer (scoped: the detail sheet also has a Close button), then
+    // download the .log.gz through the authenticated client.
+    const fullLogDialog = screen.getByTestId('full-log-content').closest('[role="dialog"]') as HTMLElement
+    fireEvent.click(within(fullLogDialog).getByRole('button', { name: /close/i }))
+
+    fireEvent.click(screen.getByTestId('download-log-11111111-1111-1111-1111-111111111111'))
+    await waitFor(() => {
+      expect(downloadScriptHostFullLog).toHaveBeenCalledWith(
+        RUN_ID,
+        '11111111-1111-1111-1111-111111111111',
+        'stdout',
+        'linux-01-stdout.log.gz'
+      )
+    })
   })
 })
 

@@ -1,4 +1,4 @@
-import { apiClient } from './client'
+import { apiClient, apiFetchRaw } from './client'
 
 // ---------------------------------------------------------------------------
 // Multi-host remediation script runs — typed REST client
@@ -235,6 +235,44 @@ export function buildScriptLogUrl(
 ): string {
   const base = `/api/v1/security/remediations/${runId}/hosts/${hostId}/logs/${stream}`
   return download ? `${base}?download=true` : base
+}
+
+/**
+ * Fetches the FULL decompressed log text for one host stream through the
+ * authenticated API client. Plain `<a href>` navigations to this Viewer-gated
+ * endpoint carry no auth headers and 401 whenever AUTH_BYPASS=false — frontend
+ * auth is strictly header-based (OIDC Bearer / X-ControlPlane-Key).
+ */
+export async function fetchScriptHostFullLog(
+  runId: string,
+  hostId: string,
+  stream: 'stdout' | 'stderr',
+  signal?: AbortSignal
+): Promise<string> {
+  const response = await apiFetchRaw(buildScriptLogUrl(runId, hostId, stream), { signal })
+  return response.text()
+}
+
+/**
+ * Downloads the gzipped full-log archive as a browser file download (object
+ * URL + programmatic anchor click), again through the authenticated client.
+ */
+export async function downloadScriptHostFullLog(
+  runId: string,
+  hostId: string,
+  stream: 'stdout' | 'stderr',
+  filename: string
+): Promise<void> {
+  const response = await apiFetchRaw(buildScriptLogUrl(runId, hostId, stream, true))
+  const blob = await response.blob()
+  const objectUrl = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = objectUrl
+  anchor.download = filename
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  URL.revokeObjectURL(objectUrl)
 }
 
 export const SCRIPT_RUN_STATUSES: readonly ScriptRunStatus[] = [

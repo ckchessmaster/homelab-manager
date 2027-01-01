@@ -155,6 +155,34 @@ test.describe('Remediations (desktop)', () => {
     await expect(sheet.getByText('post-scan', { exact: true })).toBeVisible()
   })
 
+  test('views the full log through the authenticated client', async ({ page }) => {
+    await openRemediationsTab(page)
+
+    await page.getByTestId(`remediation-row-${E2E_RUN_RUNNING_ID}`).click()
+    const sheet = page.getByRole('dialog')
+
+    // Expand the archived (succeeded) host and open the full-log viewer.
+    await sheet.getByTestId('host-row-66666666-6666-6666-6666-666666666666').click()
+    await sheet.getByTestId('view-full-log-66666666-6666-6666-6666-666666666666').click()
+
+    // The viewer fetches through the authenticated API client (not a raw
+    // navigation) and renders the decompressed archive content.
+    await expect(page.getByTestId('full-log-content')).toContainText('full log content (decompressed)')
+  })
+
+  test('downloads the gzipped full log archive', async ({ page }) => {
+    await openRemediationsTab(page)
+
+    await page.getByTestId(`remediation-row-${E2E_RUN_RUNNING_ID}`).click()
+    const sheet = page.getByRole('dialog')
+    await sheet.getByTestId('host-row-66666666-6666-6666-6666-666666666666').click()
+
+    const downloadPromise = page.waitForEvent('download')
+    await sheet.getByTestId('download-log-66666666-6666-6666-6666-666666666666').click()
+    const download = await downloadPromise
+    expect(download.suggestedFilename()).toBe('win-tita-01-stdout.log.gz')
+  })
+
   test('deep-links directly into the Remediations tab with a run open', async ({ page }) => {
     await page.goto(`/?tab=security&securityTab=remediations&runId=${E2E_RUN_RUNNING_ID}`)
 

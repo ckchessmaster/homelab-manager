@@ -62,7 +62,8 @@ import {
   approveScriptRun,
   cancelScriptRun,
   retryFailedScriptHosts,
-  buildScriptLogUrl,
+  fetchScriptHostFullLog,
+  downloadScriptHostFullLog,
   SCRIPT_RUN_STATUSES,
   type ScriptRunStatus,
   type ScriptOsType,
@@ -896,12 +897,56 @@ function RunDetailSheet({ runId, onClose, onOpenRun }: RunDetailSheetProps) {
 function HostExecutionCard({ host, runId }: { host: ScriptRunHostDto; runId: string }) {
   const [expanded, setExpanded] = useState(false)
   const [tab, setTab] = useState<'stdout' | 'stderr'>('stdout')
+  const [fullLogOpen, setFullLogOpen] = useState(false)
+  const [fullLog, setFullLog] = useState<{
+    status: 'loading' | 'ready' | 'error'
+    text?: string
+    error?: string
+  } | null>(null)
+  const [downloading, setDownloading] = useState(false)
+  const [downloadError, setDownloadError] = useState<string | null>(null)
 
   const preview = tab === 'stdout' ? host.stdout : host.stderr
   const truncated = tab === 'stdout' ? host.stdoutTruncated : host.stderrTruncated
   const totalBytes = tab === 'stdout' ? host.stdoutTotalBytes : host.stderrTotalBytes
   const archiveAvailable =
     host.logArchiveStatus === 'Uploaded' || host.logArchiveStatus === 'LocalOnly'
+
+  // Stream/tab switched while the full-log viewer is open: drop the stale view.
+  useEffect(() => {
+    setFullLogOpen(false)
+    setFullLog(null)
+  }, [tab])
+
+  // Full logs are fetched through the authenticated API client — a plain
+  // <a href> navigation carries no auth headers and 401s when auth is enabled.
+  const handleViewFullLog = async () => {
+    setFullLogOpen(true)
+    setFullLog({ status: 'loading' })
+    try {
+      const text = await fetchScriptHostFullLog(runId, host.hostId, tab)
+      setFullLog({ status: 'ready', text })
+    } catch (err) {
+      setFullLog({ status: 'error', error: errorBannerMessage(err) })
+    }
+  }
+
+  const handleDownloadFullLog = async () => {
+    setDownloading(true)
+    setDownloadError(null)
+    try {
+      await downloadScriptHostFullLog(
+        runId,
+        host.hostId,
+        tab,
+        `${host.hostnameSnapshot}-${tab}.log.gz`
+      )
+    } catch (err) {
+      setDownloadError(errorBannerMessage(err))
+    } finally {
+      setDownloading(false)
+    }
+  }
 
   return (
     <div
@@ -994,27 +1039,82 @@ function HostExecutionCard({ host, runId }: { host: ScriptRunHostDto; runId: str
           </pre>
 
           {archiveAvailable && (
-            <div className="flex items-center gap-2 flex-wrap">
-              <a
-                href={buildScriptLogUrl(runId, host.hostId, tab)}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 text-[10px] text-zinc-300 hover:bg-zinc-800/60 transition-colors min-h-[44px] sm:min-h-0"
-                data-testid={`view-full-log-${host.hostId}`}
-              >
-                <Eye className="h-3 w-3" /> View Full Log
-              </a>
-              <a
-                href={buildScriptLogUrl(runId, host.hostId, tab, true)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 text-[10px] text-zinc-300 hover:bg-zinc-800/60 transition-colors min-h-[44px] sm:min-h-0"
-                data-testid={`download-log-${host.hostId}`}
-              >
-                <Download className="h-3 w-3" /> Download .log.gz
-              </a>
+            <div className="space-y-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={handleViewFullLog}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 text-[10px] text-zinc-300 hover:bg-zinc-800/60 transition-colors min-h-[44px] sm:min-h-0 cursor-pointer"
+                  data-testid={`view-full-log-${host.hostId}`}
+                >
+                  <Eye className="h-3 w-3" /> View Full Log
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadFullLog}
+                  disabled={downloading}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 text-[10px] text-zinc-300 hover:bg-zinc-800/60 transition-colors min-h-[44px] sm:min-h-0 cursor-pointer disabled:opacity-50"
+                  data-testid={`download-log-${host.hostId}`}
+                >
+                  <Download className="h-3 w-3" /> {downloading ? 'Downloading…' : 'Download .log.gz'}
+                </button>
+              </div>
+              {downloadError && (
+                <p
+                  role="alert"
+                  data-testid={`download-error-${host.hostId}`}
+                  className="text-[10px] text-rose-300/90"
+                >
+                  {downloadError}
+                </p>
+              )}
             </div>
           )}
         </div>
       )}
+
+      {/* Full-log viewer (authenticated fetch, not a raw navigation) */}
+      <Dialog open={fullLogOpen} onClose={() => setFullLogOpen(false)} maxWidth="2xl">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            Full log — {host.hostnameSnapshot} ({tab})
+          </DialogTitle>
+          <DialogDescription>
+            Decompressed archive streamed through the authenticated API ({formatBytes(totalBytes)} total).
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody>
+          {fullLog?.status === 'loading' && (
+            <div className="flex items-center justify-center py-16 text-zinc-400 text-xs gap-2" data-testid="full-log-loading">
+              <div className="h-4 w-4 border-2 border-sky-500 border-t-transparent rounded-full animate-spin" />
+              Loading full log…
+            </div>
+          )}
+          {fullLog?.status === 'error' && (
+            <div
+              role="alert"
+              data-testid="full-log-error"
+              className="flex items-start gap-2 rounded-lg border border-rose-800/60 bg-rose-950/50 px-3 py-2 text-xs text-rose-200"
+            >
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>{fullLog.error}</span>
+            </div>
+          )}
+          {fullLog?.status === 'ready' && (
+            <pre
+              className="max-h-[60vh] overflow-auto rounded-lg border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-[11px] leading-relaxed font-mono text-zinc-200 whitespace-pre-wrap"
+              data-testid="full-log-content"
+            >
+              {fullLog.text}
+            </pre>
+          )}
+        </DialogBody>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => setFullLogOpen(false)} className="min-h-[44px]">
+            Close
+          </Button>
+        </DialogFooter>
+      </Dialog>
     </div>
   )
 }

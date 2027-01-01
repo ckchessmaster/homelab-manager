@@ -38,6 +38,19 @@ public class RemediationExecutionDispatcher : IRemediationExecutionDispatcher, I
     internal const string RunLeaseKeyPrefix = "REMEDIATION_RUN:";
     internal const string HostLeaseKeyPrefix = "REMEDIATION_HOST:";
     internal static readonly TimeSpan LeaseTtl = TimeSpan.FromMinutes(2);
+
+    /// <summary>
+    /// Per-host lease holder for one specific run: the process identifier plus
+    /// the run id. The per-host lease MUST distinguish two concurrent runs on
+    /// the SAME pod targeting the same host — with the process-scoped
+    /// <see cref="HolderIdentifier"/> both acquisitions would see
+    /// "my own" live lease (acquire/renew/release all match on holder), so
+    /// both runs would execute the script simultaneously and the first one's
+    /// release would delete the other's lease. The run-ownership lease
+    /// (REMEDIATION_RUN:{runId}) intentionally keeps the process-scoped
+    /// holder: there the holder identifies the POD that owns the run.
+    /// </summary>
+    internal static string HostLeaseHolder(Guid runId) => $"{HolderIdentifier}:run:{runId:D}";
     internal static readonly TimeSpan LeaseRenewInterval = TimeSpan.FromSeconds(30);
 
     /// <summary>Host heartbeat cadence while executing (script_run_hosts.last_heartbeat_at).</summary>
@@ -223,7 +236,7 @@ public class RemediationExecutionDispatcher : IRemediationExecutionDispatcher, I
             }
 
             using var renewCts = CancellationTokenSource.CreateLinkedTokenSource(entry.Cts.Token);
-            var renewTask = RenewLeaseLoopAsync(RunLeaseKeyPrefix + runId, renewCts.Token);
+            var renewTask = RenewLeaseLoopAsync(RunLeaseKeyPrefix + runId, HolderIdentifier, renewCts.Token);
             try
             {
                 await ProcessRunAsync(runId, entry);
@@ -426,10 +439,15 @@ public class RemediationExecutionDispatcher : IRemediationExecutionDispatcher, I
         Task? renewTask = null;
         var startedAt = DateTimeOffset.UtcNow;
 
+        // Per-run holder: distinct from any other run's holder even on this
+        // same pod, so concurrent runs targeting the same host contend on the
+        // lease instead of silently sharing it (see HostLeaseHolder).
+        var hostLeaseHolder = HostLeaseHolder(run.Id);
+
         try
         {
             // 1) Per-host lease: mutual exclusion across concurrent runs/pods.
-            leaseAcquired = await TryAcquireOrRenewLeaseAsync(db, hostLeaseKey, HolderIdentifier, LeaseTtl, entry.Cts.Token);
+            leaseAcquired = await TryAcquireOrRenewLeaseAsync(db, hostLeaseKey, hostLeaseHolder, LeaseTtl, entry.Cts.Token);
             if (!leaseAcquired)
             {
                 await SetHostTerminalAsync(db, slot.Id, ScriptRunHostStatuses.Failed, startedAt,
@@ -438,9 +456,9 @@ public class RemediationExecutionDispatcher : IRemediationExecutionDispatcher, I
                 return;
             }
 
-            // Renew the host lease while this host executes.
+            // Renew the host lease while this host executes (same per-run holder).
             renewCts = CancellationTokenSource.CreateLinkedTokenSource(entry.Cts.Token);
-            renewTask = RenewLeaseLoopAsync(hostLeaseKey, renewCts.Token);
+            renewTask = RenewLeaseLoopAsync(hostLeaseKey, hostLeaseHolder, renewCts.Token);
 
             // 2) Pre-dispatch host checks (fail closed, never hang).
             var host = await db.Hosts
@@ -556,7 +574,7 @@ public class RemediationExecutionDispatcher : IRemediationExecutionDispatcher, I
 
             if (leaseAcquired)
             {
-                await ReleaseLeaseAsync(hostLeaseKey, HolderIdentifier);
+                await ReleaseLeaseAsync(hostLeaseKey, hostLeaseHolder);
             }
         }
     }
@@ -1206,7 +1224,13 @@ public class RemediationExecutionDispatcher : IRemediationExecutionDispatcher, I
         }
     }
 
-    private async Task RenewLeaseLoopAsync(string leaseKey, CancellationToken ct)
+    /// <summary>
+    /// Renews <paramref name="leaseKey"/> every <see cref="LeaseRenewInterval"/>
+    /// using the SAME holder that acquired it (process-scoped for run-ownership
+    /// leases, per-run for per-host leases) — renewing under a different holder
+    /// would fail against the live lease and let it expire mid-execution.
+    /// </summary>
+    private async Task RenewLeaseLoopAsync(string leaseKey, string holderIdentifier, CancellationToken ct)
     {
         while (true)
         {
@@ -1223,7 +1247,7 @@ public class RemediationExecutionDispatcher : IRemediationExecutionDispatcher, I
             {
                 using var scope = _scopeFactory.CreateScope();
                 var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
-                await TryAcquireOrRenewLeaseAsync(db, leaseKey, HolderIdentifier, LeaseTtl, CancellationToken.None);
+                await TryAcquireOrRenewLeaseAsync(db, leaseKey, holderIdentifier, LeaseTtl, CancellationToken.None);
             }
             catch (Exception ex)
             {

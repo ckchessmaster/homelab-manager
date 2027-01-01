@@ -76,6 +76,57 @@ public static class ScriptOutputTruncator
     /// </summary>
     private static bool IsUtf8Continuation(byte[] data, int index) =>
         index > 0 && index < data.Length && (data[index] & 0xC0) == 0x80;
+
+    /// <summary>
+    /// Returns the length of <paramref name="data"/> truncated so it ends on a
+    /// UTF-8 codepoint boundary. A trailing codepoint cut off by the head budget
+    /// (lead byte present, continuation bytes truncated) is dropped entirely;
+    /// complete trailing codepoints are kept. Stray continuation bytes and
+    /// invalid lead bytes (0xFE/0xFF) are treated as single-byte best effort —
+    /// the decoder emits U+FFFD for genuinely invalid input either way.
+    /// </summary>
+    internal static int TrimIncompleteTrailingCodepoint(byte[] data)
+    {
+        var end = data.Length;
+        if (end == 0)
+        {
+            return 0;
+        }
+
+        // Walk back over continuation bytes (10xxxxxx) to the trailing
+        // codepoint's lead byte.
+        var start = end - 1;
+        while (start > 0 && (data[start] & 0xC0) == 0x80)
+        {
+            start--;
+        }
+
+        var lead = data[start];
+        int expectedLength;
+        if (lead < 0x80)
+        {
+            expectedLength = 1; // ASCII
+        }
+        else if ((lead & 0xE0) == 0xC0)
+        {
+            expectedLength = 2; // 110xxxxx
+        }
+        else if ((lead & 0xF0) == 0xE0)
+        {
+            expectedLength = 3; // 1110xxxx
+        }
+        else if ((lead & 0xF8) == 0xF0)
+        {
+            expectedLength = 4; // 11110xxx
+        }
+        else
+        {
+            expectedLength = 1; // stray continuation or invalid lead: best effort
+        }
+
+        var available = end - start;
+        return available >= expectedLength ? end : start;
+    }
 }
 
 /// <summary>
@@ -194,12 +245,12 @@ public sealed class BoundedOutputAccumulator
             var headBytesAll = _head.ToArray();
             var tailBytesAll = _tail.ToArray();
 
-            // Trim the head back to a codepoint boundary (never emit a split rune).
-            var headEnd = headBytesAll.Length;
-            while (headEnd > 0 && IsContinuation(headBytesAll, headEnd))
-            {
-                headEnd--;
-            }
+            // Trim the head back to a codepoint boundary (never emit a split rune):
+            // the head buffer can end MID-codepoint because the stream continued
+            // past the head budget, and the cut position is the buffer's own end
+            // (there is no byte at index Length to inspect). Drop the trailing
+            // incomplete sequence entirely.
+            var headEnd = ScriptOutputTruncator.TrimIncompleteTrailingCodepoint(headBytesAll);
 
             // Trim the tail forward to the next codepoint start.
             var tailStart = 0;
@@ -228,4 +279,5 @@ public sealed class BoundedOutputAccumulator
 
     private static bool IsContinuation(byte[] data, int index) =>
         index > 0 && index < data.Length && (data[index] & 0xC0) == 0x80;
+
 }

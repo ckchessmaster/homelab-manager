@@ -42,6 +42,13 @@ public class RemediationScriptExecutionTests
         public Func<Guid, AgentDetachedCommandResponse>? StartResponder { get; set; }
         public Func<Guid, int, AgentDetachedCommandResponse>? PollResponder { get; set; }
 
+        /// <summary>
+        /// Async poll responder (checked first): lets a test BLOCK the dispatcher's
+        /// poll loop on a TaskCompletionSource so a run holds its host lease while
+        /// a second run contends for the same host.
+        /// </summary>
+        public Func<Guid, int, Task<AgentDetachedCommandResponse>>? PollAsyncResponder { get; set; }
+
         public Task<AgentCommandResult> ExecuteCommandAsync(
             Guid hostId, Guid jobId, string command, string[] args, CancellationToken cancellationToken = default) =>
             throw new NotImplementedException();
@@ -80,6 +87,11 @@ public class RemediationScriptExecutionTests
         {
             var pollCount = PollCounts.TryGetValue(jobId, out var c) ? c + 1 : 1;
             PollCounts[jobId] = pollCount;
+
+            if (PollAsyncResponder is not null)
+            {
+                return PollAsyncResponder(hostId, pollCount);
+            }
 
             var response = PollResponder?.Invoke(hostId, pollCount) ?? new AgentDetachedCommandResponse
             {
@@ -767,6 +779,42 @@ public class RemediationScriptExecutionTests
         Assert.True(result.Preview!.Length < content.Length);
     }
 
+    [Theory]
+    [InlineData(new byte[] { }, 0)]
+    [InlineData(new byte[] { 0x41 }, 1)]                     // ASCII complete
+    [InlineData(new byte[] { 0xC3, 0xA9 }, 2)]               // é complete
+    [InlineData(new byte[] { 0xC3 }, 0)]                     // é lead-only: drop
+    [InlineData(new byte[] { 0x41, 0xC3 }, 1)]               // é lead truncated: drop
+    [InlineData(new byte[] { 0xE2, 0x9C, 0x93 }, 3)]         // ✓ complete
+    [InlineData(new byte[] { 0x41, 0xE2, 0x9C }, 1)]         // ✓ truncated after 2: drop
+    [InlineData(new byte[] { 0xF0, 0x9F, 0x9A, 0x80 }, 4)]   // 🚀 complete
+    [InlineData(new byte[] { 0x61, 0xF0, 0x9F }, 1)]         // 🚀 truncated: drop
+    public void TrimIncompleteTrailingCodepoint_BoundaryCases(byte[] data, int expected)
+    {
+        Assert.Equal(expected, ScriptOutputTruncator.TrimIncompleteTrailingCodepoint(data));
+    }
+
+    [Fact]
+    public void Accumulator_TrimsIncompleteTrailingRuneAtHeadBoundary()
+    {
+        // Review blocker #3: the head buffer can end MID-codepoint (the stream
+        // continued past the head budget). The pre-fix boundary trim was dead
+        // code — IsContinuation(data, index) requires index < data.Length while
+        // headEnd started AT data.Length — so the split rune decoded as U+FFFD.
+        var acc = new BoundedOutputAccumulator(headBytes: 4, tailBytes: 4);
+        acc.Append(new byte[] { 0x61, 0x62, 0xE2, 0x9C }); // "ab" + first 2 bytes of U+2713 (E2 9C 93)
+        acc.Append(Encoding.UTF8.GetBytes("tail-content-here")); // total (21) > head+tail (8)
+
+        var result = acc.BuildPreview();
+
+        Assert.True(result.Truncated);
+        Assert.Equal(21, result.TotalBytes);
+        Assert.DoesNotContain("\uFFFD", result.Preview!);
+        Assert.StartsWith("ab", result.Preview!); // incomplete E2 9C sequence dropped entirely
+        Assert.Contains("truncated 15 bytes", result.Preview!, StringComparison.Ordinal);
+        Assert.EndsWith("here", result.Preview!); // tail window intact (last 4 bytes)
+    }
+
     [Fact]
     public void Accumulator_ProducesFullTextWhenWithinBudget_AndHeadTailWhenExceeded()
     {
@@ -1110,6 +1158,178 @@ public class RemediationScriptExecutionTests
 
         var lease = await db.ClusterLeases.SingleAsync(l => l.LeaseKey == key);
         Assert.Equal("holder-a", lease.HolderIdentifier);
+    }
+
+    [Fact]
+    public async Task HostLeaseHolder_DistinguishesConcurrentRunsOnSamePod()
+    {
+        // Review blocker #1: the per-host lease holder must differ per RUN even
+        // within one process — a process-scoped holder let two concurrent runs
+        // on the SAME pod both acquire REMEDIATION_HOST:{hostId} (acquire/
+        // renew/release all match on holder), executing the script twice and
+        // letting the first release delete the second run's lease.
+        var runA = Guid.NewGuid();
+        var runB = Guid.NewGuid();
+
+        Assert.NotEqual(
+            RemediationExecutionDispatcher.HostLeaseHolder(runA),
+            RemediationExecutionDispatcher.HostLeaseHolder(runB));
+
+        // Renewal/release by the same run still match.
+        Assert.Equal(
+            RemediationExecutionDispatcher.HostLeaseHolder(runA),
+            RemediationExecutionDispatcher.HostLeaseHolder(runA));
+
+        using var fixture = new RemediationFixture();
+        using var db = fixture.CreateDb();
+
+        var key = "REMEDIATION_HOST:" + Guid.NewGuid();
+        var holderA = RemediationExecutionDispatcher.HostLeaseHolder(runA);
+        var holderB = RemediationExecutionDispatcher.HostLeaseHolder(runB);
+
+        // Run A acquires; run B (same pod, different run) is REJECTED while live.
+        Assert.True(await RemediationExecutionDispatcher.TryAcquireOrRenewLeaseAsync(
+            db, key, holderA, TimeSpan.FromMinutes(2), CancellationToken.None));
+        Assert.False(await RemediationExecutionDispatcher.TryAcquireOrRenewLeaseAsync(
+            db, key, holderB, TimeSpan.FromMinutes(2), CancellationToken.None));
+
+        // Run A can still renew its own lease...
+        Assert.True(await RemediationExecutionDispatcher.TryAcquireOrRenewLeaseAsync(
+            db, key, holderA, TimeSpan.FromMinutes(2), CancellationToken.None));
+
+        // ...and run A's release removes the lease.
+        await db.ClusterLeases
+            .Where(l => l.LeaseKey == key && l.HolderIdentifier == holderA)
+            .ExecuteDeleteAsync();
+        Assert.Null(await db.ClusterLeases.AsNoTracking().FirstOrDefaultAsync(l => l.LeaseKey == key));
+    }
+
+    [Fact]
+    public async Task Dispatcher_ConcurrentRunsSamePodSameHost_OnlyOneDispatches()
+    {
+        // End-to-end proof of the per-run host lease holder: two Approved runs
+        // on the same pod targeting the SAME host — the second must fail on the
+        // lease instead of executing the script concurrently.
+        using var fixture = new RemediationFixture();
+
+        var sharedHost = fixture.AddHost("shared-host", "linux_debian");
+
+        Guid runAId;
+        Guid runBId;
+        using (var seedDb = fixture.CreateDb())
+        {
+            var runA = new ScriptRun
+            {
+                Title = "run-a", OsType = "linux", Shell = "sh", ScriptBody = "echo a",
+                ScriptSha256 = new string('a', 64), Status = ScriptRunStatuses.Approved, CreatedBy = "agent",
+            };
+            runA.Hosts.Add(new ScriptRunHost { HostId = sharedHost.Id, HostnameSnapshot = "shared-host", OsTypeSnapshot = "linux" });
+
+            var runB = new ScriptRun
+            {
+                Title = "run-b", OsType = "linux", Shell = "sh", ScriptBody = "echo b",
+                ScriptSha256 = new string('b', 64), Status = ScriptRunStatuses.Approved, CreatedBy = "agent",
+            };
+            runB.Hosts.Add(new ScriptRunHost { HostId = sharedHost.Id, HostnameSnapshot = "shared-host", OsTypeSnapshot = "linux" });
+
+            seedDb.ScriptRuns.AddRange(runA, runB);
+            await seedDb.SaveChangesAsync();
+            runAId = runA.Id;
+            runBId = runB.Id;
+        }
+
+        var dispatcher = new RemediationExecutionDispatcher(
+            fixture.Provider.GetRequiredService<IServiceScopeFactory>(),
+            fixture.CommandExecutor,
+            NullLogger<RemediationExecutionDispatcher>.Instance);
+
+        // Run A's polls block until the test releases them, so run A holds the
+        // host lease (host row 'Running') while run B attempts the same host.
+        var releasePoll = new TaskCompletionSource<AgentDetachedCommandResponse>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.CommandExecutor.StartResponder = _ => new AgentDetachedCommandResponse
+        {
+            Accepted = true,
+            State = "running",
+        };
+        fixture.CommandExecutor.PollAsyncResponder = (_, _) => releasePoll.Task;
+
+        dispatcher.Enqueue(runAId);
+
+        using var verifyDb = fixture.CreateDb();
+
+        // Wait for run A to dispatch and enter its blocking poll loop.
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        ScriptRunHost? runAHost = null;
+        while (DateTime.UtcNow < deadline)
+        {
+            runAHost = await verifyDb.ScriptRunHosts.AsNoTracking()
+                .FirstOrDefaultAsync(h => h.ScriptRunId == runAId);
+            if (runAHost is { Status: ScriptRunHostStatuses.Running })
+            {
+                break;
+            }
+
+            await Task.Delay(100);
+        }
+
+        Assert.NotNull(runAHost);
+        Assert.Equal(ScriptRunHostStatuses.Running, runAHost!.Status);
+
+        // Run B targets the same host on the same pod: the per-host lease must
+        // reject it (pre-fix the shared process-scoped holder let BOTH acquire).
+        dispatcher.Enqueue(runBId);
+
+        ScriptRunHost? runBHost = null;
+        deadline = DateTime.UtcNow.AddSeconds(15);
+        while (DateTime.UtcNow < deadline)
+        {
+            runBHost = await verifyDb.ScriptRunHosts.AsNoTracking()
+                .FirstOrDefaultAsync(h => h.ScriptRunId == runBId);
+            if (runBHost is { Status: not ScriptRunHostStatuses.Pending })
+            {
+                break;
+            }
+
+            await Task.Delay(100);
+        }
+
+        Assert.NotNull(runBHost);
+        Assert.Equal(ScriptRunHostStatuses.Failed, runBHost!.Status);
+        Assert.Contains("lease", runBHost.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        // Only run A ever dispatched a script.
+        Assert.Single(fixture.CommandExecutor.StartResponses);
+
+        // Release run A and let it converge cleanly.
+        releasePoll.TrySetResult(new AgentDetachedCommandResponse
+        {
+            Accepted = true,
+            State = "completed",
+            ExitCode = 0,
+            NextStdoutOffset = 6,
+            StdoutBytes = 6,
+        });
+
+        deadline = DateTime.UtcNow.AddSeconds(15);
+        ScriptRun? runAConverged = null;
+        while (DateTime.UtcNow < deadline)
+        {
+            runAConverged = await verifyDb.ScriptRuns.AsNoTracking()
+                .FirstOrDefaultAsync(r => r.Id == runAId);
+            if (runAConverged is { Status: ScriptRunStatuses.Completed })
+            {
+                break;
+            }
+
+            await Task.Delay(100);
+        }
+
+        Assert.Equal(ScriptRunStatuses.Completed, runAConverged?.Status);
+
+        // Run A released its host lease on convergence.
+        Assert.False(await verifyDb.ClusterLeases.AsNoTracking()
+            .AnyAsync(l => l.LeaseKey == "REMEDIATION_HOST:" + sharedHost.Id));
     }
 
     [Fact]
