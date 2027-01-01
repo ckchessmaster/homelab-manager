@@ -237,9 +237,15 @@ public class ProxmoxPowerService
         !string.Equals(host.TargetType, "proxmox_node", StringComparison.OrdinalIgnoreCase) &&
         !string.Equals(host.TargetType, "hypervisor", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Detects Proxmox VE guest-state rejections (the guest cannot accept the action because of
+    /// its current power/lock state). Only phrases that unambiguously describe guest state are
+    /// matched — generic failures that merely contain the word "cannot" (permission denials,
+    /// allocation errors, TLS/DNS problems) must fall through to <see cref="ProxmoxPowerErrorKind.UpstreamError"/>
+    /// so they surface as 502 rather than a misleading 409 Conflict.
+    /// </summary>
     private static bool IsStateConflict(string message) =>
         message.Contains("already running", StringComparison.OrdinalIgnoreCase) ||
         message.Contains("not running", StringComparison.OrdinalIgnoreCase) ||
-        message.Contains("is locked", StringComparison.OrdinalIgnoreCase) ||
-        message.Contains("cannot", StringComparison.OrdinalIgnoreCase);
+        message.Contains("is locked", StringComparison.OrdinalIgnoreCase);
 }

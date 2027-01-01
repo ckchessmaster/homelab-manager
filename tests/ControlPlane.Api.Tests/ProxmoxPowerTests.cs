@@ -447,6 +447,25 @@ public class ProxmoxPowerTests : IDisposable
         Assert.Equal(upstreamMessage, result.Error);
     }
 
+    [Theory]
+    [InlineData("Proxmox API request failed with status 403: user 'ops' cannot access pool 'data'")]
+    [InlineData("Proxmox API request failed with status 500: cannot allocate memory for QMP command")]
+    [InlineData("SSL connection to pve1:8006 cannot be established: self-signed certificate")]
+    [InlineData("dns error: cannot resolve pve1.homelab.local")]
+    public async Task ExecuteAsync_UnrelatedCannotMessages_MapToUpstreamErrorNotConflict(string upstreamMessage)
+    {
+        using var db = CreateDb();
+        var host = SeedHost(db, "lab-worker", "proxmox_vm", node: "pve1", vmid: 109, instanceId: "pve-1");
+        var client = new RecordingProxmoxClient { ThrowMessages = { ["start"] = upstreamMessage } };
+        var service = CreatePowerService(db, client, out _, out _);
+
+        var result = await service.ExecuteAsync(host.Id, "start", "operator@test");
+
+        Assert.False(result.Success);
+        Assert.Equal(ProxmoxPowerErrorKind.UpstreamError, result.Kind);
+        Assert.Equal(upstreamMessage, result.Error);
+    }
+
     [Fact]
     public async Task ExecuteAsync_UpstreamUnreachable_ReturnsUpstreamError()
     {

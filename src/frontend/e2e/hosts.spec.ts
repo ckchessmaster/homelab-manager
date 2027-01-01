@@ -137,6 +137,30 @@ test.describe('Host Inventory & Management', () => {
     await expect(stoppedRow.getByText('Stopped')).toBeHidden({ timeout: 15_000 })
   })
 
+  test('refreshes the details drawer power badge in place after a Proxmox power task', async ({ page }) => {
+    // Regression: the drawer used to freeze a stale pre-action host snapshot,
+    // keeping the power badge stuck on "Stopped" until the drawer was closed
+    // and reopened. The drawer must now re-derive from the live hosts query.
+    await setupMockApi(page, { hosts: [...INITIAL_MOCK_HOSTS, MOCK_STOPPED_PROXMOX_VM] })
+    await page.reload()
+
+    // Open the details drawer for the stopped guest.
+    await page.getByText('lab-worker-offline').click()
+    const drawer = page.getByRole('dialog')
+    await expect(drawer).toBeVisible()
+    await expect(drawer.getByText('Proxmox Guest Power Controls:')).toBeVisible()
+    await expect(drawer.getByText('Stopped')).toBeVisible()
+
+    // Run the power action from inside the drawer.
+    await drawer.getByTestId('proxmox-power-start').click()
+    await page.getByTestId('confirm-proxmox-power-submit').click()
+
+    // Task completes -> hosts query invalidated -> the OPEN drawer's badge
+    // refreshes to Running without closing or reopening.
+    await expect(drawer.getByText('Running')).toBeVisible({ timeout: 15_000 })
+    await expect(drawer.getByText('Stopped')).not.toBeVisible()
+  })
+
   test('inspects host hardware inventory and triggers telemetry scan', async ({ page }) => {
     // Click row to open InspectorSheet
     await page.getByText('k8s-control-01').click()

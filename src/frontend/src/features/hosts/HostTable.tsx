@@ -109,7 +109,12 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
   const [onlyUpdates, setOnlyUpdates] = useState(false)
   const [onlyHealthy, setOnlyHealthy] = useState(false)
 
-  const [inspectHost, setInspectHost] = useState<Host | null>(null)
+  // Store only the inspected host's id and derive the live Host object from the
+  // hosts query result (see `inspectHost` below). Keeping a static Host snapshot
+  // here froze the details drawer on pre-action data: after a Proxmox power task
+  // invalidates ['hosts'], host.proxmox.status would stay stale until the drawer
+  // was closed and reopened.
+  const [inspectHostId, setInspectHostId] = useState<string | null>(null)
   const [hostToEdit, setHostToEdit] = useState<Host | null>(null)
   const [hostToDelete, setHostToDelete] = useState<Host | null>(null)
   const [terminalHost, setTerminalHost] = useState<Host | null>(null)
@@ -213,6 +218,15 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
   }, [debouncedSearchTerm, selectedOs, onlyReboot, onlyUpdates])
 
   const { data: hosts, isLoading, isError, error, refetch, isFetching } = useHosts(filters)
+
+  // Live snapshot of the inspected host, re-derived on every hosts-query update
+  // (10s refetches, power-task invalidations) so the details drawer never renders
+  // a stale pre-action power state.
+  const inspectHost = useMemo(
+    () => (inspectHostId ? hosts?.find((h) => h.id === inspectHostId) ?? null : null),
+    [inspectHostId, hosts]
+  )
+
   const deleteMutation = useDeleteHost()
   const syncMutation = useSyncHostCorrelations()
   const [syncNotice, setSyncNotice] = useState<string | null>(null)
@@ -622,7 +636,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
         <GroupedHostView
           hosts={displayHosts}
           platformFilter={platformFilter}
-          onInspect={(h) => setInspectHost(h)}
+          onInspect={(h) => setInspectHostId(h.id)}
           onOpenTerminal={(h) => setTerminalHost(h)}
           onTriggerUpdate={(h) => handleTriggerUpdate(h)}
           onReboot={(h) => setRebootModalHost(h)}
@@ -649,7 +663,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
               hosts={paginatedHosts}
               selectedHostIds={selectedHostIds}
               onToggleSelect={toggleSelectHost}
-              onInspect={(h) => setInspectHost(h)}
+              onInspect={(h) => setInspectHostId(h.id)}
               onEdit={(h) => setHostToEdit(h)}
               onDelete={(h) => handleDeleteClick(h)}
               onReboot={(h) => setRebootModalHost(h)}
@@ -707,7 +721,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
               <TableRow
                 key={host.id}
                 className="cursor-pointer"
-                onClick={() => setInspectHost(host)}
+                onClick={() => setInspectHostId(host.id)}
               >
                 {/* Select Checkbox */}
                 <TableCell className="w-10 text-center" onClick={(e) => e.stopPropagation()}>
@@ -1087,7 +1101,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
                         <DropdownMenuSeparator />
 
                         <DropdownMenuLabel>Configuration</DropdownMenuLabel>
-                        <DropdownMenuItem onClick={() => setInspectHost(host)}>
+                        <DropdownMenuItem onClick={() => setInspectHostId(host.id)}>
                           <Eye className="h-3.5 w-3.5" />
                           <span>View Details</span>
                         </DropdownMenuItem>
@@ -1202,7 +1216,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
       <HostDetailsModal
         host={inspectHost}
         open={Boolean(inspectHost)}
-        onClose={() => setInspectHost(null)}
+        onClose={() => setInspectHostId(null)}
         onEdit={(h) => setHostToEdit(h)}
         onAdopt={(h) => {
           setAdoptHost(h)
