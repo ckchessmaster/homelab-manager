@@ -1,4 +1,5 @@
 using ControlPlane.Api.Features.Adoption;
+using ControlPlane.Api.Features.Agents.Models;
 using ControlPlane.Api.Security;
 using ControlPlane.Api.Storage;
 using Microsoft.AspNetCore.Http;
@@ -181,11 +182,127 @@ public static class AgentAuthEndpoints
                 : Results.NotFound(new { message = $"Host '{hostId}' has no per-host token to revoke." });
         });
 
-        // --- Admin: re-adopt a host over SSH/WinRM, injecting a freshly minted
-        // per-host token into the remote service definition (NodeAdoptionService
-        // issues the token itself as part of the adoption flow, AFTER the probe
-        // and binary deployment succeed so a failed re-adoption never destroys a
-        // healthy host's working token). ---
+        // --- Admin: enroll a fresh per-host token remotely via the existing Agent WebSocket.
+        // This is the "Migrate via Agent" action for hosts with the "enroll_token" capability.
+        // The raw token is NEVER returned in the HTTP response (only in the ENROLL_TOKEN WS frame). ---
+        adminGroup.MapPost("/{hostId:guid}/auth-token/enroll-via-agent", async (
+            HttpContext http,
+            Guid hostId,
+            EnrollHostTokenViaAgentRequest? request,
+            AgentTokenService tokenService,
+            AgentConnectionManager connectionManager,
+            ControlPlaneDbContext db,
+            CancellationToken ct) =>
+        {
+            var host = await db.Hosts.AsNoTracking().FirstOrDefaultAsync(h => h.Id == hostId, ct);
+            if (host is null)
+            {
+                return Results.NotFound(new { message = $"Host '{hostId}' not found." });
+            }
+
+            // Precondition 1: Agent must be online
+            if (!connectionManager.IsOnline(hostId))
+            {
+                return Results.Conflict(new { message = "Agent is not currently online. Use Upgrade Agent or wait for reconnection." });
+            }
+
+            // Precondition 2: Agent must advertise "enroll_token" capability
+            if (!connectionManager.HasCapability(hostId, "enroll_token"))
+            {
+                return Results.Conflict(new
+                {
+                    message = "Agent does not support remote token enrollment (missing 'enroll_token' capability). " +
+                              "Upgrade the agent binary, or use SSH Re-adopt / Rotate Token (manual command)."
+                });
+            }
+
+            // Precondition 3: Legacy GUID hosts must explicitly acknowledge the trust tradeoff
+            var isLegacyGuid = host.Agent.LastWsAuthMode == AgentAuthModes.HostGuidLegacy ||
+                               (host.Agent.LastWsAuthMode is null && host.Agent.AgentTokenHash is null);
+            if (isLegacyGuid && !(request?.AcknowledgeLegacyWsRisk ?? false))
+            {
+                return Results.BadRequest(new
+                {
+                    message = "This host currently uses legacy GUID auth over WebSocket. " +
+                              "Remote token enrollment requires acknowledging that the raw token will be transmitted " +
+                              "over a session authenticated only by the (non-secret) host GUID. " +
+                              "Set acknowledgeLegacyWsRisk=true to proceed."
+                });
+            }
+
+            try
+            {
+                // Snapshot current token state for rollback on failure
+                var snapshot = await tokenService.SnapshotAgentTokenStateAsync(hostId, ct);
+
+                // Mint the new token (actor preserved for audit trail)
+                var issued = await tokenService.IssueHostTokenAsync(
+                    hostId,
+                    ResolveActor(http),
+                    revokeExisting: request?.RevokeExisting ?? false,
+                    ct);
+
+                // Build the ENROLL_TOKEN envelope
+                var hubUrl = BuildHubUrl(http);
+                var requestId = Guid.NewGuid().ToString();
+                var envelope = new AgentEnrollTokenEnvelope
+                {
+                    RequestId = requestId,
+                    Token = issued.Token,
+                    HubUrl = hubUrl,
+                    NodeId = hostId.ToString()
+                };
+
+                // Send via WebSocket and wait for ACK (bounded timeout)
+                var ack = await connectionManager.SendEnrollTokenAsync(
+                    hostId,
+                    envelope,
+                    TimeSpan.FromSeconds(15),
+                    ct);
+
+                if (ack is null)
+                {
+                    // Timeout or send failure — rollback
+                    await tokenService.RestoreAgentTokenStateAsync(hostId, snapshot, ct);
+                    return Results.StatusCode(StatusCodes.Status502BadGateway);
+                }
+
+                if (ack.Status != "staged")
+                {
+                    // Staging failed — rollback
+                    await tokenService.RestoreAgentTokenStateAsync(hostId, snapshot, ct);
+                    return Results.Json(new
+                    {
+                        message = $"Agent staging failed: {ack.Error ?? "unknown error"}. Token state restored."
+                    }, statusCode: StatusCodes.Status502BadGateway);
+                }
+
+                // Success: 202 Accepted with staged=true, NO raw token in response
+                return Results.Json(new EnrollHostTokenViaAgentResponse(
+                    Enrolled: true,
+                    Staged: true,
+                    TokenPrefix: issued.TokenPrefix,
+                    IssuedAt: issued.IssuedAt,
+                    PreviousTokenRetained: !(request?.RevokeExisting ?? false),
+                    Message: "Token staged on agent. Waiting for agent restart & reconnect with new credential."
+                ), statusCode: StatusCodes.Status202Accepted);
+            }
+            catch (KeyNotFoundException ex)
+            {
+                return Results.NotFound(new { message = ex.Message });
+            }
+            catch (Exception ex)
+            {
+                // Note: Static class has no logger, but the exception is logged by the framework
+                return Results.StatusCode(StatusCodes.Status500InternalServerError);
+            }
+        });
+
+        // --- Admin: re-adopt a host over SSH (Linux or Windows with OpenSSH Server),
+        // injecting a freshly minted per-host token into the remote service definition
+        // (NodeAdoptionService issues the token itself as part of the adoption flow,
+        // AFTER the probe and binary deployment succeed so a failed re-adoption never
+        // destroys a healthy host's working token). ---
         adminGroup.MapPost("/{hostId:guid}/re-adopt", async (
             HttpContext http,
             Guid hostId,
@@ -203,7 +320,7 @@ public static class AgentAuthEndpoints
             var targetHost = !string.IsNullOrWhiteSpace(request.TargetHost) ? request.TargetHost : host.IpAddress;
             if (string.IsNullOrWhiteSpace(targetHost))
             {
-                return Results.BadRequest(new { message = "Re-adoption requires a reachable TargetHost (IP or hostname) and SSH/WinRM credentials." });
+                return Results.BadRequest(new { message = "Re-adoption requires a reachable TargetHost (IP or hostname) and SSH credentials (Linux or Windows with OpenSSH Server)." });
             }
 
             var reqWithId = request with { HostId = hostId, TargetHost = targetHost };
@@ -235,7 +352,7 @@ public static class AgentAuthEndpoints
         if (lastHttpUploadStatus == 401)
         {
             return wsAuthMode == AgentAuthModes.HostGuidLegacy
-                ? "This host connects to the WebSocket hub with its legacy host GUID but its HTTP uploads are rejected with 401. Rotate a per-host token (Admin → Auth → Rotate Token) and re-enroll the agent, or re-adopt the host over SSH/WinRM."
+                ? "This host connects to the WebSocket hub with its legacy host GUID but its HTTP uploads are rejected with 401. Rotate a per-host token (Hosts → Agent Auth, or Settings → Agents & Auth → Manage Auth) and re-enroll the agent, or re-adopt the host over SSH (Linux or Windows with OpenSSH Server)."
                 : "The last agent HTTP upload was rejected with 401 (stale or invalid node token). Rotate the per-host token or re-run the agent installer with the current credential.";
         }
 

@@ -82,6 +82,12 @@ export interface HostAuthHealthDto {
   lastHttpUploadAt: string | null
   lastHttpUploadError: string | null
   defenderTempExclusionStatus: DefenderTempExclusionStatus | null
+  /** Live fields populated from AgentConnectionManager (no DB migration). */
+  agentOnline?: boolean
+  supportsRemoteEnroll?: boolean
+  ipAddress?: string | null
+  osFamily?: string | null
+  agentVersion?: string | null
 }
 
 export interface AgentAuthHealthResponse {

@@ -1,13 +1,15 @@
 using ControlPlane.Api.Features.Agents;
 using ControlPlane.Api.Features.Agents.Models;
+using ControlPlane.Api.Security;
 using ControlPlane.Api.Storage;
 using ControlPlane.Api.Storage.Entities;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using System.Text.RegularExpressions;
 
 namespace ControlPlane.Api.Features.Jobs;
 
-public record ExecuteDebugCommandRequest(Guid HostId, string Command, string[]? Args);
+public record ExecuteDebugCommandRequest(Guid HostId, string Command, string[]? Args, string? Shell = null);
 
 public record StepLogDto(long Id, Guid JobId, long SequenceId, string StreamType, string LogLine, DateTimeOffset Timestamp);
 
@@ -43,6 +45,7 @@ public static class StepLogQueryEndpoints
 
             return Results.Ok(logs);
         })
+        .RequireAuthorization(AuthConstants.RequireViewer)
         .WithName("GetJobLogs")
         .WithSummary("Retrieve sequence-ordered console logs for a job");
 
@@ -57,6 +60,13 @@ public static class StepLogQueryEndpoints
                 return Results.BadRequest(new { message = "Command cannot be empty." });
             }
 
+            // Validate shell if provided (allowlist)
+            var validShells = new[] { "direct", "powershell", "cmd", "sh", "bash" };
+            if (!string.IsNullOrWhiteSpace(request.Shell) && !validShells.Contains(request.Shell.ToLowerInvariant()))
+            {
+                return Results.BadRequest(new { message = $"Invalid shell '{request.Shell}'. Valid shells: {string.Join(", ", validShells)}" });
+            }
+
             var host = await db.Hosts.FindAsync(new object[] { request.HostId }, cancellationToken);
             if (host == null)
             {
@@ -68,8 +78,10 @@ public static class StepLogQueryEndpoints
                 return Results.BadRequest(new { message = $"Agent for host '{host.Hostname}' is currently offline." });
             }
 
+            // Redact any cpat_ tokens or --token arguments before persisting to ActiveStep
             var fullCmd = $"{request.Command} {string.Join(' ', request.Args ?? Array.Empty<string>())}".Trim();
-            var activeStep = fullCmd.Length > 100 ? fullCmd[..97] + "..." : fullCmd;
+            var redactedCmd = RedactSensitiveData(fullCmd);
+            var activeStep = redactedCmd.Length > 100 ? redactedCmd[..97] + "..." : redactedCmd;
 
             var jobId = Guid.NewGuid();
             var job = new UpdateJob
@@ -91,7 +103,8 @@ public static class StepLogQueryEndpoints
                 Type = "EXECUTE_COMMAND",
                 JobId = jobId,
                 Command = request.Command,
-                Args = request.Args ?? Array.Empty<string>()
+                Args = request.Args ?? Array.Empty<string>(),
+                Shell = request.Shell
             };
 
             var dispatched = await connectionManager.SendCommandAsync(host.Id, cmdEnvelope, cancellationToken);
@@ -110,12 +123,25 @@ public static class StepLogQueryEndpoints
                 hostId = host.Id,
                 command = request.Command,
                 args = request.Args ?? Array.Empty<string>(),
+                shell = request.Shell,
                 status = "Running"
             });
         })
+        .RequireAuthorization(AuthConstants.RequireAdmin)
         .WithName("ExecuteDebugCommand")
         .WithSummary("Dispatch an ad-hoc command to a connected host agent for live execution and streaming");
 
         return routes;
+    }
+
+    // Redact cpat_ tokens and --token arguments from log output
+    private static readonly Regex TokenPattern = new(@"cpat_[A-Za-z0-9_-]{10,}", RegexOptions.Compiled);
+    private static readonly Regex TokenFlagPattern = new(@"--token\s+[^\s]+", RegexOptions.Compiled);
+
+    private static string RedactSensitiveData(string text)
+    {
+        text = TokenPattern.Replace(text, "[REDACTED_TOKEN]");
+        text = TokenFlagPattern.Replace(text, "--token [REDACTED]");
+        return text;
     }
 }

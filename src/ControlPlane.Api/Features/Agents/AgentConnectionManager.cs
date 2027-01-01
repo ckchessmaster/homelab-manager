@@ -44,6 +44,7 @@ public class AgentConnectionManager
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<AgentSession>> _reconnectWaiters = new();
     private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<TaskCompletionSource<bool>, byte>> _presenceSignals = new();
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<bool>> _rebootCommencingWaiters = new();
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<AgentEnrollTokenAckMessage>> _enrollTokenAckWaiters = new();
     private readonly IAgentMessageBus? _messageBus;
     private readonly ILogger<AgentConnectionManager> _logger;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
@@ -773,6 +774,94 @@ public class AgentConnectionManager
         finally
         {
             _rebootCommencingWaiters.TryRemove(new KeyValuePair<Guid, TaskCompletionSource<bool>>(hostId, tcs));
+        }
+    }
+
+    /// <summary>
+    /// Sends an ENROLL_TOKEN envelope to the agent and waits for the ACK.
+    /// The raw token is NEVER logged.
+    /// </summary>
+    public async Task<AgentEnrollTokenAckMessage?> SendEnrollTokenAsync(
+        Guid hostId,
+        AgentEnrollTokenEnvelope envelope,
+        TimeSpan timeout,
+        CancellationToken ct = default)
+    {
+        if (!_sessions.TryGetValue(hostId, out var session))
+        {
+            _logger.LogWarning("Cannot send ENROLL_TOKEN: no session for host {HostId}", hostId);
+            return null;
+        }
+
+        if (session.Socket == null || session.Socket.State != WebSocketState.Open)
+        {
+            _logger.LogWarning("Cannot send ENROLL_TOKEN: socket not open for host {HostId}", hostId);
+            return null;
+        }
+
+        // Register ACK waiter
+        var tcs = new TaskCompletionSource<AgentEnrollTokenAckMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _enrollTokenAckWaiters[envelope.RequestId] = tcs;
+
+        try
+        {
+            // Send the envelope (never log the payload or token!)
+            var json = JsonSerializer.Serialize(envelope, JsonOptions);
+            var bytes = Encoding.UTF8.GetBytes(json);
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            linkedCts.CancelAfter(timeout);
+
+            await session.Socket.SendAsync(
+                bytes,
+                WebSocketMessageType.Text,
+                endOfMessage: true,
+                linkedCts.Token);
+
+            _logger.LogInformation("Sent ENROLL_TOKEN to host {HostId} (requestId={RequestId})", hostId, envelope.RequestId);
+
+            // Wait for ACK with timeout
+            using var timeoutCts = new CancellationTokenSource(timeout);
+            using var combinedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
+
+            var completedTask = await Task.WhenAny(tcs.Task, Task.Delay(Timeout.Infinite, combinedCts.Token));
+
+            if (completedTask == tcs.Task)
+            {
+                var ack = await tcs.Task;
+                _logger.LogInformation("Received ENROLL_TOKEN_ACK for host {HostId} (requestId={RequestId}, status={Status})",
+                    hostId, envelope.RequestId, ack.Status);
+                return ack;
+            }
+
+            // Timeout
+            _logger.LogWarning("ENROLL_TOKEN_ACK timeout for host {HostId} (requestId={RequestId})", hostId, envelope.RequestId);
+            return null;
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogWarning("ENROLL_TOKEN send or wait canceled for host {HostId} (requestId={RequestId})", hostId, envelope.RequestId);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error sending ENROLL_TOKEN to host {HostId} (requestId={RequestId})", hostId, envelope.RequestId);
+            return null;
+        }
+        finally
+        {
+            _enrollTokenAckWaiters.TryRemove(envelope.RequestId, out _);
+        }
+    }
+
+    /// <summary>
+    /// Completes a pending ENROLL_TOKEN_ACK waiter when the agent sends the ACK message.
+    /// </summary>
+    public void CompleteEnrollTokenAck(AgentEnrollTokenAckMessage ack)
+    {
+        if (_enrollTokenAckWaiters.TryRemove(ack.RequestId, out var tcs))
+        {
+            tcs.TrySetResult(ack);
         }
     }
 }

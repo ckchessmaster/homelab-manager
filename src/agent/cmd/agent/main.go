@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"controlplane-agent/internal/config"
+	"controlplane-agent/internal/enroll"
 	"controlplane-agent/internal/hardware"
 	"controlplane-agent/internal/licensing"
 	"controlplane-agent/internal/lifecycle"
@@ -61,6 +62,22 @@ type CommandEnvelope struct {
 	Args      []string `json:"args"`
 	LogOffset int64    `json:"logOffset,omitempty"`
 	MaxBytes  int      `json:"maxBytes,omitempty"`
+	Shell     string   `json:"shell,omitempty"`
+}
+
+type EnrollTokenEnvelope struct {
+	Type      string `json:"type"`
+	RequestID string `json:"requestId"`
+	Token     string `json:"token"`
+	HubURL    string `json:"hubUrl,omitempty"`
+	NodeID    string `json:"nodeId,omitempty"`
+}
+
+type EnrollTokenAckMessage struct {
+	Type      string `json:"type"`
+	RequestID string `json:"requestId"`
+	Status    string `json:"status"`
+	Error     string `json:"error,omitempty"`
 }
 
 type DetachedCommandResponse struct {
@@ -828,6 +845,46 @@ func runAgentSession(
 						})
 					}(cmd)
 				}
+			} else if base.Type == "ENROLL_TOKEN" {
+				var enrollEnv EnrollTokenEnvelope
+				if err := json.Unmarshal(message, &enrollEnv); err == nil {
+					go func(envelope EnrollTokenEnvelope) {
+						log.Printf("[Agent] Handling ENROLL_TOKEN (requestId=%s, tokenPrefix=%s)",
+							envelope.RequestID, enroll.ExtractTokenPrefix(envelope.Token))
+
+						// Validate nodeId matches if provided
+						if envelope.NodeID != "" && envelope.NodeID != cfg.NodeID {
+							log.Printf("[Agent] ENROLL_TOKEN nodeId mismatch (expected=%s, got=%s)", cfg.NodeID, envelope.NodeID)
+							_ = writeJSON(EnrollTokenAckMessage{
+								Type:      "ENROLL_TOKEN_ACK",
+								RequestID: envelope.RequestID,
+								Status:    "failed",
+								Error:     "nodeId mismatch",
+							})
+							return
+						}
+
+						// Stage the token and schedule restart
+						if err := enroll.StageTokenAndScheduleRestart(ctx, envelope.Token, envelope.HubURL, envelope.NodeID); err != nil {
+							log.Printf("[Agent] ENROLL_TOKEN staging failed: %v", err)
+							_ = writeJSON(EnrollTokenAckMessage{
+								Type:      "ENROLL_TOKEN_ACK",
+								RequestID: envelope.RequestID,
+								Status:    "failed",
+								Error:     err.Error(),
+							})
+							return
+						}
+
+						// Send success ACK before restart executes
+						log.Printf("[Agent] ENROLL_TOKEN staged successfully, restart scheduled")
+						_ = writeJSON(EnrollTokenAckMessage{
+							Type:      "ENROLL_TOKEN_ACK",
+							RequestID: envelope.RequestID,
+							Status:    "staged",
+						})
+					}(enrollEnv)
+				}
 			}
 		}
 	}()
@@ -1100,7 +1157,7 @@ func sendHeartbeat(
 		KernelVersion:  collector.KernelVersion(),
 		BootID:         collector.BootID(),
 		SessionID:      sessionID,
-		Capabilities:   []string{"detached_commands", "boot_id"},
+		Capabilities:   []string{"detached_commands", "boot_id", "enroll_token"},
 		PendingReboot:  collector.IsRebootRequired(),
 		PackageManager: pkgManager,
 		Metrics:        m,

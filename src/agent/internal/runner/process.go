@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"regexp"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,9 +20,30 @@ func NewProcessRunner() *ProcessRunner {
 	return &ProcessRunner{}
 }
 
+// redactTokens removes any cpat_ tokens or --token arguments from log output
+var tokenPattern = regexp.MustCompile(`cpat_[A-Za-z0-9_-]{10,}`)
+var tokenFlagPattern = regexp.MustCompile(`--token\s+[^\s]+`)
+
+func redactSensitiveData(text string) string {
+	text = tokenPattern.ReplaceAllString(text, "[REDACTED_TOKEN]")
+	text = tokenFlagPattern.ReplaceAllString(text, "--token [REDACTED]")
+	return text
+}
+
 func (r *ProcessRunner) ExecuteCommand(
 	ctx context.Context,
 	jobID string,
+	command string,
+	args []string,
+	onFrame func(Frame),
+) error {
+	return r.ExecuteCommandWithShell(ctx, jobID, "", command, args, onFrame)
+}
+
+func (r *ProcessRunner) ExecuteCommandWithShell(
+	ctx context.Context,
+	jobID string,
+	shell string,
 	command string,
 	args []string,
 	onFrame func(Frame),
@@ -29,6 +52,8 @@ func (r *ProcessRunner) ExecuteCommand(
 
 	emitFrame := func(streamType, line string) {
 		currentSeq := atomic.AddInt64(&seq, 1)
+		// Redact sensitive tokens from log output
+		line = redactSensitiveData(line)
 		onFrame(Frame{
 			JobID:      jobID,
 			SequenceID: currentSeq,
@@ -38,20 +63,33 @@ func (r *ProcessRunner) ExecuteCommand(
 		})
 	}
 
-	if runtime.GOOS == "windows" && (command == "sh" || command == "bash") {
-		if _, err := exec.LookPath(command); err != nil {
-			command = "powershell.exe"
-			script := ""
-			if len(args) >= 2 && args[0] == "-c" {
-				script = args[1]
-			} else if len(args) > 0 {
-				script = args[0]
+	// Handle shell selection
+	if shell != "" && shell != "direct" {
+		command, args = resolveShellInvocation(shell, command, args)
+	} else {
+		// Legacy behavior: auto-wrap sh/bash on Windows if not found
+		if runtime.GOOS == "windows" && (command == "sh" || command == "bash") {
+			if _, err := exec.LookPath(command); err != nil {
+				command = "powershell.exe"
+				script := ""
+				if len(args) >= 2 && args[0] == "-c" {
+					script = args[1]
+				} else if len(args) > 0 {
+					script = args[0]
+				}
+				args = []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script}
 			}
-			args = []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script}
 		}
 	}
 
-	emitFrame("system", fmt.Sprintf("Starting execution: %s %v", command, args))
+	// Redact command and args before logging
+	displayCmd := command
+	displayArgs := args
+	if len(displayArgs) > 0 {
+		displayCmd = fmt.Sprintf("%s %v", command, displayArgs)
+	}
+	displayCmd = redactSensitiveData(displayCmd)
+	emitFrame("system", fmt.Sprintf("Starting execution: %s", displayCmd))
 
 	cmd := exec.CommandContext(ctx, command, args...)
 
@@ -115,5 +153,47 @@ func streamLines(r io.Reader, onLine func(string)) {
 	scanner.Buffer(buf, 1024*1024)
 	for scanner.Scan() {
 		onLine(scanner.Text())
+	}
+}
+
+func resolveShellInvocation(shell, command string, args []string) (string, []string) {
+	// Build full command line for shell execution
+	fullLine := command
+	if len(args) > 0 {
+		fullLine = command + " " + strings.Join(args, " ")
+	}
+
+	switch shell {
+	case "powershell":
+		if runtime.GOOS == "windows" {
+			return "powershell.exe", []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", fullLine}
+		}
+		// Fallback to pwsh on non-Windows if available
+		if _, err := exec.LookPath("pwsh"); err == nil {
+			return "pwsh", []string{"-NoProfile", "-NonInteractive", "-Command", fullLine}
+		}
+		// Final fallback to sh
+		return "/bin/sh", []string{"-c", fullLine}
+
+	case "cmd":
+		if runtime.GOOS == "windows" {
+			return "cmd.exe", []string{"/c", fullLine}
+		}
+		// Fallback to sh on non-Windows
+		return "/bin/sh", []string{"-c", fullLine}
+
+	case "sh":
+		return "/bin/sh", []string{"-c", fullLine}
+
+	case "bash":
+		// Try bash first, fallback to sh
+		if _, err := exec.LookPath("bash"); err == nil {
+			return "bash", []string{"-c", fullLine}
+		}
+		return "/bin/sh", []string{"-c", fullLine}
+
+	default:
+		// Unknown shell, use direct execution
+		return command, args
 	}
 }

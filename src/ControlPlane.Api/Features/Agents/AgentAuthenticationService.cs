@@ -304,8 +304,9 @@ public sealed class UndeliverableTokenRotationException : Exception
     public UndeliverableTokenRotationException(string message) : base(message) { }
 
     public const string DeliveryGuidance =
-        "Deliver the replacement via the authenticated Admin UI rotation modal (host row → Auth → Rotate Token, one-time copyable command) " +
-        "or server-side re-adoption (POST /api/v1/hosts/{hostId}/re-adopt), which inject the token where the agent can read it.";
+        "Deliver the replacement via the authenticated Admin UI rotation modal " +
+        "(Hosts → Host row/Details → Agent Auth, or Settings → Agents & Auth → Manage Auth, or Security → Host SBOMs → Auth) " +
+        "or server-side re-adoption (POST /api/v1/hosts/{hostId}/re-adopt over SSH), which inject the token where the agent can read it.";
 }
 
 /// <summary>
@@ -462,6 +463,66 @@ public class AgentTokenService
     /// stamped — which also locks out keyless GUID auth until a new issuance).
     /// Returns false when no token was issued.
     /// </summary>
+    /// <summary>
+    /// Snapshot of current token state for rollback on failed ENROLL_TOKEN staging.
+    /// </summary>
+    public record AgentTokenSnapshot(
+        string? AgentTokenHash,
+        string? AgentTokenPreviousHash,
+        string? AgentTokenPrefix,
+        DateTimeOffset? AgentTokenIssuedAt,
+        DateTimeOffset? AgentTokenRevokedAt
+    );
+
+    /// <summary>
+    /// Snapshots the current token state for potential rollback.
+    /// Used exclusively by the enroll-via-agent flow to restore state if staging fails.
+    /// </summary>
+    public async Task<AgentTokenSnapshot> SnapshotAgentTokenStateAsync(Guid hostId, CancellationToken ct = default)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+
+        var host = await db.Hosts.AsNoTracking().FirstOrDefaultAsync(h => h.Id == hostId, ct)
+            ?? throw new KeyNotFoundException($"Host '{hostId}' not found.");
+
+        return new AgentTokenSnapshot(
+            host.Agent.AgentTokenHash,
+            host.Agent.AgentTokenPreviousHash,
+            host.Agent.AgentTokenPrefix,
+            host.Agent.AgentTokenIssuedAt,
+            host.Agent.AgentTokenRevokedAt);
+    }
+
+    /// <summary>
+    /// Restores token state from a snapshot (rollback on failed ENROLL_TOKEN staging).
+    /// SAFETY GUARD: Never clears AgentTokenRevokedAt if the snapshot had a revocation stamp
+    /// (never downgrade a revoked host to legacy GUID auth).
+    /// </summary>
+    public async Task RestoreAgentTokenStateAsync(Guid hostId, AgentTokenSnapshot snapshot, CancellationToken ct = default)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ControlPlaneDbContext>();
+
+        var host = await db.Hosts.FirstOrDefaultAsync(h => h.Id == hostId, ct)
+            ?? throw new KeyNotFoundException($"Host '{hostId}' not found.");
+
+        host.Agent.AgentTokenHash = snapshot.AgentTokenHash;
+        host.Agent.AgentTokenPreviousHash = snapshot.AgentTokenPreviousHash;
+        host.Agent.AgentTokenPrefix = snapshot.AgentTokenPrefix;
+        host.Agent.AgentTokenIssuedAt = snapshot.AgentTokenIssuedAt;
+
+        // NEVER downgrade a revoked host: if the snapshot had a revocation stamp,
+        // preserve it (do not clear AgentTokenRevokedAt).
+        if (snapshot.AgentTokenRevokedAt is not null)
+        {
+            host.Agent.AgentTokenRevokedAt = snapshot.AgentTokenRevokedAt;
+        }
+
+        await db.SaveChangesAsync(ct);
+        _logger.LogInformation("Restored agent token state for host {HostId} (rollback on failed enrollment)", hostId);
+    }
+
     public async Task<bool> RevokeHostTokenAsync(Guid hostId, string actor, CancellationToken ct = default)
     {
         using var scope = _scopeFactory.CreateScope();
