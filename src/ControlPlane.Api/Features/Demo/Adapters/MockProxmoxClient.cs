@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using ControlPlane.Api.Features.Adapters.Proxmox;
 
 namespace ControlPlane.Api.Features.Demo.Adapters;
@@ -7,6 +8,28 @@ public class MockProxmoxClient : IProxmoxClient
     private readonly List<ProxmoxSnapshotItem> _snapshots = new()
     {
         new ProxmoxSnapshotItem("clean-baseline", DateTimeOffset.UtcNow.AddDays(-2).ToUnixTimeSeconds(), "Pre-upgrade snapshot baseline", 1, null)
+    };
+
+    /// <summary>
+    /// In-memory guest power state keyed by resource id (e.g. "qemu/100") so demo power actions
+    /// produce realistic running/stopped transitions in the Hosts inventory.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, string> _guestStatus = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["qemu/100"] = "running",
+        ["qemu/101"] = "running",
+        ["qemu/102"] = "running",
+        ["qemu/109"] = "stopped",
+        ["lxc/201"] = "running"
+    };
+
+    private static readonly (string Id, string Node, string Type, int Vmid, string Name, string Tags, long MaxMem, long Mem, long MaxDisk, long Disk, long Uptime, double Cpu, int MaxCpu)[] DemoGuests =
+    {
+        ("qemu/100", "proxmox", "qemu", 100, "k8s-cp-01", "kubernetes;control-plane", 8589934592, 4294967296, 64424509440, 21474836480, 864000, 0.18, 4),
+        ("qemu/101", "proxmox", "qemu", 101, "k8s-worker-01", "kubernetes;worker", 17179869184, 8589934592, 85899345920, 32212254720, 864000, 0.34, 8),
+        ("qemu/102", "proxmox", "qemu", 102, "gitlab-runner-vm", "ci;runner", 8589934592, 3221225472, 42949672960, 15032385536, 432000, 0.09, 4),
+        ("qemu/109", "proxmox", "qemu", 109, "lab-worker-offline", "lab;offline", 4294967296, 0, 21474836480, 0, 0, 0.0, 2),
+        ("lxc/201", "proxmox", "lxc", 201, "pihole-dns", "dns;adblock", 1073741824, 536870912, 10737418240, 3221225472, 1800000, 0.04, 2)
     };
 
     public Task<string> CreateVmSnapshotAsync(string node, int vmid, string snapName, string? description = null, bool isLxc = false, CancellationToken ct = default)
@@ -29,7 +52,44 @@ public class MockProxmoxClient : IProxmoxClient
     public Task<string> StartVmAsync(string node, int vmid, bool isLxc = false, CancellationToken ct = default)
     {
         var vmType = isLxc ? "vzstart" : "qmstart";
+        SetGuestStatus(isLxc, vmid, "running");
         return Task.FromResult($"UPID:{node}:00001237:00ABCDEF:66000000:{vmType}:{vmid}:root@pam:");
+    }
+
+    public Task<string> ShutdownVmAsync(string node, int vmid, bool isLxc = false, CancellationToken ct = default)
+    {
+        var vmType = isLxc ? "vzshutdown" : "qmshutdown";
+        SetGuestStatus(isLxc, vmid, "stopped");
+        return Task.FromResult($"UPID:{node}:00001238:00ABCDEF:66000000:{vmType}:{vmid}:root@pam:");
+    }
+
+    public Task<string> StopVmAsync(string node, int vmid, bool isLxc = false, CancellationToken ct = default)
+    {
+        var vmType = isLxc ? "vzstop" : "qmstop";
+        SetGuestStatus(isLxc, vmid, "stopped");
+        return Task.FromResult($"UPID:{node}:00001239:00ABCDEF:66000000:{vmType}:{vmid}:root@pam:");
+    }
+
+    public Task<string> RebootVmAsync(string node, int vmid, bool isLxc = false, CancellationToken ct = default)
+    {
+        var vmType = isLxc ? "vzreboot" : "qmreboot";
+        SetGuestStatus(isLxc, vmid, "running");
+        return Task.FromResult($"UPID:{node}:0000123A:00ABCDEF:66000000:{vmType}:{vmid}:root@pam:");
+    }
+
+    public Task<string> ResetVmAsync(string node, int vmid, CancellationToken ct = default)
+    {
+        SetGuestStatus(isLxc: false, vmid, "running");
+        return Task.FromResult($"UPID:{node}:0000123B:00ABCDEF:66000000:qmreset:{vmid}:root@pam:");
+    }
+
+    private void SetGuestStatus(bool isLxc, int vmid, string status)
+    {
+        var key = $"{(isLxc ? "lxc" : "qemu")}/{vmid}";
+        if (_guestStatus.ContainsKey(key))
+        {
+            _guestStatus[key] = status;
+        }
     }
 
     public Task<ProxmoxTaskStatus> GetTaskStatusAsync(string node, string upid, CancellationToken ct = default)
@@ -46,12 +106,31 @@ public class MockProxmoxClient : IProxmoxClient
     {
         var resources = new List<ProxmoxClusterResourceDto>
         {
-            new("node/proxmox", "proxmox", "node", null, "proxmox", "online", 68719476736, 34359738368, 2000000000000, 850000000000, 1209600, null, 0.125, 32),
-            new("qemu/100", "proxmox", "qemu", 100, "k8s-cp-01", "running", 8589934592, 4294967296, 64424509440, 21474836480, 864000, "kubernetes;control-plane", 0.18, 4),
-            new("qemu/101", "proxmox", "qemu", 101, "k8s-worker-01", "running", 17179869184, 8589934592, 85899345920, 32212254720, 864000, "kubernetes;worker", 0.34, 8),
-            new("qemu/102", "proxmox", "qemu", 102, "gitlab-runner-vm", "running", 8589934592, 3221225472, 42949672960, 15032385536, 432000, "ci;runner", 0.09, 4),
-            new("lxc/201", "proxmox", "lxc", 201, "pihole-dns", "running", 1073741824, 536870912, 10737418240, 3221225472, 1800000, "dns;adblock", 0.04, 2)
+            new("node/proxmox", "proxmox", "node", null, "proxmox", "online", 68719476736, 34359738368, 2000000000000, 850000000000, 1209600, null, 0.125, 32)
         };
+
+        foreach (var guest in DemoGuests)
+        {
+            var status = _guestStatus.TryGetValue(guest.Id, out var s) ? s : "unknown";
+            var isRunning = string.Equals(status, "running", StringComparison.OrdinalIgnoreCase);
+
+            resources.Add(new ProxmoxClusterResourceDto(
+                Id: guest.Id,
+                Node: guest.Node,
+                Type: guest.Type,
+                Vmid: guest.Vmid,
+                Name: guest.Name,
+                Status: status,
+                MaxMem: guest.MaxMem,
+                Mem: isRunning ? guest.Mem : 0,
+                MaxDisk: guest.MaxDisk,
+                Disk: isRunning ? guest.Disk : 0,
+                Uptime: isRunning ? guest.Uptime : 0,
+                Tags: guest.Tags,
+                Cpu: isRunning ? guest.Cpu : 0.0,
+                MaxCpu: guest.MaxCpu));
+        }
+
         return Task.FromResult(resources);
     }
 

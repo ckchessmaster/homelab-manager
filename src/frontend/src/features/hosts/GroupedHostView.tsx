@@ -17,14 +17,18 @@ import {
   AlertTriangle,
   GitFork,
   ShieldAlert,
+  Power,
+  PowerOff,
+  Square,
+  RefreshCw,
 } from 'lucide-react'
 import type { Host } from '../../api/hosts'
-import { isBaremetalHost, isProxmoxHost, isKubernetesHost } from '../../api/hosts'
+import { isBaremetalHost, isProxmoxHost, isKubernetesHost, isProxmoxGuest, isProxmoxLxc, type ProxmoxPowerAction } from '../../api/hosts'
 import type { PlatformFilter } from './HostFilterPills'
 import type { JobSummary } from '../../api/jobs'
 import { isJobAwaitingApproval } from '../orchestration/usePendingApprovals'
 import { Badge } from '../../components/ui/badge'
-import { AgentStatusBadge, RebootBadge, UpdatesBadge, HardwareHealthBadge, WindowsLicenseBadge } from './HostStatusBadge'
+import { AgentStatusBadge, RebootBadge, UpdatesBadge, HardwareHealthBadge, WindowsLicenseBadge, ProxmoxPowerStateBadge } from './HostStatusBadge'
 import { HostVitalsBadge } from './HostVitalsBadge'
 import {
   DropdownMenu,
@@ -48,6 +52,8 @@ interface GroupedHostViewProps {
   isOperator: boolean
   activeJobsByHost?: Map<string, JobSummary>
   onViewDag?: (job: JobSummary) => void
+  /** Opens the shared Proxmox guest power confirmation flow (HostTable-owned). */
+  onProxmoxPower?: (host: Host, action: ProxmoxPowerAction) => void
 }
 
 export function GroupedHostView({
@@ -64,6 +70,7 @@ export function GroupedHostView({
   isOperator,
   activeJobsByHost,
   onViewDag,
+  onProxmoxPower,
 }: GroupedHostViewProps) {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => {
     try {
@@ -166,6 +173,10 @@ export function GroupedHostView({
       Boolean(host.proxmox && host.proxmox.vmid > 0)
     const isK8s = Boolean(host.kubernetes?.clusterId || host.k8sClusterId || host.k8sNodeName || host.targetType.includes('k8s'))
     const activeJob = activeJobsByHost?.get(host.id)
+    const proxmoxPowerStatus = isProxmoxGuest(host) ? host.proxmox?.status ?? null : null
+    const hasProxmoxPowerBadge =
+      Boolean(proxmoxPowerStatus) &&
+      !['running', 'on'].includes(proxmoxPowerStatus!.toLowerCase())
 
     return (
       <div
@@ -272,6 +283,7 @@ export function GroupedHostView({
         <div className="flex items-center gap-3 shrink-0 ml-3">
           <div className="flex items-center gap-2">
             <HostVitalsBadge vitals={host.vitals} />
+            <ProxmoxPowerStateBadge status={proxmoxPowerStatus} hideRunning />
             <HardwareHealthBadge
               status={host.hardwareHealth || host.vitals?.hardwareHealth}
               alerts={host.hardwareAlerts || host.vitals?.hardwareAlerts}
@@ -284,6 +296,18 @@ export function GroupedHostView({
 
           {/* Quick Action Buttons */}
           <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+            {/* Proxmox guest quick power-on (stopped/paused guests, Operator+) */}
+            {hasProxmoxPowerBadge && isOperator && onProxmoxPower && (
+              <button
+                type="button"
+                onClick={() => onProxmoxPower(host, 'start')}
+                title={`Start ${host.hostname} (Proxmox guest VM ${host.proxmox?.vmid})`}
+                className="p-1.5 rounded-lg border border-emerald-700/60 bg-emerald-950/40 text-emerald-400 hover:text-emerald-300 hover:bg-emerald-900/60 transition-colors"
+              >
+                <Power className="h-3.5 w-3.5" />
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => onOpenTerminal(host)}
@@ -375,6 +399,54 @@ export function GroupedHostView({
                     <Camera className="h-3.5 w-3.5 mr-2 text-purple-400" />
                     Manage Snapshots
                   </DropdownMenuItem>
+                )}
+
+                {isProxmoxGuest(host) && onProxmoxPower && (
+                  <>
+                    <DropdownMenuSeparator className="bg-zinc-800" />
+                    <DropdownMenuItem
+                      disabled={!isOperator}
+                      onClick={() => onProxmoxPower(host, 'start')}
+                      className="text-emerald-400 hover:text-emerald-300"
+                    >
+                      <Power className="h-3.5 w-3.5 mr-2" />
+                      <span>Start Guest</span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      disabled={!isOperator}
+                      onClick={() => onProxmoxPower(host, 'shutdown')}
+                      className="text-amber-400 hover:text-amber-300"
+                    >
+                      <PowerOff className="h-3.5 w-3.5 mr-2" />
+                      <span>Graceful Shutdown</span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      disabled={!isOperator}
+                      onClick={() => onProxmoxPower(host, 'reboot')}
+                      className="text-sky-400 hover:text-sky-300"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5 mr-2" />
+                      <span>Graceful Reboot</span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      disabled={!isOperator}
+                      onClick={() => onProxmoxPower(host, 'stop')}
+                      className="text-rose-400 hover:text-rose-300"
+                    >
+                      <Square className="h-3.5 w-3.5 mr-2" />
+                      <span>Force Stop</span>
+                    </DropdownMenuItem>
+                    {!isProxmoxLxc(host) && (
+                      <DropdownMenuItem
+                        disabled={!isOperator}
+                        onClick={() => onProxmoxPower(host, 'reset')}
+                        className="text-rose-400 hover:text-rose-300"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5 mr-2" />
+                        <span>Hard Reset (QEMU)</span>
+                      </DropdownMenuItem>
+                    )}
+                  </>
                 )}
 
                 {isAdmin && (

@@ -30,6 +30,18 @@ public class HostCorrelationAndRebootImpactTests
         public Task<string> CreateVmSnapshotAsync(string node, int vmid, string snapName, string? description = null, bool isLxc = false, CancellationToken ct = default) => Task.FromResult("UPID:001");
         public Task<string> RollbackVmSnapshotAsync(string node, int vmid, string snapName, bool isLxc = false, CancellationToken ct = default) => Task.FromResult("UPID:002");
         public Task<string> DeleteVmSnapshotAsync(string node, int vmid, string snapName, bool isLxc = false, CancellationToken ct = default) => Task.FromResult("UPID:003");
+        public Task<string> ShutdownVmAsync(string node, int vmid, bool isLxc = false, CancellationToken ct = default) =>
+            Task.FromResult($"UPID:{node}:00000000:00000000:00000000:qmshutdown:{vmid}:root@pam:");
+        
+        public Task<string> StopVmAsync(string node, int vmid, bool isLxc = false, CancellationToken ct = default) =>
+            Task.FromResult($"UPID:{node}:00000000:00000000:00000000:qmstop:{vmid}:root@pam:");
+        
+        public Task<string> RebootVmAsync(string node, int vmid, bool isLxc = false, CancellationToken ct = default) =>
+            Task.FromResult($"UPID:{node}:00000000:00000000:00000000:qmreboot:{vmid}:root@pam:");
+        
+        public Task<string> ResetVmAsync(string node, int vmid, CancellationToken ct = default) =>
+            Task.FromResult($"UPID:{node}:00000000:00000000:00000000:qmreset:{vmid}:root@pam:");
+        
         public Task<ProxmoxTaskStatus> GetTaskStatusAsync(string node, string upid, CancellationToken ct = default) => Task.FromResult(new ProxmoxTaskStatus("stopped", "OK"));
         public Task<ProxmoxTaskStatus> PollTaskCompletionAsync(string node, string upid, TimeSpan? timeout = null, CancellationToken ct = default) => Task.FromResult(new ProxmoxTaskStatus("stopped", "OK"));
         public Task<string?> TryGetGuestIpAddressAsync(string node, int vmid, bool isLxc = false, CancellationToken ct = default) => Task.FromResult<string?>("192.168.1.100");

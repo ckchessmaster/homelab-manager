@@ -108,6 +108,13 @@ The workspace is pre-configured via `.agents/mcp_config.json`:
 | `get_hardware_sensors` | BMC / Hardware | Queries Dell iDRAC / DMTF Redfish power state, temperature sensors, and fan telemetry via direct BMC IP or in-band host agent IPMI (`hostId`). |
 | `execute_hardware_power_action` | BMC / Hardware | Dispatches hardware power actions (`On`, `GracefulShutdown`, `ForceRestart`, `PowerCycle`, `ForceOff`) via out-of-band BMC or in-band baremetal host agent (`hostId`). |
 
+### Proxmox VE Guest Power Management
+Requires `Operator`. All power actions are audited with `InitiatedBy = "AI Agent via MCP"`. Physical Proxmox hypervisor nodes are out of scope — use the BMC hardware power tools above for their hardware power.
+
+| Tool Name | Category | Description |
+| :--- | :--- | :--- |
+| `execute_proxmox_power_action` | Proxmox (Operator) | Dispatches a power lifecycle action to a managed Proxmox VE guest (QEMU VM or LXC container): `start` an offline guest, `shutdown` (graceful ACPI), `reboot` (graceful), `stop` (force power off), or `reset` (hard reset — QEMU VMs only; rejected for LXC). Returns the accepted Proxmox task `upid` (with `node`, `vmid`, `vmType`) for polling via `GET /api/v1/hosts/{id}/proxmox/tasks/{upid}`; upstream state conflicts (`already running`, `is locked`) and failures surface as `notfound`/`badrequest`/`conflict`/`upstreamerror` error codes. |
+
 ### Security Audit & Vulnerability Management
 | Tool Name | Category | Description |
 | :--- | :--- | :--- |

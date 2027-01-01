@@ -46,6 +46,42 @@ public interface IProxmoxClient
         CancellationToken ct = default) => Task.FromResult($"UPID:{node}:00000000:00000000:00000000:qmstart:{vmid}:root@pam:");
 
     /// <summary>
+    /// Requests a graceful ACPI shutdown of a VM (QEMU) or LXC container. Returns the Proxmox task UPID.
+    /// </summary>
+    Task<string> ShutdownVmAsync(
+        string node,
+        int vmid,
+        bool isLxc = false,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Force-stops (powers off) a VM (QEMU) or LXC container. Returns the Proxmox task UPID.
+    /// </summary>
+    Task<string> StopVmAsync(
+        string node,
+        int vmid,
+        bool isLxc = false,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Requests a graceful reboot of a VM (QEMU) or LXC container. Returns the Proxmox task UPID.
+    /// </summary>
+    Task<string> RebootVmAsync(
+        string node,
+        int vmid,
+        bool isLxc = false,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Hard-resets a QEMU VM. Not supported for LXC containers by Proxmox VE.
+    /// Returns the Proxmox task UPID.
+    /// </summary>
+    Task<string> ResetVmAsync(
+        string node,
+        int vmid,
+        CancellationToken ct = default);
+
+    /// <summary>
     /// Queries the current status of an asynchronous Proxmox task by its UPID.
     /// </summary>
     Task<ProxmoxTaskStatus> GetTaskStatusAsync(

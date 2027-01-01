@@ -4,6 +4,14 @@ import type { HostAuthHealthDto } from './agents'
 export interface ProxmoxTarget {
   node: string
   vmid: number
+  instanceId?: string | null
+  /**
+   * Live guest power status from the Proxmox VE cluster snapshot
+   * ('running' | 'stopped' | 'paused' | ...). Populated for managed
+   * Proxmox guests even when `vitals` is null (stopped guests have no
+   * telemetry), so the UI can offer power actions on offline guests.
+   */
+  status?: string | null
 }
 
 export interface IdracTarget {
@@ -264,6 +272,78 @@ export async function testProxmoxInstanceConnection(id: string): Promise<Proxmox
   return apiClient<ProxmoxProbeResult>(`/api/v1/adapters/proxmox/instances/${encodeURIComponent(id)}/test-connection`, {
     method: 'POST',
   })
+}
+
+// ---------------------------------------------------------------------------
+// Proxmox VE guest power management (QEMU VMs & LXC containers)
+// ---------------------------------------------------------------------------
+
+export type ProxmoxPowerAction = 'start' | 'shutdown' | 'reboot' | 'stop' | 'reset'
+
+export interface ProxmoxPowerActionResponse {
+  hostId: string
+  hostname: string
+  node: string
+  vmid: number
+  vmType: string
+  action: string
+  upid: string
+  initiatedBy: string
+  message: string
+}
+
+export interface ProxmoxTaskStatusDto {
+  upid: string
+  node: string
+  status: string
+  exitStatus?: string | null
+  isStopped: boolean
+  isSuccess: boolean
+  hasWarnings: boolean
+  type?: string | null
+  user?: string | null
+  startTime?: number | null
+}
+
+/** True for managed Proxmox VE guests (QEMU VMs & LXC), never physical hypervisor nodes. */
+export function isProxmoxGuest(h: Host): boolean {
+  return Boolean(
+    h.proxmox &&
+      h.proxmox.vmid > 0 &&
+      h.targetType !== 'proxmox_node' &&
+      h.targetType !== 'hypervisor'
+  )
+}
+
+/** True when the managed Proxmox guest is an LXC container (hard reset is QEMU-only). */
+export function isProxmoxLxc(h: Host): boolean {
+  return h.targetType?.toLowerCase() === 'proxmox_lxc'
+}
+
+/** True when the guest's live Proxmox status indicates it is powered off. */
+export function isProxmoxGuestStopped(h: Host): boolean {
+  return isProxmoxGuest(h) && h.proxmox?.status?.toLowerCase() === 'stopped'
+}
+
+export async function executeProxmoxPowerAction(
+  hostId: string,
+  action: ProxmoxPowerAction
+): Promise<ProxmoxPowerActionResponse> {
+  return apiClient<ProxmoxPowerActionResponse>(`/api/v1/hosts/${hostId}/proxmox/power`, {
+    method: 'POST',
+    body: JSON.stringify({ action }),
+  })
+}
+
+export async function fetchProxmoxTaskStatus(
+  hostId: string,
+  upid: string,
+  signal?: AbortSignal
+): Promise<ProxmoxTaskStatusDto> {
+  return apiClient<ProxmoxTaskStatusDto>(
+    `/api/v1/hosts/${hostId}/proxmox/tasks/${encodeURIComponent(upid)}`,
+    { signal }
+  )
 }
 
 export type AdoptionStepStatus = 'Pending' | 'Running' | 'Completed' | 'Failed'

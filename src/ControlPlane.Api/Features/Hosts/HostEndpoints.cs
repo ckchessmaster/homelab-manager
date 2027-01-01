@@ -199,6 +199,62 @@ public static class HostEndpoints
         .WithSummary("Synchronize and persist Proxmox hypervisor and Kubernetes cluster correlations to the database")
         .RequireAuthorization(AuthConstants.RequireOperator);
 
+        group.MapPost("/{id:guid}/proxmox/power", async (
+            Guid id,
+            [FromBody] Features.Adapters.Proxmox.ProxmoxPowerActionRequest? request,
+            Features.Adapters.Proxmox.ProxmoxPowerService powerService,
+            ClaimsPrincipal user,
+            CancellationToken cancellationToken) =>
+        {
+            if (request == null || string.IsNullOrWhiteSpace(request.Action))
+            {
+                return Results.BadRequest(new { message = "A power 'action' is required (start, shutdown, reboot, stop, reset)." });
+            }
+
+            var initiatedBy = user.Identity?.Name ?? "Operator";
+            var result = await powerService.ExecuteAsync(id, request.Action, initiatedBy, cancellationToken);
+            if (!result.Success)
+            {
+                return result.Kind switch
+                {
+                    Features.Adapters.Proxmox.ProxmoxPowerErrorKind.NotFound => Results.NotFound(new { message = result.Error }),
+                    Features.Adapters.Proxmox.ProxmoxPowerErrorKind.Conflict => Results.Conflict(new { message = result.Error }),
+                    Features.Adapters.Proxmox.ProxmoxPowerErrorKind.UpstreamError => Results.Json(new { message = result.Error }, statusCode: StatusCodes.Status502BadGateway),
+                    _ => Results.BadRequest(new { message = result.Error })
+                };
+            }
+
+            var response = result.Response!;
+            return Results.Accepted(
+                $"/api/v1/hosts/{id}/proxmox/tasks/{Uri.EscapeDataString(response.Upid)}",
+                response);
+        })
+        .WithName("ExecuteProxmoxPowerAction")
+        .WithSummary("Dispatch a power action (start, shutdown, reboot, stop, reset) to a Proxmox VM/LXC guest")
+        .RequireAuthorization(AuthConstants.RequireOperator);
+
+        group.MapGet("/{id:guid}/proxmox/tasks/{upid}", async (
+            Guid id,
+            string upid,
+            Features.Adapters.Proxmox.ProxmoxPowerService powerService,
+            CancellationToken cancellationToken) =>
+        {
+            var result = await powerService.GetTaskStatusAsync(id, upid, cancellationToken);
+            if (!result.Success)
+            {
+                return result.Kind switch
+                {
+                    Features.Adapters.Proxmox.ProxmoxPowerErrorKind.NotFound => Results.NotFound(new { message = result.Error }),
+                    Features.Adapters.Proxmox.ProxmoxPowerErrorKind.UpstreamError => Results.Json(new { message = result.Error }, statusCode: StatusCodes.Status502BadGateway),
+                    _ => Results.BadRequest(new { message = result.Error })
+                };
+            }
+
+            return Results.Ok(result.Status);
+        })
+        .WithName("GetProxmoxTaskStatus")
+        .WithSummary("Query the status of an asynchronous Proxmox power task by its UPID");
+
         group.MapPost("/{id:guid}/reboot", async (
             Guid id,
             [FromBody] RebootHostRequest? request,

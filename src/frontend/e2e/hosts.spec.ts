@@ -1,5 +1,9 @@
 import { test, expect } from '@playwright/test'
-import { setupMockApi } from './fixtures/mockApi'
+import {
+  setupMockApi,
+  INITIAL_MOCK_HOSTS,
+  MOCK_STOPPED_PROXMOX_VM,
+} from './fixtures/mockApi'
 
 test.describe('Host Inventory & Management', () => {
   test.beforeEach(async ({ page }) => {
@@ -99,6 +103,62 @@ test.describe('Host Inventory & Management', () => {
     // Close modal
     await page.getByRole('button', { name: /Done/i }).click()
     await expect(page.getByText('Mass Adopt Hosts & Install Agent')).not.toBeVisible()
+  })
+
+  test('starts a stopped Proxmox guest VM with confirmation and task tracking', async ({ page }) => {
+    // Re-register the mock API with the stopped guest appended (routes registered
+    // later take precedence) and reload so the inventory includes it.
+    await setupMockApi(page, { hosts: [...INITIAL_MOCK_HOSTS, MOCK_STOPPED_PROXMOX_VM] })
+    await page.reload()
+
+    // 1. Stopped guest is spotted in the list with a semantic "Stopped" badge
+    //    even though it has no vitals/telemetry.
+    const stoppedRow = page.locator('tr', { hasText: 'lab-worker-offline' })
+    await expect(stoppedRow).toBeVisible()
+    await expect(stoppedRow.getByText('Stopped')).toBeVisible()
+
+    // 2. Inline quick power-on action is available (Admin role via auth bypass).
+    await page.getByTestId(`start-proxmox-${MOCK_STOPPED_PROXMOX_VM.id}`).click()
+
+    // 3. Confirmation modal shows target guest, VMID, type badge and warning copy.
+    await expect(page.getByText('Confirm Proxmox Power Action')).toBeVisible()
+    await expect(page.getByText('QEMU VM')).toBeVisible()
+    await expect(page.getByText('Power On Guest')).toBeVisible()
+
+    // 4. Confirm -> 202 Accepted -> modal closes -> task banner polls the UPID.
+    await page.getByTestId('confirm-proxmox-power-submit').click()
+    await expect(page.getByText('Confirm Proxmox Power Action')).not.toBeVisible()
+
+    const banner = page.getByTestId('proxmox-task-banner')
+    await expect(banner).toBeVisible()
+    await expect(banner).toContainText('lab-worker-offline started successfully', { timeout: 15_000 })
+
+    // 5. Inventory invalidated & refetched -> guest flips to running, Stopped badge clears.
+    await expect(stoppedRow.getByText('Stopped')).toBeHidden({ timeout: 15_000 })
+  })
+
+  test('refreshes the details drawer power badge in place after a Proxmox power task', async ({ page }) => {
+    // Regression: the drawer used to freeze a stale pre-action host snapshot,
+    // keeping the power badge stuck on "Stopped" until the drawer was closed
+    // and reopened. The drawer must now re-derive from the live hosts query.
+    await setupMockApi(page, { hosts: [...INITIAL_MOCK_HOSTS, MOCK_STOPPED_PROXMOX_VM] })
+    await page.reload()
+
+    // Open the details drawer for the stopped guest.
+    await page.getByText('lab-worker-offline').click()
+    const drawer = page.getByRole('dialog')
+    await expect(drawer).toBeVisible()
+    await expect(drawer.getByText('Proxmox Guest Power Controls:')).toBeVisible()
+    await expect(drawer.getByText('Stopped')).toBeVisible()
+
+    // Run the power action from inside the drawer.
+    await drawer.getByTestId('proxmox-power-start').click()
+    await page.getByTestId('confirm-proxmox-power-submit').click()
+
+    // Task completes -> hosts query invalidated -> the OPEN drawer's badge
+    // refreshes to Running without closing or reopening.
+    await expect(drawer.getByText('Running')).toBeVisible({ timeout: 15_000 })
+    await expect(drawer.getByText('Stopped')).not.toBeVisible()
   })
 
   test('inspects host hardware inventory and triggers telemetry scan', async ({ page }) => {

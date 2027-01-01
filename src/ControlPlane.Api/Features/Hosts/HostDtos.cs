@@ -81,7 +81,7 @@ public record HostedVmSummaryDto(
     HostVitalsDto? Vitals = null
 );
 
-public record ProxmoxTargetDto(string Node, int Vmid, string? InstanceId = null);
+public record ProxmoxTargetDto(string Node, int Vmid, string? InstanceId = null, string? Status = null);
 
 public record KubernetesTargetDto(string? ClusterId, string? NodeName);
 

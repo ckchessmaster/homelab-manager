@@ -24,9 +24,13 @@ import {
   UpdatesBadge,
   HardwareHealthBadge,
   WindowsLicenseBadge,
+  ProxmoxPowerStateBadge,
 } from './HostStatusBadge'
 import { HostVitalsBadge } from './HostVitalsBadge'
 import { HostDetailsModal } from './HostDetailsModal'
+import { ConfirmProxmoxPowerModal } from './ConfirmProxmoxPowerModal'
+import { ProxmoxTaskBanner } from './ProxmoxTaskBanner'
+import { useProxmoxTaskTracker } from './useProxmoxTaskTracker'
 import { EditHostModal } from './EditHostModal'
 import { RearmLicenseModal } from './RearmLicenseModal'
 const HostTerminalDrawer = lazy(() =>
@@ -76,6 +80,9 @@ import {
   GitFork,
   CheckCircle2,
   X,
+  Power,
+  PowerOff,
+  Square,
 } from 'lucide-react'
 import {
   DropdownMenu,
@@ -89,7 +96,7 @@ import { RebootHostModal } from './RebootHostModal'
 import { LaunchWorkflowModal } from '../orchestration/LaunchWorkflowModal'
 import { SnapshotManagementModal } from '../snapshots/SnapshotManagementModal'
 import type { Host, HostFilterParams } from '../../api/hosts'
-import { isBaremetalHost, isProxmoxHost, isKubernetesHost } from '../../api/hosts'
+import { isBaremetalHost, isProxmoxHost, isKubernetesHost, isProxmoxGuest, isProxmoxLxc, type ProxmoxPowerAction } from '../../api/hosts'
 
 interface HostTableProps {
   onOpenAddModal: () => void
@@ -102,7 +109,12 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
   const [onlyUpdates, setOnlyUpdates] = useState(false)
   const [onlyHealthy, setOnlyHealthy] = useState(false)
 
-  const [inspectHost, setInspectHost] = useState<Host | null>(null)
+  // Store only the inspected host's id and derive the live Host object from the
+  // hosts query result (see `inspectHost` below). Keeping a static Host snapshot
+  // here froze the details drawer on pre-action data: after a Proxmox power task
+  // invalidates ['hosts'], host.proxmox.status would stay stale until the drawer
+  // was closed and reopened.
+  const [inspectHostId, setInspectHostId] = useState<string | null>(null)
   const [hostToEdit, setHostToEdit] = useState<Host | null>(null)
   const [hostToDelete, setHostToDelete] = useState<Host | null>(null)
   const [terminalHost, setTerminalHost] = useState<Host | null>(null)
@@ -134,6 +146,17 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
   const [isSnapshotModalOpen, setIsSnapshotModalOpen] = useState(false)
   const [canvasJob, setCanvasJob] = useState<JobSummary | null>(null)
   const [isCanvasModalOpen, setIsCanvasModalOpen] = useState(false)
+
+  // Proxmox guest power actions: one shared confirmation modal + a page-level
+  // task banner (bounded UPID polling) covering the flat, grouped, and mobile views.
+  const [proxmoxPowerRequest, setProxmoxPowerRequest] = useState<{
+    host: Host
+    action: ProxmoxPowerAction
+  } | null>(null)
+  const proxmoxTracker = useProxmoxTaskTracker()
+  const handleProxmoxPower = (host: Host, action: ProxmoxPowerAction) => {
+    setProxmoxPowerRequest({ host, action })
+  }
 
   // View mode and platform filters
   const [platformFilter, setPlatformFilter] = useState<PlatformFilter>('all')
@@ -195,6 +218,15 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
   }, [debouncedSearchTerm, selectedOs, onlyReboot, onlyUpdates])
 
   const { data: hosts, isLoading, isError, error, refetch, isFetching } = useHosts(filters)
+
+  // Live snapshot of the inspected host, re-derived on every hosts-query update
+  // (10s refetches, power-task invalidations) so the details drawer never renders
+  // a stale pre-action power state.
+  const inspectHost = useMemo(
+    () => (inspectHostId ? hosts?.find((h) => h.id === inspectHostId) ?? null : null),
+    [inspectHostId, hosts]
+  )
+
   const deleteMutation = useDeleteHost()
   const syncMutation = useSyncHostCorrelations()
   const [syncNotice, setSyncNotice] = useState<string | null>(null)
@@ -529,6 +561,14 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
         </div>
       )}
 
+      {/* Proxmox Power Task Banner (polling / completion / error) */}
+      {proxmoxTracker.taskState && (
+        <ProxmoxTaskBanner
+          state={proxmoxTracker.taskState}
+          onDismiss={proxmoxTracker.clearTask}
+        />
+      )}
+
       {/* Outdated Agents Banner */}
       {Boolean(agentVersionInfo?.serverVersion) && agentVersionInfo?.binariesAvailable !== false && (agentVersionInfo?.onlineOutdatedCount ?? 0) > 0 && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 bg-gradient-to-r from-amber-950/50 via-zinc-900/70 to-zinc-900/50 border border-amber-800/50 rounded-xl backdrop-blur-md shadow-lg shadow-amber-950/10 animate-in fade-in">
@@ -596,7 +636,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
         <GroupedHostView
           hosts={displayHosts}
           platformFilter={platformFilter}
-          onInspect={(h) => setInspectHost(h)}
+          onInspect={(h) => setInspectHostId(h.id)}
           onOpenTerminal={(h) => setTerminalHost(h)}
           onTriggerUpdate={(h) => handleTriggerUpdate(h)}
           onReboot={(h) => setRebootModalHost(h)}
@@ -613,6 +653,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
             setCanvasJob(job)
             setIsCanvasModalOpen(true)
           }}
+          onProxmoxPower={handleProxmoxPower}
         />
       ) : (
         <div className="space-y-3">
@@ -622,7 +663,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
               hosts={paginatedHosts}
               selectedHostIds={selectedHostIds}
               onToggleSelect={toggleSelectHost}
-              onInspect={(h) => setInspectHost(h)}
+              onInspect={(h) => setInspectHostId(h.id)}
               onEdit={(h) => setHostToEdit(h)}
               onDelete={(h) => handleDeleteClick(h)}
               onReboot={(h) => setRebootModalHost(h)}
@@ -642,6 +683,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
               isAdmin={isAdmin}
               isOperator={isOperator}
               securityByHost={securityByAsset}
+              onProxmoxPower={handleProxmoxPower}
             />
           ) : (
             /* Desktop DataTable (>=md) */
@@ -669,11 +711,17 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
           <TableBody>
             {paginatedHosts.map((host) => {
               const activeJob = activeJobsByHost.get(host.id)
+              // Proxmox guests with a known non-running power state get a compact
+              // badge (stopped/paused) and a quick power-on action in the row.
+              const proxmoxPowerStatus = isProxmoxGuest(host) ? host.proxmox?.status ?? null : null
+              const hasProxmoxPowerBadge =
+                Boolean(proxmoxPowerStatus) &&
+                !['running', 'on'].includes(proxmoxPowerStatus!.toLowerCase())
               return (
               <TableRow
                 key={host.id}
                 className="cursor-pointer"
-                onClick={() => setInspectHost(host)}
+                onClick={() => setInspectHostId(host.id)}
               >
                 {/* Select Checkbox */}
                 <TableCell className="w-10 text-center" onClick={(e) => e.stopPropagation()}>
@@ -774,6 +822,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
                 <TableCell>
                   <div className="flex flex-wrap items-center gap-2">
                     <HostVitalsBadge vitals={host.vitals} />
+                    <ProxmoxPowerStateBadge status={proxmoxPowerStatus} hideRunning />
 
                     {activeJob ? (
                       <span
@@ -822,7 +871,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
                           license={host.windowsLicense}
                           onClick={() => setRearmModalHost(host)}
                         />
-                        {!host.agent.pendingReboot && host.agent.upgradablePackagesCount === 0 && !host.vitals && !host.hardwareHealth && !host.windowsLicense && (
+                        {!host.agent.pendingReboot && host.agent.upgradablePackagesCount === 0 && !host.vitals && !host.hardwareHealth && !host.windowsLicense && !hasProxmoxPowerBadge && (
                           <span className="text-xs text-zinc-500">Clean</span>
                         )}
                       </>
@@ -833,6 +882,22 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
                 {/* Consolidated Actions */}
                 <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
                   <div className="flex items-center justify-end gap-1">
+                    {/* Proxmox Guest Quick Power-On (stopped/paused guests) */}
+                    {hasProxmoxPowerBadge && (
+                      <RoleGate requiredRole="Operator" mode="disable">
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 text-emerald-400 hover:text-emerald-300 hover:bg-emerald-950/50"
+                          onClick={() => handleProxmoxPower(host, 'start')}
+                          title={`Start ${host.hostname} (Proxmox guest VM ${host.proxmox?.vmid})`}
+                          data-testid={`start-proxmox-${host.id}`}
+                        >
+                          <Power className="h-4 w-4" />
+                        </Button>
+                      </RoleGate>
+                    )}
+
                     {/* Contextual Quick Action */}
                     {!host.agent.installed ? (
                       <RoleGate requiredRole="Admin" mode="disable">
@@ -984,10 +1049,59 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
                           <span>Terminal Console</span>
                         </DropdownMenuItem>
 
+                        {isProxmoxGuest(host) && (
+                          <>
+                            <DropdownMenuSeparator />
+                            <DropdownMenuLabel>Proxmox Power</DropdownMenuLabel>
+                            <DropdownMenuItem
+                              disabled={!isOperator}
+                              onClick={() => handleProxmoxPower(host, 'start')}
+                              className="text-emerald-400 hover:text-emerald-300"
+                            >
+                              <Power className="h-3.5 w-3.5" />
+                              <span>Start Guest</span>
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              disabled={!isOperator}
+                              onClick={() => handleProxmoxPower(host, 'shutdown')}
+                              className="text-amber-400 hover:text-amber-300"
+                            >
+                              <PowerOff className="h-3.5 w-3.5" />
+                              <span>Graceful Shutdown</span>
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              disabled={!isOperator}
+                              onClick={() => handleProxmoxPower(host, 'reboot')}
+                              className="text-sky-400 hover:text-sky-300"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              <span>Graceful Reboot</span>
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              disabled={!isOperator}
+                              onClick={() => handleProxmoxPower(host, 'stop')}
+                              className="text-rose-400 hover:text-rose-300"
+                            >
+                              <Square className="h-3.5 w-3.5" />
+                              <span>Force Stop</span>
+                            </DropdownMenuItem>
+                            {!isProxmoxLxc(host) && (
+                              <DropdownMenuItem
+                                disabled={!isOperator}
+                                onClick={() => handleProxmoxPower(host, 'reset')}
+                                className="text-rose-400 hover:text-rose-300"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" />
+                                <span>Hard Reset (QEMU)</span>
+                              </DropdownMenuItem>
+                            )}
+                          </>
+                        )}
+
                         <DropdownMenuSeparator />
 
                         <DropdownMenuLabel>Configuration</DropdownMenuLabel>
-                        <DropdownMenuItem onClick={() => setInspectHost(host)}>
+                        <DropdownMenuItem onClick={() => setInspectHostId(host.id)}>
                           <Eye className="h-3.5 w-3.5" />
                           <span>View Details</span>
                         </DropdownMenuItem>
@@ -1102,7 +1216,7 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
       <HostDetailsModal
         host={inspectHost}
         open={Boolean(inspectHost)}
-        onClose={() => setInspectHost(null)}
+        onClose={() => setInspectHostId(null)}
         onEdit={(h) => setHostToEdit(h)}
         onAdopt={(h) => {
           setAdoptHost(h)
@@ -1111,6 +1225,24 @@ export function HostTable({ onOpenAddModal }: HostTableProps) {
         onTriggerUpdate={(h) => handleTriggerUpdate(h)}
         onReboot={(h) => setRebootModalHost(h)}
       />
+
+      {/* Proxmox Guest Power Confirmation Modal (shared across flat/grouped/mobile views) */}
+      {proxmoxPowerRequest && (
+        <ConfirmProxmoxPowerModal
+          open
+          onClose={() => setProxmoxPowerRequest(null)}
+          hostId={proxmoxPowerRequest.host.id}
+          hostname={proxmoxPowerRequest.host.hostname}
+          node={proxmoxPowerRequest.host.proxmox?.node}
+          vmid={proxmoxPowerRequest.host.proxmox?.vmid ?? 0}
+          isLxc={isProxmoxLxc(proxmoxPowerRequest.host)}
+          action={proxmoxPowerRequest.action}
+          onConfirmed={(response) => {
+            setProxmoxPowerRequest(null)
+            proxmoxTracker.trackTask(response)
+          }}
+        />
+      )}
 
       {/* Reboot Host Modal */}
       <RebootHostModal
