@@ -86,6 +86,16 @@ data:
             '' close;
         }
 
+        # Preserve the EXTERNAL scheme from an upstream TLS-terminating ingress.
+        # Overwriting X-Forwarded-Proto with $scheme (this pod always listens on
+        # plain http) downgrades wss:// to ws:// for BuildHubUrl, the agent
+        # rotation commands, and AgentHubMiddleware; inherit the ingress value
+        # when present and only fall back to $scheme for direct access.
+        map $http_x_forwarded_proto $cp_forwarded_proto {
+            default $http_x_forwarded_proto;
+            ''      $scheme;
+        }
+
         upstream api_upstream {
             server {{ include "controlplane.fullname" . }}-api:{{ .Values.api.service.port }};
         }
@@ -122,7 +132,7 @@ data:
                 proxy_set_header Host $host;
                 proxy_set_header X-Real-IP $remote_addr;
                 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-                proxy_set_header X-Forwarded-Proto $scheme;
+                proxy_set_header X-Forwarded-Proto $cp_forwarded_proto;
             }
 
             # SignalR Hubs (streaming terminal logs, job progress)
@@ -132,6 +142,7 @@ data:
                 proxy_set_header Upgrade $http_upgrade;
                 proxy_set_header Connection $connection_upgrade;
                 proxy_set_header Host $host;
+                proxy_set_header X-Forwarded-Proto $cp_forwarded_proto;
                 proxy_cache_bypass $http_upgrade;
                 proxy_read_timeout 86400s;
                 proxy_send_timeout 86400s;
@@ -144,6 +155,7 @@ data:
                 proxy_set_header Upgrade $http_upgrade;
                 proxy_set_header Connection $connection_upgrade;
                 proxy_set_header Host $host;
+                proxy_set_header X-Forwarded-Proto $cp_forwarded_proto;
                 proxy_cache_bypass $http_upgrade;
                 proxy_read_timeout 86400s;
                 proxy_send_timeout 86400s;
@@ -156,6 +168,7 @@ data:
                 proxy_set_header Upgrade $http_upgrade;
                 proxy_set_header Connection $connection_upgrade;
                 proxy_set_header Host $host;
+                proxy_set_header X-Forwarded-Proto $cp_forwarded_proto;
                 proxy_cache_bypass $http_upgrade;
                 proxy_buffering off;
                 proxy_read_timeout 86400s;

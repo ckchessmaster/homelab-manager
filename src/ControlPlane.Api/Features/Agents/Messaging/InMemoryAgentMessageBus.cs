@@ -15,6 +15,8 @@ public class InMemoryAgentMessageBus : IAgentMessageBus
     public event Func<AgentRpcResponsePayload, Task>? OnRpcResponseReceived;
     public event Func<JobLogPayload, Task>? OnJobLogReceived;
     public event Func<JobStatusPayload, Task>? OnJobStatusReceived;
+    public event Func<AgentEnrollTokenRelayPayload, Task>? OnEnrollTokenRelayReceived;
+    public event Func<AgentEnrollTokenAckRelayPayload, Task>? OnEnrollTokenAckRelayReceived;
 #pragma warning restore CS0067
 
     public InMemoryAgentMessageBus(ILogger<InMemoryAgentMessageBus> logger)
@@ -67,6 +69,24 @@ public class InMemoryAgentMessageBus : IAgentMessageBus
     public Task PublishJobStatusAsync(Guid jobId, string status, string? activeStep, CancellationToken ct = default)
     {
         return Task.CompletedTask;
+    }
+
+    // Single-instance mode: AgentConnectionManager.CanDeliverEnrollToken
+    // rejects this bus for peer-relayed sessions, so the encrypted relay path
+    // is never exercised in production here. The local dispatch below exists
+    // only for symmetry with PublishCommandAsync and test harnesses; the
+    // receiving handler still gates on IsLocallyConnected, so a dispatched
+    // relay can never double-send to a host this instance already owns.
+    public async Task PublishEnrollTokenRelayAsync(AgentEnrollTokenRelayPayload payload, CancellationToken ct = default)
+    {
+        _logger.LogDebug("Local ENROLL_TOKEN relay event for host {HostId}", payload.TargetHostId);
+        await InvokeAllAsync(OnEnrollTokenRelayReceived, payload);
+    }
+
+    public async Task PublishEnrollTokenAckRelayAsync(AgentEnrollTokenAckRelayPayload payload, CancellationToken ct = default)
+    {
+        _logger.LogDebug("Local ENROLL_TOKEN_ACK relay event for host {HostId}", payload.HostId);
+        await InvokeAllAsync(OnEnrollTokenAckRelayReceived, payload);
     }
 
     private static async Task InvokeAllAsync<T>(Func<T, Task>? handler, T payload)

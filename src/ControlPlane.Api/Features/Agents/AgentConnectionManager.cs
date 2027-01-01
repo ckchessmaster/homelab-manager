@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using ControlPlane.Api.Features.Agents.Messaging;
 using ControlPlane.Api.Features.Agents.Models;
+using ControlPlane.Api.Features.Security;
 
 namespace ControlPlane.Api.Features.Agents;
 
@@ -46,6 +47,7 @@ public class AgentConnectionManager
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<bool>> _rebootCommencingWaiters = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<AgentEnrollTokenAckMessage>> _enrollTokenAckWaiters = new();
     private readonly IAgentMessageBus? _messageBus;
+    private readonly ISecretEncryptionService? _secretEncryption;
     private readonly ILogger<AgentConnectionManager> _logger;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -53,15 +55,19 @@ public class AgentConnectionManager
 
     public AgentConnectionManager(
         ILogger<AgentConnectionManager> logger,
-        IAgentMessageBus? messageBus = null)
+        IAgentMessageBus? messageBus = null,
+        ISecretEncryptionService? secretEncryption = null)
     {
         _logger = logger;
         _messageBus = messageBus;
+        _secretEncryption = secretEncryption;
 
         if (_messageBus != null)
         {
             _messageBus.OnPresenceReceived += HandleRemotePresenceAsync;
             _messageBus.OnCommandReceived += HandleRemoteCommandAsync;
+            _messageBus.OnEnrollTokenRelayReceived += HandleRemoteEnrollTokenRelayAsync;
+            _messageBus.OnEnrollTokenAckRelayReceived += HandleRemoteEnrollTokenAckRelayAsync;
         }
     }
 
@@ -212,6 +218,39 @@ public class AgentConnectionManager
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// True when an ENROLL_TOKEN frame for this host can actually be DELIVERED
+    /// from this replica — either over the local socket, or via the encrypted
+    /// inter-pod relay to the replica holding the session. Endpoints gate the
+    /// "Migrate via Agent" action on this BEFORE minting a token: a false here
+    /// means neither delivery path exists (single-instance InMemory bus with a
+    /// peer-held session, or no AES-256-GCM encryption service configured), so
+    /// the request must fail fast instead of issuing an undeliverable credential.
+    /// The relay path additionally requires a non-InMemory message bus: only
+    /// PostgresAgentMessageBus (LISTEN/NOTIFY) spans replicas.
+    /// </summary>
+    public bool CanDeliverEnrollToken(Guid hostId)
+    {
+        if (IsLocallyConnected(hostId))
+        {
+            return true;
+        }
+
+        // Simulated (demo-mode) sessions have no real agent anywhere to stage
+        // a token: never advertise relay delivery for them (IsOnline counts
+        // simulated sessions as online, which would otherwise hang the relay
+        // until its deadline instead of failing fast).
+        if (_sessions.TryGetValue(hostId, out var local) && local.IsSimulated)
+        {
+            return false;
+        }
+
+        return IsOnline(hostId)
+            && _messageBus is not null
+            && _messageBus is not InMemoryAgentMessageBus
+            && _secretEncryption is not null;
     }
 
     public IReadOnlyCollection<Guid> GetOnlineHostIds()
@@ -801,6 +840,16 @@ public class AgentConnectionManager
     /// <summary>
     /// Sends an ENROLL_TOKEN envelope to the agent and waits for the ACK.
     /// The raw token is NEVER logged.
+    ///
+    /// Delivery paths (multi-replica safe):
+    ///  1. LOCAL — this replica holds the agent's open WebSocket: the frame is
+    ///     pushed directly under the session SendLock.
+    ///  2. RELAY — a peer replica holds the session: the token is encrypted
+    ///     (AES-256-GCM, shared CONTROLPLANE_MASTER_KEY) and published on the
+    ///     inter-pod bus; the holding replica decrypts it in memory and pushes
+    ///     the frame locally, then relays the ACK outcome back. Plaintext
+    ///     tokens NEVER travel on the bus — if encryption is unavailable the
+    ///     relay FAILS CLOSED (returns null) before anything is published.
     /// </summary>
     public async Task<AgentEnrollTokenAckMessage?> SendEnrollTokenAsync(
         Guid hostId,
@@ -808,15 +857,43 @@ public class AgentConnectionManager
         TimeSpan timeout,
         CancellationToken ct = default)
     {
-        if (!_sessions.TryGetValue(hostId, out var session))
+        // Local path: this replica owns a pushable socket for the host.
+        if (_sessions.TryGetValue(hostId, out var localSession) &&
+            !localSession.IsSimulated &&
+            localSession.Socket != null &&
+            localSession.Socket.State == WebSocketState.Open)
         {
-            _logger.LogWarning("Cannot send ENROLL_TOKEN: no session for host {HostId}", hostId);
-            return null;
+            return await SendEnrollTokenLocallyAsync(hostId, envelope, timeout, ct);
         }
 
-        if (session.Socket == null || session.Socket.State != WebSocketState.Open)
+        // Cross-replica relay path: the session lives on a peer replica and an
+        // encrypted bus + encryption service are available (CanDeliverEnrollToken
+        // also covers the IsOnline check).
+        if (CanDeliverEnrollToken(hostId))
         {
-            _logger.LogWarning("Cannot send ENROLL_TOKEN: socket not open for host {HostId}", hostId);
+            return await RelayEnrollTokenAcrossPodsAsync(hostId, envelope, timeout, ct);
+        }
+
+        _logger.LogWarning("Cannot send ENROLL_TOKEN: no deliverable session for host {HostId}", hostId);
+        return null;
+    }
+
+    /// <summary>
+    /// Pushes the ENROLL_TOKEN frame over THIS replica's local socket and waits
+    /// for the agent's ACK under a single bounded deadline.
+    /// </summary>
+    private async Task<AgentEnrollTokenAckMessage?> SendEnrollTokenLocallyAsync(
+        Guid hostId,
+        AgentEnrollTokenEnvelope envelope,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        if (!_sessions.TryGetValue(hostId, out var session) ||
+            session.IsSimulated ||
+            session.Socket == null ||
+            session.Socket.State != WebSocketState.Open)
+        {
+            _logger.LogWarning("Cannot send ENROLL_TOKEN locally: no open socket for host {HostId}", hostId);
             return null;
         }
 
@@ -889,6 +966,224 @@ public class AgentConnectionManager
         finally
         {
             _enrollTokenAckWaiters.TryRemove(envelope.RequestId, out _);
+        }
+    }
+
+    /// <summary>
+    /// Cross-replica ENROLL_TOKEN delivery: encrypts the token with the shared
+    /// AES-256-GCM master key, publishes the ciphertext on the inter-pod bus
+    /// for the replica holding the agent's WebSocket, and waits for the ACK to
+    /// be relayed back. FAILS CLOSED — no plaintext token is ever published,
+    /// and a missing/failed encryption step aborts before any bus write.
+    /// The raw token and the encrypted envelope are NEVER logged.
+    /// </summary>
+    private async Task<AgentEnrollTokenAckMessage?> RelayEnrollTokenAcrossPodsAsync(
+        Guid hostId,
+        AgentEnrollTokenEnvelope envelope,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        if (_messageBus is null || _secretEncryption is null)
+        {
+            // CanDeliverEnrollToken already gates on both; defensive only.
+            _logger.LogWarning("Cannot relay ENROLL_TOKEN for host {HostId}: inter-pod bus or encryption service unavailable", hostId);
+            return null;
+        }
+
+        // Encrypt BEFORE anything is published. Verify the output really is in
+        // the encrypted envelope format — a misconfigured key provider that
+        // silently returns plaintext must never leak a token onto pg_notify.
+        string encryptedToken;
+        try
+        {
+            encryptedToken = _secretEncryption.Encrypt(envelope.Token);
+        }
+        catch (Exception ex)
+        {
+            // Log the failure WITHOUT the token or payload.
+            _logger.LogError(ex, "Failed to encrypt ENROLL_TOKEN for cross-pod relay to host {HostId} (requestId={RequestId})", hostId, envelope.RequestId);
+            return null;
+        }
+
+        if (!_secretEncryption.IsEncrypted(encryptedToken))
+        {
+            _logger.LogError(
+                "ENROLL_TOKEN relay aborted for host {HostId} (requestId={RequestId}): encryption service produced non-encrypted output",
+                hostId, envelope.RequestId);
+            return null;
+        }
+
+        // Register the ACK waiter BEFORE publishing so a fast peer ACK cannot
+        // be missed between publish and registration.
+        var tcs = new TaskCompletionSource<AgentEnrollTokenAckMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _enrollTokenAckWaiters[envelope.RequestId] = tcs;
+
+        try
+        {
+            // ONE bounded deadline covers publish + relayed-ACK wait (same
+            // rationale as the local path).
+            using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadlineCts.CancelAfter(timeout);
+
+            var payload = new AgentEnrollTokenRelayPayload(
+                RequestId: envelope.RequestId,
+                TargetHostId: hostId,
+                EncryptedToken: encryptedToken,
+                HubUrl: envelope.HubUrl,
+                NodeId: envelope.NodeId,
+                TimeoutMs: (int)Math.Clamp(timeout.TotalMilliseconds, 1000, 15000),
+                OriginPodId: _messageBus.PodId);
+
+            await _messageBus.PublishEnrollTokenRelayAsync(payload, deadlineCts.Token);
+
+            _logger.LogInformation(
+                "Published encrypted ENROLL_TOKEN relay for host {HostId} (requestId={RequestId}) to the holding replica",
+                hostId, envelope.RequestId);
+
+            // Wait for the relayed ACK within the same deadline
+            var completedTask = await Task.WhenAny(tcs.Task, Task.Delay(Timeout.Infinite, deadlineCts.Token));
+
+            if (completedTask == tcs.Task)
+            {
+                var ack = await tcs.Task;
+                _logger.LogInformation(
+                    "Received ENROLL_TOKEN_ACK via relay for host {HostId} (requestId={RequestId}, status={Status})",
+                    hostId, envelope.RequestId, ack.Status);
+                return ack;
+            }
+
+            _logger.LogWarning("ENROLL_TOKEN_ACK relay timeout for host {HostId} (requestId={RequestId})", hostId, envelope.RequestId);
+            return null;
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogWarning("ENROLL_TOKEN relay send or wait canceled for host {HostId} (requestId={RequestId})", hostId, envelope.RequestId);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error relaying ENROLL_TOKEN for host {HostId} (requestId={RequestId})", hostId, envelope.RequestId);
+            return null;
+        }
+        finally
+        {
+            _enrollTokenAckWaiters.TryRemove(envelope.RequestId, out _);
+        }
+    }
+
+    /// <summary>
+    /// HOLDING-replica side of the relay: decrypts the token in memory, pushes
+    /// ENROLL_TOKEN over the locally held socket, and relays the agent's ACK
+    /// outcome (status + secret-free error only) back to the origin pod.
+    /// </summary>
+    private async Task HandleRemoteEnrollTokenRelayAsync(AgentEnrollTokenRelayPayload payload)
+    {
+        // Another replica owns the session (or it moved while in flight): only
+        // the replica holding the open socket may push the frame.
+        if (!IsLocallyConnected(payload.TargetHostId))
+        {
+            return;
+        }
+
+        if (_messageBus is null)
+        {
+            return;
+        }
+
+        // FAIL CLOSED on the receiving side as well: a plaintext (or missing)
+        // token payload must never be staged — e.g. replicas running with
+        // mismatched encryption configuration reject rather than half-enroll.
+        if (_secretEncryption is null || !_secretEncryption.IsEncrypted(payload.EncryptedToken))
+        {
+            _logger.LogWarning(
+                "Ignoring ENROLL_TOKEN relay for host {HostId} (requestId={RequestId}): encrypted token payload required on holding replica",
+                payload.TargetHostId, payload.RequestId);
+            await PublishEnrollTokenAckRelayAsync(payload.RequestId, payload.TargetHostId, "failed", "Encrypted token payload required on holding replica.");
+            return;
+        }
+
+        string token;
+        try
+        {
+            token = _secretEncryption.Decrypt(payload.EncryptedToken);
+        }
+        catch (Exception ex)
+        {
+            // Typically a CONTROLPLANE_MASTER_KEY mismatch across replicas.
+            // Log the exception only — NEVER the ciphertext or plaintext.
+            _logger.LogError(ex, "Could not decrypt relayed ENROLL_TOKEN for host {HostId} (requestId={RequestId})", payload.TargetHostId, payload.RequestId);
+            await PublishEnrollTokenAckRelayAsync(payload.RequestId, payload.TargetHostId, "failed", "Could not decrypt relayed token on holding replica.");
+            return;
+        }
+
+        var timeout = TimeSpan.FromMilliseconds(Math.Clamp(payload.TimeoutMs, 1000, 15000));
+        var localEnvelope = new AgentEnrollTokenEnvelope
+        {
+            RequestId = payload.RequestId,
+            Token = token,
+            HubUrl = payload.HubUrl,
+            NodeId = payload.NodeId
+        };
+
+        AgentEnrollTokenAckMessage? ack = null;
+        try
+        {
+            ack = await SendEnrollTokenLocallyAsync(payload.TargetHostId, localEnvelope, timeout, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Local ENROLL_TOKEN send failed on holding replica for host {HostId} (requestId={RequestId})", payload.TargetHostId, payload.RequestId);
+        }
+
+        if (ack is null)
+        {
+            // Send failure/timeout on the holding replica: relay a failed ACK
+            // so the origin pod fails fast and rolls back immediately instead
+            // of waiting out its own deadline.
+            await PublishEnrollTokenAckRelayAsync(
+                payload.RequestId, payload.TargetHostId, "failed",
+                "Agent staging send failed or timed out on holding replica.");
+            return;
+        }
+
+        await PublishEnrollTokenAckRelayAsync(payload.RequestId, payload.TargetHostId, ack.Status, ack.Error);
+    }
+
+    /// <summary>
+    /// ORIGIN-replica side of the relay: completes the pending ENROLL_TOKEN_ACK
+    /// waiter with the outcome relayed back by the holding replica.
+    /// </summary>
+    private Task HandleRemoteEnrollTokenAckRelayAsync(AgentEnrollTokenAckRelayPayload payload)
+    {
+        CompleteEnrollTokenAck(new AgentEnrollTokenAckMessage
+        {
+            RequestId = payload.RequestId,
+            Status = payload.Status,
+            Error = payload.Error
+        });
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Publishes an ENROLL_TOKEN_ACK relay (status + secret-free error only).
+    /// Publish failures are logged secret-free and swallowed: the origin pod's
+    /// bounded deadline remains the ultimate backstop.
+    /// </summary>
+    private async Task PublishEnrollTokenAckRelayAsync(string requestId, Guid hostId, string status, string? error)
+    {
+        if (_messageBus is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _messageBus.PublishEnrollTokenAckRelayAsync(
+                new AgentEnrollTokenAckRelayPayload(requestId, hostId, status, error, _messageBus.PodId));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to publish ENROLL_TOKEN_ACK relay for host {HostId} (requestId={RequestId})", hostId, requestId);
         }
     }
 

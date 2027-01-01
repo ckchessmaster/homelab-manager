@@ -14,7 +14,13 @@ import (
 
 const serviceUnitPath = "/etc/systemd/system/controlplane-agent.service"
 
-func stageTokenAndScheduleRestart(ctx context.Context, token, hubURL, nodeID string) error {
+// fallbackHubURL is accepted for signature symmetry with the Windows
+// implementation but unused here: the installed systemd unit is always the
+// authoritative source of the current flags (readable or the staging fails),
+// so there is no "rebuild from scratch" path needing a fallback hub URL.
+// An empty hubURL leaves the unit's existing --hub-url untouched.
+func stageTokenAndScheduleRestart(ctx context.Context, token, hubURL, nodeID, fallbackHubURL string) error {
+	_ = fallbackHubURL
 	if err := validateToken(token); err != nil {
 		return err
 	}

@@ -19,7 +19,7 @@ import {
 import { formatDateTime, formatRelativeTime } from './sbomFormat'
 import type { HostSbomStatusDto } from '../../api/security'
 import { enrollHostTokenViaAgent, fetchHostAuthHealth } from '../../api/hosts'
-import type { RotateHostAuthTokenResponse } from '../../api/hosts'
+import type { HostAuthHealthDetailDto, RotateHostAuthTokenResponse } from '../../api/hosts'
 import { Check, Copy, KeyRound, RefreshCcw, ShieldAlert, TriangleAlert, X } from 'lucide-react'
 
 export interface HostAuthTarget {
@@ -113,6 +113,34 @@ function uploadStatusColor(status: number | null): string {
 }
 
 /**
+ * True when the agent's LIVE session identity has advanced past the
+ * pre-enrollment snapshot — proving an actual reconnect instead of a stale
+ * snapshot that already read HostToken. The Go agent mints a fresh sessionId
+ * per WebSocket session and ConnectedAt strictly increases on reconnect, so
+ * either signal advancing is sufficient. Only compares when BOTH values are
+ * known (a null snapshot can never prove a change).
+ */
+function sessionIdentityAdvanced(
+  health: HostAuthHealthDetailDto,
+  preSessionId: string | null,
+  preConnectedAt: string | null
+): boolean {
+  const currentSessionId = health.agentSessionId ?? null
+  if (currentSessionId !== null && preSessionId !== null && currentSessionId !== preSessionId) {
+    return true
+  }
+  const currentConnectedAt = health.agentConnectedAt ?? null
+  if (currentConnectedAt !== null && preConnectedAt !== null) {
+    const currentMs = Date.parse(currentConnectedAt)
+    const preMs = Date.parse(preConnectedAt)
+    if (!Number.isNaN(currentMs) && !Number.isNaN(preMs) && currentMs > preMs) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
  * Admin-only agent auth token lifecycle dialog: displays the WS/HTTP auth
  * modes, token prefix/issuance, and last upload diagnostics from
  * GET /api/v1/hosts/{hostId}/auth-health, then offers:
@@ -155,6 +183,10 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
   // Post-enrollment verification polling handle. Always cleared on close,
   // unmount, and host switch so background refetches never leak intervals.
   const enrollPollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  // Aborts the in-flight auth-health poll request on close/unmount/host
+  // switch, and prevents overlapping poll ticks on slow networks.
+  const enrollAbortRef = useRef<AbortController | null>(null)
+  const enrollPollInFlightRef = useRef(false)
 
   // Uncopied-secret close guard
   const [hasCopiedRotationSecret, setHasCopiedRotationSecret] = useState(false)
@@ -228,22 +260,30 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
     }
   }, [phase, confirmingReAdopt])
 
-  /** Stops the enroll-verification polling interval, if any. */
+  /** Stops the enroll-verification polling interval, aborts any in-flight
+   *  poll request, and resets the overlap guard. */
   const stopEnrollPolling = () => {
     if (enrollPollRef.current !== null) {
       clearInterval(enrollPollRef.current)
       enrollPollRef.current = null
     }
+    enrollAbortRef.current?.abort()
+    enrollAbortRef.current = null
+    enrollPollInFlightRef.current = false
   }
 
   // Clear enrollment polling on unmount AND when the dialog is re-keyed to a
   // different host (review #6: leaked intervals kept polling the old host).
+  // Refs only — safe to inline without re-creating on every render.
   useEffect(() => {
     return () => {
       if (enrollPollRef.current !== null) {
         clearInterval(enrollPollRef.current)
         enrollPollRef.current = null
       }
+      enrollAbortRef.current?.abort()
+      enrollAbortRef.current = null
+      enrollPollInFlightRef.current = false
     }
   }, [host.hostId])
 
@@ -352,6 +392,15 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
     // re-keyed to another host while the POST is in flight (review note).
     const requestHostId = host.hostId
 
+    // Snapshot the pre-enrollment connection identity BEFORE dispatching:
+    // re-migrating a host that is ALREADY on HostToken must not report success
+    // from the unchanged wsAuthMode alone — verification additionally requires
+    // the agent's live session identity (sessionId / connectedAt) to advance,
+    // proving it actually restarted and reconnected with the staged token.
+    const preEnrollWsAuthMode = health?.wsAuthMode ?? null
+    const preEnrollConnectedAt = health?.agentConnectedAt ?? null
+    const preEnrollSessionId = health?.agentSessionId ?? null
+
     try {
       // enrollHostTokenViaAgent goes through apiClient, so the request carries
       // the Authorization Bearer / X-ControlPlane-Key headers (review #6: a
@@ -370,7 +419,8 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
       // Verify out-of-band: poll auth-health (also via apiClient) with a
       // bounded deadline until the agent reconnects with the HostToken
       // credential. The interval handle lives in a ref and is cleared on
-      // close/unmount/host-switch (review #6: no leaked intervals).
+      // close/unmount/host-switch (review #6: no leaked intervals); each tick
+      // carries an AbortSignal and skips overlapping requests on slow networks.
       const maxAttempts = 22 // 2s interval => ~44s bounded deadline
       let attempts = 0
       stopEnrollPolling()
@@ -386,18 +436,36 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
           return
         }
 
+        // Overlap guard: never stack a second health request while the
+        // previous tick's is still in flight.
+        if (enrollPollInFlightRef.current) return
+
+        const controller = new AbortController()
+        enrollAbortRef.current = controller
+        enrollPollInFlightRef.current = true
         try {
-          const healthDetail = await fetchHostAuthHealth(requestHostId)
-          if (healthDetail.wsAuthMode === 'HostToken') {
+          const healthDetail = await fetchHostAuthHealth(requestHostId, controller.signal)
+          if (!mountedRef.current || currentHostIdRef.current !== requestHostId) return
+
+          const modeConverged = healthDetail.wsAuthMode === 'HostToken'
+          const sessionAdvanced =
+            preEnrollWsAuthMode !== 'HostToken' ||
+            sessionIdentityAdvanced(healthDetail, preEnrollSessionId, preEnrollConnectedAt)
+
+          if (modeConverged && sessionAdvanced) {
             stopEnrollPolling()
             if (!mountedRef.current || currentHostIdRef.current !== requestHostId) return
             setPhase('enrolled')
             // Refresh the health query so the banner/token rows update.
             void healthQuery.refetch()
           }
-        } catch {
-          // Transient polling errors are ignored; the next tick retries
-          // until the bounded deadline expires.
+        } catch (err) {
+          // Aborts from stopEnrollPolling/unmount/host-switch end the loop
+          // cleanly; other transient polling errors are ignored and the next
+          // tick retries until the bounded deadline expires.
+          if (err instanceof DOMException && err.name === 'AbortError') return
+        } finally {
+          enrollPollInFlightRef.current = false
         }
       }, 2000)
     } catch (err) {
@@ -946,10 +1014,12 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
             // supported (review #6): the multi-replica conflict and ACK-timeout
             // errors explicitly direct operators to manual rotation, so hiding
             // this button behind "Migrate via Agent" trapped them without a
-            // documented fallback.
+            // documented fallback. It is DEMOTED to outline whenever
+            // "Migrate via Agent" is offered so exactly one primary action is
+            // visible in the idle footer.
             phase === 'idle' && (
               <Button
-                variant="primary"
+                variant={health?.supportsRemoteEnroll ? 'outline' : 'primary'}
                 size="sm"
                 className="min-h-[44px] gap-1.5 w-full sm:w-auto"
                 onClick={() => {

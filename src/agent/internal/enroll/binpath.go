@@ -176,6 +176,22 @@ func BuildScConfigArgs(serviceName, binPath string) []string {
 	return []string{"config", serviceName, "binPath=", binPath}
 }
 
+// ResolveHubURLForFallback selects the hub URL used to rebuild a Windows
+// service command line when `sc.exe qc` output cannot be parsed (localized
+// Windows): the ENROLL_TOKEN envelope-provided URL wins; otherwise the
+// agent's configured --hub-url (cfg.HubURL) keeps the rebuilt service pointing
+// at the hub it is already using. The backend intentionally omits the envelope
+// hub URL on remote enrollment so agents never overwrite a working wss:// URL
+// with the admin browser's (potentially scheme-downgraded) request URL.
+// Kept platform-neutral (untagged) so the selection is unit-testable on every
+// platform even though only the Windows fallback path consumes it.
+func ResolveHubURLForFallback(hubURL, fallbackHubURL string) string {
+	if hubURL != "" {
+		return hubURL
+	}
+	return fallbackHubURL
+}
+
 // BuildFallbackBinPath reconstructs a service command line from the running
 // executable for use when `sc.exe qc` output cannot be parsed (review #2).
 // The exe path is quoted when it contains whitespace, so paths like

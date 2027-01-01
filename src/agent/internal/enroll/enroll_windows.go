@@ -15,7 +15,7 @@ import (
 
 const serviceName = "ControlPlaneAgent"
 
-func stageTokenAndScheduleRestart(ctx context.Context, token, hubURL, nodeID string) error {
+func stageTokenAndScheduleRestart(ctx context.Context, token, hubURL, nodeID, fallbackHubURL string) error {
 	if err := validateToken(token); err != nil {
 		return err
 	}
@@ -35,8 +35,11 @@ func stageTokenAndScheduleRestart(ctx context.Context, token, hubURL, nodeID str
 		}
 		// Build via buildServiceCommandLine so an exe path containing spaces
 		// (C:\Program Files\...) stays quoted through the tokenizer instead of
-		// being split into fragments (review #2).
-		existing = BuildFallbackBinPath(exePath, hubURL, nodeID)
+		// being split into fragments (review #2). When the ENROLL_TOKEN
+		// envelope carries no hub URL (the backend omits it so the agent keeps
+		// its existing working --hub-url), the agent's configured hub URL is
+		// used so the rebuilt command line never loses the hub target.
+		existing = BuildFallbackBinPath(exePath, ResolveHubURLForFallback(hubURL, fallbackHubURL), nodeID)
 	}
 
 	// Merge the new token in place, preserving all other flags.
