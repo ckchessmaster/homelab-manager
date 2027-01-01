@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace ControlPlane.Api.Features.Agents.Models;
 
 public class AgentCommandEnvelope
@@ -11,6 +13,13 @@ public class AgentCommandEnvelope
     public string? RequestId { get; set; }
     public long? LogOffset { get; set; }
     public int? MaxBytes { get; set; }
+
+    /// <summary>
+    /// Optional shell override: "auto" | "powershell" | "cmd" | "sh" | "bash" | "direct".
+    /// When omitted or empty, preserves existing "direct" execution behavior.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Shell { get; set; }
 }
 
 public class AgentDetachedCommandResponse
