@@ -20,9 +20,12 @@ func NewProcessRunner() *ProcessRunner {
 	return &ProcessRunner{}
 }
 
-// redactTokens removes any cpat_ tokens or --token arguments from log output
+// redactTokens removes any cpat_ tokens or --token arguments from log output.
+// The flag pattern covers BOTH the space ('--token x') and equals
+// ('--token=x') forms so legacy (non-cpat_) token values echoed in command
+// lines are redacted too.
 var tokenPattern = regexp.MustCompile(`cpat_[A-Za-z0-9_-]{10,}`)
-var tokenFlagPattern = regexp.MustCompile(`--token\s+[^\s]+`)
+var tokenFlagPattern = regexp.MustCompile(`--token(?:\s+|=)\S*`)
 
 func redactSensitiveData(text string) string {
 	text = tokenPattern.ReplaceAllString(text, "[REDACTED_TOKEN]")

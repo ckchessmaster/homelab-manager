@@ -50,6 +50,7 @@ public static class StepLogQueryEndpoints
         .WithSummary("Retrieve sequence-ordered console logs for a job");
 
         routes.MapPost("/api/v1/debug/execute-command", async (
+            HttpContext http,
             [FromBody] ExecuteDebugCommandRequest request,
             ControlPlaneDbContext db,
             AgentConnectionManager connectionManager,
@@ -93,7 +94,9 @@ public static class StepLogQueryEndpoints
                 Id = jobId,
                 TargetHostId = host.Id,
                 PipelineId = "adhoc-command",
-                InitiatedBy = "Operator",
+                // Record the REAL authenticated actor (OIDC claim / scheme
+                // marker) for auditability instead of a hardcoded label.
+                InitiatedBy = ResolveActor(http),
                 Status = "Running",
                 ActiveStep = activeStep,
                 StartedAt = DateTimeOffset.UtcNow
@@ -145,9 +148,21 @@ public static class StepLogQueryEndpoints
     internal static string? NormalizeShell(string? shell) =>
         string.IsNullOrWhiteSpace(shell) ? null : shell.Trim().ToLowerInvariant();
 
-    // Redact cpat_ tokens and --token arguments from log output
+    // Redact cpat_ tokens and --token arguments from log output. The flag
+    // pattern covers BOTH the space ('--token x') and equals ('--token=x')
+    // forms so legacy (non-cpat_) token values are redacted too.
     private static readonly Regex TokenPattern = new(@"cpat_[A-Za-z0-9_-]{10,}", RegexOptions.Compiled);
-    private static readonly Regex TokenFlagPattern = new(@"--token\s+[^\s]+", RegexOptions.Compiled);
+    private static readonly Regex TokenFlagPattern = new(@"--token(?:\s+|=)\S*", RegexOptions.Compiled);
+
+    /// <summary>
+    /// Best-effort actor identity for audit trails: OIDC claim when present,
+    /// otherwise the API-key/PAT scheme marker (mirrors AgentAuthEndpoints).
+    /// </summary>
+    private static string ResolveActor(HttpContext http) =>
+        http.User.Identity?.Name
+        ?? http.User.FindFirst("preferred_username")?.Value
+        ?? http.User.FindFirst("email")?.Value
+        ?? "Admin UI";
 
     internal static string RedactSensitiveData(string text)
     {

@@ -81,8 +81,7 @@ func buildServiceCommandLine(exe string, args []string) string {
 // --token is absent it is appended.
 //
 // The returned value is the full command line; callers pass it to
-// `sc.exe config <svc> binPath= <value>` as a SINGLE argument (Go's exec
-// quoting handles the outer escaping — never pre-wrap the whole line).
+// `sc.exe config <svc> binPath= <value>` via BuildScConfigArgs (review #1).
 func MergeServiceArgs(existingCmd, token, hubURL, nodeID string) (string, error) {
 	if strings.TrimSpace(existingCmd) == "" {
 		return "", fmt.Errorf("existing service command line is empty")
@@ -157,6 +156,41 @@ func MergeServiceArgs(existingCmd, token, hubURL, nodeID string) (string, error)
 	}
 
 	return buildServiceCommandLine(exe, rest), nil
+}
+
+// BuildScConfigArgs builds the argv for `sc.exe config <svc> binPath= <value>`.
+//
+// sc.exe's option parser requires "binPath=" and the command line value to be
+// TWO SEPARATE argv entries (review #1). Concatenating them into a single
+// token ("binPath= <value>") makes Go's exec layer wrap the whole thing in one
+// quoted string, hiding the option name inside quotes so sc.exe never sees a
+// binPath= assignment and the service update silently fails. Passed as two
+// entries, Go's CreateProcess quoting wraps only the value, producing exactly
+// the canonical command line:
+//
+//	sc.exe config <svc> binPath= "\"C:\Program Files\...\agent.exe\" --token x"
+//
+// which mirrors the production-proven quoting in NodeAdoptionService's
+// PowerShell installer.
+func BuildScConfigArgs(serviceName, binPath string) []string {
+	return []string{"config", serviceName, "binPath=", binPath}
+}
+
+// BuildFallbackBinPath reconstructs a service command line from the running
+// executable for use when `sc.exe qc` output cannot be parsed (review #2).
+// The exe path is quoted when it contains whitespace, so paths like
+// C:\Program Files\ControlPlaneAgent\controlplane-agent.exe survive a later
+// tokenizeCommandLine/MergeServiceArgs round-trip instead of being split into
+// "C:\Program" + "Files\ControlPlaneAgent\controlplane-agent.exe" fragments.
+func BuildFallbackBinPath(exePath, hubURL, nodeID string) string {
+	args := make([]string, 0, 4)
+	if hubURL != "" {
+		args = append(args, "--hub-url", hubURL)
+	}
+	if nodeID != "" {
+		args = append(args, "--node-id", nodeID)
+	}
+	return buildServiceCommandLine(exePath, args)
 }
 
 // ParseBinaryPathName extracts the binPath value from `sc.exe qc <svc>`

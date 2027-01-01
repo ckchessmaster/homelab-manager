@@ -826,6 +826,12 @@ public class AgentConnectionManager
 
         try
         {
+            // ONE bounded deadline covers the whole exchange (send + ACK wait):
+            // two sequential timeouts could block the caller for up to 2x the
+            // configured timeout (review note).
+            using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadlineCts.CancelAfter(timeout);
+
             // Send the envelope (never log the payload or token!) under the
             // session's SendLock: WebSocket sockets do not support concurrent
             // SendAsync calls (review #4) and other dispatch paths (commands,
@@ -833,10 +839,7 @@ public class AgentConnectionManager
             var json = JsonSerializer.Serialize(envelope, JsonOptions);
             var bytes = Encoding.UTF8.GetBytes(json);
 
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            linkedCts.CancelAfter(timeout);
-
-            await session.SendLock.WaitAsync(linkedCts.Token);
+            await session.SendLock.WaitAsync(deadlineCts.Token);
             try
             {
                 if (session.Socket.State != WebSocketState.Open)
@@ -849,7 +852,7 @@ public class AgentConnectionManager
                     new ArraySegment<byte>(bytes),
                     WebSocketMessageType.Text,
                     endOfMessage: true,
-                    linkedCts.Token);
+                    deadlineCts.Token);
             }
             finally
             {
@@ -858,11 +861,8 @@ public class AgentConnectionManager
 
             _logger.LogInformation("Sent ENROLL_TOKEN to host {HostId} (requestId={RequestId})", hostId, envelope.RequestId);
 
-            // Wait for ACK with timeout
-            using var timeoutCts = new CancellationTokenSource(timeout);
-            using var combinedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
-
-            var completedTask = await Task.WhenAny(tcs.Task, Task.Delay(Timeout.Infinite, combinedCts.Token));
+            // Wait for ACK within the same deadline
+            var completedTask = await Task.WhenAny(tcs.Task, Task.Delay(Timeout.Infinite, deadlineCts.Token));
 
             if (completedTask == tcs.Task)
             {

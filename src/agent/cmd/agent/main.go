@@ -855,8 +855,9 @@ func runAgentSession(
 						log.Printf("[Agent] Handling ENROLL_TOKEN (requestId=%s, tokenPrefix=%s)",
 							envelope.RequestID, enroll.ExtractTokenPrefix(envelope.Token))
 
-						// Validate nodeId matches if provided
-						if envelope.NodeID != "" && envelope.NodeID != cfg.NodeID {
+						// Validate nodeId matches if provided (case-insensitive:
+						// GUIDs may arrive in any casing from different producers)
+						if envelope.NodeID != "" && !strings.EqualFold(envelope.NodeID, cfg.NodeID) {
 							log.Printf("[Agent] ENROLL_TOKEN nodeId mismatch (expected=%s, got=%s)", cfg.NodeID, envelope.NodeID)
 							_ = writeJSON(EnrollTokenAckMessage{
 								Type:      "ENROLL_TOKEN_ACK",

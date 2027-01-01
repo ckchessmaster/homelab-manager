@@ -5,6 +5,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using ControlPlane.Api.Features.Agents;
 using ControlPlane.Api.Features.Agents.Messaging;
 using ControlPlane.Api.Features.Agents.Models;
@@ -337,28 +338,45 @@ public class AgentEnrollViaAgentEndpointTests : IAsyncLifetime
     }
 
     /// <summary>Registers a fake OPEN local WebSocket session for a host (pushable from this replica).</summary>
-    private void RegisterLocalSocket(Guid hostId, IReadOnlyList<string> capabilities)
+    private EnrollTestStream RegisterLocalSocket(Guid hostId, IReadOnlyList<string> capabilities)
     {
         var stream = new EnrollTestStream();
         var socket = WebSocket.CreateFromStream(stream, isServer: true, subProtocol: null, keepAliveInterval: TimeSpan.FromMinutes(1));
         var session = _connectionManager.Register(hostId, "node-test", socket);
         session.Capabilities = capabilities;
+        return stream;
     }
 
     private sealed class EnrollTestStream : Stream
     {
-        public MemoryStream Written { get; } = new();
+        private readonly MemoryStream _written = new();
         private readonly MemoryStream _readBuffer = new();
+        private readonly object _gate = new();
+
         public override bool CanRead => true;
         public override bool CanSeek => false;
         public override bool CanWrite => true;
         public override long Length => throw new NotSupportedException();
         public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
         public override void Flush() { }
-        public override int Read(byte[] buffer, int offset, int count) => _readBuffer.Read(buffer, offset, count);
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            lock (_gate) { return _readBuffer.Read(buffer, offset, count); }
+        }
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => Written.Write(buffer, offset, count);
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            // The server writes frames while the test polls SnapshotWritten —
+            // guard the shared buffer (tests run against the live socket).
+            lock (_gate) { _written.Write(buffer, offset, count); }
+        }
+
+        /// <summary>Thread-safe snapshot of everything the server wrote (WebSocket frames).</summary>
+        public string SnapshotWritten()
+        {
+            lock (_gate) { return Encoding.UTF8.GetString(_written.ToArray()); }
+        }
     }
 
     private async Task<HttpResponseMessage> PostEnrollAsync(Guid hostId, object? body = null) =>
@@ -466,5 +484,127 @@ public class AgentEnrollViaAgentEndpointTests : IAsyncLifetime
         // Rollback restored the pre-rotation (tokenless) state.
         Assert.Null(host!.Agent.AgentTokenHash);
         Assert.Null(host.Agent.AgentTokenPreviousHash);
+    }
+
+    [Fact]
+    public async Task EnrollViaAgent_ClientDisconnectDuringAckWait_RestoresTokenState()
+    {
+        // review #3: SendEnrollTokenAsync maps a cancelled wait to null, so
+        // when the HTTP client disconnects while the endpoint waits for the
+        // (never-arriving) ENROLL_TOKEN_ACK, the request CancellationToken is
+        // already cancelled. The rollback MUST run on a token independent of
+        // the request — otherwise it throws OperationCanceledException and the
+        // freshly minted, undeliverable token stays persisted.
+        RegisterLocalSocket(_localHostId, new[] { "enroll_token" });
+
+        using var cts = new CancellationTokenSource();
+        var postTask = _client.PostAsync(
+            $"/api/v1/hosts/{_localHostId}/auth-token/enroll-via-agent",
+            new StringContent(
+                JsonSerializer.Serialize(new { acknowledgeLegacyWsRisk = true }),
+                Encoding.UTF8,
+                "application/json"),
+            cts.Token);
+
+        // Let the endpoint mint the token and enter the ACK-less send wait
+        // (the fake socket never answers), then disconnect like an operator
+        // who closed the browser tab.
+        await Task.Delay(1500);
+        cts.Cancel();
+
+        try
+        {
+            await postTask;
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected: the client went away mid-request.
+        }
+
+        // Bounded poll (no fixed sleeps): the rollback must converge to the
+        // pre-enrollment state even though the request token is cancelled.
+        var deadline = DateTime.UtcNow.AddSeconds(25);
+        HostEntity? host = null;
+        while (DateTime.UtcNow < deadline)
+        {
+            host = await GetHostAsync(_localHostId);
+            if (host!.Agent.AgentTokenHash is null)
+            {
+                break;
+            }
+            await Task.Delay(100);
+        }
+
+        Assert.Null(host!.Agent.AgentTokenHash);
+        Assert.Null(host.Agent.AgentTokenPreviousHash);
+    }
+
+    [Fact]
+    public async Task EnrollViaAgent_AckStaged_Returns202_AndNeverLeaksRawToken()
+    {
+        // Happy path (review note): the fake agent answers ENROLL_TOKEN_ACK
+        // with status "staged" — the endpoint must return 202 Accepted, the
+        // raw token must travel ONLY inside the WebSocket frame (never in the
+        // HTTP body), and the database must hold the hash + prefix hint.
+        var stream = RegisterLocalSocket(_localHostId, new[] { "enroll_token" });
+
+        var postTask = _client.PostAsync(
+            $"/api/v1/hosts/{_localHostId}/auth-token/enroll-via-agent",
+            new StringContent(
+                JsonSerializer.Serialize(new { acknowledgeLegacyWsRisk = true }),
+                Encoding.UTF8,
+                "application/json"));
+
+        // Bounded poll for the ENROLL_TOKEN frame on the fake socket, then
+        // answer like a healthy agent that staged the token.
+        string? requestId = null;
+        string? rawToken = null;
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline && requestId is null)
+        {
+            var written = stream.SnapshotWritten();
+            var idMatch = Regex.Match(written, "\"requestId\"\\s*:\\s*\"([^\"]+)\"");
+            var tokenMatch = Regex.Match(written, "\"token\"\\s*:\\s*\"([^\"]+)\"");
+            if (idMatch.Success && tokenMatch.Success)
+            {
+                requestId = idMatch.Groups[1].Value;
+                rawToken = tokenMatch.Groups[1].Value;
+            }
+            else
+            {
+                await Task.Delay(50);
+            }
+        }
+
+        Assert.NotNull(requestId);
+        Assert.NotNull(rawToken);
+        Assert.StartsWith("cpat_", rawToken!);
+
+        _connectionManager.CompleteEnrollTokenAck(new AgentEnrollTokenAckMessage
+        {
+            RequestId = requestId!,
+            Status = "staged",
+        });
+
+        var response = await postTask;
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+
+        var body = await response.Content.ReadAsStringAsync();
+        // The raw token is NEVER in the HTTP response; only the non-secret
+        // prefix hint (first 11 chars) may appear.
+        Assert.DoesNotContain(rawToken!, body);
+        using (var doc = JsonDocument.Parse(body))
+        {
+            Assert.True(doc.RootElement.GetProperty("enrolled").GetBoolean());
+            Assert.True(doc.RootElement.GetProperty("staged").GetBoolean());
+            Assert.Equal(rawToken![..11], doc.RootElement.GetProperty("tokenPrefix").GetString());
+        }
+
+        var host = await GetHostAsync(_localHostId);
+        Assert.NotNull(host!.Agent.AgentTokenHash);
+        Assert.Equal(rawToken![..11], host.Agent.AgentTokenPrefix);
+        // revokeExisting defaults to false in this flow: the previous state
+        // (tokenless) is retained, so nothing was revoked.
+        Assert.Null(host.Agent.AgentTokenRevokedAt);
     }
 }

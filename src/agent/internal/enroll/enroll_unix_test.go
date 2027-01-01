@@ -55,6 +55,53 @@ func TestUpdateExecStart_UpdatesHubAndNodeWhenProvided(t *testing.T) {
 	}
 }
 
+func TestRewriteUnitTokenLines_PreservesResetDirective(t *testing.T) {
+	// systemd's reset idiom: a blank "ExecStart=" clears previous ExecStart
+	// entries. Appending --token to it would create a garbage ExecStart with
+	// no executable and break the unit (review note).
+	unit := `[Service]
+Type=simple
+ExecStart=
+ExecStart=/usr/bin/controlplane-agent --hub-url wss://x/agent-hub --token cpat_oldtok
+Restart=always
+`
+	got, replaced, err := rewriteUnitTokenLines(unit, "cpat_newtok", "", "")
+	if err != nil || !replaced {
+		t.Fatalf("rewriteUnitTokenLines err=%v replaced=%v", err, replaced)
+	}
+	if !strings.Contains(got, "ExecStart=\n") {
+		t.Fatalf("blank ExecStart= reset directive was modified:\n%s", got)
+	}
+	if strings.Contains(got, "cpat_oldtok") || !strings.Contains(got, "cpat_newtok") {
+		t.Fatalf("token not replaced in the real ExecStart line:\n%s", got)
+	}
+	// The reset directive must not have picked up any flags.
+	for _, line := range strings.Split(got, "\n") {
+		if strings.TrimSpace(line) == "ExecStart=" {
+			continue
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), "ExecStart=") &&
+			strings.Contains(line, "--token") &&
+			!strings.Contains(line, "controlplane-agent") {
+			t.Fatalf("garbage ExecStart line produced:\n%s", got)
+		}
+	}
+}
+
+func TestRewriteUnitTokenLines_NoExecStart(t *testing.T) {
+	unit := "[Service]\nType=simple\nRestart=always\n"
+	got, replaced, err := rewriteUnitTokenLines(unit, "cpat_new", "", "")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if replaced {
+		t.Fatal("expected replaced=false for a unit without ExecStart")
+	}
+	if got != unit {
+		t.Fatalf("unit content modified despite no ExecStart:\n%s", got)
+	}
+}
+
 func TestValidateToken(t *testing.T) {
 	if err := validateToken("cpat_abcdefghij"); err != nil {
 		t.Fatalf("valid token rejected: %v", err)

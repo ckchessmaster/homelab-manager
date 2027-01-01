@@ -43,18 +43,29 @@ function createMockAuth(roles: AuthState['roles'] = ['Admin']): AuthState {
   }
 }
 
-function renderDialog(roles: AuthState['roles'] = ['Admin'], onClose = vi.fn()) {
+function renderDialog(
+  roles: AuthState['roles'] = ['Admin'],
+  onClose = vi.fn(),
+  host: HostSbomStatusDto = HOST
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   })
-  const result = render(
+  const tree = (h: HostSbomStatusDto) => (
     <QueryClientProvider client={queryClient}>
       <AuthContext.Provider value={createMockAuth(roles)}>
-        <HostAuthRotationDialog host={HOST} onClose={onClose} />
+        <HostAuthRotationDialog host={h} onClose={onClose} />
       </AuthContext.Provider>
     </QueryClientProvider>
   )
-  return { ...result, onClose }
+  const result = render(tree(host))
+  return {
+    ...result,
+    onClose,
+    /** Re-keys the dialog to another host WITHOUT unmounting (simulates the
+     *  parent swapping authDialogHost in place). */
+    rerenderWithHost: (h: HostSbomStatusDto) => result.rerender(tree(h)),
+  }
 }
 
 const HOST: HostSbomStatusDto = {
@@ -449,5 +460,126 @@ describe('HostAuthRotationDialog', () => {
     await screen.findByTestId('auth-mismatch-banner')
 
     expect(screen.queryByTestId('migrate-via-agent-button')).not.toBeInTheDocument()
+  })
+
+  // --- Review round 2 (fix attempt 2): prefill keying, unknown-state ack,
+  //     manual-rotation availability ---
+
+  it('prefills the re-adopt target once per host and keeps a cleared input cleared (review #4)', async () => {
+    vi.mocked(hostsApi.fetchHostAuthHealth).mockResolvedValue(HEALTH_REMOTE_LEGACY)
+    renderDialog()
+    await screen.findByTestId('auth-mismatch-banner')
+
+    fireEvent.click(screen.getByTestId('readopt-button'))
+    const form = await screen.findByTestId('readopt-form')
+    expect(within(form).getByTestId('readopt-target-host')).toHaveValue('10.0.0.55')
+
+    // Clearing the field must STAY cleared: the prefill effect is keyed on
+    // host.hostId (via a ref), never on the field value, so input edits and
+    // background health refetches cannot snap it back to health.ipAddress.
+    fireEvent.change(within(form).getByTestId('readopt-target-host'), {
+      target: { value: '' },
+    })
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(within(form).getByTestId('readopt-target-host')).toHaveValue('')
+  })
+
+  it('re-prefills the re-adopt target and wipes transient state when the dialog is re-keyed to another host (review #4)', async () => {
+    const HOST_2: HostSbomStatusDto = { ...HOST, hostId: 'host-2', hostname: 'kube-host-02' }
+    const HEALTH_2: hostsApi.HostAuthHealthDetailDto = {
+      ...HEALTH_REMOTE_LEGACY,
+      hostId: 'host-2',
+      ipAddress: '10.0.0.99',
+    }
+    vi.mocked(hostsApi.fetchHostAuthHealth).mockImplementation(async (id) =>
+      id === 'host-2' ? HEALTH_2 : HEALTH_REMOTE_LEGACY
+    )
+
+    const { rerenderWithHost } = renderDialog()
+    await screen.findByTestId('auth-mismatch-banner')
+
+    // Arm transient flow state on host-1, then switch hosts in place.
+    fireEvent.click(screen.getByTestId('rotate-token-button'))
+    await screen.findByTestId('rotation-confirm-panel')
+    fireEvent.click(screen.getByTestId('readopt-button'))
+    await screen.findByTestId('readopt-form')
+
+    rerenderWithHost(HOST_2)
+
+    // Host switch wipes the transient confirm state (both panels close)...
+    await waitFor(() =>
+      expect(screen.queryByTestId('rotation-confirm-panel')).not.toBeInTheDocument()
+    )
+    await waitFor(() =>
+      expect(screen.queryByTestId('readopt-form')).not.toBeInTheDocument()
+    )
+
+    // ...and the re-adopt form re-prefills with the NEW host's ipAddress
+    // instead of keeping the previous host's value.
+    fireEvent.click(screen.getByTestId('readopt-button'))
+    const form = await screen.findByTestId('readopt-form')
+    await waitFor(() =>
+      expect(within(form).getByTestId('readopt-target-host')).toHaveValue('10.0.0.99')
+    )
+  })
+
+  it('requires the risk acknowledgement when the WS auth mode is unknown (review #5)', async () => {
+    // The backend requires acknowledgeLegacyWsRisk for null-mode hosts with no
+    // token hash — the checkbox used to be hidden for them, permanently 400-ing
+    // every enroll attempt.
+    const HEALTH_UNKNOWN: hostsApi.HostAuthHealthDetailDto = {
+      ...HEALTH_REMOTE_LEGACY,
+      wsAuthMode: null,
+      tokenPrefix: null,
+      tokenIssuedAt: null,
+      tokenRevokedAt: null,
+    }
+    vi.mocked(hostsApi.fetchHostAuthHealth).mockResolvedValue(HEALTH_UNKNOWN)
+    renderDialog()
+    await screen.findByTestId('auth-mismatch-banner')
+
+    fireEvent.click(screen.getByTestId('migrate-via-agent-button'))
+    const confirmPanel = await screen.findByTestId('enroll-confirm-panel')
+
+    expect(within(confirmPanel).getByTestId('enroll-acknowledge-risk')).toBeInTheDocument()
+    expect(within(confirmPanel).getByTestId('enroll-confirm')).toBeDisabled()
+    fireEvent.click(within(confirmPanel).getByTestId('enroll-acknowledge-risk'))
+    expect(within(confirmPanel).getByTestId('enroll-confirm')).toBeEnabled()
+
+    fireEvent.click(within(confirmPanel).getByTestId('enroll-confirm'))
+    await waitFor(() =>
+      expect(hostsApi.enrollHostTokenViaAgent).toHaveBeenCalledWith('host-1', {
+        revokeExisting: false,
+        acknowledgeLegacyWsRisk: true,
+      })
+    )
+  })
+
+  it('does not require the risk acknowledgement for a confirmed HostToken host', async () => {
+    vi.mocked(hostsApi.fetchHostAuthHealth).mockResolvedValue({
+      ...HEALTH_REMOTE_LEGACY,
+      wsAuthMode: 'HostToken',
+    })
+    renderDialog()
+    await screen.findByTestId('auth-mismatch-banner')
+
+    fireEvent.click(screen.getByTestId('migrate-via-agent-button'))
+    const confirmPanel = await screen.findByTestId('enroll-confirm-panel')
+
+    expect(within(confirmPanel).queryByTestId('enroll-acknowledge-risk')).not.toBeInTheDocument()
+    expect(within(confirmPanel).getByTestId('enroll-confirm')).toBeEnabled()
+  })
+
+  it('keeps the manual Rotate Token action available when remote enroll is supported (review #6)', async () => {
+    vi.mocked(hostsApi.fetchHostAuthHealth).mockResolvedValue(HEALTH_REMOTE_LEGACY)
+    renderDialog()
+    await screen.findByTestId('auth-mismatch-banner')
+
+    // Multi-replica conflicts and ACK timeouts explicitly direct operators to
+    // manual rotation — it must not be hidden behind "Migrate via Agent".
+    expect(screen.getByTestId('migrate-via-agent-button')).toBeInTheDocument()
+    expect(screen.getByTestId('rotate-token-button')).toBeInTheDocument()
   })
 })

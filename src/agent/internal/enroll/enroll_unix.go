@@ -19,30 +19,17 @@ func stageTokenAndScheduleRestart(ctx context.Context, token, hubURL, nodeID str
 		return err
 	}
 
-	// Read current service definition
+	// Read current service definition. The ORIGINAL content is kept for a
+	// best-effort restore if a post-write step fails (split-brain guard).
 	content, err := os.ReadFile(serviceUnitPath)
 	if err != nil {
 		return fmt.Errorf("failed to read service unit: %w", err)
 	}
 
-	lines := strings.Split(string(content), "\n")
-	var newLines []string
-	tokenReplaced := false
-
-	// Find and update ExecStart line
-	for _, line := range lines {
-		if strings.HasPrefix(strings.TrimSpace(line), "ExecStart=") {
-			updatedLine, replaced, err := updateExecStart(line, token, hubURL, nodeID)
-			if err != nil {
-				return fmt.Errorf("failed to update ExecStart: %w", err)
-			}
-			newLines = append(newLines, updatedLine)
-			tokenReplaced = replaced
-		} else {
-			newLines = append(newLines, line)
-		}
+	newContent, tokenReplaced, err := rewriteUnitTokenLines(string(content), token, hubURL, nodeID)
+	if err != nil {
+		return err
 	}
-
 	if !tokenReplaced {
 		return fmt.Errorf("no ExecStart line found in service unit")
 	}
@@ -64,7 +51,7 @@ func stageTokenAndScheduleRestart(ctx context.Context, token, hubURL, nodeID str
 	}
 	tmpPath := tmpFile.Name()
 	writeErr := func() error {
-		if _, err := tmpFile.WriteString(strings.Join(newLines, "\n")); err != nil {
+		if _, err := tmpFile.WriteString(newContent); err != nil {
 			return err
 		}
 		if err := tmpFile.Sync(); err != nil {
@@ -88,14 +75,86 @@ func stageTokenAndScheduleRestart(ctx context.Context, token, hubURL, nodeID str
 		return fmt.Errorf("failed to rename temp unit file: %w", err)
 	}
 
-	// Daemon reload
-	reloadCmd := exec.CommandContext(ctx, "systemctl", "daemon-reload")
-	if err := reloadCmd.Run(); err != nil {
+	// Daemon reload. On failure, best-effort RESTORE the original unit so the
+	// on-disk definition never diverges from the backend's rolled-back DB
+	// state (split-brain, review note): the agent would otherwise come back up
+	// later with a token the backend has already rolled back.
+	if err := exec.CommandContext(ctx, "systemctl", "daemon-reload").Run(); err != nil {
+		restoreUnitFile(content, originalMode)
 		return fmt.Errorf("daemon-reload failed: %w", err)
 	}
 
 	// Schedule detached delayed restart via systemd-run
-	return scheduleDelayedRestart(2 * time.Second)
+	if err := scheduleDelayedRestart(2 * time.Second); err != nil {
+		restoreUnitFile(content, originalMode)
+		return err
+	}
+	return nil
+}
+
+// rewriteUnitTokenLines rewrites every ExecStart line of a systemd unit with
+// the new token/hub/node flags. Blank "ExecStart=" reset directives (systemd's
+// idiom for clearing previous ExecStart entries before the real one) are
+// preserved untouched — appending --token to them would create a garbage
+// ExecStart with no executable and break the unit (review note).
+func rewriteUnitTokenLines(content, token, hubURL, nodeID string) (string, bool, error) {
+	lines := strings.Split(content, "\n")
+	var newLines []string
+	tokenReplaced := false
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "ExecStart=") {
+			newLines = append(newLines, line)
+			continue
+		}
+		if strings.TrimSpace(strings.TrimPrefix(trimmed, "ExecStart=")) == "" {
+			// Reset directive — keep as-is.
+			newLines = append(newLines, line)
+			continue
+		}
+		updatedLine, replaced, err := updateExecStart(line, token, hubURL, nodeID)
+		if err != nil {
+			return "", false, fmt.Errorf("failed to update ExecStart: %w", err)
+		}
+		newLines = append(newLines, updatedLine)
+		tokenReplaced = tokenReplaced || replaced
+	}
+
+	return strings.Join(newLines, "\n"), tokenReplaced, nil
+}
+
+// restoreUnitFile best-effort writes the ORIGINAL unit content back after a
+// post-write failure, keeping the on-disk config consistent with the
+// backend's token rollback (review note). Errors are intentionally swallowed:
+// the caller already has a more important failure to report.
+func restoreUnitFile(content []byte, mode os.FileMode) {
+	tmpFile, err := os.CreateTemp(filepath.Dir(serviceUnitPath), ".controlplane-agent-unit-*")
+	if err != nil {
+		return
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(content); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	_ = os.Chmod(tmpPath, mode)
+	if err := os.Rename(tmpPath, serviceUnitPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	// Best effort: re-sync systemd with the restored file.
+	_ = exec.Command("systemctl", "daemon-reload").Run()
 }
 
 func updateExecStart(line, token, hubURL, nodeID string) (string, bool, error) {
@@ -192,6 +251,12 @@ func scheduleDelayedRestart(delay time.Duration) error {
 			return fmt.Errorf("failed to schedule restart: %w", err)
 		}
 	}
+
+	// Reap the child so it does not linger as a zombie handle (mirrors
+	// enroll_windows.go). The systemd-run/setsid child outlives this call by
+	// design; Wait() here only collects the exit status.
+	child := cmd
+	go func() { _ = child.Wait() }()
 
 	// Don't wait - let it run detached (the script self-removes)
 	return nil

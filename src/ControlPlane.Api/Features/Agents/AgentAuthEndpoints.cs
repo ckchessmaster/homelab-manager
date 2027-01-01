@@ -219,6 +219,7 @@ public static class AgentAuthEndpoints
             AgentTokenService tokenService,
             AgentConnectionManager connectionManager,
             ControlPlaneDbContext db,
+            ILoggerFactory loggerFactory,
             CancellationToken ct) =>
         {
             var host = await db.Hosts.AsNoTracking().FirstOrDefaultAsync(h => h.Id == hostId, ct);
@@ -305,10 +306,11 @@ public static class AgentAuthEndpoints
                 if (ack is null)
                 {
                     // Timeout or send failure (e.g. the session moved to another
-                    // replica between the precondition check and the send) —
-                    // restore the pre-rotation token state so the host is never
-                    // left with an undeliverable credential window.
-                    await tokenService.RestoreAgentTokenStateAsync(hostId, snapshot, ct);
+                    // replica between the precondition check and the send, or the
+                    // HTTP client disconnected mid-wait) — restore the pre-rotation
+                    // token state so the host is never left with an undeliverable
+                    // credential window.
+                    await RestoreTokenStateAfterFailureAsync(tokenService, hostId, snapshot);
                     return Results.Json(new
                     {
                         message = "Token staging could not be delivered to the agent (send timeout or connection lost). Token state restored — retry, or use manual rotation / SSH re-adoption."
@@ -318,7 +320,7 @@ public static class AgentAuthEndpoints
                 if (ack.Status != "staged")
                 {
                     // Staging failed — rollback
-                    await tokenService.RestoreAgentTokenStateAsync(hostId, snapshot, ct);
+                    await RestoreTokenStateAfterFailureAsync(tokenService, hostId, snapshot);
                     return Results.Json(new
                     {
                         message = $"Agent staging failed: {ack.Error ?? "unknown error"}. Token state restored."
@@ -339,11 +341,19 @@ public static class AgentAuthEndpoints
             {
                 return Results.NotFound(new { message = ex.Message });
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // Static class has no logger; surface a generic 500. The
-                // framework-level exception handler records the failure.
-                return Results.StatusCode(StatusCodes.Status500InternalServerError);
+                // Record the failure server-side (the request ct may already be
+                // cancelled when this fires, so no ct-dependent logging) and
+                // surface a generic, non-secret message instead of an empty 500.
+                // (Static class — ILogger<T> cannot use it as a type argument,
+                // hence the factory + string category.)
+                loggerFactory
+                    .CreateLogger("ControlPlane.Api.AgentAuth")
+                    .LogError(ex, "ENROLL_TOKEN flow failed unexpectedly for host {HostId}", hostId);
+                return Results.Json(
+                    new { message = "Token enrollment failed unexpectedly. Check the API logs for details." },
+                    statusCode: StatusCodes.Status500InternalServerError);
             }
         });
 
@@ -429,6 +439,25 @@ public static class AgentAuthEndpoints
     internal static string BuildLinuxReEnrollCommand(string token) =>
         $"sudo sed -i 's|--token [^ ]*|--token {token}|' /etc/systemd/system/controlplane-agent.service && " +
         $"sudo systemctl daemon-reload && sudo systemctl restart controlplane-agent";
+
+    /// <summary>
+    /// Rolls the host's token state back after a failed ENROLL_TOKEN
+    /// delivery/staging. Runs on a DEDICATED bounded token instead of the
+    /// request <c>ct</c> (review #3): SendEnrollTokenAsync maps a cancelled
+    /// wait to <c>null</c>, so by the time the rollback runs after a client
+    /// disconnect the request token is already cancelled — restoring under it
+    /// would throw OperationCanceledException and leave the freshly minted,
+    /// undeliverable token persisted. The bounded CTS keeps the rollback from
+    /// hanging forever if the database is unreachable.
+    /// </summary>
+    private static async Task RestoreTokenStateAfterFailureAsync(
+        AgentTokenService tokenService,
+        Guid hostId,
+        AgentTokenService.AgentTokenSnapshot snapshot)
+    {
+        using var rollbackCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await tokenService.RestoreAgentTokenStateAsync(hostId, snapshot, rollbackCts.Token);
+    }
 
     /// <summary>
     /// Best-effort actor identity for audit trails: OIDC claim when present,

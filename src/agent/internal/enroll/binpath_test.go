@@ -148,6 +148,69 @@ func TestBuildServiceCommandLine_QuotesOnlyWhenNeeded(t *testing.T) {
 	}
 }
 
+func TestBuildScConfigArgs_TwoSeparateArgvEntries(t *testing.T) {
+	// sc.exe requires "binPath=" and the value as TWO SEPARATE argv entries
+	// (review #1): a single concatenated token hides the option name inside
+	// one quoted string, so sc.exe never sees a binPath= assignment and the
+	// service update silently fails.
+	newCmd := `"C:\Program Files\ControlPlaneAgent\controlplane-agent.exe" --token cpat_unitest`
+	args := BuildScConfigArgs("ControlPlaneAgent", newCmd)
+
+	if len(args) != 4 {
+		t.Fatalf("BuildScConfigArgs = %v, want 4 entries", args)
+	}
+	if args[0] != "config" || args[1] != "ControlPlaneAgent" {
+		t.Fatalf("unexpected config argv prefix: %v", args)
+	}
+	if args[2] != "binPath=" {
+		t.Fatalf("argv[2] = %q, want bare %q (option name must not carry the value)", args[2], "binPath=")
+	}
+	if args[3] != newCmd {
+		t.Fatalf("argv[3] = %q, want the unmodified command line %q", args[3], newCmd)
+	}
+	// Guard against regressing to the concatenated single-token form.
+	for _, a := range args {
+		if strings.Contains(a, "binPath= ") {
+			t.Fatalf("argv entry concatenates the binPath option with its value: %q", a)
+		}
+	}
+}
+
+func TestBuildFallbackBinPath_QuotesExeWithSpaces(t *testing.T) {
+	// review #2: an unquoted C:\Program Files\... exe path was concatenated
+	// into the fallback command line and then split by tokenizeCommandLine
+	// into "C:\Program" + "Files\..." fragments, corrupting binPath.
+	exe := `C:\Program Files\ControlPlaneAgent\controlplane-agent.exe`
+	line := BuildFallbackBinPath(exe, "wss://cp.example.com/agent-hub", "guid-123")
+
+	if !strings.HasPrefix(line, `"`+exe+`"`) {
+		t.Fatalf("fallback binPath does not quote the exe path: %s", line)
+	}
+
+	// Round-trip: the fallback line must survive MergeServiceArgs with the
+	// exe path intact, existing flags preserved, and the new token in place.
+	merged, err := MergeServiceArgs(line, "cpat_new", "", "")
+	if err != nil {
+		t.Fatalf("MergeServiceArgs(fallback): %v", err)
+	}
+	tokens := tokenizeCommandLine(merged)
+	if len(tokens) == 0 || tokens[0] != exe {
+		t.Fatalf("exe path corrupted through round-trip: got %v, want first token %q", tokens, exe)
+	}
+	if !strings.Contains(merged, "cpat_new") ||
+		!strings.Contains(merged, "wss://cp.example.com/agent-hub") ||
+		!strings.Contains(merged, "guid-123") {
+		t.Fatalf("fallback merge lost flags: %s", merged)
+	}
+}
+
+func TestBuildFallbackBinPath_NoOptionalFlags(t *testing.T) {
+	line := BuildFallbackBinPath(`C:\agent.exe`, "", "")
+	if line != `C:\agent.exe` {
+		t.Fatalf("BuildFallbackBinPath = %q, want bare exe path", line)
+	}
+}
+
 func TestParseBinaryPathName(t *testing.T) {
 	qc := `
 [SC] QueryServiceConfig SUCCESS

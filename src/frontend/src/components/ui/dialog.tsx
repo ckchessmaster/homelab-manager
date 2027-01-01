@@ -122,12 +122,18 @@ export function DialogDescription({
 export function DialogBody({
   children,
   className,
+  ref,
 }: {
   children: React.ReactNode
   className?: string
+  /** Forwarded to the scrollable body (e.g. mobile scroll-to-top on phase change). */
+  ref?: React.Ref<HTMLDivElement>
 }) {
   return (
-    <div className={cn('px-6 py-5 overflow-y-auto overscroll-contain space-y-4 flex-1 min-h-0 text-sm text-zinc-200', className)}>
+    <div
+      ref={ref}
+      className={cn('px-6 py-5 overflow-y-auto overscroll-contain space-y-4 flex-1 min-h-0 text-sm text-zinc-200', className)}
+    >
       {children}
     </div>
   )

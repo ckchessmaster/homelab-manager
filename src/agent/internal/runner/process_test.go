@@ -98,6 +98,28 @@ func TestExecuteCommandWithShell_CaseInsensitiveShell(t *testing.T) {
 	}
 }
 
+func TestRedactSensitiveData_EqualsFormTokenFlag(t *testing.T) {
+	// The equals form ('--token=<value>') was not matched by tokenFlagPattern,
+	// leaking non-cpat_ (legacy) token values echoed in command lines. The
+	// cpat_ shape is caught by tokenPattern regardless.
+	got := redactSensitiveData("agent install --token=legacy-secret-value --insecure")
+	if strings.Contains(got, "legacy-secret-value") {
+		t.Fatalf("equals-form token value leaked: %q", got)
+	}
+	if !strings.Contains(got, "--token [REDACTED]") {
+		t.Fatalf("equals-form token flag not redacted: %q", got)
+	}
+	if !strings.Contains(got, "--insecure") {
+		t.Fatalf("--insecure dropped: %q", got)
+	}
+
+	// Space form still redacted, and a bare '--token' with no value is left alone.
+	got2 := redactSensitiveData("agent install --token legacy-space-value")
+	if strings.Contains(got2, "legacy-space-value") {
+		t.Fatalf("space-form token value leaked: %q", got2)
+	}
+}
+
 func TestExecuteCommandWithShell_RedactsTokensInFrames(t *testing.T) {
 	r := NewProcessRunner()
 	var frames []Frame

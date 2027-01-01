@@ -176,17 +176,55 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
 
   const health = healthQuery.data
 
-  // Prefill re-adopt target from ipAddress when blank (keyed on host.hostId)
+  // Mirror of the backend's legacy-GUID precondition (AgentAuthEndpoints.cs):
+  // acknowledgeLegacyWsRisk is REQUIRED for HostGuidLegacy hosts AND for hosts
+  // whose WS auth mode is unknown/unrecorded (the backend treats a null mode
+  // with no token hash as legacy). Gating the checkbox on 'HostGuidLegacy'
+  // alone permanently 400-ed unknown-state hosts (review #5). This condition
+  // is a deliberate SUPERSET of the backend's: over-acknowledging is always
+  // accepted, under-acknowledging 400s.
+  const requiresLegacyRiskAck =
+    health?.wsAuthMode === 'HostGuidLegacy' || health?.wsAuthMode == null
+
+  // Prefill the re-adopt target ONCE per host (review #4): keyed on
+  // host.hostId via a ref — never on reAdoptTarget — so (a) clearing the
+  // Target Host input no longer snaps back to health.ipAddress and (b)
+  // switching hosts re-prefills from the new host's ipAddress.
+  const reAdoptPrefillHostRef = useRef<string | null>(null)
   useEffect(() => {
-    if (!reAdoptTarget && health?.ipAddress) {
-      setReAdoptTarget(health.ipAddress)
+    if (reAdoptPrefillHostRef.current === host.hostId) return
+    if (!health || health.hostId !== host.hostId) return // wait for this host's health
+    reAdoptPrefillHostRef.current = host.hostId
+    setReAdoptTarget(health.ipAddress ?? '')
+  }, [host.hostId, health])
+
+  // Guards for async continuations: the dialog can unmount or be re-keyed to
+  // another host while a request is in flight (review note: handleEnrollViaAgent
+  // had no mounted/hostId guard after its await and could poll a stale host).
+  const mountedRef = useRef(true)
+  const currentHostIdRef = useRef(host.hostId)
+  useEffect(() => {
+    currentHostIdRef.current = host.hostId
+  }, [host.hostId])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
     }
-  }, [health?.ipAddress, reAdoptTarget])
+  }, [])
+
+  /** Scrolls the dialog body to the top (jsdom in tests lacks Element.scrollTo). */
+  const scrollTopDialogBody = () => {
+    const body = dialogBodyRef.current
+    if (typeof body?.scrollTo === 'function') {
+      body.scrollTo({ top: 0, behavior: 'smooth' })
+    }
+  }
 
   // Auto-scroll to top when entering a new phase
   useEffect(() => {
     if (phase === 'rotated' || phase === 'enrolled' || phase === 'enrolling' || confirmingReAdopt) {
-      dialogBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+      scrollTopDialogBody()
     }
   }, [phase, confirmingReAdopt])
 
@@ -220,6 +258,26 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
     setReAdoptInsecure(false)
     setReAdoptValidationErrors([])
   }
+
+  // Host switch (the dialog can stay mounted while the operator moves between
+  // hosts — review note: phase/enrollError/confirmingClose were never reset):
+  // wipe every transient flow state so nothing from the previous host leaks
+  // into the new one, and let the prefill effect run again for the new host.
+  useEffect(() => {
+    setPhase('idle')
+    setRotationResult(null)
+    setReAdoptResult(null)
+    setConfirmingRevoke(false)
+    setConfirmingReAdopt(false)
+    setConfirmingClose(false)
+    setActionError(null)
+    setEnrollError(null)
+    setRevokeMessage(null)
+    setAcknowledgeLegacyWsRisk(false)
+    setHasCopiedRotationSecret(false)
+    resetReAdoptForm()
+    reAdoptPrefillHostRef.current = null
+  }, [host.hostId])
 
   /** Clears the one-time secret, entered credentials, and transient state before closing. */
   const performClose = () => {
@@ -290,14 +348,24 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
     setEnrollError(null)
     setPhase('enrolling')
 
+    // Capture the host this request targets: the dialog can be unmounted or
+    // re-keyed to another host while the POST is in flight (review note).
+    const requestHostId = host.hostId
+
     try {
       // enrollHostTokenViaAgent goes through apiClient, so the request carries
       // the Authorization Bearer / X-ControlPlane-Key headers (review #6: a
       // raw fetch() here would 401 against a protected deployment).
-      await enrollHostTokenViaAgent(host.hostId, {
+      await enrollHostTokenViaAgent(requestHostId, {
         revokeExisting: false, // Keep previous token during transition
         acknowledgeLegacyWsRisk,
       })
+
+      // Stale-continuation guard: never start polling for a host the dialog
+      // no longer represents (unmounted or switched mid-request).
+      if (!mountedRef.current || currentHostIdRef.current !== requestHostId) {
+        return
+      }
 
       // Verify out-of-band: poll auth-health (also via apiClient) with a
       // bounded deadline until the agent reconnects with the HostToken
@@ -310,6 +378,7 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
         attempts++
         if (attempts >= maxAttempts) {
           stopEnrollPolling()
+          if (!mountedRef.current || currentHostIdRef.current !== requestHostId) return
           setPhase('idle')
           setEnrollError(
             'Agent did not reconnect within 45 seconds. Check agent logs or use manual rotation.'
@@ -318,9 +387,10 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
         }
 
         try {
-          const healthDetail = await fetchHostAuthHealth(host.hostId)
+          const healthDetail = await fetchHostAuthHealth(requestHostId)
           if (healthDetail.wsAuthMode === 'HostToken') {
             stopEnrollPolling()
+            if (!mountedRef.current || currentHostIdRef.current !== requestHostId) return
             setPhase('enrolled')
             // Refresh the health query so the banner/token rows update.
             void healthQuery.refetch()
@@ -332,6 +402,9 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
       }, 2000)
     } catch (err) {
       stopEnrollPolling()
+      if (!mountedRef.current || currentHostIdRef.current !== requestHostId) {
+        return
+      }
       setPhase('idle')
       setEnrollError(
         err instanceof Error ? err.message : 'Failed to enroll token via agent'
@@ -409,7 +482,7 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
         </div>
       </DialogHeader>
 
-      <DialogBody className="space-y-4">
+      <DialogBody className="space-y-4" ref={dialogBodyRef}>
         {healthQuery.isLoading && (
           <p className="text-xs text-zinc-500">Loading auth health...</p>
         )}
@@ -791,7 +864,10 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
           {phase === 'confirm-enroll' && (
             <div className="flex flex-col sm:flex-row items-start sm:items-center gap-2 mr-auto" data-testid="enroll-confirm-panel">
               <div className="flex-1">
-                {health?.wsAuthMode === 'HostGuidLegacy' && (
+                {/* Shown for BOTH legacy-GUID and unknown auth-state hosts —
+                    the backend requires the acknowledgement in either case
+                    (review #5). */}
+                {requiresLegacyRiskAck && (
                   <label className="flex items-start gap-2 text-xs text-amber-300 cursor-pointer min-h-[44px]">
                     <input
                       type="checkbox"
@@ -801,8 +877,9 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
                       data-testid="enroll-acknowledge-risk"
                     />
                     <span>
-                      I understand this host currently uses legacy GUID auth over WebSocket and want to
-                      enroll a per-host token remotely (raw token will be sent over this session).
+                      I understand this host's WebSocket auth is legacy GUID or not yet recorded,
+                      and I want to enroll a per-host token remotely (raw token will be sent over
+                      this session).
                     </span>
                   </label>
                 )}
@@ -820,7 +897,7 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
                 variant="primary"
                 size="sm"
                 className="min-h-[44px] w-full sm:w-auto"
-                disabled={health?.wsAuthMode === 'HostGuidLegacy' && !acknowledgeLegacyWsRisk}
+                disabled={requiresLegacyRiskAck && !acknowledgeLegacyWsRisk}
                 onClick={handleEnrollViaAgent}
                 data-testid="enroll-confirm"
               >
@@ -865,7 +942,12 @@ export function HostAuthRotationDialog({ host, onClose }: HostAuthRotationDialog
               </div>
             </div>
           ) : (
-            phase === 'idle' && !health?.supportsRemoteEnroll && (
+            // Manual rotation stays available EVEN when remote enrollment is
+            // supported (review #6): the multi-replica conflict and ACK-timeout
+            // errors explicitly direct operators to manual rotation, so hiding
+            // this button behind "Migrate via Agent" trapped them without a
+            // documented fallback.
+            phase === 'idle' && (
               <Button
                 variant="primary"
                 size="sm"

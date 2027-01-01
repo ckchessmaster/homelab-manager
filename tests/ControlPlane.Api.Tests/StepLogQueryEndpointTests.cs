@@ -152,6 +152,21 @@ public class StepLogQueryEndpointTests : IAsyncLifetime
         Assert.Contains("--hub-url", redacted);
     }
 
+    [Fact]
+    public void RedactSensitiveData_HidesEqualsFormTokenFlag()
+    {
+        // The equals form ('--token=<value>') was not matched by the flag
+        // pattern, leaking non-cpat_ (legacy) token values echoed in command
+        // lines / ActiveStep text.
+        var redacted = StepLogQueryEndpoints.RedactSensitiveData(
+            "controlplane-agent install --token=legacy-secret-value --insecure");
+
+        Assert.DoesNotContain("legacy-secret-value", redacted);
+        Assert.Contains("--token [REDACTED]", redacted);
+        // Non-secret flags survive.
+        Assert.Contains("--insecure", redacted);
+    }
+
     // --- Endpoint: RBAC + validation ---
 
     [Fact]

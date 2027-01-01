@@ -33,13 +33,10 @@ func stageTokenAndScheduleRestart(ctx context.Context, token, hubURL, nodeID str
 		if err != nil || exePath == "" {
 			return fmt.Errorf("failed to determine executable path and service binPath")
 		}
-		existing = exePath
-		if hubURL != "" {
-			existing += " --hub-url " + hubURL
-		}
-		if nodeID != "" {
-			existing += " --node-id " + nodeID
-		}
+		// Build via buildServiceCommandLine so an exe path containing spaces
+		// (C:\Program Files\...) stays quoted through the tokenizer instead of
+		// being split into fragments (review #2).
+		existing = BuildFallbackBinPath(exePath, hubURL, nodeID)
 	}
 
 	// Merge the new token in place, preserving all other flags.
@@ -48,20 +45,34 @@ func stageTokenAndScheduleRestart(ctx context.Context, token, hubURL, nodeID str
 		return fmt.Errorf("failed to merge service command line: %w", err)
 	}
 
-	// Update service configuration via sc.exe. The "binPath= <value>" pair is
-	// passed as ONE argument: Go's exec quoting escapes it for the Win32
-	// parser, which is exactly what sc.exe expects. Never pre-wrap the whole
-	// line in quotes (that double-wraps and corrupts ImagePath).
+	// Update service configuration via sc.exe. "binPath=" and the command
+	// line value are TWO SEPARATE argv entries (review #1): Go's exec layer
+	// then wraps only the value in quotes, producing the canonical
+	// `binPath= "\"C:\Program Files\...\agent.exe\" --token x"` command line
+	// that sc.exe's option parser recognizes. A single concatenated
+	// "binPath= <value>" token hides the option name inside one quoted string
+	// and the update silently fails.
 	// Note: we never log the full command line or token!
 	// (Run() instead of capturing output: sc.exe failure text could echo the
 	// command line, which contains the raw token.)
-	scCmd := exec.CommandContext(ctx, "sc.exe", "config", serviceName, "binPath= "+newCmd)
+	scCmd := exec.CommandContext(ctx, "sc.exe", BuildScConfigArgs(serviceName, newCmd)...)
 	if err := scCmd.Run(); err != nil {
 		return fmt.Errorf("sc.exe config failed: %w", err)
 	}
 
-	// Schedule detached delayed restart
-	return scheduleDelayedRestart(2 * time.Second)
+	// Schedule detached delayed restart. On failure, best-effort RESTORE the
+	// ORIGINAL service command line so the on-disk service definition never
+	// diverges from the backend's rolled-back DB state (split-brain, review
+	// note): a later manual restart would otherwise pick up a token the
+	// backend has already rolled back. context.Background() because the
+	// enrollment ctx may itself be canceled and the restore must still run;
+	// Run() (not Output()) because sc.exe failure text could echo the command
+	// line, which contains a token.
+	if err := scheduleDelayedRestart(2 * time.Second); err != nil {
+		_ = exec.CommandContext(context.Background(), "sc.exe", BuildScConfigArgs(serviceName, existing)...).Run()
+		return err
+	}
+	return nil
 }
 
 func scheduleDelayedRestart(delay time.Duration) error {
