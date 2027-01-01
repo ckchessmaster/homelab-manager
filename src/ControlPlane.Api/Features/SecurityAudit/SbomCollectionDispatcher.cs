@@ -131,6 +131,13 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
     internal TimeSpan HeartbeatInterval { get; init; } = CollectionHeartbeatInterval;
 
     /// <summary>
+    /// Per-instance dispatcher wall-clock deadline override (tests shorten it to
+    /// exercise the timeout-cancellation path quickly); null (the production
+    /// default) uses <see cref="BuildCommandBudget"/>'s DispatcherTimeout.
+    /// </summary>
+    internal TimeSpan? DispatcherDeadlineOverride { get; init; }
+
+    /// <summary>
     /// Computes the effective SBOM collection budget from the configured
     /// <see cref="SecurityAuditSettings.SbomScanTimeoutMinutes"/> value.
     ///
@@ -144,6 +151,17 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
     /// deadline is dropped whenever either the global or the effective per-chunk
     /// budget is unlimited, so a legitimate multi-hour uncapped run is never
     /// killed by a stale budget.
+    ///
+    /// CHUNKED vs LEGACY deadline contract: when <paramref name="runId"/> is
+    /// provided the run is CHUNKED — the agent enforces '--timeout-seconds'
+    /// PER CHUNK, so the dispatcher must NOT impose a whole-run wall-clock
+    /// deadline (DispatcherTimeout = null): a single chunk's timeout window
+    /// says nothing about the total multi-chunk run, and a stale whole-run
+    /// budget would kill healthy multi-chunk hosts mid-run. Chunked-run
+    /// liveness is enforced by the 60s heartbeat + StaleRunTimeoutMinutes
+    /// orphan reaper + explicit operator cancel instead. Legacy non-chunked
+    /// calls (runId == null) keep the (scanTimeout, scanTimeout +
+    /// CollectionHeadroom) whole-run contract.
     ///
     /// Builds the agent-side '--timeout-seconds' args, repeatable
     /// '--exclude &lt;pattern&gt;' args for the merged operator-configured excludes
@@ -246,7 +264,16 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
         // beyond any legitimate scan) so no configured value can throw.
         var safeMinutes = Math.Min(minutes, MaxSafeScanTimeoutMinutes);
         var scanTimeout = TimeSpan.FromMinutes(safeMinutes);
-        return (scanTimeout, scanTimeout + CollectionHeadroom, args.ToArray());
+
+        // Chunked runs enforce '--timeout-seconds' PER CHUNK on the agent; a
+        // single whole-run wall-clock deadline on the dispatcher would kill
+        // healthy multi-chunk hosts mid-run (observed live: multi-chunk Windows
+        // runs aborted at scanTimeout + headroom while chunks were still
+        // uploading). Rely on the 60s liveness heartbeat + reaper and operator
+        // cancel for chunked runs; legacy non-chunked calls keep the whole-run
+        // deadline.
+        var dispatcherTimeout = runId is not null ? (TimeSpan?)null : scanTimeout + CollectionHeadroom;
+        return (scanTimeout, dispatcherTimeout, args.ToArray());
     }
 
     /// <summary>
@@ -445,12 +472,16 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
                     SplitUserDirs = options?.SplitUserDirs ?? splitUserDirs,
                 };
                 var budget = BuildCommandBudget(configuredMinutes, extraExcludes, effectiveOptions, runId);
-                dispatcherTimeout = budget.DispatcherTimeout;
+                dispatcherTimeout = DispatcherDeadlineOverride ?? budget.DispatcherTimeout;
 
-                // No-deadline CTS when the effective budget is unlimited (timeout 0):
-                // the command is then cancelled ONLY by the operator (entry.Cts),
-                // and dead pods are reaped via the PR #36 heartbeat staleness window.
-                using var timeoutCts = budget.DispatcherTimeout is { } deadline
+                // No-deadline CTS when the effective budget is unlimited (timeout 0)
+                // OR the run is chunked (DispatcherTimeout = null — the agent
+                // enforces --timeout-seconds per chunk): the command is then
+                // cancelled ONLY by the operator (entry.Cts), and dead pods are
+                // reaped via the PR #36 heartbeat staleness window. Built from the
+                // OVERRIDES-AWARE dispatcherTimeout so the test hook can exercise
+                // the timeout-cancellation path with a short deadline.
+                using var timeoutCts = dispatcherTimeout is { } deadline
                     ? new CancellationTokenSource(deadline)
                     : null;
                 using var linkedCts = timeoutCts is null
@@ -478,8 +509,30 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
                     // command — a late agent success frame must NEVER overwrite that
                     // terminal verdict (the same-replica case is already guarded by
                     // the CancelRequested check above).
+                    //
+                    // Checked BEFORE the deadline branch below: an agent that
+                    // completed right as the wall-clock deadline fired still
+                    // succeeded — a late CTS tick must not mask a real success.
                     await UpdateStatusAsync(hostId, SbomCollectStatuses.Succeeded, error: null, skipIfCancelled: true);
                     _logger.LogInformation("SBOM collection for {Hostname} ({Trigger}) completed.", hostname, trigger);
+                }
+                else if (timeoutCts?.IsCancellationRequested == true)
+                {
+                    // The dispatcher wall-clock deadline fired. The real
+                    // AgentCommandExecutor swallows the OperationCanceledException
+                    // and returns AgentCommandResult(false, -1, "Command execution
+                    // was canceled or timed out."), so the exact timeout duration
+                    // would otherwise be lost here — and the agent would keep
+                    // scanning/uploading orphaned past the deadline. Route a
+                    // best-effort CANCEL_COMMAND and persist the precise
+                    // timeout diagnostic instead of the generic executor message.
+                    await TrySendCancelCommandAsync(hostId, entry.JobId);
+                    var message = dispatcherTimeout is { } timeoutBudget
+                        ? $"SBOM collection timed out after {timeoutBudget.TotalMinutes:0} minutes."
+                        : "SBOM collection timed out.";
+                    _logger.LogWarning("SBOM collection for {Hostname} ({Trigger}) timed out after {Timeout} minutes.",
+                        hostname, trigger, dispatcherTimeout?.TotalMinutes);
+                    await UpdateStatusAsync(hostId, SbomCollectStatuses.Failed, message, skipIfCancelled: true);
                 }
                 else
                 {
@@ -507,6 +560,12 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
             }
             else
             {
+                // Best-effort: stop the agent so it does not keep scanning/
+                // uploading after the dispatcher gave up. Custom/test executors
+                // may throw OperationCanceledException directly instead of
+                // returning the real executor's swallowed-cancel result (which
+                // is handled in the post-execute timeout branch above).
+                await TrySendCancelCommandAsync(hostId, entry.JobId);
                 _logger.LogWarning("SBOM collection for {Hostname} ({Trigger}) timed out after {Timeout}.",
                     hostname, trigger, dispatcherTimeout?.TotalMinutes);
                 await UpdateStatusAsync(hostId, SbomCollectStatuses.Failed,
@@ -540,6 +599,42 @@ public class SbomCollectionDispatcher : ISbomCollectionDispatcher
             {
                 _logger.LogDebug(ex, "SBOM collection heartbeat task for {HostId} ended unexpectedly.", hostId);
             }
+        }
+    }
+
+    /// <summary>
+    /// Best-effort CANCEL_COMMAND for a TIMED-OUT collection: stops the agent's
+    /// scan/upload instead of letting it run orphaned after the dispatcher gave
+    /// up (observed live: chunk uploads continuing minutes past the deadline).
+    /// Uses <see cref="CancellationToken.None"/> so the send is not immediately
+    /// cancelled by the fired timeout source; failures are logged, never
+    /// propagated (the persisted 'Failed' state already unblocks the UI).
+    /// </summary>
+    private async Task TrySendCancelCommandAsync(Guid hostId, Guid jobId)
+    {
+        if (_connectionManager is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var sent = await _connectionManager.SendCommandAsync(hostId, new AgentCommandEnvelope
+            {
+                Type = "CANCEL_COMMAND",
+                JobId = jobId,
+                Command = "collect_sbom",
+            }, CancellationToken.None);
+            if (!sent)
+            {
+                _logger.LogWarning(
+                    "CANCEL_COMMAND for timed-out SBOM collection of host {HostId} was not delivered (agent offline on all pods); status still converged to Failed.",
+                    hostId);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to route CANCEL_COMMAND for timed-out SBOM collection of host {HostId}; status still converged to Failed.", hostId);
         }
     }
 

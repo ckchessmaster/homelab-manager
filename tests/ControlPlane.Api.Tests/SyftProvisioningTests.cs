@@ -656,7 +656,13 @@ public class SyftProvisioningTests
             IncludeTier1Inventory = true,
         };
 
-        var (_, _, args) = SbomCollectionDispatcher.BuildCommandBudget(15, null, options, runId);
+        // Chunked runs (--run-id): the agent enforces --timeout-seconds PER
+        // CHUNK, so the dispatcher must NOT impose a whole-run wall-clock
+        // deadline (it would kill healthy multi-chunk hosts mid-run). The
+        // ScanTimeout stays as the agent-side per-chunk budget.
+        var (chunkedScan, chunkedDispatcher, args) = SbomCollectionDispatcher.BuildCommandBudget(15, null, options, runId);
+        Assert.Equal(TimeSpan.FromMinutes(15), chunkedScan);
+        Assert.Null(chunkedDispatcher);
 
         // Timeout first (backward-compatible wire), then excludes (none), then
         // run id, chunk concurrency, roots, chunk ids, and the bool flags.
@@ -681,9 +687,13 @@ public class SyftProvisioningTests
         Assert.Equal("0", overrideArgs[1]);
 
         // A positive override replaces the global budget for the agent arg.
-        var (_, _, overrideArgs2) = SbomCollectionDispatcher.BuildCommandBudget(
+        // Legacy (runId == null) keeps the scanTimeout + headroom whole-run
+        // deadline — the chunked deadline drop applies ONLY to --run-id calls.
+        var (override45Scan, override45Dispatcher, overrideArgs2) = SbomCollectionDispatcher.BuildCommandBudget(
             15, null, new SbomCollectOptions { PerChunkTimeoutMinutes = 45 });
         Assert.Equal("2700", overrideArgs2[1]);
+        Assert.Equal(TimeSpan.FromMinutes(45), override45Scan);
+        Assert.Equal(TimeSpan.FromMinutes(45) + SbomCollectionDispatcher.CollectionHeadroom, override45Dispatcher);
 
         // Blank roots/chunk-ids are skipped; concurrency < 1 is ignored.
         var (_, _, filteredArgs) = SbomCollectionDispatcher.BuildCommandBudget(
@@ -1521,6 +1531,109 @@ public class SyftProvisioningTests
         Assert.True(SbomCollectionDispatcher.IsCancelError("Process error: SBOM collection cancelled by operator"));
         Assert.False(SbomCollectionDispatcher.IsCancelError("syft scan failed: exit status 1"));
         Assert.False(SbomCollectionDispatcher.IsCancelError(null));
+    }
+
+    /// <summary>
+    /// Minimal duplex stream backing a fake in-memory WebSocket: everything the
+    /// server-side socket WRITES lands in <see cref="Written"/> for assertions
+    /// (mirrors AgentEnrollTokenTests' helper — CANCEL_COMMAND envelopes are
+    /// observed here instead of touching a real socket).
+    /// </summary>
+    private sealed class FakeDuplexStream : Stream
+    {
+        public MemoryStream Written { get; } = new();
+        private readonly MemoryStream _readBuffer = new();
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => _readBuffer.Read(buffer, offset, count);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => Written.Write(buffer, offset, count);
+    }
+
+    /// <summary>
+    /// Executor that mirrors the REAL AgentCommandExecutor's cancel handling:
+    /// when the dispatcher's linked token fires (wall-clock deadline), it
+    /// swallows the OperationCanceledException and returns
+    /// AgentCommandResult(false, -1, "Command execution was canceled or timed
+    // out.") instead of throwing — the exact behavior that hid the timeout
+    /// duration from the dispatcher's catch (OperationCanceledException) block.
+    /// </summary>
+    private sealed class SwallowedCancelCommandExecutor : IAgentCommandExecutor
+    {
+        public Task<AgentCommandResult> ExecuteCommandAsync(
+            Guid hostId, Guid jobId, string command, string[] args, CancellationToken cancellationToken = default)
+        {
+            var tcs = new TaskCompletionSource<AgentCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var registration = cancellationToken.Register(() =>
+                tcs.TrySetResult(new AgentCommandResult(false, -1, "Command execution was canceled or timed out.")));
+            _ = tcs.Task.ContinueWith(
+                _ => registration.Dispose(),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            return tcs.Task;
+        }
+
+        public void NotifyFrame(Guid hostId, AgentFrameData frame) { }
+    }
+
+    [Fact]
+    public async Task Dispatcher_TimeoutCtsWithSwallowedCancelResult_SendsCancelCommandAndRecordsTimeout()
+    {
+        // Regression (chunked SBOM runs orphaned past the deadline): the real
+        // AgentCommandExecutor swallows OperationCanceledException when the
+        // dispatcher deadline fires and returns AgentCommandResult(false, -1,
+        // "Command execution was canceled or timed out."), so the dispatcher's
+        // catch (OperationCanceledException) never runs — the real timeout
+        // duration is lost AND the agent keeps scanning/uploading orphaned.
+        // The dispatcher must detect the fired timeout CTS itself: route a
+        // best-effort CANCEL_COMMAND and persist the exact timeout diagnostic.
+        var executor = new SwallowedCancelCommandExecutor();
+        using var fixture = new DispatcherFixture(hostCount: 1, executor: executor);
+
+        // Capture CANCEL_COMMAND delivery through a real connection manager
+        // with a fake in-memory agent socket (writes land in Written).
+        var connectionManager = new AgentConnectionManager(NullLogger<AgentConnectionManager>.Instance);
+        var stream = new FakeDuplexStream();
+        var socket = System.Net.WebSockets.WebSocket.CreateFromStream(
+            stream, isServer: true, subProtocol: null, keepAliveInterval: TimeSpan.FromMinutes(1));
+        connectionManager.Register(fixture.HostId, "node-timeout-test", socket);
+
+        var dispatcher = new SbomCollectionDispatcher(
+            fixture.Provider.GetRequiredService<IServiceScopeFactory>(),
+            executor,
+            NullLogger<SbomCollectionDispatcher>.Instance,
+            connectionManager)
+        {
+            HeartbeatInterval = TimeSpan.FromMilliseconds(25),
+            // Short wall-clock deadline so the timeout CTS fires inside the
+            // test window (production budgets are minute-granular).
+            DispatcherDeadlineOverride = TimeSpan.FromMilliseconds(250),
+        };
+
+        Assert.True(dispatcher.TryDispatch(fixture.HostId, "sbom-host-01", "on_demand"));
+
+        // Bounded polling (no fixed sleeps): the run converges to 'Failed'
+        // with the exact timeout diagnostic, not the generic executor message.
+        var (status, error, _) = await fixture.WaitForTerminalStatusAsync(timeoutMs: 10_000);
+        Assert.Equal(SbomCollectStatuses.Failed, status);
+        Assert.NotNull(error);
+        Assert.Contains("SBOM collection timed out after", error, StringComparison.Ordinal);
+        Assert.EndsWith("minutes.", error, StringComparison.Ordinal);
+        Assert.DoesNotContain("Command execution was canceled or timed out.", error, StringComparison.Ordinal);
+
+        // The agent was told to stop: the CANCEL_COMMAND envelope reached the
+        // fake socket (written after the deadline fired, before the terminal
+        // status write — so it is already observable here).
+        var written = System.Text.Encoding.UTF8.GetString(stream.Written.ToArray());
+        Assert.Contains("CANCEL_COMMAND", written, StringComparison.Ordinal);
+        Assert.Contains("collect_sbom", written, StringComparison.Ordinal);
     }
 
     [Fact]
