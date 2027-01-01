@@ -52,6 +52,8 @@ import {
 } from '../adapters/idrac/useIdrac'
 import { ConfirmBmcPowerModal } from '../adapters/idrac/ConfirmBmcPowerModal'
 import { BmcFanControlModal } from '../adapters/idrac/BmcFanControlModal'
+import { HostAuthRotationDialog } from '../security/HostAuthRotationDialog'
+import { RoleGate } from '../auth/RoleGate'
 
 export interface HostDetailsModalProps {
   host: Host | null
@@ -82,6 +84,8 @@ export function HostDetailsModal({
   const [isBlinking, setIsBlinking] = useState(false)
   const [rebootConfirmOpen, setRebootConfirmOpen] = useState(false)
   const [rearmModalOpen, setRearmModalOpen] = useState(false)
+  // Agent auth token lifecycle dialog (Hosts → host details → Agent Auth).
+  const [authDialogOpen, setAuthDialogOpen] = useState(false)
   const [activeTab, setActiveTab] = useState<'overview' | 'hardware'>('overview')
 
   const bmcPowerMutation = useIdracPowerActionByIp()
@@ -700,6 +704,25 @@ export function HostDetailsModal({
             </div>
           )}
 
+          {/* Agent auth token lifecycle (Admin-only): the discoverable entry
+              point for rotating / remotely enrolling the host's per-host token
+              (review #8 — the guidance text references this path). */}
+          {host.agent.installed && (
+            <RoleGate requiredRole="Admin" mode="hide">
+              <Button
+                variant="outline"
+                size="sm"
+                className="gap-1.5 min-h-[44px]"
+                onClick={() => setAuthDialogOpen(true)}
+                title="View auth health, rotate the per-host agent token, or migrate via agent"
+                data-testid="host-agent-auth-button"
+              >
+                <KeyRound className="h-3.5 w-3.5 text-sky-400" />
+                Agent Auth
+              </Button>
+            </RoleGate>
+          )}
+
           {!host.agent.installed && onAdopt && (
             <Button
               variant="primary"
@@ -782,6 +805,21 @@ export function HostDetailsModal({
           host={host}
           open={rearmModalOpen}
           onClose={() => setRearmModalOpen(false)}
+        />
+      )}
+
+      {/* Agent Auth Token Lifecycle Dialog */}
+      {authDialogOpen && (
+        <HostAuthRotationDialog
+          host={{
+            hostId: host.id,
+            hostname: host.hostname,
+            friendlyName: host.friendlyName,
+            ipAddress: host.ipAddress,
+            osFamily: host.osFamily,
+            agentInstalled: host.agent.installed,
+          }}
+          onClose={() => setAuthDialogOpen(false)}
         />
       )}
     </>

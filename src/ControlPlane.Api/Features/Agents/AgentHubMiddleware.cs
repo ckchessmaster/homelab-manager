@@ -437,6 +437,18 @@ public class AgentHubMiddleware
                     _logger.LogError("Host {HostId} failed to apply agent update to version {TargetVersion} (Job {JobId}): {Error}", hostId, targetVersion, jobId, err);
                 }
             }
+            else if (string.Equals(type, "ENROLL_TOKEN_ACK", StringComparison.OrdinalIgnoreCase))
+            {
+                // Route ENROLL_TOKEN_ACK to the connection manager's waiter
+                // Never log the raw message (it may contain token prefix info)
+                var ack = JsonSerializer.Deserialize<AgentEnrollTokenAckMessage>(rawJson, JsonOptions);
+                if (ack != null)
+                {
+                    _logger.LogDebug("Routing ENROLL_TOKEN_ACK for host {HostId} (requestId={RequestId}, status={Status})",
+                        hostId, ack.RequestId, ack.Status);
+                    _connectionManager.CompleteEnrollTokenAck(ack);
+                }
+            }
         }
         catch (Exception ex)
         {

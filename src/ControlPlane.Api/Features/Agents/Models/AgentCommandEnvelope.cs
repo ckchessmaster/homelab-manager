@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace ControlPlane.Api.Features.Agents.Models;
 
 public class AgentCommandEnvelope
@@ -29,7 +31,14 @@ public class AgentCommandEnvelope
     /// <summary>'windows' | 'linux' — validated by the agent against runtime.GOOS.</summary>
     public string? OsType { get; set; }
 
-    /// <summary>'powershell' | 'pwsh' (windows) or 'bash' | 'sh' (linux).</summary>
+    /// <summary>
+    /// Optional shell selection. Remediation script runs use 'powershell' | 'pwsh'
+    /// (windows) or 'bash' | 'sh' (linux) — the detached runner validates them
+    /// against runtime.GOOS and fails closed on mismatch. The EXECUTE_COMMAND
+    /// enrollment flow additionally accepts "auto" | "cmd" | "direct"; when
+    /// omitted or empty, existing direct-execution behavior is preserved.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Shell { get; set; }
 
     /// <summary>Agent-side watchdog budget in seconds (0 = none; the dispatcher enforces its own deadline).</summary>

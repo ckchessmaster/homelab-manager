@@ -695,6 +695,36 @@ export async function revokeHostAuthToken(hostId: string): Promise<RevokeHostAut
   )
 }
 
+export interface EnrollHostTokenViaAgentRequest {
+  /** Revoke the previously issued token immediately after enrollment. */
+  revokeExisting?: boolean
+  /** Acknowledge that the raw token will be sent over a legacy GUID WebSocket session. */
+  acknowledgeLegacyWsRisk?: boolean
+}
+
+export interface EnrollHostTokenViaAgentResponse {
+  enrolled: boolean
+  staged: boolean
+  tokenPrefix: string
+  issuedAt: string
+  previousTokenRetained: boolean
+  message: string
+}
+
+/** Enrolls a fresh token remotely via the agent WebSocket (Admin). Raw token is NEVER returned. */
+export async function enrollHostTokenViaAgent(
+  hostId: string,
+  request: EnrollHostTokenViaAgentRequest
+): Promise<EnrollHostTokenViaAgentResponse> {
+  return apiClient<EnrollHostTokenViaAgentResponse>(
+    `/api/v1/hosts/${hostId}/auth-token/enroll-via-agent`,
+    {
+      method: 'POST',
+      body: JSON.stringify(request),
+    }
+  )
+}
+
 export interface ReAdoptHostResponse {
   hostId: string
   reAdopted: boolean

@@ -44,6 +44,7 @@ public class AgentConnectionManager
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<AgentSession>> _reconnectWaiters = new();
     private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<TaskCompletionSource<bool>, byte>> _presenceSignals = new();
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<bool>> _rebootCommencingWaiters = new();
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<AgentEnrollTokenAckMessage>> _enrollTokenAckWaiters = new();
     private readonly IAgentMessageBus? _messageBus;
     private readonly ILogger<AgentConnectionManager> _logger;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
@@ -187,6 +188,27 @@ public class AgentConnectionManager
         if (_remoteSessions.TryGetValue(hostId, out var remote))
         {
             return DateTimeOffset.UtcNow - remote.LastSeenAt < TimeSpan.FromSeconds(45);
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when the host's WebSocket session is held by THIS replica with an
+    /// open socket — i.e. frames can actually be pushed to it locally.
+    /// <see cref="IsOnline"/> also counts presence relayed from peer replicas
+    /// via the message bus, which cannot receive direct sends (review #9):
+    /// endpoints that must PUSH a frame (e.g. ENROLL_TOKEN) must gate on this
+    /// method so they fail fast with an actionable message instead of issuing
+    /// state (tokens) that cannot be delivered.
+    /// </summary>
+    public bool IsLocallyConnected(Guid hostId)
+    {
+        if (_sessions.TryGetValue(hostId, out var session))
+        {
+            // Simulated sessions have no socket to push frames through.
+            if (session.IsSimulated) return false;
+            return session.Socket != null && session.Socket.State == WebSocketState.Open;
         }
 
         return false;
@@ -773,6 +795,111 @@ public class AgentConnectionManager
         finally
         {
             _rebootCommencingWaiters.TryRemove(new KeyValuePair<Guid, TaskCompletionSource<bool>>(hostId, tcs));
+        }
+    }
+
+    /// <summary>
+    /// Sends an ENROLL_TOKEN envelope to the agent and waits for the ACK.
+    /// The raw token is NEVER logged.
+    /// </summary>
+    public async Task<AgentEnrollTokenAckMessage?> SendEnrollTokenAsync(
+        Guid hostId,
+        AgentEnrollTokenEnvelope envelope,
+        TimeSpan timeout,
+        CancellationToken ct = default)
+    {
+        if (!_sessions.TryGetValue(hostId, out var session))
+        {
+            _logger.LogWarning("Cannot send ENROLL_TOKEN: no session for host {HostId}", hostId);
+            return null;
+        }
+
+        if (session.Socket == null || session.Socket.State != WebSocketState.Open)
+        {
+            _logger.LogWarning("Cannot send ENROLL_TOKEN: socket not open for host {HostId}", hostId);
+            return null;
+        }
+
+        // Register ACK waiter
+        var tcs = new TaskCompletionSource<AgentEnrollTokenAckMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _enrollTokenAckWaiters[envelope.RequestId] = tcs;
+
+        try
+        {
+            // ONE bounded deadline covers the whole exchange (send + ACK wait):
+            // two sequential timeouts could block the caller for up to 2x the
+            // configured timeout (review note).
+            using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadlineCts.CancelAfter(timeout);
+
+            // Send the envelope (never log the payload or token!) under the
+            // session's SendLock: WebSocket sockets do not support concurrent
+            // SendAsync calls (review #4) and other dispatch paths (commands,
+            // reboots, PoE) may be writing to the same socket concurrently.
+            var json = JsonSerializer.Serialize(envelope, JsonOptions);
+            var bytes = Encoding.UTF8.GetBytes(json);
+
+            await session.SendLock.WaitAsync(deadlineCts.Token);
+            try
+            {
+                if (session.Socket.State != WebSocketState.Open)
+                {
+                    _logger.LogWarning("Socket closed while acquiring SendLock for host {HostId}", hostId);
+                    return null;
+                }
+
+                await session.Socket.SendAsync(
+                    new ArraySegment<byte>(bytes),
+                    WebSocketMessageType.Text,
+                    endOfMessage: true,
+                    deadlineCts.Token);
+            }
+            finally
+            {
+                session.SendLock.Release();
+            }
+
+            _logger.LogInformation("Sent ENROLL_TOKEN to host {HostId} (requestId={RequestId})", hostId, envelope.RequestId);
+
+            // Wait for ACK within the same deadline
+            var completedTask = await Task.WhenAny(tcs.Task, Task.Delay(Timeout.Infinite, deadlineCts.Token));
+
+            if (completedTask == tcs.Task)
+            {
+                var ack = await tcs.Task;
+                _logger.LogInformation("Received ENROLL_TOKEN_ACK for host {HostId} (requestId={RequestId}, status={Status})",
+                    hostId, envelope.RequestId, ack.Status);
+                return ack;
+            }
+
+            // Timeout
+            _logger.LogWarning("ENROLL_TOKEN_ACK timeout for host {HostId} (requestId={RequestId})", hostId, envelope.RequestId);
+            return null;
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogWarning("ENROLL_TOKEN send or wait canceled for host {HostId} (requestId={RequestId})", hostId, envelope.RequestId);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error sending ENROLL_TOKEN to host {HostId} (requestId={RequestId})", hostId, envelope.RequestId);
+            return null;
+        }
+        finally
+        {
+            _enrollTokenAckWaiters.TryRemove(envelope.RequestId, out _);
+        }
+    }
+
+    /// <summary>
+    /// Completes a pending ENROLL_TOKEN_ACK waiter when the agent sends the ACK message.
+    /// </summary>
+    public void CompleteEnrollTokenAck(AgentEnrollTokenAckMessage ack)
+    {
+        if (_enrollTokenAckWaiters.TryRemove(ack.RequestId, out var tcs))
+        {
+            tcs.TrySetResult(ack);
         }
     }
 }
