@@ -11,7 +11,7 @@ namespace ControlPlane.Api.Features.SecurityAudit;
 public static class SbomDefaultExcludes
 {
     public const string DynamicMountsNote =
-        "Linux hosts also dynamically exclude virtual, network, overlay, and Kubernetes/Longhorn storage mounts read from /proc/mounts at scan time.";
+        "Linux hosts also dynamically exclude virtual, network, overlay, ZFS pool, and Kubernetes/Longhorn storage mounts read from /proc/mounts at scan time.";
 
     public static readonly IReadOnlyList<string> UnixExcludes =
     [
@@ -34,6 +34,7 @@ public static class SbomDefaultExcludes
         "**/kubelet/plugins/**",
         "./var/lib/lxcfs/**",
         "./var/lib/vz/**",
+        "./var/lib/lxc/**",
         "./mnt/**",
         "./media/**",
         "**/.cache/**",

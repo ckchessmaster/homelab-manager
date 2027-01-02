@@ -37,6 +37,15 @@ var mountExcludedFSTypes = []string{
 	"autofs", "nsfs", "debugfs", "tracefs", "securityfs", "pstore", "bpf",
 	"configfs", "mqueue", "hugetlbfs", "rpc_pipefs",
 	"ceph", "glusterfs", "9p",
+	// ZFS datasets: on Proxmox ZFS-root hosts every pool dataset is a full
+	// filesystem subtree (rpool/data holds CT subvolumes subvol-<id>/rootfs and
+	// VM disks vm-<id>/disk-N; snapshots live under .zfs/snapshot). Pool names
+	// and mount points are operator-chosen, so a static './rpool/**' would miss
+	// custom pools — the fstype check catches every mounted ZFS dataset
+	// regardless of where it is mounted. 'zfu' is the OpenZFS FUSE variant.
+	// The scan root '/' itself (a ZFS dataset on ZFS-root hosts) is already
+	// skipped by isCoveredByMountExclusion.
+	"zfs", "zfu",
 }
 
 // mountPathMarkers are path substrings marking a mount as live Kubernetes /

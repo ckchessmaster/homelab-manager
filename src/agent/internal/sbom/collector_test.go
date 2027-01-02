@@ -74,6 +74,10 @@ func TestSelectExcludesAndSource(t *testing.T) {
 	for _, expected := range []string{
 		"./proc/**", "./sys/**", "./var/lib/docker/**", "**/.cache/**",
 		"./var/lib/lxcfs/**", "./var/lib/vz/**",
+		// LXC container rootfses: complete foreign OS trees (their own dpkg
+		// databases produced phantom Debian 12 findings on the Debian 13
+		// proxmox host).
+		"./var/lib/lxc/**",
 		// Whole kubelet tree (pods + CSI plugin globalmounts) and custom data
 		// roots (kube-host-02 keeps containerd/kubelet/Longhorn under /data).
 		"./var/lib/kubelet/**",

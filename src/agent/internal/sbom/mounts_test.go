@@ -30,6 +30,9 @@ func TestParseProcMountsExcludes(t *testing.T) {
 		"nas.example.com:/exports /srv/nfs nfs4 rw 0 0",
 		// FUSE mirror (lxcfs): excluded by the fuse.* prefix.
 		"lxcfs /var/lib/lxcfs fuse.lxcfs rw 0 0",
+		// Proxmox ZFS pool dataset (CT/VM subvolumes): excluded by fs type even
+		// though the mount point is operator-chosen.
+		"rpool/data /rpool/data zfs rw,relatime,xattr,posixacl 0 0",
 		// Octal-escaped space in the mount point (\040 = space).
 		"/dev/sdb1 /data/my\\040volume nfs rw 0 0",
 		// Duplicate mount point: collapses to a single pattern.
@@ -47,6 +50,7 @@ func TestParseProcMountsExcludes(t *testing.T) {
 		"./data/kubelet/pods/xyz/volumes/**",
 		"./srv/nfs/**",
 		"./var/lib/lxcfs/**",
+		"./rpool/data/**",
 		"./data/my volume/**",
 	} {
 		if !strings.Contains(joined, expected) {
