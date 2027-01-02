@@ -30,7 +30,8 @@ func TestParseProcMountsExcludes(t *testing.T) {
 		"nas.example.com:/exports /srv/nfs nfs4 rw 0 0",
 		// FUSE mirror (lxcfs): excluded by the fuse.* prefix.
 		"lxcfs /var/lib/lxcfs fuse.lxcfs rw 0 0",
-		// Proxmox ZFS pool dataset (CT/VM subvolumes): excluded by fs type even
+		// Proxmox ZFS pool dataset (CT/VM subvolumes): mounted OUTSIDE any
+		// canonical OS path, so excluded by the path-guarded zfs rule even
 		// though the mount point is operator-chosen.
 		"rpool/data /rpool/data zfs rw,relatime,xattr,posixacl 0 0",
 		// Octal-escaped space in the mount point (\040 = space).
@@ -82,6 +83,85 @@ func TestParseProcMountsExcludesEmpty(t *testing.T) {
 	for _, content := range []string{"", "\n", "   \n\n", "onlyone field"} {
 		if got := parseProcMountsExcludes(content); len(got) != 0 {
 			t.Errorf("expected no excludes for %q, got %v", content, got)
+		}
+	}
+}
+
+// TestParseProcMountsExcludesZFS covers the path-guarded ZFS rule: datasets
+// mounted OUTSIDE canonical OS paths (Proxmox pool legacy mounts, guest
+// datastores at operator-chosen paths) are excluded, but datasets mounted at
+// canonical FHS paths are the host OS on split-dataset ZFS-on-root layouts and
+// must NEVER be excluded — a blanket fs-type rule would emit ./var/**,
+// ./usr/**, ./opt/**, ./home/** and silently wipe the real dpkg inventory.
+func TestParseProcMountsExcludesZFS(t *testing.T) {
+	// Split-dataset ZFS-on-root Linux: every dataset is a real OS path.
+	splitRoot := strings.Join([]string{
+		"rpool/ROOT/ubuntu-xyz / zfs rw,relatime 0 0",
+		"rpool/var /var zfs rw,relatime 0 0",
+		"rpool/usr /usr zfs rw,relatime 0 0",
+		"rpool/opt /opt zfs rw,relatime 0 0",
+		"rpool/home /home zfs rw,relatime 0 0",
+		"rpool/srv /srv zfs rw,relatime 0 0",
+		"rpool/etc /etc zfs rw,relatime 0 0",
+	}, "\n")
+	if got := parseProcMountsExcludes(splitRoot); len(got) != 0 {
+		t.Errorf("split-dataset ZFS-on-root datasets are the host OS; expected no excludes, got %v", got)
+	}
+
+	// Proxmox: pool legacy mounts and guest datasets outside OS paths excluded,
+	// regardless of the operator-chosen pool name.
+	proxmox := strings.Join([]string{
+		"rpool /rpool zfs rw,relatime 0 0",
+		"tank /tank zfs rw,relatime 0 0",
+		"bpool /bpool zfs rw,relatime 0 0",
+		"rpool/data/subvol-101/disk-0 /data/ct/rootfs zfs rw,relatime 0 0",
+		"zroot / zfs rw,relatime 0 0", // scan root: covered, never excluded
+	}, "\n")
+	joined := strings.Join(parseProcMountsExcludes(proxmox), "\n")
+	for _, expected := range []string{
+		"./rpool/**",
+		"./tank/**",
+		"./bpool/**",
+		"./data/ct/rootfs/**",
+	} {
+		if !strings.Contains(joined, expected) {
+			t.Errorf("expected ZFS excludes to contain %q, got:\n%s", expected, joined)
+		}
+	}
+	for _, forbidden := range []string{
+		"./**",      // scan root must never be excluded
+		"./var/**",  // OS paths: never excluded by the zfs rule
+		"./usr/**",
+		"./opt/**",
+		"./home/**",
+		"./srv/**",
+		"./etc/**",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("ZFS excludes must not contain %q, got:\n%s", forbidden, joined)
+		}
+	}
+}
+
+// TestExcludedTopLevelMounts verifies the planner-facing derivation: only
+// patterns covering a WHOLE top-level directory ('./rpool/**') are returned;
+// deeper patterns re-root correctly inside their parent chunk and are ignored.
+func TestExcludedTopLevelMounts(t *testing.T) {
+	got := excludedTopLevelMounts([]string{
+		"./rpool/**",
+		"./tank/**",
+		"./data/kubelet/pods/xyz/volumes/**", // deeper: re-routes inside /data chunk
+		"./srv/nfs/**",                       // deeper
+		"./**",                               // degenerate: scan root, never a chunk
+		"",
+	})
+	want := map[string]struct{}{"rpool": {}, "tank": {}}
+	if len(got) != len(want) {
+		t.Fatalf("expected %v, got %v", want, got)
+	}
+	for name := range want {
+		if _, ok := got[name]; !ok {
+			t.Errorf("expected %q in excluded top-level mounts, got %v", name, got)
 		}
 	}
 }

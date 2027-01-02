@@ -37,15 +37,23 @@ var mountExcludedFSTypes = []string{
 	"autofs", "nsfs", "debugfs", "tracefs", "securityfs", "pstore", "bpf",
 	"configfs", "mqueue", "hugetlbfs", "rpc_pipefs",
 	"ceph", "glusterfs", "9p",
-	// ZFS datasets: on Proxmox ZFS-root hosts every pool dataset is a full
-	// filesystem subtree (rpool/data holds CT subvolumes subvol-<id>/rootfs and
-	// VM disks vm-<id>/disk-N; snapshots live under .zfs/snapshot). Pool names
-	// and mount points are operator-chosen, so a static './rpool/**' would miss
-	// custom pools — the fstype check catches every mounted ZFS dataset
-	// regardless of where it is mounted. 'zfu' is the OpenZFS FUSE variant.
-	// The scan root '/' itself (a ZFS dataset on ZFS-root hosts) is already
-	// skipped by isCoveredByMountExclusion.
-	"zfs", "zfu",
+	// NOTE: 'zfs'/'zfu' are deliberately NOT listed here — their exclusion is
+	// path-guarded (see shouldExcludeMount): a blanket fs-type rule would drop
+	// real OS paths on split-dataset ZFS-on-root hosts.
+}
+
+// linuxHostOSMountDirs are the canonical Linux FHS top-level directories. A
+// zfs/zfu dataset mounted at one of them is part of the HOST OS — split-dataset
+// ZFS-on-root layouts mount rpool/var at /var, rpool/usr at /usr, rpool/home at
+// /home, ... — and carries the real dpkg/rpm inventory, so those mounts are
+// never excluded. ZFS datasets mounted OUTSIDE these paths (Proxmox pool legacy
+// mounts like rpool at /rpool or tank at /tank, custom pool names, guest
+// datastores) are foreign storage trees and are excluded.
+var linuxHostOSMountDirs = map[string]struct{}{
+	"bin": {}, "boot": {}, "dev": {}, "etc": {}, "home": {}, "lib": {},
+	"lib32": {}, "lib64": {}, "libx32": {}, "media": {}, "mnt": {},
+	"opt": {}, "proc": {}, "root": {}, "run": {}, "sbin": {}, "srv": {},
+	"sys": {}, "tmp": {}, "usr": {}, "var": {},
 }
 
 // mountPathMarkers are path substrings marking a mount as live Kubernetes /
@@ -63,9 +71,10 @@ var mountPathMarkers = []string{
 // --exclude patterns. Pure function (unit-testable on any OS): unescapes the
 // octal \040/\011/\012/\134 escapes /proc/mounts uses for spaces/tabs/newlines/
 // backslashes, skips the scan root and already-covered prefixes, and emits
-// root-relative './<mount>/**' patterns for network/virtual filesystems and
-// Kubernetes/Longhorn storage mounts. Duplicate mount points collapse to one
-// pattern; the returned order follows /proc/mounts.
+// root-relative './<mount>/**' patterns for network/virtual filesystems,
+// Kubernetes/Longhorn storage mounts, and ZFS datasets mounted outside
+// canonical OS paths (see shouldExcludeMount). Duplicate mount points collapse
+// to one pattern; the returned order follows /proc/mounts.
 func parseProcMountsExcludes(content string) []string {
 	var excludes []string
 	seen := make(map[string]struct{})
@@ -117,12 +126,25 @@ func isCoveredByMountExclusion(mountPoint string) bool {
 }
 
 // shouldExcludeMount reports whether a mount should be excluded from the syft
-// scan: virtual/network/container filesystems by TYPE, and Kubernetes/Longhorn
+// scan: virtual/network/container filesystems by TYPE, Kubernetes/Longhorn
 // storage mounts by PATH (block-backed ext4/xfs volumes such as Longhorn CSI
-// globalmounts).
+// globalmounts), and ZFS datasets by PATH GUARD (foreign storage pools only —
+// never datasets mounted at canonical OS paths).
 func shouldExcludeMount(fsType, mountPoint string) bool {
 	if strings.HasPrefix(fsType, "fuse.") {
 		return true
+	}
+	if fsType == "zfs" || fsType == "zfu" {
+		// ZFS datasets are foreign guest/storage trees ONLY when mounted outside
+		// the OS root: Proxmox pool legacy mounts (rpool at /rpool, tank at
+		// /tank, operator-chosen pool names) expose the whole pool tree — CT
+		// subvolumes subvol-<id>/rootfs and VM disks vm-<id>/disk-N — to the
+		// scanner. Datasets mounted at canonical FHS paths (/, /var, /usr,
+		// /home, /opt, ...) are the host OS on split-dataset ZFS-on-root
+		// layouts: excluding them would silently wipe the real OS/dpkg
+		// inventory. The scan root '/' is covered by
+		// isCoveredByMountExclusion before this runs.
+		return !isHostOSMountPath(mountPoint)
 	}
 	for _, fs := range mountExcludedFSTypes {
 		if fsType == fs {
@@ -135,6 +157,47 @@ func shouldExcludeMount(fsType, mountPoint string) bool {
 		}
 	}
 	return false
+}
+
+// isHostOSMountPath reports whether a mount point sits at a canonical Linux
+// FHS top-level directory ('/var', '/usr/lib/...', '/home'), i.e. the dataset
+// is part of the host OS rather than an added storage pool or guest datastore.
+// The scan root '/' is part of the OS by definition. Only the FIRST path
+// segment is consulted: a dataset mounted anywhere under an OS directory is
+// treated as OS-adjacent (the static exclude list still skips known-dangerous
+// subtrees such as /var/lib/lxc and /var/lib/vz).
+func isHostOSMountPath(mountPoint string) bool {
+	if mountPoint == "/" {
+		return true
+	}
+	trimmed := strings.TrimPrefix(mountPoint, "/")
+	if idx := strings.IndexByte(trimmed, '/'); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	_, ok := linuxHostOSMountDirs[trimmed]
+	return ok
+}
+
+// excludedTopLevelMounts derives the top-level directory names (directly under
+// '/') that dynamic exclude patterns cover WHOLESALE — patterns of the form
+// './<name>/**' with no deeper path ('./rpool/**', './tank/**'). The Linux
+// chunk planner never plans these as chunks: TranslateExcludesForChunk
+// necessarily drops a chunk's own-root exclude pattern (target == rootRel),
+// so an excluded top-level mount planned as a chunk would be scanned in full,
+// bypassing the exclusion. Deeper patterns ('./var/lib/longhorn/**') re-root
+// correctly inside their parent chunk and are NOT returned. Glob segments
+// ('./**') are defensive no-ops: the parser emits only literal mount paths.
+func excludedTopLevelMounts(patterns []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(patterns))
+	for _, pattern := range patterns {
+		inner := strings.TrimPrefix(strings.TrimSpace(pattern), "./")
+		inner = strings.TrimSuffix(inner, "/**")
+		if inner == "" || strings.ContainsRune(inner, '/') || strings.ContainsRune(inner, '*') {
+			continue
+		}
+		out[inner] = struct{}{}
+	}
+	return out
 }
 
 // unescapeProcMountField decodes the octal escapes /proc/mounts uses for

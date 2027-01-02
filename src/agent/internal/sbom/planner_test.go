@@ -354,6 +354,37 @@ func TestPlanLinuxTopLevelChunks(t *testing.T) {
 	}
 }
 
+// TestPlanLinuxSkipsExcludedMountRoots verifies the Linux planner never plans
+// a top-level directory that dynamic mount excludes cover wholesale (a chunk
+// rooted at such a mount would lose its own-root exclude to
+// TranslateExcludesForChunk — target == rootRel — and be scanned in full,
+// bypassing the exclusion), and reports each skip as a warning.
+func TestPlanLinuxSkipsExcludedMountRoots(t *testing.T) {
+	listing := fakeListing(map[string][]DirEntry{
+		"/": {
+			dir("usr"),
+			dir("var"),
+			dir("rpool"), // ZFS pool legacy mount: excluded wholesale
+			dir("data"),  // NFS guest datastore mount: excluded wholesale
+			dir("opt"),
+		},
+	})
+
+	chunks, warnings := PlanChunks("linux", PlanOptions{
+		ListDir:            listing,
+		MountExcludedRoots: map[string]struct{}{"rpool": {}, "data": {}},
+	})
+
+	got := chunkIDs(chunks)
+	want := []string{"linux-opt", "linux-usr", "linux-var"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("chunk ids mismatch:\n got: %v\nwant: %v", got, want)
+	}
+	if len(warnings) != 2 {
+		t.Errorf("expected one warning per skipped excluded mount root, got %v", warnings)
+	}
+}
+
 // TestPlanLinuxListError verifies a failing '/' listing yields a warning and
 // an empty plan (never a panic).
 func TestPlanLinuxListError(t *testing.T) {
