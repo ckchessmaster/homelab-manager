@@ -64,6 +64,16 @@ type PlanOptions struct {
 	// ListFixedDrives enumerates local fixed drive roots like 'C:\'
 	// (injected in tests; platform implementation on Windows).
 	ListFixedDrives func() ([]string, error)
+	// MountExcludedRoots are top-level Linux directory NAMES (directly under
+	// '/', no leading slash — e.g. 'rpool') that dynamic mount excludes cover
+	// wholesale (network/virtual filesystems, ZFS pool legacy mounts,
+	// Kubernetes storage). The Linux planner never plans them as chunks:
+	// TranslateExcludesForChunk necessarily drops a chunk's own-root exclude
+	// pattern (target == rootRel), so an excluded top-level mount planned as a
+	// chunk would be scanned in full, bypassing the exclusion. Ignored on
+	// Windows (dynamic mount excludes are Linux-only). Injected in tests;
+	// CollectChunked derives it from DynamicMountExcludes.
+	MountExcludedRoots map[string]struct{}
 }
 
 // linuxSkipDirs are top-level directories never planned as Linux chunks:
@@ -330,6 +340,14 @@ func planLinuxChunks(opts PlanOptions) ([]Chunk, []string) {
 			continue
 		}
 		if _, skip := linuxSkipDirs[entry.Name]; skip {
+			continue
+		}
+		if _, skip := opts.MountExcludedRoots[entry.Name]; skip {
+			// An excluded mount planned as a chunk would lose its own-root
+			// exclude to TranslateExcludesForChunk and be scanned in full;
+			// skipping it here keeps the chunked plan consistent with the
+			// whole-root scan, where './<mount>/**' applies directly.
+			warnings = append(warnings, "top-level directory /"+entry.Name+" is an excluded mount: skipped")
 			continue
 		}
 		chunks = append(chunks, Chunk{

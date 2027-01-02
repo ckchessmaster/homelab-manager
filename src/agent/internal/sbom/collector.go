@@ -194,6 +194,16 @@ var unixExcludes = []string{
 	// disk images, templates, ISOs and vzdump backups (multi-GB binaries).
 	"./var/lib/lxcfs/**",
 	"./var/lib/vz/**",
+	// LXC container rootfses: each container is a complete (often DIFFERENT)
+	// OS with its own dpkg/rpm database. On proxmox (Debian 13) syft swept a
+	// nested Debian 12 CT rootfs and the API reported its packages (sudo
+	// 1.9.13p3-1+deb12u2, curl 7.88.1-10+deb12u12, ...) as host vulnerabilities
+	// next to the real Tier-1 OS inventory. ZFS-backed CT/VM subvolumes are
+	// covered dynamically by the zfs excludes in mounts.go, which skip ZFS
+	// datasets mounted OUTSIDE canonical OS paths (Proxmox pool legacy mounts
+	// like /rpool); datasets mounted at FHS paths are the host OS on
+	// split-dataset ZFS-on-root hosts and stay scanned.
+	"./var/lib/lxc/**",
 	"./mnt/**",
 	"./media/**",
 	"**/.cache/**",

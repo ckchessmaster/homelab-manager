@@ -212,10 +212,15 @@ func (c *Collector) CollectChunked(ctx context.Context, onFrame func(streamType,
 		c.runTier1Inventory(ctx, onFrame)
 	}
 
+	// Dynamic mount excludes (Linux: /proc/mounts) also keep top-level mount
+	// roots out of the PLAN: a chunk rooted at an excluded mount would have its
+	// own-root exclude dropped by TranslateExcludesForChunk and be scanned in
+	// full. No-op on Windows (DynamicMountExcludes returns nil there).
 	plan, planWarnings := PlanChunks(runtime.GOOS, PlanOptions{
-		ChunkIDs:      opts.ChunkIDs,
-		Roots:         opts.Roots,
-		SplitUserDirs: opts.SplitUserDirs,
+		ChunkIDs:           opts.ChunkIDs,
+		Roots:              opts.Roots,
+		SplitUserDirs:      opts.SplitUserDirs,
+		MountExcludedRoots: excludedTopLevelMounts(DynamicMountExcludes(onFrame)),
 	})
 	for _, warning := range planWarnings {
 		onFrame("stderr", "[SBOM] Chunk plan warning: "+warning)
